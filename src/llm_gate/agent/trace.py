@@ -249,7 +249,8 @@ def render_trace(records: list[dict[str, Any]]) -> str:
         elif t == "split":
             by = r.get("planned_by") or {}
             out.append(
-                f"  split by level {by.get('level', '?')} {by.get('model', '')}: "
+                f"  split by {'' if by.get('level') == 'caller' else 'level '}"
+                f"{by.get('level', '?')} {by.get('model', '')}: "
                 f"{len(r.get('tasks') or [])} task(s)" + (f"; {by['why']}" if by.get("why") else "")
             )
         elif t == "task":

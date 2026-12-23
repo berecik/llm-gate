@@ -4,15 +4,36 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
+from dataclasses import replace
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, TextIO
 
 from llm_gate.agent.cascade import CASCADE_EXIT, LocalWorker, apply_diff, config_from
 from llm_gate.agent.checks import ChecksError
 from llm_gate.agent.headless import RESULT_SCHEMA_VERSION, SetupError, load_settings
-from llm_gate.agent.ladder import Ladder, LadderConfig
+from llm_gate.agent.ladder import LADDER_SCHEMA, Ladder, LadderConfig, Task, read_tasks
 from llm_gate.agent.workspace import WorkspaceError, find_root
+
+
+def parse_deadline(text: str, now: datetime | None = None) -> float:
+    """``HH:MM`` as the next such local time (Unix time)."""
+    m = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)", text.strip())
+    if not m:
+        raise ValueError(f"--deadline: {text!r} is not a time of day HH:MM")
+    now = now or datetime.now()
+    at = now.replace(hour=int(m[1]), minute=int(m[2]), second=0, microsecond=0)
+    return (at if at > now else at + timedelta(days=1)).timestamp()
+
+
+def load_tasks(path: Path, max_tasks: int) -> list[Task]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+        return read_tasks(raw, max_tasks)
+    except (OSError, ValueError, RecursionError) as exc:
+        raise SetupError(f"--tasks {path}: {exc}") from exc
 
 
 def run_ladder(
@@ -27,6 +48,11 @@ def run_ladder(
     allow: tuple[str, ...] = (),
     deny: tuple[str, ...] = (),
     keep_worktree: bool = False,
+    tasks: Path | None = None,
+    branch: str = "",
+    branch_force: bool = False,
+    deadline: str = "",
+    max_time: float = 0.0,
     out: TextIO | None = None,
     ladder: Ladder | None = None,
 ) -> int:
@@ -48,6 +74,14 @@ def run_ladder(
                 local_only=local_only,
                 keep_worktree=keep_worktree,
             )
+        if tasks is not None:
+            ladder = replace(ladder, tasks=load_tasks(tasks, ladder.cfg.max_tasks))
+        if branch:
+            ladder = replace(ladder, branch=branch, branch_force=branch_force)
+        if deadline:
+            ladder = replace(ladder, deadline=parse_deadline(deadline))
+        if max_time:
+            ladder = replace(ladder, cfg=replace(ladder.cfg, max_time_s=max_time))
         result = ladder.run(job).data
     except (SetupError, WorkspaceError, ChecksError, ValueError) as exc:
         return _usage(str(exc), output, out)
@@ -75,6 +109,7 @@ def _usage(message: str, output: str, out: TextIO) -> int:
         report = {
             "version": RESULT_SCHEMA_VERSION,
             "kind": "ladder",
+            "schema": LADDER_SCHEMA,
             "status": "error",
             "stop_reason": "usage",
             "exit_code": code,
@@ -92,7 +127,7 @@ def _summary(r: dict[str, Any], err: TextIO, applied: str) -> None:
         f"[ladder {r['ladder']}] {r['status']}: {ce['reason']}; {len(r['tasks'])} task(s), "
         f"{r['rounds']} local round(s), {r['supervisor_calls']} supervisor call(s); "
         f"API ${r['cost']['usd']:.4f}\n"
-        f"  planned by: level {by['level']} {by['model']}"
+        f"  planned by: {'' if by['level'] == 'caller' else 'level '}{by['level']} {by['model']}"
         + (f" ({by['why']})" if by["why"] else "")
         + "\n"
     )
@@ -105,8 +140,18 @@ def _summary(r: dict[str, Any], err: TextIO, applied: str) -> None:
         err.write(f"  error: {r['error']}\n")
     if ce["cut"]:
         err.write(f"  chain cut ({ce['cut']['kind']}): {ce['cut']['why']}\n")
+        for key, what in (("not_started", "not started"), ("dropped", "stopped and dropped")):
+            if ids := ce["cut"].get(key):
+                err.write(f"    {what}: {', '.join(ids)}\n")
     err.writelines(f"  check {c['name']}: {c['status']}\n" for c in r["checks"])
     err.writelines(f"  notice: {n}\n" for n in r["notices"])
+    if b := r["branch"]:
+        what = (
+            f"{b['commit'][:12]}, tasks {', '.join(b['tasks'])}; checks: {b['checks']}"
+            if b["written"]
+            else f"not written ({b['error'] or 'no task was integrated'})"
+        )
+        err.write(f"  branch {b['name']}: {what}\n")
     if applied:
         err.write(f"  {applied}\n")
     elif r["diff"]:
@@ -114,4 +159,4 @@ def _summary(r: dict[str, Any], err: TextIO, applied: str) -> None:
         err.write(f"  not applied{partial}\n")
 
 
-__all__ = ["run_ladder"]
+__all__ = ["load_tasks", "parse_deadline", "run_ladder"]

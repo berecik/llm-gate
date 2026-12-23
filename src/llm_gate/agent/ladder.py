@@ -14,6 +14,10 @@ docs/LADDER.md.
   reviews the whole change when a review trigger fires. What it asks for
   becomes one more task, at most ``ladder.max_replans`` times.
 
+A caller may bring its own tasks (:func:`read_tasks`; then nobody splits), ask
+for the result as a branch (:func:`check_branch`) and set a deadline. A project
+may declare files that no task changes (:class:`Rules`).
+
 Time and supervisor calls are bounded for the whole ladder (:class:`Meter`);
 the privacy class is decided once, on the real project, and handed to every
 task (:class:`~.cascade.Parent`).
@@ -21,9 +25,14 @@ task (:class:`~.cascade.Parent`).
 
 from __future__ import annotations
 
+import http.client
+import os
 import random
 import re
+import signal
+import socket
 import subprocess
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
@@ -32,12 +41,15 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from llm_gate.agent.cascade import (
     CASCADE_EXIT,
     Cascade,
     CascadeConfig,
     LocalWorker,
     Parent,
+    WorkerRun,
     apply_diff,
     changes_prompt,
     classify_project,
@@ -55,9 +67,10 @@ from llm_gate.agent.checks import (
     failure_report,
     run_checks,
 )
+from llm_gate.agent.client import ChatClient, GateError
 from llm_gate.agent.headless import RESULT_SCHEMA_VERSION, SetupError, load_settings
 from llm_gate.agent.permissions import path_matches
-from llm_gate.agent.settings import Settings
+from llm_gate.agent.settings import NoGateError, Settings
 from llm_gate.agent.supervisor import (
     Request,
     Supervisor,
@@ -65,6 +78,7 @@ from llm_gate.agent.supervisor import (
     build_prompt,
     find_verdict_json,
     prompt_is_cut,
+    run_child,
     verdict_from,
 )
 from llm_gate.agent.trace import LEVELS, Trace, read, subscription_calls_today
@@ -73,10 +87,15 @@ from llm_gate.agent.workspace import (
     Worktree,
     find_root,
     git,
+    is_repo,
     snapshot,
     tree_diff,
 )
 
+#: Version of the ladder's JSON result (docs/LADDER.md §6 lists its stable fields).
+LADDER_SCHEMA = 1
+#: The project's own rules about files (:class:`Rules`).
+PROTECTED_FILE = ".llm-gate/protected.yaml"
 #: Task statuses after which the tasks that depend on it may start.
 DONE = ("ok", "no_change")
 #: Outcomes of a call that did no work: they do not use up the call bound.
@@ -100,6 +119,7 @@ class LadderConfig:
     max_repairs: int = 1
     max_supervisor_calls: int = 8
     max_time_s: float = 14400.0
+    deadline_grace_s: float = 120.0
     outline_files: int = 300
     large_starts_deep: bool = True
 
@@ -114,6 +134,7 @@ class LadderConfig:
             max_repairs=max(0, int(c.get("max_repairs", d.max_repairs))),
             max_supervisor_calls=int(c.get("max_supervisor_calls", d.max_supervisor_calls)),
             max_time_s=float(c.get("max_time_s", d.max_time_s)),
+            deadline_grace_s=max(0.0, float(c.get("deadline_grace_s", d.deadline_grace_s))),
             outline_files=int(c.get("outline_files", d.outline_files)),
             large_starts_deep=bool(c.get("large_starts_deep", d.large_starts_deep)),
         )
@@ -180,6 +201,46 @@ def parse_tasks(raw: list[dict[str, Any]], max_tasks: int) -> list[Task]:
     return out
 
 
+_TASK_KEYS = ("id", "title", "instruction", "files", "depends_on", "size", "risk")
+
+
+def read_tasks(raw: Any, max_tasks: int) -> list[Task]:
+    """A caller's task list, in the planner's schema. A planner's slips are
+    mended by :func:`parse_tasks`; here nobody would notice that a dependency
+    or a risk was dropped, so what does not fit is a :class:`ValueError`."""
+    if not isinstance(raw, list):
+        raise ValueError("the tasks must be a JSON list")  # noqa: TRY004 — a usage error
+    for i, r in enumerate(raw, 1):
+        if not isinstance(r, dict):
+            raise ValueError(f"task {i} is not an object")  # noqa: TRY004
+        if unknown := [str(k) for k in r if k not in _TASK_KEYS]:
+            raise ValueError(
+                f"task {i} has unknown fields: {', '.join(unknown)} (known: {', '.join(_TASK_KEYS)})"
+            )
+        for k in ("id", "title", "instruction", "size", "risk"):
+            if not isinstance(r.get(k, ""), str):
+                raise ValueError(f"task {i}: {k} must be a string")  # noqa: TRY004
+        for k in ("files", "depends_on"):
+            v = r.get(k, [])
+            if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+                raise ValueError(f"task {i}: {k} must be a list of strings")
+        for k, known in (
+            ("size", ("small", "medium", "large")),
+            ("risk", ("low", "medium", "high")),
+        ):
+            if k in r and r[k] not in known:
+                raise ValueError(f"task {i}: {k} must be one of {', '.join(known)}")
+        tid = str(r.get("id") or "").strip()
+        if len(tid) > 40 or not tid.isprintable() or tid.startswith("replan-"):
+            raise ValueError(
+                f"task {i}: an id has at most 40 printable characters and does not start "
+                "with 'replan-'"
+            )
+    if len(raw) > max_tasks:
+        raise ValueError(f"{len(raw)} tasks; at most {max_tasks} are allowed (ladder.max_tasks)")
+    return parse_tasks(raw, max_tasks)
+
+
 def single_task(job: str, size: str = "medium", risk: str = "low") -> Task:
     """The whole job as one task: a plain cascade."""
     return Task("t1", job.strip().splitlines()[0][:120], job.strip(), size=size, risk=risk)
@@ -215,23 +276,139 @@ def judge_triggers(diff: str, files: list[dict[str, str]]) -> list[str]:
     return out
 
 
+# -- files a project protects ------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Rules:
+    """``.llm-gate/protected.yaml``: ``never`` = no task changes, adds or
+    deletes a matching file; ``append_only`` = a task may add files and lines,
+    and may not delete a file or take away or alter a line."""
+
+    never: tuple[str, ...] = ()
+    append_only: tuple[str, ...] = ()
+
+    @classmethod
+    def load(cls, project: Path, root: Path, tree: str) -> Rules:
+        """From ``tree``, the state every task starts from (never from a
+        worktree a task can write to); :class:`SetupError` when malformed."""
+        entry = git(root, "ls-tree", tree, "--", PROTECTED_FILE).stdout.split()
+        if not entry:
+            own = project / PROTECTED_FILE
+            if own.exists() or own.is_symlink():
+                raise SetupError(f"{PROTECTED_FILE} is ignored by git, so it cannot be trusted")
+            return cls()
+        if not entry[0].startswith("100"):
+            raise SetupError(f"{PROTECTED_FILE} must be a regular file")
+        try:
+            data = yaml.safe_load(git(root, "cat-file", "blob", entry[2]).stdout)
+        except (yaml.YAMLError, ValueError, RecursionError) as exc:
+            raise SetupError(f"{PROTECTED_FILE}: {exc}") from exc
+        data = {} if data is None else data
+        if not isinstance(data, dict):
+            raise SetupError(f"{PROTECTED_FILE}: a mapping with never and append_only is needed")
+        if unknown := [str(k) for k in data if k not in ("never", "append_only")]:
+            raise SetupError(f"{PROTECTED_FILE}: unknown keys: {', '.join(unknown)}")
+        return cls(cls._globs(data, "never"), cls._globs(data, "append_only"))
+
+    @staticmethod
+    def _globs(data: dict[Any, Any], key: str) -> tuple[str, ...]:
+        v = data.get(key)
+        v = [] if v is None else v
+        if not isinstance(v, list) or not all(isinstance(x, str) and x.strip() for x in v):
+            raise SetupError(f"{PROTECTED_FILE}: {key} must be a list of path globs")
+        for x in v:  # these would silently protect nothing
+            if x.strip()[0] in "/~!" or ".." in x.strip().split("/"):
+                raise SetupError(f"{PROTECTED_FILE}: {key}: {x!r} is not a path inside the project")
+        return tuple(x.strip() for x in v)
+
+
+def _plain(name: str) -> str:
+    """A path as it is: git quotes one with special or non-ASCII characters."""
+    if not (len(name) > 1 and name[0] == name[-1] == '"'):
+        return name
+    raw = name[1:-1].encode("utf-8").decode("unicode_escape").encode("latin-1")
+    return raw.decode("utf-8", "surrogateescape")
+
+
+def _only_adds(old: bytes, new: bytes) -> bool:
+    """Every line of ``old`` is still in ``new``, unchanged and in order."""
+    if b"\0" in old or b"\0" in new:
+        return old == new
+    lines = iter(new.removesuffix(b"\n").split(b"\n"))
+    return not old or all(line in lines for line in old.removesuffix(b"\n").split(b"\n"))
+
+
+# -- the result as a branch --------------------------------------------------------------------
+
+
+def check_branch(project: Path, name: str, force: bool) -> None:
+    """:class:`SetupError` when the ladder could not write this branch at its end."""
+    r = git(project, "check-ref-format", "--branch", name, check=False)
+    if r.returncode != 0 or r.stdout.strip() != name:
+        raise SetupError(f"--branch: {name!r} is not a branch name")
+    held = git(project, "worktree", "list", "--porcelain").stdout.splitlines()
+    if f"branch refs/heads/{name}" in held:
+        raise SetupError(f"--branch: {name!r} is checked out in a working tree")
+    names = git(project, "for-each-ref", "--format=%(refname)", "refs/heads").stdout.splitlines()
+    for other in (n.removeprefix("refs/heads/") for n in names):
+        if other == name and not force:
+            raise SetupError(f"--branch: {name!r} exists (--branch-force replaces it)")
+        if other.startswith(f"{name}/") or name.startswith(f"{other}/"):
+            raise SetupError(f"--branch: {name!r} cannot exist beside the branch {other!r}")
+
+
+def _identity(project: Path) -> dict[str, str]:
+    """The project's git identity for the commits, else the ladder's own name."""
+    name, email = (
+        git(project, "config", "--get", f"user.{k}", check=False).stdout.strip()
+        for k in ("name", "email")
+    )
+    if not (name and email):
+        name, email = "llm-gate ladder", "llm-gate-ladder@localhost"
+    return {
+        f"GIT_{who}_{k}": v
+        for who in ("AUTHOR", "COMMITTER")
+        for k, v in (("NAME", name), ("EMAIL", email))
+    }
+
+
 # -- shared bounds ---------------------------------------------------------------------------
 
 
 class Meter:
     """The supervisor calls and the time of one ladder, shared by all its
-    levels (thread-safe). One call is kept back for the review."""
+    levels (thread-safe). One call is kept back for the review.
 
-    def __init__(self, max_calls: int, deadline: float, daily_calls: int, today: int) -> None:
+    At ``deadline`` nothing new starts; what runs then is stopped ``grace``
+    seconds later. ``reason`` says which limit it was."""
+
+    def __init__(
+        self,
+        max_calls: int,
+        deadline: float,
+        daily_calls: int,
+        today: int,
+        *,
+        grace: float = 0.0,
+        reason: str = "ladder.max_time_s reached",
+    ) -> None:
         self.max_calls = max_calls
         self.deadline = deadline
+        self.stop_at = deadline + grace
+        self.reason = reason
         self.daily_calls = daily_calls
         self.used = 0
         self._subscription = today
         self._lock = threading.Lock()
 
     def remaining(self) -> float:
+        """Until nothing new may start."""
         return self.deadline - time.monotonic()
+
+    def left(self) -> float:
+        """Until what still runs is stopped."""
+        return self.stop_at - time.monotonic()
 
     def take(self, route: str, mode: str) -> str:
         """Book one call; ``""``, or why it may not be made."""
@@ -241,7 +418,7 @@ class Meter:
                 kept = "" if mode == "review" else ", one kept for the review"
                 return f"ladder.max_supervisor_calls {self.max_calls} reached{kept}"
             if self.remaining() <= 0:
-                return "ladder.max_time_s reached"
+                return self.reason
             if route == "subscription":
                 if self.daily_calls and self._subscription >= self.daily_calls:
                     return (
@@ -255,6 +432,43 @@ class Meter:
     def give_back(self) -> None:
         with self._lock:
             self.used -= 1
+
+
+def run_group(
+    argv: list[str], stdin: str, cwd: Path, env: dict[str, str], timeout: float
+) -> tuple[int, str, str]:
+    """:func:`~.supervisor.run_child`, but nothing of the process group outlives
+    the call: a command that ``claude`` left in the background may ignore the
+    SIGINT, and would hold the pipes (and the ladder) until its own end."""
+    with subprocess.Popen(
+        argv,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    ) as proc:
+        try:
+            out, err = proc.communicate(stdin, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _signal_group(proc.pid, signal.SIGINT)  # ends the turn cleanly
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            raise
+        finally:
+            _signal_group(proc.pid, signal.SIGKILL)
+    return proc.returncode, out, err
+
+
+def _signal_group(pid: int, sig: signal.Signals) -> None:
+    try:
+        os.killpg(pid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
 
 
 @dataclass
@@ -277,11 +491,122 @@ class Metered:
             return Verdict("budget", route=self.route, model=req.model, detail=why)
         sup: Any = self.inner
         if hasattr(sup, "timeout_s"):
-            sup = replace(sup, timeout_s=max(1.0, min(sup.timeout_s, self.meter.remaining())))
+            sup = replace(sup, timeout_s=max(1.0, min(sup.timeout_s, self.meter.left())))
+        if getattr(sup, "runner", None) is run_child:
+            sup = replace(sup, runner=run_group)
         v: Verdict = sup.ask(req)
         if v.outcome in _NOT_A_CALL:
             self.meter.give_back()
         return v
+
+
+class _Alarm:
+    """Ends the model calls that are still open at a point in time: a model
+    that keeps on writing would not notice the agent's own time limit."""
+
+    def __init__(self, at: float) -> None:
+        self.at = at
+        self._open: list[socket.socket] = []
+        self._lock = threading.Lock()
+        self._timer = threading.Timer(min(max(0.0, self.left()), threading.TIMEOUT_MAX), self._ring)
+        self._timer.daemon = True
+
+    def left(self) -> float:
+        return self.at - time.monotonic()
+
+    def start(self) -> None:
+        self._timer.start()
+
+    def cancel(self) -> None:
+        self._timer.cancel()
+
+    def watch(self, sock: socket.socket) -> None:
+        with self._lock:
+            self._open = [s for s in self._open if s.fileno() != -1]
+            self._open.append(sock)
+        if self.left() <= 0:
+            self._ring()
+
+    def _ring(self) -> None:
+        with self._lock:
+            for s in self._open:
+                try:
+                    socket.socket.shutdown(s, socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            self._open = []
+
+
+class _TimedClient(ChatClient):
+    """The gate's client; its connections end with the :class:`_Alarm`."""
+
+    alarm: _Alarm
+
+    def _connect(self, timeout: float) -> tuple[http.client.HTTPConnection, str]:
+        if self.alarm.left() <= 0:
+            raise GateError("the ladder's time is over")
+        conn, prefix = super()._connect(timeout)
+        plain = conn.connect
+
+        def connect() -> None:
+            plain()
+            self.alarm.watch(conn.sock)
+
+        conn.connect = connect  # type: ignore[method-assign]
+        return conn, prefix
+
+
+@dataclass
+class _TimedWorker(LocalWorker):
+    """A :class:`LocalWorker` that stops at the alarm, in the middle of an
+    answer when it has to."""
+
+    alarm: _Alarm | None = None
+
+    def run(
+        self,
+        root: Path,
+        task: str,
+        model: str,
+        *,
+        resume: str | None,
+        max_steps: int,
+        max_time: float,
+    ) -> WorkerRun:
+        assert self.alarm is not None
+        worker = LocalWorker(
+            **{k: getattr(self, k) for k in LocalWorker.__dataclass_fields__ if k != "client"}
+        )
+        s = self.settings_factory()
+        if s.token:  # without one the worker itself says what is missing
+            try:
+                s.find_gate()
+            except NoGateError:
+                pass
+            else:
+                client = _TimedClient(
+                    s.url,
+                    s.token,
+                    connect_s=s.connect_s,
+                    first_byte_s=s.first_byte_s,
+                    idle_s=s.idle_s,
+                )
+                client.alarm = self.alarm
+                worker.client = client
+        return worker.run(
+            root,
+            task,
+            model,
+            resume=resume,
+            max_steps=max_steps,
+            max_time=min(max_time, max(1.0, self.alarm.left())),
+        )
+
+
+def _timed(worker: LocalWorker, alarm: _Alarm) -> LocalWorker:
+    if type(worker) is not LocalWorker or worker.client is not None:
+        return worker  # somebody's own worker or client
+    return _TimedWorker(**{k: getattr(worker, k) for k in worker.__dataclass_fields__}, alarm=alarm)
 
 
 # -- the ladder ------------------------------------------------------------------------------
@@ -317,9 +642,18 @@ class Ladder:
     worktree_link: list[str] | None = None
     keep_worktree: bool = False
     protected: tuple[str, ...] = ()  # path globs no task may change (contracts, the judge)
+    tasks: list[Task] | None = None  # the caller's own (read_tasks): nobody splits
+    branch: str = ""  # leave the result as this branch
+    branch_force: bool = False
+    deadline: float | None = None  # Unix time; the earlier of it and max_time_s counts
 
     def run(self, job: str) -> LadderResult:
+        """``job`` may be empty when the caller brings the ``tasks``."""
         project = find_root(self.project)
+        if self.tasks is not None and not self.tasks:
+            raise SetupError("no tasks")
+        if self.branch and is_repo(project):  # else Worktree.create says so
+            check_branch(project, self.branch, self.branch_force)
         s = self.settings or load_settings()
         trace = Trace(directory=self.trace_dir)
         link = s.worktree_link if self.worktree_link is None else self.worktree_link
@@ -336,11 +670,12 @@ class _Outcome:
     """What became of one task, over all its attempts."""
 
     task: Task
-    status: str = "skipped"  # ok | no_change | failed | skipped
+    status: str = "skipped"  # ok | no_change | failed | dropped | skipped
     error: str = ""
     results: list[dict[str, Any]] = field(default_factory=list)
     diff: str = ""  # the last attempt's change
     files: list[dict[str, str]] = field(default_factory=list)
+    tree: str = ""  # the integration state with this change (for the branch)
 
     def as_dict(self) -> dict[str, Any]:
         last = self.results[-1] if self.results else {}
@@ -362,8 +697,17 @@ class _Outcome:
             "files_changed": self.files,
             "final": last.get("final", ""),
             # a change that is part of the result is in the ladder's own diff
-            "diff": self.diff if self.status == "failed" else "",
+            "diff": self.diff if self.status in ("failed", "dropped") else "",
         }
+
+
+@dataclass
+class _Attempt:
+    """One cascade of a task: its result, or why it could not run."""
+
+    result: dict[str, Any] | None
+    error: str
+    late: bool  # the ladder's time limit ended it
 
 
 class _Run:
@@ -379,10 +723,13 @@ class _Run:
         wt: Worktree,
         link: list[str],
     ) -> None:
-        self.ladder, self.job, self.project, self.s = ladder, job, project, s
+        self.ladder, self.project, self.s = ladder, project, s
+        self.intent = job.strip()
+        self.job = job if self.intent else "; ".join(t.title for t in ladder.tasks or [])
         self.trace, self.wt, self.link = trace, wt, link
         self.cfg, self.ccfg = ladder.cfg, ladder.cascade_cfg
         self.started = time.monotonic()
+        self.snapshot_commit = git(wt.path, "rev-parse", "HEAD").stdout.strip()
         self.base = Cascade(
             project,
             self.ccfg,
@@ -395,14 +742,24 @@ class _Run:
             self.checks, self.checks_source = discover(wt.path)
         except ChecksError as exc:
             raise SetupError(str(exc)) from exc
+        self.rules = Rules.load(project, wt.path, wt.base_tree)
+        self.protected = (*ladder.protected, *self.rules.never)
         self.privacy = classify_project(project, self.ccfg)
         self.cloud = not ladder.local_only and cloud_allowed(self.privacy[0], self.ccfg)
+        limit, why = self.cfg.max_time_s, f"ladder.max_time_s {self.cfg.max_time_s:g} reached"
+        if ladder.deadline is not None and (left := ladder.deadline - time.time()) < limit:
+            limit = left
+            why = f"the deadline {time.strftime('%H:%M', time.localtime(ladder.deadline))} reached"
         self.meter = Meter(
             self.cfg.max_supervisor_calls,
-            self.started + self.cfg.max_time_s,
+            self.started + limit,
             self.ccfg.subscription_daily_calls,
             subscription_calls_today(ladder.trace_dir),
+            grace=self.cfg.deadline_grace_s,
+            reason=why,
         )
+        self.alarm = _Alarm(self.meter.stop_at)
+        self.worker = _timed(ladder.worker, self.alarm)
         self.served = served_models(s)
         self.tasks: list[Task] = []
         self.before: list[CheckResult] = []
@@ -414,11 +771,15 @@ class _Run:
         self.wanted: list[str] = []
         self.reviewed = False
         self.replans = 0
+        self.not_started: list[str] = []  # tasks the time limit kept from starting
+        self.dropped: list[str] = []  # tasks it stopped
+        self.final_checks = "unknown"  # on the tree of the result
 
     # -- shared pieces -------------------------------------------------------------------
     def supervisors(self, level: str) -> list[Supervisor]:
         """The cascade's supervisors behind the shared meter; none at all when
-        the project may not reach the cloud."""
+        the project may not reach the cloud. (Every supervisor of a ladder
+        comes from here: the place for a budget purpose of its own.)"""
         if not self.cloud:
             return []
         return [Metered(x, self.meter) for x in self.base._supervisors(level)]
@@ -445,14 +806,21 @@ class _Run:
             "(cascade.privacy.local_only)",
         }
 
-    def time_cut(self) -> dict[str, str] | None:
+    def time_cut(self) -> dict[str, Any] | None:
         if self.meter.remaining() > 0:
             return None
-        return {"kind": "time", "why": f"ladder.max_time_s {self.cfg.max_time_s:g} reached"}
+        return {
+            "kind": "time",
+            "why": self.meter.reason,
+            "not_started": self.not_started,
+            "dropped": self.dropped,
+        }
 
-    def run_checks(self, role: str) -> list[CheckResult]:
+    def run_checks(self, role: str, *, timed: bool = True) -> list[CheckResult]:
         """The checks on the integration worktree. Files the checks themselves
-        leave behind are taken out again: they are no part of the change."""
+        leave behind are taken out again: they are no part of the change.
+        ``timed=False``: only their own ``timeout_s`` bounds them (the last
+        word on a result is worth having after the deadline too)."""
         if not self.checks:
             return []
         root, linked = self.wt.path, self.wt.linked
@@ -463,7 +831,7 @@ class _Run:
             root,
             self.policy,
             output_chars=self.ccfg.checks_output_chars,
-            deadline=self.meter.deadline,
+            deadline=self.meter.stop_at if timed else None,
         )
         left, _ = tree_diff(root, before, snapshot(root, exclude=linked))
         if err := apply_diff(root, left, reverse=True):
@@ -479,6 +847,14 @@ class _Run:
 
     # -- split ---------------------------------------------------------------------------
     def split(self) -> list[Task]:
+        if self.ladder.tasks is not None:
+            self.planned_by = {"level": "caller", "model": "", "route": "", "why": ""}
+            return self.mend_first(
+                [replace(t, depends_on=list(t.depends_on)) for t in self.ladder.tasks]
+            )
+        if self.meter.remaining() <= 0:
+            self.planned_by = {"level": "none", "model": "", "route": "", "why": self.meter.reason}
+            return [single_task(self.job)]
         req = Request(
             "split",
             self.job,
@@ -496,6 +872,9 @@ class _Run:
             tasks = [single_task(self.job)]
         elif len(tasks) == 1:  # small: the job as it was given
             tasks = [single_task(self.job, tasks[0].size, tasks[0].risk)]
+        return self.mend_first(tasks)
+
+    def mend_first(self, tasks: list[Task]) -> list[Task]:
         if not all_pass(self.before):  # nothing else can pass its checks before this one
             for t in tasks[1:]:
                 if tasks[0].id not in t.depends_on:
@@ -528,9 +907,9 @@ class _Run:
         """The deep local model (else the fast one) splits the job, read-only.
         It sees no private passages: a task's text may reach a supervisor."""
         worker = replace(
-            self.ladder.worker,
+            self.worker,
             allow=(),
-            deny=(*self.ladder.worker.deny, "write:**", "bash:*"),
+            deny=(*self.worker.deny, "write:**", "bash:*"),
             knowledge_private=False,
         )
         levels = [("1b", self.ccfg.deep_model), ("1", self.ccfg.fast_model)]
@@ -547,7 +926,7 @@ class _Run:
                     model,
                     resume=session,
                     max_steps=self.ccfg.worker_max_steps,
-                    max_time=max(30.0, min(self.ccfg.worker_max_time_s, self.meter.remaining())),
+                    max_time=max(30.0, min(self.ccfg.worker_max_time_s, self.meter.left())),
                 )
                 self.trace.hop(
                     level=level,
@@ -587,7 +966,8 @@ class _Run:
         while pending:
             status = {o.task.id: o.status for o in self.outcomes}
             for t in list(pending):
-                if bad := [d for d in t.depends_on if status.get(d, "ok") not in DONE]:
+                # (what waits for a dropped task was kept from starting by the time)
+                if bad := [d for d in t.depends_on if status.get(d) in ("failed", "skipped")]:
                     status[t.id] = "skipped"
                     self.settle(_Outcome(t, "skipped", f"needs {', '.join(bad)}"))
                     pending.remove(t)
@@ -595,7 +975,8 @@ class _Run:
             wave = [t for t in pending if waiting.isdisjoint(t.depends_on)][: self.cfg.parallel]
             if self.meter.remaining() <= 0:
                 for t in pending:
-                    self.settle(_Outcome(t, "skipped", "ladder.max_time_s reached"))
+                    self.not_started.append(t.id)
+                    self.settle(_Outcome(t, "skipped", f"not started: {self.meter.reason}"))
                 return
             if len(wave) > 1:
                 with ThreadPoolExecutor(len(wave)) as pool:
@@ -603,13 +984,17 @@ class _Run:
             else:
                 results = [self.attempt(t) for t in wave]
             moved = False
-            for t, (res, error) in zip(wave, results, strict=True):
-                outcome = self.integrate(t, res, error, moved)
+            for t, attempt in zip(wave, results, strict=True):
+                outcome = self.integrate(t, attempt, moved)
                 moved = moved or outcome.status == "ok"
                 self.settle(outcome)
                 pending.remove(t)
 
     def settle(self, o: _Outcome) -> None:
+        if o.status == "dropped":
+            self.dropped.append(o.task.id)
+        elif o.status == "ok" and self.ladder.branch:
+            o.tree = snapshot(self.wt.path, exclude=self.wt.linked)
         self.outcomes.append(o)
         self.trail.append(
             f"task {o.task.id} ({o.task.title}): {o.status}" + (f"; {o.error}" if o.error else "")
@@ -626,15 +1011,28 @@ class _Run:
             }
         )
 
-    def attempt(self, task: Task, note: str = "") -> tuple[dict[str, Any] | None, str]:
-        """One cascade for ``task`` from the integration state: its result, or
-        why it could not run."""
+    def clock(self) -> float:
+        """The cascade's clock. Past the deadline it runs ahead by more than the
+        grace, so that a cascade ends before its next round (the ``wall_s`` in
+        the trace of such a cascade is too long by as much)."""
+        now = time.monotonic()
+        return now if now < self.meter.deadline else now + self.cfg.deadline_grace_s + 1.0
+
+    def attempt(self, task: Task, note: str = "") -> _Attempt:
+        """One cascade for ``task`` from the integration state. (The place to
+        wait for a GPU slot, should there be one.)"""
         done = [o.task for o in self.outcomes if o.status in DONE]
         level = task.start_level or (
             "1b" if self.cfg.large_starts_deep and task.size == "large" else "1"
         )
-        worker = self.ladder.worker
-        if protected := self.ladder.protected:
+        worker = self.worker
+        if grow := self.rules.append_only:
+            keep = (
+                "To these files you may only add: new files and new lines. Do not delete one, and "
+                f"do not remove or alter a line that is there: {', '.join(grow)}."
+            )
+            note = f"{keep}\n\n{note}" if note else keep
+        if protected := self.protected:
             # An early refusal; the change itself is looked at in integrate().
             worker = replace(worker, deny=(*worker.deny, *(f"write:{p}" for p in protected)))
             keep = f"Do not change, add or delete these files: {', '.join(protected)}."
@@ -643,7 +1041,7 @@ class _Run:
             self.wt.path,
             replace(
                 self.ccfg,
-                max_time_s=max(1.0, min(self.ccfg.max_time_s, self.meter.remaining())),
+                max_time_s=max(1.0, min(self.ccfg.max_time_s, self.meter.left())),
                 checks_baseline=False,
                 review_enabled=False,  # the whole change is reviewed at the end
             ),
@@ -663,45 +1061,60 @@ class _Run:
                 self.checks_source,
             ),
             start_level=level,
+            clock=self.clock,
         )
+        res: dict[str, Any] | None = None
+        error = ""
         try:
-            return cascade.run(task_prompt(task, self.tasks, self.job, done, note)).data, ""
+            res = cascade.run(task_prompt(task, self.tasks, self.job, done, note)).data
         except (SetupError, OSError, ValueError, WorkspaceError, subprocess.SubprocessError) as exc:
-            return None, f"{type(exc).__name__}: {exc}"[:400]
+            error = f"{type(exc).__name__}: {exc}"[:400]
+        return _Attempt(res, error, self.out_of_time(res))
 
-    def integrate(
-        self, task: Task, res: dict[str, Any] | None, error: str, moved: bool
-    ) -> _Outcome:
+    def out_of_time(self, res: dict[str, Any] | None) -> bool:
+        """Did the time limit end this cascade, rather than the work itself?"""
+        if self.meter.left() <= 0:
+            return True
+        if self.meter.remaining() > 0 or res is None or res["status"] in DONE:
+            return False
+        cut = res["chain_end"]["cut"] or {}
+        return cut.get("kind") == "time" or self.meter.reason in cut.get("why", "")
+
+    def integrate(self, task: Task, a: _Attempt, moved: bool) -> _Outcome:
         """Take a task's change into the integration worktree. One that does
         not fit (``moved``: another task of its wave went first) is done again
         from the current state."""
         o = _Outcome(task)
         repairs = 0
         while True:
+            res = a.result
             if res is None:
-                o.status, o.error = "failed", error
+                o.status, o.error = "dropped" if a.late else "failed", a.error
                 return o
             o.results.append(res)
             for n in res["notices"]:
                 if n not in self.notices:
                     self.notices.append(n)
             o.diff, o.files = res["diff"], res["files_changed"]
+            if a.late:
+                o.status, o.error = "dropped", f"stopped: {self.meter.reason}"
+                return o
             if res["status"] not in DONE:
                 o.status, o.error = "failed", res["error"] or res["stop_reason"]
                 return o
-            if any(f["path"].startswith(".llm-gate/") for f in o.files):
+            if any(f"{_plain(f['path'])}/".startswith(".llm-gate/") for f in o.files):
                 o.status = "failed"
                 o.error = "the change touches .llm-gate/ (the project's checks and permissions)"
                 return o
-            touched = self.protected_in(o.files)
-            problem = "" if touched else self.take(o.diff, moved)
-            if touched:
-                problem = f"it changes protected files: {', '.join(touched)}"
+            touched = self.broken_rules(o.files, o.diff)
+            problem = touched or self.take(o.diff, moved)
             if not problem:
                 o.status = res["status"]
                 return o
-            if repairs >= self.cfg.max_repairs or self.meter.remaining() <= 0:
-                o.status = "failed"
+            over = self.meter.remaining() <= 0
+            if repairs >= self.cfg.max_repairs or over:
+                could = repairs < self.cfg.max_repairs or self.meter.left() <= 0
+                o.status = "dropped" if over and could and not touched else "failed"
                 lead = "" if touched else "the change does not fit the other tasks': "
                 o.error = f"{lead}{problem}"[:600]
                 return o
@@ -715,17 +1128,81 @@ class _Run:
                 f"{problem[:4000]}\n\nThe earlier "
                 f"change, for reference (it is NOT applied here):\n{o.diff[:12000]}"
             )
-            res, error = self.attempt(task, note)
+            a = self.attempt(task, note)
             moved = False
 
-    def protected_in(self, files: list[dict[str, str]]) -> list[str]:
-        """The changed files a task had to leave alone, however it changed them."""
+    def broken_rules(self, files: list[dict[str, str]], diff: str) -> str:
+        """The rules about files that a change breaks, however it was made;
+        ``""`` when it keeps them all."""
         root = self.wt.path
-        return [
-            f["path"]
-            for f in files
-            if any(path_matches(p, root / f["path"], root) for p in self.ladder.protected)
-        ]
+
+        names = [_plain(f["path"]) for f in files]
+
+        def matching(globs: Iterable[str]) -> list[str]:
+            globs = tuple(globs)
+            return [n for n in names if any(path_matches(g, root / n, root) for g in globs)]
+
+        out = []
+        if hit := matching(self.protected):
+            quoted = "".join(
+                f'; {PROTECTED_FILE} says never: "{g}"' for g in self.rules.never if matching([g])
+            )
+            out.append(f"it changes protected files: {', '.join(hit)}{quoted}")
+        grown = matching(self.rules.append_only)
+        if bad := self.not_only_added(set(grown), diff) if grown else []:
+            quoted = "".join(
+                f'; {PROTECTED_FILE} says append_only: "{g}"'
+                for g in self.rules.append_only
+                if not set(matching([g])).isdisjoint(bad)
+            )
+            out.append(
+                "it deletes files, or removes or alters lines, where it may only add: "
+                f"{', '.join(bad)}{quoted}"
+            )
+        return "; ".join(out)
+
+    def not_only_added(self, names: set[str], diff: str) -> list[str]:
+        """Which of ``names`` lose something through ``diff``: compared as
+        trees, before and after. A diff that does not apply is :meth:`take`'s
+        business."""
+        root = self.wt.path
+        before = snapshot(root, exclude=self.wt.linked)
+        with tempfile.TemporaryDirectory(prefix="llm-gate-index-") as td:
+            env = {"GIT_INDEX_FILE": str(Path(td) / "index")}
+            git(root, "read-tree", before, env=env)
+            r = subprocess.run(
+                ["git", "apply", "--cached", "--whitespace=nowarn", "-"],
+                cwd=root,
+                input=diff.encode("utf-8"),
+                capture_output=True,
+                check=False,
+                timeout=120,
+                env={**os.environ, **env},
+            )
+            if r.returncode != 0:
+                return []
+            after = git(root, "write-tree", env=env).stdout.strip()
+
+        def blob(sha: str) -> bytes:
+            return subprocess.run(
+                ["git", "cat-file", "blob", sha],
+                cwd=root,
+                capture_output=True,
+                check=True,
+                timeout=120,
+            ).stdout
+
+        # ":<mode> <mode> <sha> <sha> <status>" NUL path NUL, not quoted
+        raw = git(root, "diff-tree", "-r", "-z", "--no-renames", before, after).stdout.split("\0")
+        bad = []
+        for meta, name in zip(raw[::2], raw[1::2], strict=False):
+            old_mode, new_mode, old, new, status = meta.removeprefix(":").split()
+            if name not in names or status == "A":
+                continue
+            same_kind = old_mode[:3] == new_mode[:3] == "100"
+            if status == "D" or not same_kind or not _only_adds(blob(old), blob(new)):
+                bad.append(name)
+        return bad
 
     def take(self, diff: str, moved: bool) -> str:
         """Apply one change to the integration worktree; ``""``, or the
@@ -743,6 +1220,13 @@ class _Run:
 
     # -- the whole run -------------------------------------------------------------------
     def run(self) -> LadderResult:
+        self.alarm.start()
+        try:
+            return self._run()
+        finally:
+            self.alarm.cancel()
+
+    def _run(self) -> LadderResult:
         self.trace.write(
             {
                 "type": "start",
@@ -767,7 +1251,70 @@ class _Run:
         )
         self.run_tasks(self.tasks)
         status, reason, error, cut = self.conclude()
-        return self.result(status, reason, error, cut)
+        return self.result(status, reason, error, cut, self.write_branch())
+
+    def write_branch(self) -> dict[str, Any] | None:
+        """The integrated tasks as commits on a branch of the project; its
+        working tree, index and current branch are not touched."""
+        name = self.ladder.branch
+        if not name:
+            return None
+        taken = [o for o in self.outcomes if o.tree]
+        out: dict[str, Any] = {
+            "name": name,
+            "written": False,
+            "commit": "",
+            "base": "",
+            "includes_uncommitted": False,
+            "tasks": [o.task.id for o in taken],
+            "commits": [],
+            "checks": self.final_checks,
+            "error": "",
+        }
+        if not taken:
+            return out
+        root = self.wt.path
+        try:
+            who = _identity(self.project)
+
+            def commit(tree: str, parent: str, *message: str) -> str:
+                args = [x for m in message for x in ("-m", m)] + (["-p", parent] if parent else [])
+                return git(
+                    root, "commit-tree", "--no-gpg-sign", tree, *args, env=who
+                ).stdout.strip()
+
+            # The worktree's HEAD is a snapshot commit on top of the project's.
+            tip = git(root, "rev-parse", "--verify", "-q", f"{self.snapshot_commit}^", check=False)
+            head = out["base"] = tip.stdout.strip()
+            if not head or git(root, "rev-parse", f"{head}^{{tree}}").stdout.strip() != (
+                self.wt.base_tree
+            ):
+                out["includes_uncommitted"] = True
+                head = commit(
+                    self.wt.base_tree,
+                    head,
+                    "Uncommitted changes the ladder started from",
+                    f"Not made by the ladder {self.trace.id}: the project had them already.",
+                )
+            for o in taken:
+                end = o.results[-1]["chain_end"]["level"]
+                head = commit(
+                    o.tree,
+                    head,
+                    "".join(c for c in " ".join(o.task.title.split()) if c.isprintable())
+                    or o.task.id,
+                    f"Task: {o.task.id}\nStatus: {o.status}\nLevel: {end}\nLadder: {self.trace.id}",
+                )
+                out["commits"].append({"task": o.task.id, "commit": head})
+            out["commit"] = head
+            # `git branch` itself refuses one that exists or is checked out by now
+            force = ["-f"] if self.ladder.branch_force else []
+            git(self.project, "branch", "--no-track", *force, name, head)
+            out["written"] = True
+        except (WorkspaceError, OSError, subprocess.SubprocessError) as exc:
+            out["error"] = str(exc)[:400]
+            self.notices.append(f"the branch {name!r} was not written: {out['error']}")
+        return out
 
     def replan(self, title: str, instruction: str) -> bool:
         """One more task from the integration state, when the bounds allow it."""
@@ -784,7 +1331,7 @@ class _Run:
         self.run_tasks([t])
         return True
 
-    def conclude(self) -> tuple[str, str, str, dict[str, str] | None]:
+    def conclude(self) -> tuple[str, str, str, dict[str, Any] | None]:
         """Checks and review of the whole change: status, reason, error, cut."""
         again: list[str] = []
         while True:
@@ -792,14 +1339,19 @@ class _Run:
                 known = {c.command for c in self.checks}
                 self.checks += [c for c in discover(self.wt.path)[0] if c.command not in known]
             except ChecksError as exc:
+                self.final_checks = "unknown"
                 return "failed", "the checks cannot be read", str(exc), None
-            self.last = self.run_checks("integrate")
+            self.last = self.run_checks("integrate", timed=False)
+            self.final_checks = (
+                "none" if not self.checks else "pass" if all_pass(self.last) else "fail"
+            )
             bad = [o for o in self.outcomes if o.status not in DONE]
             if bad:
                 first = bad[0]
                 end = (first.results[-1]["chain_end"] if first.results else None) or {}
                 cut = end.get("cut")
-                cut = self.time_cut() or cut
+                if self.not_started or self.dropped:
+                    cut = self.time_cut()
                 names = ", ".join(o.task.id for o in bad)
                 return (
                     "failed",
@@ -837,6 +1389,8 @@ class _Run:
             if not self.cloud:
                 reason = "checks pass; review wanted but not allowed"
                 return "unreviewed", reason, "", self.cloud_cut()
+            if cut := self.time_cut():
+                return "unreviewed", "checks pass; review wanted, but the time is over", "", cut
             v, is_cut = self.review(diff, files)
             if v.outcome == "approve":
                 if is_cut and v.route == "api":
@@ -847,20 +1401,31 @@ class _Run:
                 return "ok", "approved by the reviewer", "", None
             if v.outcome != "changes":
                 kind = "budget" if v.outcome == "budget" else "supervisor"
-                cut = {"kind": kind, "why": f"{v.outcome}: {v.detail}"[:400]}
+                cut = self.time_cut() or {"kind": kind, "why": f"{v.outcome}: {v.detail}"[:400]}
                 return "unreviewed", "checks pass; review wanted", "", cut
             asked = "; ".join(v.changes)[:500]
             self.trail.append(f"level 3 review asked for: {asked}")
             again = [f"an earlier review asked for: {asked}"]
             if not self.replan("The reviewer's changes", changes_prompt(v.changes, "The reviewer")):
                 reason = "the reviewer asked for changes"
-                cut = {"kind": "rounds", "why": f"max_replans {self.cfg.max_replans} or time used"}
+                cut = self.time_cut() or {
+                    "kind": "rounds",
+                    "why": f"max_replans {self.cfg.max_replans} used",
+                }
                 return "failed", reason, f"{reason} that were not made: {asked}", cut
+
+    def review_job(self) -> str:
+        if self.ladder.tasks is None:
+            return self.job
+        lead = [self.intent] if self.intent else []
+        return "\n\n".join(
+            [*lead, "The tasks:", *(f"## {t.title}\n{t.instruction}" for t in self.ladder.tasks)]
+        )
 
     def review(self, diff: str, files: list[dict[str, str]]) -> tuple[Verdict, bool]:
         req = Request(
             "review",
-            self.job,
+            self.review_job(),
             self.wt.path,
             diff,
             self.last,
@@ -875,7 +1440,12 @@ class _Run:
         return self.ask(req), is_cut
 
     def result(
-        self, status: str, reason: str, error: str, cut: dict[str, str] | None
+        self,
+        status: str,
+        reason: str,
+        error: str,
+        cut: dict[str, Any] | None,
+        branch: dict[str, Any] | None,
     ) -> LadderResult:
         diff, files = self.wt.diff()
         results = [r for o in self.outcomes for r in o.results]
@@ -913,6 +1483,7 @@ class _Run:
         data = {
             "version": RESULT_SCHEMA_VERSION,
             "kind": "ladder",
+            "schema": LADDER_SCHEMA,
             "ladder": self.trace.id,
             "session": None,
             "status": status,
@@ -952,6 +1523,7 @@ class _Run:
             "checks_before": [r.as_dict() for r in self.before],
             "checks_source": self.checks_source,
             "review": {"wanted": self.wanted, "done": self.reviewed},
+            "branch": branch,
             "replans": self.replans,
             "rounds": sum(r["rounds"] for r in results),
             "supervisor_calls": self.meter.used,
@@ -988,14 +1560,19 @@ def _merge_counts(parts: Iterable[dict[str, int]]) -> dict[str, int]:
 
 
 __all__ = [
+    "LADDER_SCHEMA",
+    "PROTECTED_FILE",
     "Ladder",
     "LadderConfig",
     "LadderResult",
     "Meter",
     "Metered",
+    "Rules",
     "Task",
+    "check_branch",
     "judge_triggers",
     "parse_tasks",
+    "read_tasks",
     "single_task",
     "task_prompt",
 ]

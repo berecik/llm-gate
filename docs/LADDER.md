@@ -13,11 +13,13 @@ llm-gate code --ladder -p "…" --output json     # the result as JSON (§6)
 llm-gate code --ladder -p "…" --apply           # apply the diff when it is good
 llm-gate code --ladder -p "…" --local-only      # never call Claude; a local model plans
 llm-gate code --ladder -p "…" -m FAST --deep-model DEEP
+llm-gate code --ladder --tasks tasks.json --branch night/work --deadline 06:00   # §8 – §11
 llm-gate code trace                             # the last ladder and its tasks
 ```
 
 `--allow`, `--deny`, `--keep-worktree` and `-C` work as for `--cascade`.
-`--plan` / `--no-plan` do not apply: a ladder always plans. Your working tree
+`--plan` / `--no-plan` do not apply: a ladder always plans, unless you bring
+the tasks yourself (§8). Your working tree
 is untouched unless you pass `--apply`.
 
 ## 1. Who does what
@@ -91,10 +93,11 @@ A change that touches `.llm-gate/` (the project's checks and permissions) is
 refused and its task fails. [`llm-gate new`](NEW-PROJECT.md) protects more files
 (contracts, acceptance tests, lock files, the root `Makefile`): a task that
 changes one, by whatever means, is done again (`ladder.max_repairs`), then fails.
+A project can declare such files itself (§10).
 
 ## 4. Bounds, privacy and status
 
-`ladder.max_time_s` and `ladder.max_supervisor_calls` hold for the whole
+`ladder.max_time_s` (§9) and `ladder.max_supervisor_calls` hold for the whole
 ladder; one call is kept back for the review. A call refused at once (a plan
 limit, no login, no budget) does not use up the bound. Within a task the
 cascade's own bounds still apply. Spending has no ladder limit of its own: the
@@ -109,7 +112,7 @@ the knowledge base, because the text of a task may later reach a supervisor.
 | `status` | exit code | |
 |---|---|---|
 | `ok` | 0 | every task done, the checks pass, a wanted review approved |
-| `failed` | 1 | a task failed or was skipped, the checks fail on the whole change, or the reviewer asked for changes that were not made |
+| `failed` | 1 | a task failed, was dropped or was skipped, the checks fail on the whole change, or the reviewer asked for changes that were not made |
 | — | 2 | bad options or configuration |
 | `unreviewed` | 3 | the checks pass, a review was wanted but could not be had |
 | `no_change` | 4 | nothing was changed |
@@ -129,7 +132,8 @@ sent whole: that reviewer cannot open files, so the result is `unreviewed`.
 | `max_replans` | 1 | extra tasks after a failed final check or a review |
 | `max_repairs` | 1 | per task: done again when its change does not fit |
 | `max_supervisor_calls` | 8 | Claude calls of the whole ladder |
-| `max_time_s` | 14400 | wall time of the whole ladder |
+| `max_time_s` | 14400 | wall time of the whole ladder (§9); `--max-time` sets it for one run |
+| `deadline_grace_s` | 120 | what still runs at the time limit is stopped after this |
 | `outline_files` | 300 | file names shown to the planner |
 | `large_starts_deep` | true | `size: large` starts at level 1b |
 
@@ -148,15 +152,28 @@ shows the ladder, then its cascades (`--json`: the ladder's records only).
 `--output json` prints the fields of the headless result
 ([CODING-AGENT.md](CODING-AGENT.md) §7) with `kind: "ladder"` and:
 
-* `ladder` (the trace id), `planned_by` (`level`, `model`, `route`, `why`);
+* `schema`: the version of the ladder's result, now 1;
+* `ladder` (the trace id), `planned_by` (`level`, `model`, `route`, `why`; the
+  level is `caller` when the tasks were yours);
 * `tasks`: the planner's fields plus `status` (`ok`, `no_change`, `failed`,
-  `skipped`), `error`, `started_at_level`, `chain_end`, `attempts`,
+  `dropped`: stopped by the time limit, `skipped`: never started), `error`, `started_at_level`, `chain_end`, `attempts`,
   `cascades`, `rounds`, `by_level`, `files_changed`, `final`, and for a failed
-  task its `diff`;
+  or dropped task its `diff`;
 * `levels` (the ladder's own hops), `by_level` and `cost` (with every task's);
 * `chain_end`, `privacy`, `checks`, `checks_before`, `checks_source`,
   `review`, `replans`, `rounds`, `supervisor_calls`, `notices`, `trail`,
-  `applied`.
+  `applied`;
+* `branch` (§8): `null` without `--branch`.
+
+**Stable for a program that reads it** — these keep their name and meaning
+until `schema` changes: `schema`, `kind`, `status`, `exit_code`, `error`,
+`diff`, `files_changed`, `applied`; of each task `id`, `title`, `status`, `error`,
+`files_changed`; `chain_end.cut` with `kind`, `why` and, for `kind: "time"`,
+`not_started` and `dropped`; of each check `name` and `status`; `review`; and
+all of `branch`. New fields and new values of `cut.kind` may appear without a
+new version. Everything else may change. A usage error (exit 2) has only
+`version`, `schema`, `kind`, `status: "error"`, `stop_reason: "usage"`,
+`exit_code` and `error`.
 
 ## 7. Limits of this version
 
@@ -169,6 +186,147 @@ shows the ladder, then its cascades (`--json`: the ladder's records only).
 * A wave waits for its slowest task before the next one starts.
 * `parallel` above 1 needs a model server that answers several requests at once.
 * A job that changes a file whose text is not UTF-8 fails.
-* An interrupted ladder cannot be resumed.
+* An interrupted ladder cannot be resumed, and leaves no result and no branch.
 * The ladder runs from the command line only; the MCP worker tools do not
   offer it.
+
+## 8. Your own tasks, and the result as a branch
+
+**`--tasks FILE`** takes the split out of the ladder. The file is a JSON list
+of tasks in the planner's shape (§2):
+
+| Field | | |
+|---|---|---|
+| `instruction` | needed | what to do; the worker reads this |
+| `id` | default `t1`, `t2`, … | unique, at most 40 characters, not `replan-…` |
+| `title` | default: the first line of `instruction` | cut at 120 characters; the subject of the commit |
+| `files` | default `[]` | a hint to the worker, not a limit |
+| `depends_on` | default `[]` | ids of tasks that must be done first |
+| `size` | `small`, `medium` (default), `large` | `large` starts at level 1b |
+| `risk` | `low` (default), `medium`, `high` | `high` makes the review certain |
+
+No other names are accepted. An empty list, more than `ladder.max_tasks` tasks,
+an unknown field or value, a cycle or an unknown dependency is a usage error
+(exit 2) before any work. No planner is called and `planned_by.level` is
+`caller`; everything after the split is as in §3. `-p` is then optional: the
+overall intent, for the review and as context for the workers. When the checks
+fail before any work, every other task waits for the first one here too, so put
+the repair first.
+
+**`--branch NAME`** leaves the result as a branch of the project: one commit
+per task that was integrated, with the task's title as the subject and its id,
+status and level in the body, and one more for a final repair or the reviewer's
+changes. A task that changed nothing has no commit. Your working tree, index,
+stash and current branch are not touched; nothing is pushed.
+
+* The branch starts at the project's `HEAD`. If there were uncommitted changes,
+  the tasks were built on them, so they come first, as a commit of their own
+  (`includes_uncommitted`). **That holds untracked files too**: look before you
+  push such a branch.
+* It is also written when the ladder ends `failed` or `unreviewed`, with the
+  tasks that were done. `branch` in the result says which (`tasks`, `commits`),
+  and what the final checks said on exactly that tree (`checks`: `pass`,
+  `fail`, `none` = the project has no checks, `unknown` = they could not be
+  read). When nothing was integrated there is no branch (`written: false`), and
+  with `--branch-force` an older one stays as it was: read `written`.
+* A name that exists is refused before any work (exit 2), unless you add
+  `--branch-force`; one that is checked out somewhere is always refused.
+  When the branch cannot be written at the end after all, `branch.error` and a
+  notice say why. Status and exit code still speak of the work itself.
+* The commits carry the project's `user.name` and `user.email` from git, or
+  `llm-gate ladder` when one of the two is not set. They are not signed, and
+  commit hooks do not run.
+
+`--apply` keeps its rules; both may be given.
+
+## 9. The deadline
+
+`--deadline HH:MM` is the next such local time. `--max-time SECONDS` sets
+`ladder.max_time_s` for one run. The earlier of the two counts, **and
+`max_time_s` is four hours unless you change it**. When it is reached:
+
+1. No new task, round, repair, planner or reviewer starts.
+2. A task that is running has until the end of its round, at most
+   `ladder.deadline_grace_s`. If that round finishes the task, it counts.
+   Otherwise the task is dropped: its change is in the result (`diff` of the
+   task), not in the project. An open model call is cut off, and running checks,
+   commands and `claude` are stopped with their process groups.
+3. The final checks run on what was integrated, bounded by their own
+   `timeout_s` only.
+4. The review is skipped. The result is valid, and so is the branch.
+
+`chain_end.cut` is `{"kind": "time", "why": …, "not_started": […], "dropped":
+[…]}`. The status is `failed` when a task is missing, and `unreviewed` when
+every task was done but a wanted review was not.
+
+So a ladder ends at the latest at the deadline plus the grace plus the time of
+your checks, and a few seconds for stopping things.
+
+## 10. Files a project protects
+
+`.llm-gate/protected.yaml`:
+
+```yaml
+never:            # no task changes, adds or deletes these
+  - contracts/**
+append_only:      # a task may add files and lines here, and take nothing away
+  - tests/scenarios/**
+```
+
+The globs are relative to the project: `*` and `?` stay inside a folder, `**`
+does not, a name without a wildcard also covers what is in that folder, and
+other characters mean themselves (`*.lock` is the top folder only, `**/*.lock`
+is every folder). `append_only` means that every line that was there when the
+task began is still there, unchanged and in order; new lines may stand between
+them. A later task may not alter what an earlier one of the same ladder added.
+Changing a binary file counts as altering it.
+
+Every task's change is compared as trees, so a change through a command is found
+too. A task that breaks a rule is done again with the rule quoted
+(`ladder.max_repairs`), then it fails. `never` adds to what
+[`llm-gate new`](NEW-PROJECT.md) protects. The file is read once, from the state
+the ladder starts from, and `.llm-gate/` stays closed to every task. A malformed
+file, or one that git ignores, is a usage error before any work.
+
+The rules hold for ladders. A plain `--cascade` does not read them.
+
+## 11. Running it from a timer
+
+```ini
+# ladder-night.service
+[Service]
+Type=oneshot
+WorkingDirectory=/path/to/project
+EnvironmentFile=/path/to/gate.env
+ExecStart=/bin/sh -c 'exec llm-gate code --ladder --tasks /path/to/tasks.json \
+  --branch "night/$(date +%%F)" --deadline 06:00 --max-time 25200 --output json \
+  > /path/to/result.json'
+SuccessExitStatus=3 4
+
+# ladder-night.timer
+[Timer]
+OnCalendar=23:00
+Persistent=false
+```
+
+* Keep `Persistent=false`. A run that is made up for at 06:05 would take
+  tomorrow's 06:00 as its deadline; `--max-time` bounds that case as well.
+* Read `status`, `branch.written`, `branch.checks` and `chain_end.cut`, not
+  only the exit code: 1 is also a night in which seven of eight tasks were done.
+* Nobody is there to answer. What the permission rules would ask about is
+  refused, a check included: allow the check commands before the first night.
+* Let the deadline end the run, not the service manager: a ladder that is
+  killed from outside leaves no result, no branch and maybe a worktree. If you
+  set `TimeoutStartSec`, leave room for the grace and the checks.
+* Two ladders at once share the subscription's daily cap and the budget, but
+  nothing keeps them from competing for one GPU.
+
+**Verified**, with a fake model server, scripted supervisors and a fake
+`claude`: the caller's tasks, the branch with an unchanged index, stash and
+checkout, the stop of a hanging model call, check, command and `claude`, and the
+protected files. **Not verified**: a real night. That means real models and the
+real `claude` at the deadline, the unit files above, a machine that sleeps in
+between (the clock used here stands still meanwhile, so the deadline comes
+late), and whether the default grace fits your models. One gap is known: a
+process started by a check or command that ignores SIGTERM can outlive the stop
+and hold the ladder until it ends.

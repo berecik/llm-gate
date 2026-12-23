@@ -8,6 +8,7 @@ llm-gate code --resume [ID]        continue a session (no ID: the last one here)
 llm-gate code sessions             list sessions
 llm-gate code --cascade -p "task"  local models first, Claude only when needed (docs/CASCADE.md)
 llm-gate code --ladder -p "job"    split a job into tasks, one cascade each (docs/LADDER.md)
+llm-gate code --ladder --tasks F   the same with your own list of tasks
 llm-gate code cost [--days N]      what cascades and ladders used, per level
 llm-gate code trace [ID]           one cascade's or ladder's hops (default: the last)
 llm-gate code --claude [ARGS…]     start Claude Code on the gate instead
@@ -97,6 +98,13 @@ def parser() -> argparse.ArgumentParser:
         help="cascade: the level-1b model ('' = none; default cascade.models.deep); "
         "-m sets the level-1 model",
     )
+    n = p.add_argument_group("ladder only (docs/LADDER.md; --max-time bounds a ladder too)")
+    n.add_argument("--tasks", metavar="FILE", help="your own tasks (JSON list); nobody splits")
+    n.add_argument("--branch", metavar="NAME", help="leave the result as this new git branch")
+    n.add_argument("--branch-force", action="store_true", help="replace the branch if it exists")
+    n.add_argument(
+        "--deadline", metavar="HH:MM", help="start nothing after this local time (the next such)"
+    )
     return p
 
 
@@ -116,18 +124,35 @@ def main(argv: list[str] | None = None) -> int:
     task = a.task
     if task == "-":
         task = sys.stdin.read()
+    only = [("--tasks", a.tasks), ("--branch", a.branch), ("--deadline", a.deadline)]
+    if not a.ladder and (
+        given := [
+            n for n, v in [*only, ("--branch-force", a.branch_force or None)] if v is not None
+        ]
+    ):
+        print(f"llm-gate code: {', '.join(given)} needs --ladder", file=sys.stderr)
+        return EXIT_CODES["usage"]
     if a.ladder:
         from llm_gate.agent.ladder_cli import run_ladder
 
-        if task is None or not task.strip():
-            print("llm-gate code: --ladder needs a job (-p JOB)", file=sys.stderr)
+        problem = ""
+        if a.tasks is None and (task is None or not task.strip()):
+            problem = "--ladder needs a job (-p JOB) or your own tasks (--tasks FILE)"
+        elif empty := next((n for n, v in only if v is not None and not v.strip()), ""):
+            problem = f"{empty} is empty"
+        elif a.branch_force and a.branch is None:
+            problem = "--branch-force needs --branch NAME"
+        elif not 0 <= a.max_time < float("inf"):
+            problem = "--max-time needs a number of seconds"
+        if problem:
+            print(f"llm-gate code: {problem}", file=sys.stderr)
             return EXIT_CODES["usage"]
         if a.plan is not None:
             print("llm-gate code: --ladder always plans; drop --plan/--no-plan", file=sys.stderr)
             return EXIT_CODES["usage"]
         return run_ladder(
             Path(a.cwd).resolve(),
-            task,
+            task or "",
             output=a.output,
             apply=a.apply,
             local_only=a.local_only,
@@ -136,6 +161,11 @@ def main(argv: list[str] | None = None) -> int:
             allow=tuple(a.allow),
             deny=tuple(a.deny),
             keep_worktree=a.keep_worktree,
+            tasks=Path(a.tasks) if a.tasks else None,
+            branch=a.branch or "",
+            branch_force=a.branch_force,
+            deadline=a.deadline or "",
+            max_time=a.max_time,
         )
     if a.cascade:
         from llm_gate.agent.cascade_cli import run_cascade

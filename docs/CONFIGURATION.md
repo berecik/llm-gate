@@ -194,9 +194,11 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   [CASCADE.md](CASCADE.md) §5.
 * **The ladder** (`ladder:`): `max_tasks` (8), `parallel` (1), `max_replans`
   (1), `max_repairs` (1), `max_supervisor_calls` (8) and `max_time_s` (14400)
-  for the whole ladder, `outline_files` (300) and `large_starts_deep` (true).
+  for the whole ladder, `deadline_grace_s` (120: how long a running task may go
+  on after the time limit), `outline_files` (300) and `large_starts_deep` (true).
   Models, privacy and review thresholds are the cascade's. See
-  [LADDER.md](LADDER.md) §5.
+  [LADDER.md](LADDER.md) §5. In a project, `.llm-gate/protected.yaml` (`never`,
+  `append_only`) names files that a ladder's tasks may not change (§10 there).
 * **New projects** (`new:`, read by `llm-gate new`): `max_turns` (12),
   `max_time_s` (21600), `max_supervisor_calls` (12), `judge_rounds` (3),
   `accept_repairs` (1) and `setup` (`timeout_s` 900, `sandbox` true: bubblewrap, on
