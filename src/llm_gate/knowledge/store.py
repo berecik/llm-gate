@@ -20,7 +20,7 @@ import os
 import re
 import sqlite3
 import threading
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -280,6 +280,15 @@ class Store:
             )
         return ids
 
+    def set_private(self, source: str, private: bool) -> int:
+        """Bring the stored flag of a source's chunks in line; returns how many changed."""
+        with self.db:
+            cur = self.db.execute(
+                "UPDATE chunks SET private=? WHERE source=? AND private<>?",
+                (int(private), source, int(private)),
+            )
+        return int(cur.rowcount)
+
     def remove_files(self, paths: Iterable[str]) -> int:
         n = 0
         with self.db:
@@ -433,7 +442,12 @@ class Store:
         k_rrf: int = 60,
         pool_n: int = 50,
         filters: Filters | None = None,
+        private_sources: Collection[str] = (),
+        hidden_sources: Collection[str] = (),
     ) -> list[Hit]:
+        """``private_sources``: private whatever the stored flag says (the owner
+        changed the configuration since the source was indexed).
+        ``hidden_sources``: never answered from (switched off, not dropped yet)."""
         allowed = set(sources) if sources else None
         fused: dict[int, float] = {}
         lex: dict[int, int] = {}
@@ -461,7 +475,9 @@ class Store:
             )
             rank = 0
             for cid, src, priv in self.db.execute(sql, (fq, *fargs, pool_n * 3)):
-                if (allowed and src not in allowed) or (priv and not include_private):
+                if (allowed and src not in allowed) or src in hidden_sources:
+                    continue
+                if not include_private and (priv or src in private_sources):
                     continue
                 fused[int(cid)] = fused.get(int(cid), 0.0) + w_fts / (k_rrf + rank + 1)
                 lex[int(cid)] = rank
@@ -474,7 +490,9 @@ class Store:
             q16 = qvec.astype(np.float32)
             cand: list[tuple[float, int]] = []
             for src in self.sources():
-                if allowed and src not in allowed:
+                if (allowed and src not in allowed) or src in hidden_sources:
+                    continue
+                if not include_private and src in private_sources:
                     continue
                 m = self._matrix(src)
                 if m is None or m[0].shape[0] == 0:
@@ -508,6 +526,7 @@ class Store:
             h = rows.get(cid)
             if h is None:
                 continue
+            h.private = h.private or h.source in private_sources
             h.score = score
             h.cos = cos.get(cid)
             h.lex_rank = lex.get(cid)

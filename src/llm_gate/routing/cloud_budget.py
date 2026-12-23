@@ -14,6 +14,15 @@ asks :meth:`CloudBudget.allows`:
   stays under its own ``ide_daily_usd`` per day, so coding can't eat the money
   meant for conversation.
 
+A check alone does not hold when several requests run at once, so a caller
+**reserves** the most a call can cost (:meth:`CloudBudget.reserve`) before it is
+sent and releases that when the real cost is in the ledger. Reservations live in
+``<ledger>.holds`` beside the ledger, under the same kind of lock, so they count
+across threads and processes; one left behind by a crash expires.
+
+OpenAI calls are recorded too (purpose ``openai``, tokens only, ``usd`` 0): they
+are visible, but not part of Claude's allowance and not capped.
+
 Over the allowance, Claude is simply skipped — the chain falls to the next
 backend (ChatGPT, then the local models).
 """
@@ -23,24 +32,37 @@ from __future__ import annotations
 import fcntl
 import json
 import os
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+import secrets
+import time
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from llm_gate.paths import state_root
 
-# USD per million tokens. Opus 5.5 list prices; batch requests are half price.
+# USD per million tokens, list prices (platform.claude.com/docs, Pricing, read
+# 2026-12-23; cache_write = the 5-minute cache). Batch requests are half price.
 DEFAULT_PRICES: dict[str, dict[str, float]] = {
     "claude-opus-5-5": {"input": 4.0, "output": 20.0, "cache_read": 0.20, "cache_write": 5.0},
+    "claude-opus-5-6": {"input": 4.0, "output": 20.0, "cache_read": 0.20, "cache_write": 5.0},
+    "claude-sonnet-5-6": {"input": 2.0, "output": 10.0, "cache_read": 0.10, "cache_write": 2.5},
+    "claude-fable-5-2": {"input": 8.0, "output": 40.0, "cache_read": 0.20, "cache_write": 10.0},
 }
-_FALLBACK_PRICE = {"input": 4.0, "output": 20.0, "cache_read": 0.20, "cache_write": 5.0}
+# A model that is not listed counts at the dearest current list price: an
+# allowance may end early because of it, never late. Set `prices` to correct it.
+_FALLBACK_PRICE = {"input": 10.0, "output": 50.0, "cache_read": 1.0, "cache_write": 12.5}
 BATCH_FACTOR = 0.5
+# Characters per token for an upper estimate (code and Polish run 2.5-4).
+ESTIMATE_CHARS_PER_TOKEN = 2.5
+HOLD_TTL_S = 900.0  # longer than any single call
 
 DAY = "day"
 NIGHT = "night"
 IDE = "ide"
+OPENAI = "openai"
 
 
 def default_ledger_path() -> Path:
@@ -62,6 +84,14 @@ def _usage_dict(usage: Any) -> dict[str, int]:
     return out
 
 
+def _held(holds: Mapping[str, Any], purpose: str | None = None) -> float:
+    return sum(
+        float(h.get("usd", 0.0))
+        for h in holds.values()
+        if purpose is None or h.get("purpose") == purpose
+    )
+
+
 @dataclass
 class CloudBudget:
     path: Path
@@ -72,6 +102,9 @@ class CloudBudget:
     ide_daily_usd: float = 1.0
     prices: Mapping[str, Mapping[str, float]] | None = None
     clock: Callable[[], datetime] = datetime.now
+    # Daily caps of further purposes, inside the allowance (e.g. ``cascade``).
+    daily_caps: dict[str, float] = field(default_factory=dict)
+    hold_ttl_s: float = HOLD_TTL_S
 
     @classmethod
     def from_config(cls, cfg: Any = None, *, path: Path | None = None) -> CloudBudget:
@@ -122,11 +155,90 @@ class CloudBudget:
             "usd": round(usd, 6),
             **_usage_dict(usage),
         }
+        self._append(row)
+        return usd
+
+    def _append(self, row: Mapping[str, Any]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a", encoding="utf-8") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
             f.write(json.dumps(row) + "\n")
-        return usd
+
+    def record_openai(self, model: str, usage: Any) -> None:
+        """An OpenAI call: tokens only, outside Claude's allowance (``usd`` 0)."""
+        u = usage if isinstance(usage, Mapping) else {}
+        self._append(
+            {
+                "ts": self.clock().isoformat(timespec="seconds"),
+                "purpose": OPENAI,
+                "who": "chat",
+                "model": model,
+                "batch": False,
+                "usd": 0.0,
+                "unpriced": True,
+                "input_tokens": int(u.get("prompt_tokens") or u.get("input_tokens") or 0),
+                "output_tokens": int(u.get("completion_tokens") or u.get("output_tokens") or 0),
+            }
+        )
+
+    # -- reservations ------------------------------------------------------------
+    def estimate(self, model: str, chars: int, max_tokens: int) -> float:
+        """The most one call can cost: ``chars`` of input, ``max_tokens`` out."""
+        p = self.price(model)
+        tokens_in = chars / ESTIMATE_CHARS_PER_TOKEN
+        return float(tokens_in * p["input"] + max_tokens * p["output"]) / 1e6
+
+    @contextmanager
+    def _holds(self) -> Iterator[dict[str, Any]]:
+        """The live reservations, under an exclusive lock; changes are saved."""
+        path = self.path.with_name(self.path.name + ".holds")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a+", encoding="utf-8") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            f.seek(0)
+            try:
+                data = json.loads(f.read() or "{}")
+            except ValueError:
+                data = {}
+            now = time.time()
+            holds = {
+                k: h
+                for k, h in (data.items() if isinstance(data, dict) else ())
+                if isinstance(h, dict) and now - float(h.get("at", 0)) < self.hold_ttl_s
+            }
+            yield holds
+            f.seek(0)
+            f.truncate()
+            f.write(json.dumps(holds))
+
+    def reserve(self, purpose: str, usd: float) -> str | None:
+        """Set ``usd`` aside for a call about to be made; ``None`` when it does
+        not fit (or cannot be written down: money that can't be counted isn't
+        spent). Release it after :meth:`record`."""
+        try:
+            with self._holds() as holds:
+                if self._left(purpose, holds) < usd:
+                    return None
+                key = secrets.token_hex(8)
+                holds[key] = {"purpose": purpose, "usd": round(usd, 6), "at": time.time()}
+                return key
+        except OSError:
+            return None
+
+    def release(self, key: str) -> None:
+        try:
+            with self._holds() as holds:
+                holds.pop(key, None)
+        except OSError:
+            pass  # it expires
+
+    def held(self, purpose: str | None = None) -> float:
+        """Dollars reserved by calls that are running now."""
+        try:
+            with self._holds() as holds:
+                return _held(holds, purpose)
+        except OSError:
+            return 0.0
 
     # -- reading ---------------------------------------------------------------
     def _rows(self) -> list[dict[str, Any]]:
@@ -163,21 +275,40 @@ class CloudBudget:
             now.replace(hour=0, minute=0, second=0, microsecond=0), purpose=purpose
         )
 
+    def today_count(self, purpose: str) -> int:
+        """How many calls of ``purpose`` the ledger has for today."""
+        day = self.clock().date().isoformat()
+        return sum(
+            r.get("purpose") == purpose and str(r.get("ts", "")).startswith(day)
+            for r in self._rows()
+        )
+
     def cap_to_date(self) -> float:
         """What may have been spent by the end of today this month."""
         return min(self.monthly_usd, self.daily_avg_usd * self.clock().day + self.headroom_usd)
 
     def left(self, purpose: str = DAY) -> float:
-        """Dollars still allowed for ``purpose`` right now."""
-        free = self.cap_to_date() - self.month_spent()
+        """Dollars still allowed for ``purpose`` right now (running calls' reservations
+        count as spent)."""
+        if not self.path.parent.is_dir():
+            return self._left(purpose, {})
+        try:
+            with self._holds() as holds:
+                return self._left(purpose, holds)
+        except OSError:
+            return 0.0
+
+    def _left(self, purpose: str, holds: Mapping[str, Any]) -> float:
+        free = self.cap_to_date() - self.month_spent() - _held(holds)
         if purpose != NIGHT:
             free -= self.night_reserve_usd
-        if purpose == IDE:
-            free = min(free, self.ide_daily_usd - self.today_spent(IDE))
+        caps = {IDE: self.ide_daily_usd, **self.daily_caps}
+        if purpose in caps:
+            free = min(free, caps[purpose] - self.today_spent(purpose) - _held(holds, purpose))
         return max(0.0, free)
 
     def allows(self, purpose: str = DAY, estimate_usd: float = 0.0) -> bool:
         return self.left(purpose) > estimate_usd
 
 
-__all__ = ["DAY", "IDE", "NIGHT", "CloudBudget", "default_ledger_path"]
+__all__ = ["DAY", "IDE", "NIGHT", "OPENAI", "CloudBudget", "default_ledger_path"]

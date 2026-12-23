@@ -19,8 +19,9 @@ untouched (tools, streaming) to mesh upstreams — see ``passthrough.py``.
 ``gateway.anthropic`` maps Claude model names onto them for Anthropic-protocol
 clients (``POST /v1/messages``) — see ``anthropic.py``.
 
-``llm-gate code …`` is the coding agent (:mod:`llm_gate.agent.cli`), not the
-gateway; every other invocation starts the gateway as before.
+``llm-gate code …`` is the coding agent (:mod:`llm_gate.agent.cli`) and
+``llm-gate health`` the health check (:mod:`llm_gate.health`), not the gateway;
+every other invocation starts the gateway as before.
 """
 
 from __future__ import annotations
@@ -62,6 +63,10 @@ def main(argv: list[str] | None = None) -> int:
         from llm_gate.agent.cli import main as code_main
 
         return code_main(list(args[1:]))
+    if args[:1] == ["health"]:  # `llm-gate health` — look at the running stack
+        from llm_gate.health import main as health_main
+
+        return health_main(list(args[1:]))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     token = env.get_str("TOKEN", legacy="BLAZEN_GATEWAY_TOKEN").strip()
     if not token:
@@ -110,7 +115,15 @@ def main(argv: list[str] | None = None) -> int:
     if a_cfg.models:
         log.info("Anthropic Messages door: %s", ", ".join(f"{p} → {t}" for p, t in a_cfg.models))
     servers = bind(
-        port, make_handler(gateway, token, private_from=private_from, anthropic_cfg=a_cfg)
+        port,
+        make_handler(
+            gateway,
+            token,
+            private_from=private_from,
+            anthropic_cfg=a_cfg,
+            previous_token=_token("PREVIOUS"),
+            shareable_token=_token("SHAREABLE"),
+        ),
     )
     if not servers:
         log.error("gateway: no listen address could be bound")
@@ -121,6 +134,7 @@ def main(argv: list[str] | None = None) -> int:
         ohandler = make_ollama_handler(
             gateway,
             private_from=[str(a) for a in (oll.get("private_from") or ["127.0.0.1", "::1"])],
+            allow_hosts=[str(h) for h in (oll.get("allow_hosts") or [])],
         )
         servers += bind(oport, ohandler)
         log.info("Ollama protocol on %s port %d (no token)", ", ".join(listen), oport)
@@ -134,6 +148,11 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         pass
     return 0
+
+
+def _token(which: str) -> str:
+    """``LLM_GATE_TOKEN_PREVIOUS`` / ``LLM_GATE_TOKEN_SHAREABLE`` (optional)."""
+    return env.get_str(f"TOKEN_{which}", legacy=f"BLAZEN_GATEWAY_TOKEN_{which}").strip()
 
 
 def _code_models(cfg: dict[str, Any], knowledge: Any, *, reserved: list[str]) -> Passthrough | None:

@@ -43,6 +43,8 @@ spelling (see [MIGRATING.md](MIGRATING.md)).
 | Variable | Meaning |
 |---|---|
 | `LLM_GATE_TOKEN` | bearer token for the gateway; required to start it, and by `llm-gate code` to call it |
+| `LLM_GATE_TOKEN_PREVIOUS` | also accepted while you rotate the token; every use is logged with the client's address |
+| `LLM_GATE_TOKEN_SHAREABLE` | a second token that never yields a private passage ([PRIVACY.md](PRIVACY.md) §3) |
 | `LLM_GATE_URL` | where `llm-gate code` (and `--claude`) finds the gate; wins over `gate_urls` in `agent.yaml` (default `http://127.0.0.1:<gateway.port>`) |
 | `LLM_GATE_EVAL_DIR`, `LLM_GATE_EVAL_WORK` | the evaluation harness's data (default `<state>/eval`) and scratch (default `<eval dir>/work`), see [EVAL.md](EVAL.md) |
 | `LLM_GATE_EVAL_MODELS`, `LLM_GATE_EVAL_PAUSE_ON_GAMEMODE` | override `agent.yaml eval.models` / `eval.pause_on_gamemode` (comma-separated) |
@@ -82,7 +84,10 @@ The commented shipped file is the reference; the important parts:
   `<state>/cloud-spend.jsonl`; `ide_daily_usd` caps calls with purpose `ide`;
   `night_reserve_usd` is kept aside during the day for a nightly batch job.
   When the allowance is spent, the chain skips Claude and the next backend
-  answers.
+  answers. Running calls hold a reservation in `<ledger>.holds` (it expires
+  after 15 minutes if a process dies). A model without a known price is counted
+  at the dearest list price; `prices` sets it. OpenAI calls are recorded without
+  a price and do not count.
 * **`gateway.models`** — the served conversation model names and the task
   chain each runs. The defaults are `gate-command`, `gate-chat`, `gate-rag`;
   rename them freely (clients see only these names). The command model is not
@@ -100,7 +105,28 @@ The commented shipped file is the reference; the important parts:
   models (default: nothing mapped), `max_tokens_cap` clamps `max_tokens`. See
   [KNOWLEDGE.md](KNOWLEDGE.md) §4.3.
 * **`gateway.ollama`** — the same conversation models over the Ollama protocol
-  on another port, without a token. Off by default.
+  on another port, without a token. Off by default. Web pages are refused;
+  `allow_hosts` lists public DNS names of your own that may use the port.
+* **`health`** — what `llm-gate health` asks for beyond the rest of the
+  configuration: `index_max_age_h`, `min_free_gb`, `mounts` (paths that must be
+  mounted), `units` (systemd user units that must run).
+
+### `llm-gate health`
+
+```text
+OK    gate     answers on port 18100
+OK    chat     chat-s up
+OK    code     big away, coder on demand
+...
+```
+
+Ten lines: the gate, the conversation, coding and embedding model servers, the
+age of the index, the last evaluation, today's and this month's spend, disk and
+mounts, units, notices. Exit code 1 when something needs you; `--json` for a
+program, `--sentence [--lang pl|en]` for one sentence a voice assistant can say.
+It asks no model anything and spends nothing. A server that systemd starts on
+demand is not connected to, because that would load the model. Run it with the
+gateway's environment so it reads the same configuration.
 
 ## 4. `rag.yaml`
 

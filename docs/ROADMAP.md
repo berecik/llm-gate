@@ -63,5 +63,7 @@ sessions that come in through the gateway's Anthropic door.
 
 ## 6. Operations
 
-An exposure audit of every listening port, systemd units and timers shipped as
+Built: `llm-gate health`, a second token without private access, token rotation,
+reservations in the spend ledger, refusal of web pages on the tokenless port.
+Open: systemd units and timers shipped as
 examples, a restore-from-scratch guide, and an outside security review.

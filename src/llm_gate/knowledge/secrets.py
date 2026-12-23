@@ -151,9 +151,22 @@ _PATTERNS: tuple[re.Pattern[str], ...] = (
 # KEY=value / "key": "value" where the key name says secret. The value is
 # replaced, the key name kept (useful context: "LLM_GATE_TOKEN=[REDACTED]").
 _ASSIGN = re.compile(
-    r"(?i)\b([A-Z0-9_\-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|APIKEY|PRIVATE_KEY|"
-    r"ACCESS_KEY|AUTH|HASH|CREDENTIALS?)[A-Z0-9_\-]*)(\"?\s*[:=]\s*\"?)([^\s\"',;]{6,})"
+    r"(?i)\b([A-Z0-9_\-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API[_\-]?KEY|PRIVATE[_\-]KEY|"
+    r"ACCESS[_\-]KEY|AUTH|HASH|CREDENTIALS?)[A-Z0-9_\-]*)(\"?\s*[:=]\s*\"?)([^\s\"',;]{6,})"
 )
+# `Authorization: <scheme> <credentials>`: the whole value, not only the scheme.
+_AUTH_HEADER = re.compile(
+    r"(?i)\b((?:proxy-)?authorization\"?\s*[:=]\s*[\"']?)[A-Z][A-Z0-9\-]*\s+[^\s\"',;]{6,}"
+)
+# A bearer credential or a secret flag value anywhere else. The digit keeps
+# prose ("bearer authentication", "--token to the …") out.
+_BEARER = re.compile(r"(?i)\b(bearer\s+)(?=[^\s\"']*\d)[A-Z0-9._~+/=\-]{12,}")
+_FLAG = re.compile(
+    r"(?i)(?<![\w\-])(--?[a-z\-]*(?:token|password|passwd|secret|api-key)\s+[\"']?)"
+    r"(?=[^\s\"']*\d)[^\s\"'\-][^\s\"']{7,}"
+)
+# scheme://user:password@host
+_URL_PASSWORD = re.compile(r"\b([a-zA-Z][a-zA-Z0-9+.\-]*://[^\s:/@\"']*:)[^\s/@\"']{3,}(?=@)")
 # Long opaque blobs after "=": hex ≥ 32 or base64-ish ≥ 40.
 _BLOB = re.compile(r"(=\s*)([A-Fa-f0-9]{32,}|[A-Za-z0-9+/_\-]{40,}={0,2})(?=\s|$)")
 
@@ -164,6 +177,9 @@ def redact(text: str) -> str:
     """Replace secret-shaped substrings with ``[REDACTED]``."""
     for pat in _PATTERNS:
         text = pat.sub(REDACTED, text)
+    text = _AUTH_HEADER.sub(lambda m: m.group(1) + REDACTED, text)
+    for pat in (_BEARER, _FLAG, _URL_PASSWORD):
+        text = pat.sub(lambda m: m.group(1) + REDACTED, text)
     text = _ASSIGN.sub(lambda m: m.group(1) + m.group(2) + REDACTED, text)
     return _BLOB.sub(lambda m: m.group(1) + REDACTED, text)
 

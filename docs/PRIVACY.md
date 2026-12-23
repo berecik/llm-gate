@@ -27,24 +27,61 @@ Every knowledge source is either shareable or private (`private: true`).
 | Spend ledger, usage log | — | no text at all: model, tokens, cost; salted question hashes and chunk ids |
 
 Secrets are excluded from indexing by path and redacted by pattern before
-storage ([KNOWLEDGE.md](KNOWLEDGE.md) §1). Notices are redacted before they are
-stored or spoken.
+storage ([KNOWLEDGE.md](KNOWLEDGE.md) §1), and again when a passage is read, so
+a newer pattern also covers what was stored before it. Notices are redacted
+before they are stored or spoken.
+
+What else holds:
+
+* **The configuration of today counts**, not that of the day a file was
+  indexed: a source switched to `private: true` is private from the next
+  request (after the gateway restarted with it), and a source that is disabled
+  or gone from `rag.yaml` answers nothing even before it is dropped.
+* **An answer made from private passages stays private in the next turn.** The
+  client sends it back as history; the gateway recognises it (by hashes of the
+  answer and its sentences, kept in memory only) and uses local models for that
+  conversation. Limits: a restart forgets it, a sentence under 24 letters is not
+  recognised, and neither is text the client re-worded or the user retyped. The
+  coding models (always local) and other gateways are not part of this.
+* **MCP hides private sources completely**: `knowledge_status` does not name them.
+* **Passages are data.** An indexed file may contain text that looks like an
+  instruction. Models are told not to follow it, which lowers the risk but does
+  not remove it. What limits the damage is structural: a cloud model is never
+  given private passages, and the gateway itself runs no tools. An agent that
+  runs commands needs its own permission rules.
 
 ## 3. Network
 
 * The gateway listens on `127.0.0.1` unless you add addresses to
   `gateway.listen`. `allow_from` limits who may connect on every port.
 * Every route on the main port needs the bearer token. The
-  gateway refuses to start without `LLM_GATE_TOKEN`.
+  gateway refuses to start without `LLM_GATE_TOKEN`. Refused requests are logged
+  (address and path, never the token).
+* **Two kinds of token.** `LLM_GATE_TOKEN` can ask for private passages
+  (`include_private`). `LLM_GATE_TOKEN_SHAREABLE` (optional) opens the same
+  routes but never yields a private passage: give it to cloud agents, to IDEs
+  whose model is a cloud one, and to machines that may be lost or stolen.
+* **Rotation** without a flag day: put the old value in
+  `LLM_GATE_TOKEN_PREVIOUS`, the new one in `LLM_GATE_TOKEN`, restart. Both work;
+  the log says which address "still uses the previous token". When that line
+  stops appearing, remove the previous one and restart.
 * The Ollama port has no token (Ollama clients can't send one); keep it on
-  addresses only your machines reach and use `allow_from`.
+  addresses only your machines reach and use `allow_from`. Because a browser on
+  one of those machines can be made to call it, requests from web pages are
+  refused: a foreign `Origin`, or a `Host` that is a public DNS name (DNS
+  rebinding). `gateway.ollama.allow_hosts` lists names of your own that need it.
 * Coding-model upstreams marked `cloud: true` are refused: the pass-through
   path only reaches your own model servers.
 
 ## 4. Money
 
-With a `budget` block, every Claude call is checked before it is made and
-recorded after; when the allowance is spent the chain moves on to the next
+With a `budget` block, the most a Claude call can cost (its input plus
+`max_tokens`) is **reserved** before it is made and replaced by the real cost
+after it, so calls running at the same time cannot pass a cap together. Streams
+that break off or that the client leaves are recorded with an estimate of what
+was generated. If the ledger cannot be written, Claude is not called. OpenAI
+calls are recorded (tokens, no price) but **not capped**: remove `gpt-5.5` from a
+chain to stop them. When the allowance is spent the chain moves on to the next
 (local) backend instead of failing. IDE use (`purpose: ide`) has its own daily
 cap so it cannot eat the conversation budget.
 

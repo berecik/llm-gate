@@ -126,7 +126,8 @@ class MeshOpenAiLlm:
         try:
             return str(data["choices"][0]["message"]["content"]).strip()
         except (KeyError, IndexError, TypeError) as exc:
-            raise MeshOpenAiError(f"unexpected response shape: {data!r}"[:200]) from exc
+            keys = sorted(data) if isinstance(data, dict) else type(data).__name__
+            raise MeshOpenAiError(f"unexpected response shape: {keys}"[:200]) from exc
 
     def chat_stream(
         self,

@@ -125,9 +125,12 @@ def cmd_index(k: Knowledge, names: list[str], refresh: str, no_embed: bool, unti
         st = k.index(src, stop=stop, embed=not no_embed, collect=_collector(k))
         log.info("%s: %s", src.name, st.as_dict())
         results.append(st.as_dict())
-    k.store.db.execute(
-        "INSERT OR REPLACE INTO meta(key, value) VALUES ('last_index', ?)",
-        (time.strftime("%Y-%m-%dT%H:%M:%S"),),
+    at = time.strftime("%Y-%m-%dT%H:%M:%S")
+    keys = ["last_index"]
+    if not names and refresh != "hourly" and not stop():
+        keys.append("last_index:nightly")  # every source, to the end (`llm-gate health`)
+    k.store.db.executemany(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", [(key, at) for key in keys]
     )
     k.store.db.commit()
     (k.root / "last-index.json").write_text(

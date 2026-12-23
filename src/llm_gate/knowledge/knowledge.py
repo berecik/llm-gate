@@ -36,6 +36,7 @@ from llm_gate.knowledge.chunker import (
     read_document,
 )
 from llm_gate.knowledge.code_chunker import chunk_code, language_of
+from llm_gate.knowledge.secrets import redact
 from llm_gate.knowledge.sources import SizeSkips, Source, iter_files, load_sources
 from llm_gate.knowledge.store import Filters, Hit, Store
 from llm_gate.paths import state_root
@@ -185,6 +186,10 @@ class Knowledge:
         st = IndexStats(src.name)
         if collect is not None and src.collect:
             collect(src)
+        if n := self.store.set_private(src.name, src.private):
+            log.info(
+                "%s: %d chunk(s) are now %s", src.name, n, "private" if src.private else "shared"
+            )
         known = self.store.file_state(src.name)
         version = self._chunker_version(src)
         vkey = f"chunker:{src.name}"
@@ -239,7 +244,18 @@ class Knowledge:
             st.chunks += st.commits
         if not stop() and budget > 0:
             # Files gone from disk (or now excluded / aged out) leave the index.
-            gone = [p for p in known if p not in seen]
+            # A root that is missing or empty is a disk that isn't mounted, not
+            # a deleted collection: what was indexed from it stays.
+            away = [r for r in src.roots if _is_away(r)]
+            gone = [p for p in known if p not in seen and not any(_under(p, r) for r in away)]
+            for r in away:
+                if n := sum(_under(p, r) for p in known):
+                    log.warning(
+                        "%s: %s is missing or empty — keeping its %d indexed file(s)",
+                        src.name,
+                        r,
+                        n,
+                    )
             st.files_removed = self.store.remove_files(gone)
             with self.store.db:
                 self.store.db.execute(
@@ -376,6 +392,17 @@ class Knowledge:
         return done, self.store.count_missing(source)
 
     # -- search -------------------------------------------------------------------------
+    def private_sources(self) -> frozenset[str]:
+        """Sources that are private by today's configuration."""
+        return frozenset(s.name for s in self.sources if s.private)
+
+    def _hidden_sources(self) -> frozenset[str]:
+        """Stored sources that are switched off or gone from the configuration."""
+        if not self.sources:
+            return frozenset()
+        on = {s.name for s in self.sources if s.enabled}
+        return frozenset(s for s in self.store.sources() if s not in on)
+
     def search(
         self,
         query: str,
@@ -413,7 +440,11 @@ class Knowledge:
             k_rrf=int(p["k_rrf"]),
             pool_n=int(p["pool_n"]),
             filters=filters or None,
+            private_sources=self.private_sources(),
+            hidden_sources=self._hidden_sources(),
         )
+        for h in hits:  # rows stored before a redaction rule existed
+            h.title, h.text = redact(h.title), redact(h.text)
         if qvec is not None:
             floor = p["min_cos"]
             # A chunk not embedded yet (a big source fills in over nights) has
@@ -634,6 +665,17 @@ class _RepoCache:
         import fnmatch
 
         return any("/" not in p and fnmatch.fnmatch(name, p) for p in self.src.exclude)
+
+
+def _is_away(root: Path) -> bool:
+    try:
+        return next(root.iterdir(), None) is None
+    except OSError:
+        return True
+
+
+def _under(path: str, root: Path) -> bool:
+    return path.startswith(f"{root}{os.sep}")
 
 
 def render(hits: Sequence[Hit], header: str, max_chars: int) -> str:
