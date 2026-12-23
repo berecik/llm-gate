@@ -16,6 +16,18 @@ deep-merged on top, so an override lists only the keys it changes:
 replaces that list entirely; tests use it to stay hermetic. Lists are replaced,
 not merged.
 
+**Embedding llm-gate in another program.** A program with a configuration
+stack of its own can make llm-gate read through it:
+`llm_gate.config.set_loader(loader)`, where `loader(name)` returns an object
+with a `data` mapping (and optionally `sources`). Its files must then carry
+every key llm-gate reads (compare with `src/llm_gate/defaults/`), because the
+package defaults are no longer merged underneath. Likewise
+`llm_gate.paths.set_host_dirs(state=..., runtime=..., models=..., mesh=...)`
+gives the program's own state, runtime and model directories and its mesh
+file (each a function returning a path, or `None` for no opinion); the
+`LLM_GATE_*` variables still win, the program's answer comes before the legacy
+`BLAZEN_*` names and the built-in defaults.
+
 `mesh.yaml` — the machines and the model servers they run — is a separate
 file, looked up at `LLM_GATE_MESH`, then `/etc/llm-gate/mesh.yaml`, then
 `~/.config/llm-gate/mesh.yaml`. Without one the mesh is empty and only

@@ -107,5 +107,5 @@ sources:
     refresh: hourly
     collect: system
     units: []                # systemctl --user unit patterns, e.g. ["myapp*"]
-    report_dirs: []          # newest report of each: a path or {path, pattern}
-    private_dirs: []         # report dirs below these are never included
+    report_dirs: []          # newest report of each: a path or {path, pattern, title}
+    private_dirs: []         # report dirs below these (or matching a glob) are left out

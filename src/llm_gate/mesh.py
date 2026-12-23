@@ -6,7 +6,8 @@ on a node, carrying that node's name and host so a caller can reach it.
 :class:`Mesh` is the whole registry with lookup helpers. Pure data, no network;
 probing reachability is the caller's job. See ``defaults/mesh.example.yaml``.
 
-Location: ``LLM_GATE_MESH`` (or the legacy ``BLAZEN_MESH``), else
+Location: ``LLM_GATE_MESH`` (or the legacy ``BLAZEN_MESH``; a program that
+embeds llm-gate may name its own file, see :func:`llm_gate.paths.set_host_dirs`), else
 ``/etc/llm-gate/mesh.yaml``, else ``$XDG_CONFIG_HOME/llm-gate/mesh.yaml``.
 """
 
@@ -21,6 +22,7 @@ from typing import Any
 import yaml
 
 from llm_gate import env
+from llm_gate.paths import host_path
 
 SYSTEM_PATH = Path("/etc/llm-gate/mesh.yaml")
 
@@ -31,7 +33,13 @@ def user_path() -> Path:
 
 
 def deployed_path() -> Path | None:
-    """The registry file in use, or None when there is none."""
+    """The registry file in use, or None when there is none: ``LLM_GATE_MESH``,
+    the embedding program's answer (:func:`llm_gate.paths.set_host_dirs`),
+    ``BLAZEN_MESH``, then the system and user files."""
+    if own := os.environ.get(env.PREFIX + "MESH"):
+        return Path(own).expanduser()
+    if (host := host_path("mesh")) is not None:
+        return host
     if p := env.get("MESH"):
         return Path(p).expanduser()
     for p2 in (SYSTEM_PATH, user_path()):

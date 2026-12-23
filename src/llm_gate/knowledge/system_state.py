@@ -13,20 +13,28 @@ Source attributes (``rag.yaml``, on the ``system`` source):
 
 * ``units`` — ``systemctl --user`` unit patterns to list, e.g. ``["myapp*"]``;
 * ``report_dirs`` — directories whose newest report is included: a path
-  (newest ``*.md``) or ``{path: ..., pattern: "*report*"}``;
+  (newest ``*.md``) or ``{path: ..., pattern: "*report*", title: ...}``, where
+  ``path`` may also be a list (the newest file across all of them, e.g. a
+  tool that writes to ``/var/log/x`` or ``/var/lib/x``) and ``title`` replaces
+  the section heading ``Ostatni raport: <name>``;
 * ``private_dirs`` — report directories below any of these are never
   included (they hold private material, e.g. a voice assistant's learning
-  reports);
+  reports). An entry with a glob character (``*?[``) is a pattern matched
+  against the report directory and each of its parents, e.g.
+  ``"*/assistant/*/learning"``;
 * ``title`` — the heading prefix (default ``Stan systemu``).
 """
 
 from __future__ import annotations
 
+import fnmatch
+import os
 import re
 import shutil
 import subprocess
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -83,26 +91,53 @@ def _latest(dirs: list[Path], pattern: str, limit: int = 4000) -> str:
         return ""
 
 
-def _private_dir(d: Path, private: Sequence[Path]) -> bool:
+_GLOB = re.compile(r"[*?\[]")
+
+
+def _private_dir(d: Path, private: Sequence[Path | str]) -> bool:
     """A report directory inside one of ``private`` — never part of a shareable
-    snapshot."""
+    snapshot. A glob entry matches the directory or any of its parents."""
     r = d.expanduser().resolve()
     for p in private:
-        pr = p.expanduser().resolve()
+        raw = os.path.expanduser(str(p))
+        if _GLOB.search(raw):
+            if any(fnmatch.fnmatchcase(str(x), raw) for x in (r, *r.parents)):
+                return True
+            continue
+        pr = Path(raw).resolve()
         if r == pr or pr in r.parents:
             return True
     return False
 
 
-def report_specs(items: Sequence[Any]) -> list[tuple[Path, str]]:
-    """``report_dirs`` entries → (directory, glob pattern)."""
-    out: list[tuple[Path, str]] = []
+@dataclass(frozen=True)
+class ReportSpec:
+    """One ``report_dirs`` entry: where to look, for what, under which heading."""
+
+    dirs: tuple[Path, ...]
+    pattern: str = "*.md"
+    title: str = ""
+
+    @property
+    def heading(self) -> str:
+        return self.title or f"Ostatni raport: {self.dirs[0].name}"
+
+
+def report_specs(items: Sequence[Any]) -> list[ReportSpec]:
+    """``report_dirs`` entries → :class:`ReportSpec` (entries without a path are
+    dropped)."""
+    out: list[ReportSpec] = []
     for it in items or ():
         if isinstance(it, Mapping):
-            if it.get("path"):
-                out.append((Path(str(it["path"])).expanduser(), str(it.get("pattern") or "*.md")))
+            raw = it.get("path")
+            paths = raw if isinstance(raw, list | tuple) else [raw]
+            dirs = tuple(Path(str(x)).expanduser() for x in paths if x)
+            if dirs:
+                out.append(
+                    ReportSpec(dirs, str(it.get("pattern") or "*.md"), str(it.get("title") or ""))
+                )
         elif it:
-            out.append((Path(str(it)).expanduser(), "*.md"))
+            out.append(ReportSpec((Path(str(it)).expanduser(),)))
     return out
 
 
@@ -112,7 +147,7 @@ def collect(
     now: datetime | None = None,
     report_dirs: Sequence[Any] | None = None,
     units: Sequence[str] = (),
-    private_dirs: Sequence[Path] = (),
+    private_dirs: Sequence[Path | str] = (),
     title: str = "Stan systemu",
 ) -> list[Path]:
     """Write the snapshot files; returns what was written."""
@@ -221,13 +256,15 @@ def collect(
 
     # Reports under a private directory are left out: they belong to a
     # private source.
-    rdirs = [
-        (d, pat)
-        for d, pat in report_specs(list(report_dirs or []))
-        if not _private_dir(d, private_dirs)
+    specs = [
+        spec
+        for spec in report_specs(list(report_dirs or []))
+        if not any(_private_dir(d, private_dirs) for d in spec.dirs)
     ]
     docs["reports.md"] = "\n".join(
-        filter(None, [_section(f"Ostatni raport: {d.name}", _latest([d], pat)) for d, pat in rdirs])
+        filter(
+            None, [_section(spec.heading, _latest(list(spec.dirs), spec.pattern)) for spec in specs]
+        )
     )
 
     written: list[Path] = []
@@ -240,4 +277,4 @@ def collect(
     return written
 
 
-__all__ = ["collect", "journal_summary", "report_specs"]
+__all__ = ["ReportSpec", "collect", "journal_summary", "report_specs"]

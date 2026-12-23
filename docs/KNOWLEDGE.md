@@ -129,8 +129,11 @@ machines, one line per project:
 redacted Markdown files into the source's first path: failed systemd units,
 the user units you list in `units:`, a counted summary of the last day's journal
 errors, k3s pods, disks, memory, NVIDIA GPUs, and the newest report of each
-`report_dirs` entry (a path, or `{path, pattern}`). Report directories below a
-`private_dirs` entry are never included. Every command is best-effort; a
+`report_dirs` entry (a path, or `{path, pattern, title}` where `path` may be
+a list of folders searched together and `title` replaces the section heading).
+Report directories below a `private_dirs` entry are never included; an entry
+with `*`, `?` or `[` is a pattern matched against the folder and each of its
+parents (e.g. `"*/assistant/*/learning"`). Every command is best-effort; a
 missing tool leaves its section out. The headings are Polish.
 
 ### 2.5 Learning from use and tuning

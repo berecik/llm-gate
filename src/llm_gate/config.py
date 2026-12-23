@@ -10,15 +10,20 @@ a list of roots, later roots winning key by key (a deep merge):
 
 ``LLM_GATE_CONFIG_ROOT`` (or the legacy ``BLAZEN_CONFIG_ROOT``) replaces that
 list: one directory, or several separated by ``:`` (``defaults_dir:site_dir``,
-the later one wins). An existing install that already points
+the later one wins). It is a full replacement: the package defaults are then
+read only if they are on that list. An existing install that already points
 ``BLAZEN_CONFIG_ROOT`` at its defaults and its site directory keeps working
 unchanged.
+
+A program that embeds llm-gate and has a configuration stack of its own can
+hand :func:`set_loader` its loader; every :func:`load` in this process then
+resolves through it (its files must then carry every key llm-gate reads).
 """
 
 from __future__ import annotations
 
 import os
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -95,8 +100,33 @@ class ConfigLoader:
         return Config(name=name, data=merged, sources=sources)
 
 
+# A host program's own loader (see set_loader), or None.
+_host_loader: Callable[[str], Any] | None = None
+
+
+def set_loader(loader: Callable[[str], Any] | None) -> None:
+    """Resolve every config of this process through ``loader`` (``None`` goes
+    back to :class:`ConfigLoader`).
+
+    ``loader(name)`` returns an object with a ``data`` mapping (the merged
+    tree) and optionally ``sources`` — e.g. the host program's own ``Config``.
+    For a program that embeds llm-gate and keeps one configuration stack for
+    both (its files then hold llm-gate's keys too)."""
+    global _host_loader
+    _host_loader = loader
+
+
 def load(name: str) -> Config:
-    """Convenience wrapper around :class:`ConfigLoader`."""
+    """The config named ``name``: through the host loader when one is set
+    (:func:`set_loader`), else through :class:`ConfigLoader`."""
+    if _host_loader is not None:
+        got = _host_loader(name)
+        data = getattr(got, "data", got)
+        return Config(
+            name=name,
+            data=dict(data) if isinstance(data, Mapping) else {},
+            sources=[Path(p) for p in getattr(got, "sources", None) or []],
+        )
     return ConfigLoader().load(name)
 
 
@@ -148,4 +178,4 @@ def _set_dotted(data: dict[str, Any], dotted: str, value: Any) -> None:
     node[parts[-1]] = value
 
 
-__all__ = ["PACKAGE_DEFAULTS", "Config", "ConfigLoader", "default_roots", "load"]
+__all__ = ["PACKAGE_DEFAULTS", "Config", "ConfigLoader", "default_roots", "load", "set_loader"]
