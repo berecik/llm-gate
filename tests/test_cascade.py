@@ -219,7 +219,8 @@ def test_deep_model_that_does_not_answer_is_skipped(tmp_path: Path) -> None:
         res = cascade(fake, repo, tmp_path, sups={"2": [l2]}).run("fix").data
     workers = hops(res, "worker")
     assert [h["level"] for h in workers] == ["1", "1", "1b"]
-    assert workers[-1]["verdict"] == "upstream_error"
+    assert workers[-1]["verdict"] == "unavailable" and "'gate-code'" in workers[-1]["detail"]
+    assert workers[-1]["tokens_in"] == 0
     assert res["chain_end"]["level"] == "2" and res["status"] == "ok"
 
 
@@ -576,7 +577,7 @@ def test_run_cascade_text_json_and_apply(tmp_path: Path, capsys: Any) -> None:
             out=out,
             cascade=cascade(fake, repo, tmp_path, max_rounds=1),
         )
-    assert code == 0  # already good: the checks pass at once
+    assert code == 4  # already good: the checks pass, but nothing was changed
     assert "[cascade " in capsys.readouterr().err
 
 
@@ -590,8 +591,10 @@ def test_cli_cascade_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
         return 0
 
     monkeypatch.setattr("llm_gate.agent.cascade_cli.run_cascade", fake_run)
-    assert cli.main(["--cascade", "-p", "do x", "--output", "json", "--apply", "--plan"]) == 0
+    argv = ["--cascade", "-p", "do x", "--output", "json", "--apply", "--plan"]
+    assert cli.main([*argv, "-m", "f", "--deep-model", "d"]) == 0
     assert seen["task"] == "do x" and seen["apply"] and seen["plan"] is True
+    assert seen["model"] == "f" and seen["deep_model"] == "d"
     assert cli.main(["--cascade"]) == 2
     assert cli.main(["cost", "--json"]) == 0
     assert cli.main(["trace", "--list"]) == 0
@@ -603,3 +606,44 @@ def test_no_checks_judges_by_the_worker_finishing(tmp_path: Path) -> None:
         res = cascade(fake, repo, tmp_path).run("fix").data
     assert res["checks_source"] == "none" and res["status"] == "ok"
     assert hops(res, "checks")[0]["verdict"] == "none"
+
+
+def test_no_local_model_answers_is_a_failure_not_a_pass(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj", GOOD)  # the checks pass even without work
+    sup = FakeSup([_l2_fix])
+    with FakeModel(by_model()) as fake:  # every model → 404
+        res = cascade(fake, repo, tmp_path, sups={"2": [sup], "3": [sup]}).run("x").data
+    assert res["status"] == "failed" and res["exit_code"] == 1
+    assert "no local level could run" in res["error"]
+    assert "'gate-code-fast' (cascade.models.fast)" in res["error"]
+    assert "'gate-code' (cascade.models.deep)" in res["error"]
+    workers = hops(res, "worker")
+    assert [h["verdict"] for h in workers] == ["unavailable", "unavailable"]
+    assert not sup.calls and res["chain_end"]["cut"]["kind"] == "local"
+
+
+def test_models_the_gate_does_not_serve_are_known_before_any_round(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj")
+    with FakeModel(by_model(site_fast=[tools(FIX), text("Fixed.")])) as fake:
+        fake.served = ["site-fast", "site-deep"]
+        res = cascade(fake, repo, tmp_path).run("fix").data
+        assert res["status"] == "failed" and "the gate serves: site-fast, site-deep" in res["error"]
+        assert not fake.bodies  # no model request at all
+        assert {h["detail"] for h in hops(res, "worker")} == {
+            "the gate does not serve 'gate-code-fast' (it serves: site-fast, site-deep)",
+            "the gate does not serve 'gate-code' (it serves: site-fast, site-deep)",
+        }
+        res = (
+            cascade(fake, repo, tmp_path, fast_model="site-fast", deep_model="site-deep")
+            .run("fix")
+            .data
+        )
+    assert res["status"] == "ok" and res["model"] == "site-fast" and res["diff"]
+    assert hops(res, "worker")[0]["tokens_in"] > 0
+
+
+def test_a_worker_that_changes_nothing_is_not_a_success(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj", GOOD)
+    with FakeModel(by_model(gate_code_fast=[text("Nothing to do.")])) as fake:
+        res = cascade(fake, repo, tmp_path).run("x").data
+    assert res["status"] == "no_change" and res["exit_code"] == 4 and not res["diff"]

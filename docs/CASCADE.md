@@ -14,6 +14,7 @@ llm-gate code --cascade -p "…" --output json      # the result as JSON (§7)
 llm-gate code --cascade -p "…" --apply            # apply the diff when the checks pass
 llm-gate code --cascade -p "…" --plan             # have level 3 plan first
 llm-gate code --cascade -p "…" --local-only       # never call Claude
+llm-gate code --cascade -p "…" -m FAST --deep-model DEEP   # the names your gate serves
 llm-gate code cost                                # what the cascade used, per level
 llm-gate code trace                               # the last cascade, hop by hop
 ```
@@ -101,6 +102,17 @@ The result says how the chain ended: `chain_end = {level, reason, cut}`, with
 | `failed` | 1 | the checks still fail where the chain ended |
 | — | 2 | bad options or configuration (no git repository, unreadable `checks.yaml`) |
 | `unreviewed` | 3 | the checks pass, a review was wanted but the chain was cut before it |
+| `no_change` | 4 | the checks pass but the project is unchanged (nothing was done) |
+
+**Nothing ran is never a success.** The models must be the names *your* gate
+serves: before the first round the cascade reads the gate's model list
+(`GET /v1/models`) and records each level whose model is not on it as a hop
+with verdict `unavailable` (a model that answers with an error, or not at all,
+is recorded the same way after its first request). When no local level could
+run and no supervisor fixed the task, the status is `failed` (exit 1) and
+`error` names the models asked for, the names the gate serves, and the keys to
+set: `cascade.models.fast` / `cascade.models.deep` in `agent.yaml`, or
+`-m NAME` / `--deep-model NAME` for one run (`--deep-model ''` drops level 1b).
 
 ## 3. Reaching Claude: subscription first
 
@@ -129,6 +141,12 @@ file tools to the working directory, loads only managed settings and
 and refuses `bypassPermissions`; `dontAsk` denies every call not pre-allowed;
 `--permission-prompts none` lets nothing wait for a person; `--json-schema`
 puts the verdict in `structured_output`; `--max-turns` bounds the run.
+
+Checked against Claude Code 2.1.357: every flag above is accepted (including
+`--max-turns`, which `claude --help` does not list), the verdict arrives in
+`structured_output`, a tool call outside the allowed list is refused without a
+prompt and listed in `permission_denials` (the hop's `detail` counts them),
+and `modelUsage` names the model the alias resolved to (the hop's `model`).
 
 Its **environment** is yours minus every API key, provider switch and gateway
 variable: every `ANTHROPIC_*` variable (keys, `ANTHROPIC_BASE_URL`,

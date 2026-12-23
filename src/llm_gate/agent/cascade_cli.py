@@ -26,6 +26,7 @@ def run_cascade(
     plan: bool | None = None,
     local_only: bool = False,
     model: str = "",
+    deep_model: str | None = None,
     allow: tuple[str, ...] = (),
     deny: tuple[str, ...] = (),
     keep_worktree: bool = False,
@@ -39,6 +40,8 @@ def run_cascade(
             cfg = config_from(s)
             if model:
                 cfg.fast_model = model
+            if deep_model is not None:
+                cfg.deep_model = deep_model
             cascade = Cascade(
                 cwd,
                 cfg,
@@ -101,6 +104,8 @@ def _summary(r: dict[str, Any], err: TextIO, applied: str) -> None:
         f"({ce['reason']}); {r['rounds']} local round(s), {r['supervisor_calls']} "
         f"supervisor call(s); API ${r['cost']['usd']:.4f}\n"
     )
+    if r.get("error"):
+        err.write(f"  error: {r['error']}\n")
     if cut:
         err.write(f"  chain cut ({cut['kind']}): {cut['why']}\n")
     err.writelines(f"  check {c['name']}: {c['status']}\n" for c in r["checks"])
