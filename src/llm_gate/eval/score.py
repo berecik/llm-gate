@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Scoring: pytest outcomes per test id, style (ruff), weak similarity.
+"""Scoring: test outcomes per test id, style (ruff), weak similarity.
 
 Test-based scores are the real ones. ``similarity`` and ``compiles`` are
 weaker proxies and every result says which kind of metric produced it.
@@ -12,18 +12,19 @@ import difflib
 import re
 import shutil
 import textwrap
-import xml.etree.ElementTree as ET
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
-from llm_gate.eval import sandbox
-from llm_gate.eval.repos import RepoSpec, pytest_cwd
+from llm_gate.eval import languages, sandbox
+from llm_gate.eval.repos import RepoSpec
 
-PASSED = "passed"
-FAILED = "failed"
-SKIPPED = "skipped"
-JUNIT = ".codeeval-junit.xml"
+PASSED = languages.PASSED
+FAILED = languages.FAILED
+SKIPPED = languages.SKIPPED
+parse_junit = languages.parse_junit
+#: Test names are read from the whole output (a suite can print a lot).
+READ_LIMIT = 16_000_000
 
 
 @dataclass(frozen=True)
@@ -32,80 +33,100 @@ class TestRun:
     seconds: float
     timed_out: bool
     tail: str
+    problem: str = ""  # why none could pass (no toolchain, no test script, …)
 
 
-def parse_junit(text: str) -> dict[str, str]:
-    """``classname::name`` → passed / failed / skipped."""
-    out: dict[str, str] = {}
-    try:
-        root = ET.fromstring(text)
-    except ET.ParseError:
-        return out
-    for tc in root.iter("testcase"):
-        key = f"{tc.get('classname', '')}::{tc.get('name', '')}"
-        tags = {child.tag for child in tc}
-        if tags & {"failure", "error"}:
-            out[key] = FAILED
-        elif "skipped" in tags:
-            out[key] = SKIPPED
-        else:
-            out[key] = PASSED
-    return out
+def _link_node_modules(workdir: Path, spec: RepoSpec, cwd: str) -> Path | None:
+    """Link the prepared ``extra.node_modules`` into the package; None = no link made."""
+    prepared = spec.extra.get("node_modules")
+    link = workdir / cwd / "node_modules"
+    if not prepared or link.exists() or link.is_symlink():
+        return None
+    link.symlink_to(Path(str(prepared)).absolute(), target_is_directory=True)
+    return link
 
 
-def run_pytest(
-    workdir: Path, spec: RepoSpec, test_files: Sequence[str], *, timeout_s: float
+def _run_language(
+    lang: languages.Language,
+    workdir: Path,
+    spec: RepoSpec,
+    selections: Sequence[str],
+    timeout_s: float,
 ) -> TestRun:
-    """Run ``test_files`` (repo-relative) in the sandbox; merged outcomes."""
-    groups: dict[str, list[str]] = {}
-    for spec_id in test_files:  # a file, or a pytest node id "file::Class::test"
-        rel, sep, rest = spec_id.partition("::")
-        if not (workdir / rel).is_file():
-            continue
-        cwd = pytest_cwd(workdir, rel)
-        inner = str(PurePosixPath(rel).relative_to(cwd)) if cwd else rel
-        groups.setdefault(cwd, []).append(inner + sep + rest)
+    if why := lang.unavailable(spec):
+        return TestRun({}, 0.0, False, why, why)
+    plan = lang.plan(workdir, spec, selections)
+    if plan.problem:
+        return TestRun({}, 0.0, False, plan.problem, plan.problem)
     outcomes: dict[str, str] = {}
     secs = 0.0
     timed_out = False
-    tail = ""
-    for cwd, files in sorted(groups.items()):
-        junit = workdir / JUNIT
-        junit.unlink(missing_ok=True)
-        cmd = [
-            spec.python,
-            "-m",
-            "pytest",
-            "-q",
-            "-p",
-            "no:cacheprovider",
-            "-o",
-            "addopts=",
-            f"--junitxml={junit}",
-            *files,
-        ]
-        env = (
-            {"PYTHONPATH": ":".join(str(workdir / p) for p in spec.pythonpath)}
-            if spec.pythonpath
-            else None
-        )
-        res = sandbox.run(
-            workdir,
-            cmd,
-            timeout_s=max(1.0, timeout_s - secs),
-            ro=[Path(p) for p in spec.ro_paths],
-            env=env,
-            cwd=workdir / cwd if cwd else workdir,
-        )
+    tail = problem = ""
+    user_env = spec.extra.get("env") or {}
+    for cmd in plan.commands:
+        report = workdir / cmd.report if cmd.report else None
+        if report:
+            report.unlink(missing_ok=True)
+        link = _link_node_modules(workdir, spec, cmd.cwd) if lang is languages.JAVASCRIPT else None
+        try:
+            res = sandbox.run(
+                workdir,
+                cmd.argv,
+                timeout_s=max(1.0, timeout_s - secs),
+                ro=[Path(p) for p in spec.ro_paths],
+                env={**cmd.env, **{str(k): str(v) for k, v in user_env.items()}},
+                cwd=workdir / cmd.cwd if cmd.cwd else workdir,
+                output_limit=READ_LIMIT,
+            )
+        finally:
+            if link:
+                link.unlink(missing_ok=True)
         secs += res.seconds
         timed_out = timed_out or res.timed_out
-        tail = res.output[-3000:]
-        if junit.exists():
-            outcomes.update(parse_junit(junit.read_text("utf-8", "replace")))
-            junit.unlink(missing_ok=True)
-        if timed_out:
+        text = ""
+        if report and report.exists():
+            text = report.read_text("utf-8", "replace")
+            report.unlink(missing_ok=True)
+        reading = lang.read(cmd, res.output, text)
+        tail = reading.text[-3000:]
+        if timed_out:  # what an unfinished command printed is no result
             break
-    return TestRun(outcomes, round(secs, 2), timed_out, tail)
+        outcomes.update(reading.outcomes)
+        if lang.deps_missing and lang.deps_missing.search(reading.text):
+            problem = "dependencies not available offline"
+    if PASSED in outcomes.values():
+        problem = ""
+    return TestRun(outcomes, round(secs, 2), timed_out, tail, problem)
+
+
+def run_tests(
+    workdir: Path, spec: RepoSpec, selections: Sequence[str], *, timeout_s: float
+) -> TestRun:
+    """Run ``selections`` (repo-relative files, or ``file::test``) in the sandbox,
+    each with its language's runner; merged outcomes."""
+    groups: dict[tuple[str, ...], list[str]] = {}
+    for sel in selections:
+        rel = sel.partition("::")[0]
+        lang = languages.for_path(rel)
+        if lang and (workdir / rel).is_file():
+            groups.setdefault(lang.names, []).append(sel)
+    if not groups:
+        # with a Python environment this stays the plain empty result it always was
+        return TestRun({}, 0.0, False, "", "" if spec.python else "no test file among these paths")
+    runs: list[TestRun] = []
+    left = timeout_s
+    for names, sels in groups.items():
+        runs.append(_run_language(languages.BY_NAME[names[0]], workdir, spec, sels, left))
+        left -= runs[-1].seconds
+        if runs[-1].timed_out:
+            break
+    return TestRun(
+        {k: v for r in runs for k, v in r.outcomes.items()},
+        round(sum(r.seconds for r in runs), 2),
+        any(r.timed_out for r in runs),
+        "\n".join(r.tail for r in runs)[-3000:],
+        next((r.problem for r in runs if r.problem), ""),
+    )
 
 
 def fail_to_pass(before: Mapping[str, str], after: Mapping[str, str]) -> list[str]:

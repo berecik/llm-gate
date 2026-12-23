@@ -183,4 +183,6 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   (the served names a run may measure, `[gate-code-fast, gate-code]`),
   `pause_on_gamemode` (`[]`), `smoke` (tasks per kind in the smoke subset),
   `manifest` (`''` = `<state>/corpus/manifest.jsonl`) and
-  `rag_exclude_paths`. See [EVAL.md](EVAL.md) §5.
+  `rag_exclude_paths`. See [EVAL.md](EVAL.md) §5. Test environments and
+  toolchains are set per repository in `repos.json`
+  ([EVAL.md](EVAL.md) §3), not here.

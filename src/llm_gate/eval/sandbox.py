@@ -108,8 +108,9 @@ def run(
     ro: Sequence[Path] = (),
     env: Mapping[str, str] | None = None,
     cwd: Path | None = None,
+    output_limit: int = OUTPUT_LIMIT,
 ) -> Result:
-    """Run ``cmd`` sandboxed; output is truncated to its last ``OUTPUT_LIMIT`` chars."""
+    """Run ``cmd`` sandboxed; output is truncated to its last ``output_limit`` chars."""
     import time
 
     full = argv(workdir, cmd, ro=ro, env=env, cwd=cwd)
@@ -131,8 +132,8 @@ def run(
         raw, _ = proc.communicate()
         timed_out = True
     text = raw.decode("utf-8", "replace")
-    if len(text) > OUTPUT_LIMIT:
-        text = "…(truncated)…\n" + text[-OUTPUT_LIMIT:]
+    if len(text) > output_limit:
+        text = "…(truncated)…\n" + text[-output_limit:]
     return Result(
         proc.returncode if not timed_out else -9, text, timed_out, round(time.monotonic() - t0, 2)
     )

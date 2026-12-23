@@ -80,7 +80,7 @@ Polish is the first language of the built-in sentences; English is included.
 | Claude Code launcher `llm-gate code --claude` | built; unsupported by Anthropic's docs, checked with Claude Code 2.1.357 |
 | Cascade `llm-gate code --cascade` and the MCP worker tools | built; unit-tested with a fake model server and a fake `claude`, not yet run live |
 | Ladder `llm-gate code --ladder` | built; unit-tested with a fake model server and scripted supervisors, not yet run live |
-| Evaluation harness `llm-gate-eval` (held-out lock, mined tasks, sandboxed tests) | built; Python test runner only, local models only (no cloud reference arm), no schedule |
+| Evaluation harness `llm-gate-eval` (held-out lock, mined tasks, sandboxed tests) | built; runners for Python, Rust, Go and JavaScript/TypeScript commits, function and question tasks Python only, local models only (no cloud reference arm), no schedule |
 | Training dataset, fine-tune experiment | planned |
 | Continuous nightly loop | planned |
 

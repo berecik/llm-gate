@@ -5,7 +5,7 @@ Tools (OpenAI function calling, through the gateway):
 
 * ``list_dir``, ``view_file``, ``search`` — read the task's repo copy;
 * ``edit_file`` (exact, unique replacement), ``write_file`` — change it;
-* ``run_tests`` — pytest on chosen files, in the sandbox, without network;
+* ``run_tests`` — the language's test runner on chosen files, in the sandbox, without network;
 * ``search_knowledge`` — only in the ``+rag`` arm: the gateway's RAG search,
   **with every passage from the task's own repo removed** (the live index holds
   the repo's current state, i.e. the answer) and nothing from scratch copies;
@@ -31,6 +31,7 @@ from typing import Any
 
 from llm_gate import env
 from llm_gate.eval import score
+from llm_gate.eval.languages import CACHE_DIR, PYTHON
 from llm_gate.eval.repos import RepoSpec
 
 GATEWAY_URL = "http://127.0.0.1:18100/v1"  # the gate's default port
@@ -54,6 +55,7 @@ SKIP_DIRS = {
     ".ruff_cache",
     ".pytest_cache",
     ".idea",
+    CACHE_DIR,
 }
 
 
@@ -176,12 +178,22 @@ REPO_TOOLS = [
     ),
     _fn(
         "run_tests",
-        "Run pytest on the given test files (repository-relative paths); "
-        "no network; returns the summary.",
+        PYTHON.run_tests_note,
         {"paths": {"type": "array", "items": _S}},
         ["paths"],
     ),
 ]
+
+
+def repo_tools(run_tests_note: str) -> list[dict[str, Any]]:
+    """``REPO_TOOLS`` with ``run_tests`` described for the task's language."""
+    note = {"description": run_tests_note}
+    return [
+        {**t, "function": {**t["function"], **note}} if t["function"]["name"] == "run_tests" else t
+        for t in REPO_TOOLS
+    ]
+
+
 FINISH_TOOL = _fn("finish", "Call when you are done.", {"summary": _S}, [])
 KNOWLEDGE_TOOL = _fn(
     "search_knowledge",
@@ -279,9 +291,9 @@ class RepoTools:
             if isinstance(paths, str):
                 paths = [paths]
             rels = [self._path(str(x))[1] for x in paths][:20]
-            if not self.spec.python:
-                return "error: no test environment for this repository"
-            res = score.run_pytest(self.root, self.spec, rels, timeout_s=self.test_timeout_s)
+            res = score.run_tests(self.root, self.spec, rels, timeout_s=self.test_timeout_s)
+            if res.problem and not res.outcomes:
+                return f"error: {res.problem}\n{res.tail}"
             counts = {
                 o: sum(1 for v in res.outcomes.values() if v == o)
                 for o in (score.PASSED, score.FAILED, score.SKIPPED)

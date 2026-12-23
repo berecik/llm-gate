@@ -16,7 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from llm_gate.eval import agent, mine, score
+from llm_gate.eval import agent, languages, mine, score
 from llm_gate.eval.repos import (
     RepoSpec,
     export,
@@ -98,6 +98,9 @@ def run_commit(
     gw: agent.Gateway,
     cfg: RunConfig,
 ) -> dict[str, Any]:
+    lang = languages.BY_NAME[str(task["language"])]
+    if why := lang.unavailable(spec):  # before any model call: this machine cannot score it
+        return {"passed": False, "score": 0.0, "metric": "tests", "error": why}
     root = work / "repo"
     export(mirror_dir, str(task["parent"]), root)
     ruff = ruff_exe()
@@ -106,7 +109,7 @@ def run_commit(
         for p in root.rglob("*.py")
         if not any(part in agent.SKIP_DIRS for part in p.parts)
     ]
-    before_style = score.ruff_counts(root, py_files, ruff) if cfg.style else None
+    before_style = score.ruff_counts(root, py_files, ruff) if cfg.style and lang.ruff else None
     tools = agent.RepoTools(
         root,
         spec,
@@ -115,7 +118,9 @@ def run_commit(
         rag=cfg.rag,
         rag_scratch=cfg.rag_scratch,
     )
-    tool_defs = [*agent.REPO_TOOLS, agent.FINISH_TOOL] + ([agent.KNOWLEDGE_TOOL] if cfg.rag else [])
+    tool_defs = [*agent.repo_tools(lang.run_tests_note), agent.FINISH_TOOL] + (
+        [agent.KNOWLEDGE_TOOL] if cfg.rag else []
+    )
     msgs: list[dict[str, Any]] = [
         {
             "role": "system",
@@ -139,11 +144,12 @@ def run_commit(
     touched_code = sorted(r for r in tools.touched if r not in set(task["test_files"]))
     after_style = (
         score.ruff_counts(root, [r for r in touched_code if r.endswith(".py")], ruff)
-        if cfg.style
+        if cfg.style and lang.ruff
         else None
     )
-    mine.overlay_tests(mirror_dir, str(task["commit"]), root, list(task["test_files"]))
-    tr = score.run_pytest(root, spec, list(task["run_tests"]), timeout_s=cfg.test_timeout_s)
+    hidden = [*task["test_files"], *task.get("inline_tests", [])]
+    mine.overlay_tests(mirror_dir, str(task["commit"]), root, hidden)
+    tr = score.run_tests(root, spec, list(task["run_tests"]), timeout_s=cfg.test_timeout_s)
     passed, frac = score.verdict(tr.outcomes, task["f2p"], task["p2p"])
     return {
         "passed": passed,
@@ -156,6 +162,7 @@ def run_commit(
         "stop": res.stop,
         "error": res.error,
         "tests_timed_out": tr.timed_out,
+        **({"tests_problem": tr.problem} if tr.problem else {}),
         "usage": res.usage.to_json(),
     }
 
@@ -249,7 +256,7 @@ def run_function(
     out["style_ok"] = score.style_ok(before_style, after_fn) if file_ok else False
     if task["metric"] == "tests":
         if file_ok:
-            tr = score.run_pytest(root, spec, list(task["run_tests"]), timeout_s=cfg.test_timeout_s)
+            tr = score.run_tests(root, spec, list(task["run_tests"]), timeout_s=cfg.test_timeout_s)
             out["passed"], out["score"] = score.verdict(tr.outcomes, task["f2p"], task["p2p"])
         else:
             out["passed"], out["score"] = False, 0.0

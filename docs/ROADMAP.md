@@ -17,9 +17,12 @@ exact facts, style), one comparable result file per run and per model name
 served by the gateway. `llm-gate-rag code-eval` remains the retrieval-only
 test. What it does not do yet:
 
-* **Python only.** Commits and functions in other languages are counted and
-  dropped ("runner not implemented"); test runners for Rust, Go, JavaScript
-  and others would widen the set.
+* **Function and question tasks are Python only**; they need a syntax tree per
+  language. Commit tasks run for Python, Rust, Go, JavaScript and TypeScript;
+  commits in other languages are counted and dropped ("runner not
+  implemented"). A further language is one entry in `eval/languages.py`.
+* **One prepared environment per repository.** Dependencies are never fetched
+  during a build or a run, so commits that need other versions are dropped.
 * **No cloud reference arm.** Only the local models in `eval.models` are run.
   A ceiling reference needs a gate route that serves a cloud coding model with
   tools and books every call in the spend ledger, and tasks from shareable

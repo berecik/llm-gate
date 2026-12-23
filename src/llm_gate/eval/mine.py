@@ -32,7 +32,7 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from llm_gate.eval import score
+from llm_gate.eval import languages, score
 from llm_gate.eval.lock import HeldOutLock
 from llm_gate.eval.repos import (
     RepoSpec,
@@ -139,10 +139,47 @@ def changed(mirror_dir: Path, c: Commit) -> list[tuple[str, str, int]]:
     return out
 
 
-def language_of(paths: Sequence[str]) -> str:
-    c = Counter(LANG_BY_SUFFIX.get(PurePosixPath(p).suffix, "") for p in paths)
+#: Every suffix a runner knows, over the table above (.tsx, .mjs, …).
+ALL_SUFFIXES = {
+    s: ("typescript" if "ts" in s else "javascript") if lang is languages.JAVASCRIPT else name
+    for name, lang in languages.BY_NAME.items()
+    for s in lang.suffixes
+} | LANG_BY_SUFFIX
+
+
+def language_of(paths: Sequence[str], suffixes: Mapping[str, str] = LANG_BY_SUFFIX) -> str:
+    c = Counter(suffixes.get(PurePosixPath(p).suffix, "") for p in paths)
     c.pop("", None)
     return c.most_common(1)[0][0] if c else "other"
+
+
+def commit_language(paths: Sequence[str]) -> str:
+    """The language most of a commit's code files are in."""
+    rest = [p for p in paths if not is_python_test(p)]
+    lang = language_of([p for p in rest if language_of([p]) != "other"] or paths)
+    # a Python commit stays one whatever else it touches in the wider table
+    return lang if lang == "python" else language_of(rest or paths, ALL_SUFFIXES)
+
+
+def inline_test_changes(
+    mirror_dir: Path, c: Commit, runner: languages.Language, paths: Sequence[str]
+) -> tuple[list[str], set[str]]:
+    """(source files whose inline tests ``c`` changed, those where nothing else did)."""
+    changed_tests_in: list[str] = []
+    only_tests: set[str] = set()
+    if runner.split is None:
+        return changed_tests_in, only_tests
+    for rel in paths:
+        if PurePosixPath(rel).suffix not in runner.suffixes:
+            continue
+        new = (show(mirror_dir, c.sha, rel) or b"").decode("utf-8", "replace")
+        old = (show(mirror_dir, c.parent, rel) or b"").decode("utf-8", "replace")
+        (new_code, new_tests), (old_code, old_tests) = runner.split(new), runner.split(old)
+        if new_tests != old_tests:
+            changed_tests_in.append(rel)
+            if new_code.split() == old_code.split():
+                only_tests.add(rel)
+    return changed_tests_in, only_tests
 
 
 def verify_commit(
@@ -153,6 +190,7 @@ def verify_commit(
     scratch: Path,
     *,
     timeout_s: float = VERIFY_TIMEOUT_S,
+    overlay: Sequence[str] | None = None,
 ) -> tuple[list[str], list[str], str]:
     """(fail-to-pass, pass-to-pass, drop reason or "")."""
     after_dir = scratch / "after"
@@ -160,22 +198,15 @@ def verify_commit(
     shutil.rmtree(scratch, ignore_errors=True)
     try:
         export(mirror_dir, c.sha, after_dir)
-        after = score.run_pytest(after_dir, spec, test_files, timeout_s=timeout_s)
+        after = score.run_tests(after_dir, spec, test_files, timeout_s=timeout_s)
         if after.timed_out:
             return [], [], "tests too slow"
         if not any(o == score.PASSED for o in after.outcomes.values()):
-            return (
-                [],
-                [],
-                (
-                    "tests do not run here (deps/services)"
-                    if not after.outcomes
-                    else "tests fail after the commit"
-                ),
-            )
+            why = "tests fail after the commit" if after.outcomes else ""
+            return [], [], after.problem or why or "tests do not run here (deps/services)"
         export(mirror_dir, c.parent, before_dir)
-        overlay_tests(mirror_dir, c.sha, before_dir, test_files)
-        before = score.run_pytest(before_dir, spec, test_files, timeout_s=timeout_s)
+        overlay_tests(mirror_dir, c.sha, before_dir, test_files if overlay is None else overlay)
+        before = score.run_tests(before_dir, spec, test_files, timeout_s=timeout_s)
         if before.timed_out:
             return [], [], "tests too slow"
         f2p = score.fail_to_pass(before.outcomes, after.outcomes)
@@ -188,10 +219,18 @@ def verify_commit(
 
 
 def overlay_tests(mirror_dir: Path, rev: str, dest: Path, test_files: Sequence[str]) -> None:
-    """Put ``rev``'s version of ``test_files`` into ``dest`` (delete where absent)."""
+    """Put ``rev``'s version of ``test_files`` into ``dest`` (delete where absent).
+    Of a source file with inline tests only those are taken, never its code."""
     for rel in test_files:
         data = show(mirror_dir, rev, rel)
         target = dest / rel
+        lang = languages.for_path(rel)
+        if lang and lang.split and not lang.is_test(rel):
+            if data is not None and target.is_file():
+                text = target.read_text("utf-8", "replace")
+                spliced = languages.splice_tests(lang, text, data.decode("utf-8", "replace"))
+                target.write_text(spliced, "utf-8")
+            continue
         if data is None:
             target.unlink(missing_ok=True)
         else:
@@ -200,18 +239,16 @@ def overlay_tests(mirror_dir: Path, rev: str, dest: Path, test_files: Sequence[s
 
 
 def changed_tests(mirror_dir: Path, c: Commit, test_files: Sequence[str]) -> list[str]:
-    """Pytest node ids of the test functions a commit added or changed; a whole file
+    """Selections (``file::test``) of the test functions a commit added or changed; a whole file
     when none can be told apart (fixtures, helpers, parametrisation only)."""
     out: list[str] = []
     for rel in test_files:
         new = (show(mirror_dir, c.sha, rel) or b"").decode("utf-8", "replace")
         old = (show(mirror_dir, c.parent, rel) or b"").decode("utf-8", "replace")
-        before = {f.qualname: f.source for f in py_functions(rel, old)}
-        ids = [
-            f"{rel}::{f.qualname.replace('.', '::')}"
-            for f in py_functions(rel, new)
-            if f.name.startswith("test") and before.get(f.qualname) != f.source
-        ]
+        lang = languages.for_path(rel)
+        tests_in = lang.tests_in if lang else languages.PYTHON.tests_in
+        before = dict(tests_in(rel, old))
+        ids = [f"{rel}::{name}" for name, src in tests_in(rel, new) if before.get(name) != src]
         out += ids or [rel]
     return out
 
@@ -231,21 +268,27 @@ def mine_commits(
     for c in eval_commits(mirror_dir, spec, lock):
         files = changed(mirror_dir, c)
         paths = [p for _, p, _ in files]
-        tests = [p for p in paths if is_python_test(p)]
-        code = [p for p in paths if p not in tests and LANG_BY_SUFFIX.get(PurePosixPath(p).suffix)]
-        lang = language_of(code or paths)
+        lang = commit_language(paths)
+        runner = languages.BY_NAME.get(lang)
+        tests = [p for p in paths if (runner.is_test if runner else is_python_test)(p)]
+        rest = [p for p in paths if p not in tests]
+        inline, only_tests = (
+            inline_test_changes(mirror_dir, c, runner, rest) if runner else ([], set())
+        )
+        known = {*LANG_BY_SUFFIX, *(runner.suffixes if runner else ())}
+        code = [p for p in rest if PurePosixPath(p).suffix in known and p not in only_tests]
         drops.seen[lang] += 1
         if not code:
             drops.drop(lang, "no code change")
             continue
-        if lang != "python":
+        if runner is None:
             drops.drop(lang, "runner not implemented for this language")
             continue
-        if not tests:
+        if not tests and not inline:
             drops.drop(lang, "no test change")
             continue
-        if not spec.python:
-            drops.drop(lang, "no Python test environment for this repo")
+        if why := runner.unavailable(spec):
+            drops.drop(lang, why)
             continue
         if any(spec.is_blocked(p) for p in paths):
             drops.drop(lang, "touches a file with a secret finding")
@@ -260,15 +303,7 @@ def mine_commits(
         if limit and len(tasks) >= limit:
             drops.drop(lang, "over the per-repo limit")
             continue
-        runnable = [
-            t
-            for t in tests
-            if PurePosixPath(t).name != "conftest.py"
-            and (
-                PurePosixPath(t).name.startswith("test_")
-                or PurePosixPath(t).name.endswith("_test.py")
-            )
-        ]
+        runnable = [t for t in tests if runner.runnable(t)] + inline
         if not runnable:
             drops.drop(lang, "only test helpers changed")
             continue
@@ -278,8 +313,16 @@ def mine_commits(
                 f"verify {spec.name} {c.sha[:8]} ({len(runnable)} test files, "
                 f"{len(selected)} selections)"
             )
+        # Python keeps the overlay by selection it has always had, so its task sets stay
+        # comparable: a new test counts as failing before because it is absent there.
         f2p, p2p, why = verify_commit(
-            mirror_dir, spec, c, selected, scratch / c.sha[:12], timeout_s=verify_timeout_s
+            mirror_dir,
+            spec,
+            c,
+            selected,
+            scratch / c.sha[:12],
+            timeout_s=verify_timeout_s,
+            overlay=tests + inline if runner is not languages.PYTHON else None,
         )
         if why:
             drops.drop(lang, why)
@@ -296,6 +339,7 @@ def mine_commits(
                 "time": c.time.isoformat(timespec="seconds"),
                 "instruction": c.message,
                 "test_files": tests,
+                **({"inline_tests": inline} if inline else {}),
                 "run_tests": selected,
                 "code_files": code,
                 "code_lines": n_code,
@@ -522,12 +566,12 @@ def _verify_function(
     shutil.rmtree(scratch, ignore_errors=True)
     try:
         export(mirror_dir, head, scratch)
-        orig = score.run_pytest(scratch, spec, tests, timeout_s=timeout_s)
+        orig = score.run_tests(scratch, spec, tests, timeout_s=timeout_s)
         if orig.timed_out or not orig.outcomes:
             return [], []
         target = scratch / f.path
         target.write_text(mask_function(target.read_text("utf-8"), f), "utf-8")
-        masked = score.run_pytest(scratch, spec, tests, timeout_s=timeout_s)
+        masked = score.run_tests(scratch, spec, tests, timeout_s=timeout_s)
         if masked.timed_out:
             return [], []
         return score.fail_to_pass(masked.outcomes, orig.outcomes), score.pass_to_pass(

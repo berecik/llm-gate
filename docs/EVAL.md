@@ -8,10 +8,11 @@ models passes through: a new model, a fine-tuned adapter, a retrieval change.
 It talks to the gate over HTTP only (`POST /v1/chat/completions`, and
 `POST /v1/rag/search` in the `+rag` arm), so it measures what an agent would
 see, whatever upstream serves the name. Code: `src/llm_gate/eval/`; tests:
-`tests/test_eval.py`.
+`tests/test_eval.py`, `tests/test_eval_languages.py`.
 
-**What it is not (yet).** Only Python projects have a test runner; other
-languages are counted and dropped. There is no cloud reference arm: a run
+**What it is not (yet).** Commit tasks exist for Python, Rust, Go, JavaScript
+and TypeScript (§3); other languages are counted and dropped, and function and
+question tasks are Python only. There is no cloud reference arm: a run
 refuses any model name not listed in `agent.yaml eval.models`. Nothing runs on
 a schedule; you start every run.
 
@@ -24,8 +25,8 @@ a schedule; you start every run.
   has it). `--no-style` runs without it and records style as `null`.
 * A running gate and its token (`LLM_GATE_TOKEN`, or `token_file` in
   `agent.yaml`), as for `llm-gate code`.
-* A project manifest (below) and, per repository, a Python interpreter that
-  can run its tests offline.
+* A project manifest (below) and, per repository, what its tests need offline:
+  a Python interpreter, or `cargo`, `go`, or `npm` with `node`.
 
 ## 2. The held-out lock
 
@@ -68,18 +69,82 @@ the file the knowledge base's manifest sources read). The harness uses:
 
 | kind | from | the model gets | scored by | strength |
 |---|---|---|---|---|
-| `commit` | your commits that changed Python code and tests, where the changed tests fail on the parent and pass on the commit | the commit message; the repository at the parent **without** the new tests, no `.git` | the commit's changed tests (fail→pass, pass→pass) after the model's edit | test-based |
+| `commit` | your commits that changed code and tests in a language with a runner, where the changed tests fail on the parent and pass on the commit | the commit message; the repository at the parent **without** the new tests, no `.git` | the commit's changed tests (fail→pass, pass→pass) after the model's edit | test-based |
 | `function` | Python functions (4–40 body lines) new since the cut-off or in a held-out repository, body masked | the file with the body masked | the tests that fail when the body is masked (`metric: tests`); else compiles in place and ≥ 0.6 token similarity to the original (`metric: similarity`) | test-based / **weaker proxy** |
 | `question` | symbols new since the cut-off, in repositories your knowledge base indexes | "in which file is X defined", "which functions call X" | exact facts from the AST (the path in the answer; recall of caller names) | exact facts |
 
-Style is measured on every code-writing task: the files the model changed may
-not have more ruff findings (under the repository's own config) than before.
+Style is measured on every Python code-writing task: the files the model
+changed may not have more ruff findings (under the repository's own config)
+than before. For other languages `style_ok` is `null`.
 
 Every dropped candidate is counted with its reason, per language, in the task
 set's `drops` ("no test change", "tests do not run here (deps/services)",
-"runner not implemented for this language", …). A deterministic,
+"runner not implemented for this language",
+"cargo is not installed", "no npm test script in package.json", …). A deterministic,
 kind-balanced **smoke subset** (`eval.smoke`, 6 commit / 8 function / 8
 question tasks by default) is marked when the set is built.
+
+### Languages
+
+A commit's language is the one most of its code files are in. Everything that
+differs per language is one entry in `src/llm_gate/eval/languages.py` (file
+suffixes, what is a test, the command, how its output is read); a further
+language is another entry.
+
+| language | tests | command (from the nearest…) | outcomes |
+|---|---|---|---|
+| Python | `test_*.py`, `*_test.py`; only the changed test functions | `<python> -m pytest <node ids>` (pytest config) | junit XML |
+| Rust | `tests/*.rs`, `tests/*/main.rs`, and top-level `#[cfg(test)] mod` items of the changed files | `cargo test --offline --no-fail-fast` with `--test=<name>` for the changed integration tests and `--lib` / `--bins` for unit tests (`Cargo.toml` with a `[package]`) | libtest lines |
+| Go | `*_test.go`; only the changed `Test…`, `Example…`, `Fuzz…` functions | `go test -json -count=1 -run=… ./<package>` per changed package (`go.mod`) | JSON events |
+| JavaScript, TypeScript | `*.test.*`, `*.spec.*`, files under `test/`, `tests/`, `__tests__/` | the project's own `npm test`, whole suite (`package.json` with a test script) | `✔` / `✖` marks (node, jest, mocha, vitest, ava), TAP, jest's and vitest's line per file |
+
+Rust unit tests share a file with the code they test. The commit's test modules
+are taken out of the file for the task and put into the model's version of it
+for scoring, in place of the test modules there; `inline_tests` in the task
+lists those files.
+
+**Nothing ran is never a success.** Only a test the output names can pass. A
+build error, an empty suite, an exit code 0 without a named test, or a command
+that hit the time limit gives no outcome, and the required tests then count as
+not passed.
+
+**Toolchains.** The sandbox sees `/usr`, `/etc`, `/opt` and the `ro_paths`; a
+toolchain is looked for in the `ro_paths` first (`<path>/bin/cargo` or
+`<path>/cargo`). One installed under your home directory must be named there. A
+`cargo` in `/usr/bin` that is a rustup proxy does not count: name the toolchain
+directory that `rustup which cargo` shows (without `/bin/cargo`). At mining time
+a missing toolchain drops the commit with a counted reason ("cargo is not
+installed", "cargo is not visible in the sandbox …"); at run time the task fails
+with that text as its `error`, before any model call.
+
+**Dependencies are never fetched.** As with the Python environment, you prepare
+them and name them read-only in `ro_paths`; vendored ones (`cargo vendor`, `go
+mod vendor`) need nothing. A commit whose dependencies are not there is dropped
+("dependencies not available offline", or "tests do not run here
+(deps/services)" when the output does not say so).
+
+* Rust: a `CARGO_HOME` made for this purpose with `cargo fetch`, named in
+  `extra.env`. Do not use `~/.cargo` itself: it can hold a registry token.
+* Go: the module cache, named as `GOMODCACHE` in `extra.env`.
+* JavaScript: an installed `node_modules` directory, named in
+  `extra.node_modules`; it is linked into the package for the test command only.
+
+**Limits.**
+
+* One prepared environment serves every commit of a repository: a commit that
+  needs other dependency versions is dropped.
+* Rust: doc tests, examples and benches are not run; test modules nested in
+  another module, and `#[cfg(test)]` items other than modules, count as code (so
+  the parent's stay visible and the commit's are not laid over). All tests of
+  the selected targets run, not only the changed ones. `rust-toolchain.toml` is
+  ignored; the toolchain found is used.
+* Go: a version the `go` line asks for is not downloaded. Tests behind build
+  tags do not run. The standard library is compiled once per task copy, which
+  takes some seconds.
+* JavaScript: a reporter that prints dots or only totals names no test, so the
+  commit is dropped. Lines are recognised by form, so a program that prints
+  `✔ name` itself looks like a test, and the model can edit `package.json`:
+  look at `touched` when a pass surprises.
 
 ### `repos.json`
 
@@ -97,10 +162,27 @@ The list `build --repos` reads, one object per repository:
 ```
 
 `ro_paths` are bound read-only into the sandbox: they must cover the test
-interpreter, including every directory its symlinks pass through (a
-uv-managed Python links through a version-alias directory). `pythonpath`
+interpreter or toolchain and the prepared dependencies, including every
+directory its symlinks pass through (a uv-managed Python links through a
+version-alias directory). `pythonpath`
 entries are repository-relative. Question tasks are mined only where
-`extra.rag_indexed` is not `false`.
+`extra.rag_indexed` is not `false`. `python` may be left out for a repository
+without Python tests. Two more optional keys, for example for a Rust and a
+JavaScript project:
+
+```json
+[
+  {"id": "laptop-dev:mytool", "name": "mytool",
+   "ro_paths": ["/path/to/a/rust/toolchain", "/path/to/a/cargo-home"],
+   "extra": {"env": {"CARGO_HOME": "/path/to/a/cargo-home"}}},
+  {"id": "laptop-dev:mysite", "name": "mysite",
+   "ro_paths": ["/path/to/prepared/node_modules"],
+   "extra": {"node_modules": "/path/to/prepared/node_modules"}}
+]
+```
+
+`extra.env` is added to the environment of every test command of that
+repository. Both are stored in the task set: put no secret there.
 
 ## 4. The fixed loop
 
@@ -170,11 +252,12 @@ A run file holds `run_id`, `model`, `rag`, `arm`, `repeat`, `sampling`,
 `pass_rate`, `mean_score`, `style_ok_rate`, `errors`, `seconds`, token counts)
 and `results` (one object per task). It is rewritten after every task, so an
 interrupted run leaves a partial file with `complete: false`; `report` marks
-those.
+those. A commit task whose tests
+could not run at all says why in `tests_problem`.
 
 ## 7. What a set can and cannot tell
 
-The test-based Python tasks are usually few (tens), so differences of a few
+The test-based tasks are usually few (tens), so differences of a few
 tasks are within noise — look at the [min–max] over repeats. The similarity
 metric rewards looking like the original, not being correct. Questions are
 only asked about repositories your knowledge base indexes, so they say little
