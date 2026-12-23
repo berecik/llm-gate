@@ -225,6 +225,7 @@ def _run_local(
     r = c.run(task).data
     return {
         "status": r["status"],
+        "error": r["error"],
         "applied": False,
         "note": "Not applied. Review the diff, then `git apply` it in the repository.",
         "diff": r["diff"],
@@ -273,6 +274,12 @@ def _prepare(
     )
     started = time.monotonic()
     wr = worker.run(repo, prompt, cfg.fast_model, resume=None, max_steps=steps, max_time=secs)
+    if wr.unavailable or wr.stop_reason == "upstream_error":
+        raise LocalToolError(
+            503,
+            f"the local model {cfg.fast_model!r} (cascade.models.fast) did not answer: "
+            f"{wr.error[:300]}",
+        )
     found: dict[str, Any] = {}
     text = wr.final or ""
     dec = json.JSONDecoder()

@@ -58,6 +58,7 @@ class FakeModel:
             }
         ]
         self.lock = threading.Lock()
+        self.served: list[str] | None = None  # GET /v1/models lists these (None = 404)
         state = self
 
         class H(BaseHTTPRequestHandler):
@@ -65,6 +66,12 @@ class FakeModel:
 
             def log_message(self, *a: Any) -> None:
                 return
+
+            def do_GET(self) -> None:
+                if self.path == "/v1/models" and state.served is not None:
+                    self._send(200, {"object": "list", "data": [{"id": m} for m in state.served]})
+                else:
+                    self._send(404, {"error": {"message": "not found"}})
 
             def do_POST(self) -> None:
                 n = int(self.headers.get("Content-Length") or 0)

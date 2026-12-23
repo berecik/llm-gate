@@ -568,3 +568,63 @@ def test_gate_settings_and_token() -> None:
         from llm_gate.agent.settings import probe_gates
 
         probe_gates([], "x", "t", 0.1)
+
+
+def test_mcp_tools_report_a_local_model_that_does_not_answer(tmp_path: Path) -> None:
+    root = tmp_path / "allowed"
+    repo = make_repo(root / "app")
+    cfg = CascadeConfig(mcp_roots=[str(root)], checks_baseline=False)
+    from agent_fake import Reply
+
+    with FakeModel(lambda body, i: Reply(status=404, message="unknown model")) as fake:
+        cascade, worker = _factories(fake.url, tmp_path)
+        out = json.loads(
+            local_tools.mcp_tool(
+                "local_fix",
+                {"repo": str(repo), "failure": "adds fails"},
+                cfg=cfg,
+                cascade_factory=cascade,
+                worker_factory=worker,
+            )
+        )
+        assert out["status"] == "failed" and "no local level could run" in out["error"]
+        assert out["diff"] == ""
+        with pytest.raises(local_tools.LocalToolError) as exc:
+            local_tools.mcp_tool(
+                "local_prepare",
+                {"repo": str(repo), "question": "where?"},
+                cfg=cfg,
+                worker_factory=worker,
+            )
+        assert exc.value.status == 503 and "cascade.models.fast" in str(exc.value)
+
+
+def test_cli_output_as_claude_code_prints_it() -> None:
+    """The shape a real ``claude -p --output-format json --json-schema`` run
+    printed (trimmed): the resolved model and refused tool calls are kept."""
+    out = json.dumps(
+        {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "num_turns": 10,
+            "stop_reason": "tool_use",
+            "result": '{"verdict":"approve","summary":"Fixed the rounding."}',
+            "structured_output": {"verdict": "approve", "summary": "Fixed the rounding."},
+            "permission_denials": [
+                {"tool_name": "Bash", "tool_use_id": "t1", "tool_input": {"command": "python -"}}
+            ],
+            "total_cost_usd": 0.129,
+            "usage": {
+                "input_tokens": 10,
+                "cache_creation_input_tokens": 11936,
+                "cache_read_input_tokens": 41130,
+                "output_tokens": 1278,
+            },
+            "modelUsage": {"claude-model-x": {"inputTokens": 10, "outputTokens": 1278}},
+        }
+    )
+    v = parse_cli_output(out, "", 0, "fix")
+    assert v.outcome == "approve" and v.summary == "Fixed the rounding."
+    assert v.model == "claude-model-x" and v.tokens_in == 53076 and v.tokens_out == 1278
+    assert v.usd_notional == 0.129 and "1 tool call(s) refused" in v.detail and "Bash" in v.detail

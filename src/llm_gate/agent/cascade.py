@@ -77,7 +77,7 @@ from llm_gate.agent.trace import Trace, subscription_calls_today
 from llm_gate.agent.workspace import Worktree, find_root
 
 #: Exit codes of ``llm-gate code --cascade``.
-CASCADE_EXIT = {"ok": 0, "failed": 1, "usage": 2, "unreviewed": 3}
+CASCADE_EXIT = {"ok": 0, "failed": 1, "usage": 2, "unreviewed": 3, "no_change": 4}
 
 #: Risk areas: a change touching one of these (by path, or by a line it adds
 #: or removes) is reviewed at level 3 although its checks pass.
@@ -675,7 +675,9 @@ class Cascade:
                     usd_notional=v.usd_notional,
                     verdict=v.outcome,
                     seconds=v.seconds,
-                    detail=v.summary or v.detail or "; ".join(v.changes)[:300],
+                    detail=(
+                        "; ".join(x for x in (v.summary, v.detail) if x) or "; ".join(v.changes)
+                    )[:400],
                 )
                 if v.outcome in ("limit", "auth"):
                     st.notices.append(
@@ -742,6 +744,22 @@ class Cascade:
                 return
             raise _End(level, "checks pass; review wanted", unavailable_cut(v))
 
+        # Which local models does the gate serve? A level whose model it does not
+        # list is recorded as unavailable without a round (when the list can be read).
+        served = served_models(s)
+        for lv, mdl in local_levels:
+            if served is not None and mdl not in served:
+                st.dead.add(lv)
+                st.trail.append(f"level {lv}: the gate does not serve {mdl!r}")
+                trace.hop(
+                    level=lv,
+                    role="worker",
+                    model=mdl,
+                    verdict="unavailable",
+                    detail=f"the gate does not serve {mdl!r} (it serves: "
+                    f"{', '.join(served) or 'nothing'})",
+                )
+
         # level 0 before anything: what fails already
         if checks and cfg.checks_baseline:
             st.before = checks_now("baseline")
@@ -752,7 +770,8 @@ class Cascade:
             if self.plan is not None
             else (cfg.plan_enabled and len(task) >= cfg.plan_task_chars)
         )
-        if want_plan and cloud and st.supervisor_calls < cfg.max_supervisor_calls:
+        no_local = len(st.dead) == len(local_levels)
+        if want_plan and cloud and not no_local and st.supervisor_calls < cfg.max_supervisor_calls:
             v = supervise("3", Request("plan", task, root, model=cfg.level3_model))
             if v.outcome == "plan":
                 st.steps = v.steps
@@ -802,9 +821,13 @@ class Cascade:
                     model=wr.model,
                     tokens_in=wr.tokens_in,
                     tokens_out=wr.tokens_out,
-                    verdict=wr.stop_reason,
+                    verdict="unavailable" if wr.unavailable else wr.stop_reason,
                     seconds=wr.seconds,
-                    detail=wr.error or wr.final[:200],
+                    detail=(
+                        f"model {model!r} did not answer: {wr.error}"
+                        if wr.unavailable
+                        else wr.error or wr.final[:200]
+                    )[:400],
                 )
                 nxt = [
                     i
@@ -887,6 +910,7 @@ class Cascade:
                 st.last_checks = after
                 if v.outcome == "approve" and (all_pass(after) if checks else True):
                     st.trail.append(f"level 2 fixed it: {v.summary[:300]}")
+                    st.fixed_by_supervisor = True
                     diff, files = wt.diff()
                     trig = review_triggers(diff, files, cfg, rng=self.rng)
                     if not trig:
@@ -906,9 +930,32 @@ class Cascade:
             end = e
         diff, files = wt.diff()
         final_checks = st.last_checks or results
-        ok = all_pass(final_checks) if checks else bool(st.workers and st.last_stop == "done")
+        error = ""
+        if not st.worked and not st.fixed_by_supervisor:
+            # nothing ran: never a success, whatever the (unchanged) checks say
+            ok = False
+            asked = ", ".join(
+                f"{lv}: {m!r} (cascade.models.{'fast' if lv == '1' else 'deep'})"
+                for lv, m in local_levels
+            )
+            error = (
+                f"no local level could run: {asked}"
+                + (
+                    f"; the gate serves: {', '.join(served) or 'nothing'}"
+                    if served is not None
+                    else ""
+                )
+                + ". Set cascade.models.fast / cascade.models.deep in agent.yaml to served "
+                "names (or -m NAME / --deep-model NAME for one run)."
+            )
+        else:
+            ok = bool(final_checks) and all_pass(final_checks) if checks else st.last_stop == "done"
         if not ok:
             status = "failed"
+            error = error or end.reason
+        elif not diff.strip():
+            status = "no_change"
+            error = "the checks pass but nothing was changed"
         elif st.review_wanted and not st.reviewed and end.cut is not None:
             status = "unreviewed"
         else:
@@ -946,7 +993,7 @@ class Cascade:
             "status": status,
             "stop_reason": end.reason,
             "exit_code": code,
-            "error": "" if ok else end.reason,
+            "error": error,
             "final": st.final,
             "model": st.model,
             "project": str(project),
@@ -990,6 +1037,26 @@ class Cascade:
         return self.cfg.worker_max_steps
 
 
+def served_models(s: Settings, timeout: float = 10.0) -> list[str] | None:
+    """The model names the gate lists (``GET /v1/models``), or None when the
+    list cannot be read (then every level is simply tried)."""
+    import json
+    import urllib.error
+    import urllib.request
+
+    req = urllib.request.Request(s.url.rstrip("/") + "/v1/models", method="GET")
+    req.add_header("Authorization", f"Bearer {s.token}")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # http(s) only
+            data = json.loads(resp.read())
+    except (OSError, ValueError):
+        return None
+    rows = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        return None
+    return [str(r.get("id")) for r in rows if isinstance(r, dict) and r.get("id")]
+
+
 def _read_trace(trace: Trace) -> list[dict[str, Any]]:
     from llm_gate.agent.trace import read
 
@@ -1014,6 +1081,8 @@ class _State:
     review_wanted: list[str] = field(default_factory=list)
     reviewed: bool = False
     workers: int = 0
+    worked: int = 0  # worker runs whose model answered
+    fixed_by_supervisor: bool = False
     last_stop: str = ""
     final: str = ""
     model: str = ""
@@ -1027,6 +1096,9 @@ class _State:
 
     def add(self, wr: WorkerRun) -> None:
         self.workers += 1
+        if wr.unavailable:
+            return
+        self.worked += 1
         self.last_stop = wr.stop_reason
         if wr.final:
             self.final = wr.final

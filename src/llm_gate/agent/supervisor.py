@@ -256,7 +256,11 @@ def parse_cli_output(stdout: str, stderr: str, returncode: int, mode: str) -> Ve
     The documented result object carries ``is_error``, ``result`` (the final
     text), ``structured_output`` (with ``--json-schema``), ``usage`` and
     ``total_cost_usd``. A failed sign-in or a usage limit sets ``is_error``
-    with the message in ``result``; some failures print plain text instead."""
+    with the message in ``result``; some failures print plain text instead.
+    Seen in practice (Claude Code 2.1.357) besides: ``modelUsage`` keyed by the
+    model the alias resolved to (recorded as the verdict's model) and
+    ``permission_denials`` (tool calls the permission rules refused; noted in
+    the verdict's detail)."""
     data: Any = None
     out = stdout.strip()
     if out:
@@ -305,6 +309,14 @@ def parse_cli_output(stdout: str, stderr: str, returncode: int, mode: str) -> Ve
         else:
             v = verdict_from(obj, mode)
     v.tokens_in, v.tokens_out, v.usd_notional = tokens_in, tokens_out, notional
+    used = data.get("modelUsage")
+    if isinstance(used, dict) and used:
+        v.model = ",".join(str(k) for k in used)
+    denied = data.get("permission_denials")
+    if isinstance(denied, list) and denied:
+        names = ", ".join(str(d.get("tool_name")) for d in denied[:5] if isinstance(d, dict))
+        note = f"{len(denied)} tool call(s) refused by the permission rules: {names}"
+        v.detail = f"{v.detail}; {note}" if v.detail else note
     return v
 
 
@@ -466,7 +478,7 @@ class ClaudeCli:
         except OSError as exc:
             return Verdict("error", route=self.route, model=req.model, detail=str(exc))
         v = parse_cli_output(out, err, code, req.mode)
-        v.route, v.model = self.route, req.model
+        v.route, v.model = self.route, v.model or req.model
         v.seconds = round(time.monotonic() - started, 2)
         return v
 

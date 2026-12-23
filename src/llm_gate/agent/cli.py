@@ -83,6 +83,13 @@ def parser() -> argparse.ArgumentParser:
     )
     c.add_argument("--no-plan", dest="plan", action="store_const", const=False)
     c.add_argument("--local-only", action="store_true", help="cascade: never call Claude")
+    c.add_argument(
+        "--deep-model",
+        default=None,
+        metavar="NAME",
+        help="cascade: the level-1b model ('' = none; default cascade.models.deep); "
+        "-m sets the level-1 model",
+    )
     return p
 
 
@@ -116,6 +123,7 @@ def main(argv: list[str] | None = None) -> int:
             plan=a.plan,
             local_only=a.local_only,
             model=a.model,
+            deep_model=a.deep_model,
             allow=tuple(a.allow),
             deny=tuple(a.deny),
             keep_worktree=a.keep_worktree,

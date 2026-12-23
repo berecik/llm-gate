@@ -76,7 +76,7 @@ Options:
 | `--allow KIND:PATTERN`, `--deny KIND:PATTERN` | session rules from the command line (repeatable) |
 | `-v, --verbose` | headless: progress on standard error |
 | `--show-reasoning` | show the model's reasoning text |
-| `--cascade` | with `-p`: run the task through the cascade ([CASCADE.md](CASCADE.md)); also `--apply`, `--plan` / `--no-plan`, `--local-only` |
+| `--cascade` | with `-p`: run the task through the cascade ([CASCADE.md](CASCADE.md)); also `--apply`, `--plan` / `--no-plan`, `--local-only`, `--deep-model NAME` (`-m` sets level 1) |
 
 `llm-gate code cost [--days N] [--json]` and `llm-gate code trace [ID] [--list]
 [--json]` summarise what the cascade used.
