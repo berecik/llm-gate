@@ -19,8 +19,9 @@ untouched (tools, streaming) to mesh upstreams — see ``passthrough.py``.
 ``gateway.anthropic`` maps Claude model names onto them for Anthropic-protocol
 clients (``POST /v1/messages``) — see ``anthropic.py``.
 
-``llm-gate code …`` is the coding agent (:mod:`llm_gate.agent.cli`) and
-``llm-gate health`` the health check (:mod:`llm_gate.health`), not the gateway;
+``llm-gate code …`` is the coding agent (:mod:`llm_gate.agent.cli`),
+``llm-gate new …`` makes a new project (:mod:`llm_gate.agent.new_cli`) and
+``llm-gate health`` is the health check (:mod:`llm_gate.health`), not the gateway;
 every other invocation starts the gateway as before.
 """
 
@@ -63,6 +64,10 @@ def main(argv: list[str] | None = None) -> int:
         from llm_gate.agent.cli import main as code_main
 
         return code_main(list(args[1:]))
+    if args[:1] == ["new"]:  # `llm-gate new DIR` — a new project after a conversation
+        from llm_gate.agent.new_cli import main as new_main
+
+        return new_main(list(args[1:]))
     if args[:1] == ["health"]:  # `llm-gate health` — look at the running stack
         from llm_gate.health import main as health_main
 

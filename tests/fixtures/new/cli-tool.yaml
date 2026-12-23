@@ -1,0 +1,21 @@
+# A tiny synthetic specification: a command-line tool, standard library only.
+version: 1
+name: wordtool
+summary: A command that counts the words of a text file.
+privacy: private
+services:
+  - id: cli
+    path: .
+    stack: Python 3 standard library, unittest
+    role: the command `python3 wordtool.py FILE`
+features:
+  - id: f1
+    text: Count the words of a file.
+    acceptance:
+      - "`python3 wordtool.py FILE` prints the number of words and exits 0"
+  - id: f2
+    text: A clear error for a file that does not exist.
+    acceptance:
+      - "`python3 wordtool.py missing.txt` prints `no such file` on standard error and exits 2"
+constraints:
+  - no dependencies

@@ -88,7 +88,9 @@ nothing; a change to the checks' configuration (`pyproject.toml`, `Makefile`,
 `package.json`, `conftest.py` and similar); tests removed or renamed.
 
 A change that touches `.llm-gate/` (the project's checks and permissions) is
-refused and its task fails.
+refused and its task fails. [`llm-gate new`](NEW-PROJECT.md) protects more files
+(contracts, acceptance tests, lock files, the root `Makefile`): a task that
+changes one, by whatever means, is done again (`ladder.max_repairs`), then fails.
 
 ## 4. Bounds, privacy and status
 

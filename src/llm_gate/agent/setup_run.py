@@ -1,0 +1,340 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""The setup commands of a new project: project generators and package installs.
+
+Agents may not install packages. Here the *person* approves command lines, and
+llm-gate runs exactly those, in bubblewrap with the network: a command sees the
+system read-only, the project, and a package cache of llm-gate's own
+(``<state>/agent/package-cache``), not the home directory. The project's
+``.git`` and ``.llm-gate`` are read-only, so an install script can leave no git
+hook or permission rule behind.
+
+The permission policy still counts (:func:`refusal`). Approval lifts one thing
+only: the shipped denies of package installs, which are there for agents. Every
+other deny holds, and so does what the policy cannot read with confidence.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from llm_gate import paths
+from llm_gate.agent import shellparse
+from llm_gate.agent.permissions import Policy, RuleSet
+from llm_gate.agent.spec import SetupStep
+from llm_gate.agent.tools import _cap, _kill, _shell, child_env
+from llm_gate.config import PACKAGE_DEFAULTS
+from llm_gate.eval import sandbox
+
+#: Package managers whose shipped deny rules an approved command lifts.
+INSTALLERS = (
+    ("pip", "pip3", "python", "uv", "pipx", "conda", "mamba")
+    + ("npm", "pnpm", "yarn", "bun")
+    + ("cargo", "go", "gem")
+)
+#: Programs the interview is told about when they are there.
+PROBED = (*INSTALLERS, "npx", "poetry", "composer", "dotnet", "mvn", "gradle", "java", "docker")
+SANDBOX_PATH = ("/usr/local/bin", "/usr/bin", "/bin")
+_BUILTINS = frozenset({"cd", "echo", "true", "false", "test", "[", "export", "set", "pwd"})
+_OUTPUT = 6000
+
+
+@dataclass
+class SetupConfig:
+    timeout_s: float = 900.0
+    sandbox: bool = True
+    tool_dirs: list[str] = field(default_factory=list)  # toolchains outside /usr, read-only
+
+    @classmethod
+    def from_config(cls, cfg: Mapping[str, Any] | None) -> SetupConfig:
+        c = dict(cfg or {})
+        return cls(
+            timeout_s=float(c.get("timeout_s", cls.timeout_s)),
+            sandbox=bool(c.get("sandbox", cls.sandbox)),
+            tool_dirs=[str(x) for x in c.get("tool_dirs") or []],
+        )
+
+    def dirs(self) -> list[Path]:
+        return [p for d in self.tool_dirs if (p := Path(os.path.expanduser(d))).is_dir()]
+
+    def path(self) -> str:
+        """``PATH`` as a setup command sees it."""
+        if not self.sandbox:
+            return os.environ.get("PATH", os.defpath)
+        own = [str(d / "bin" if (d / "bin").is_dir() else d) for d in self.dirs()]
+        return ":".join([*own, *SANDBOX_PATH])
+
+
+@dataclass
+class SetupResult:
+    command: str
+    cwd: str
+    status: str  # ok | failed | timeout | refused
+    exit_code: int | None = None
+    seconds: float = 0.0
+    output: str = ""
+
+    def as_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+# -- may it run? -----------------------------------------------------------------------------
+
+
+def _shipped_denies() -> set[str]:
+    data = yaml.safe_load((PACKAGE_DEFAULTS / "agent.yaml").read_text(encoding="utf-8")) or {}
+    return set(RuleSet.of(data.get("permissions"), "defaults").patterns("deny", "bash"))
+
+
+def refusal(command: str, root: Path, base: Mapping[str, Any], user_file: Path) -> str:
+    """Why an approved command may still not run; ``""`` when it may."""
+    rules = RuleSet.of(base, "agent.yaml permissions")
+    liftable = {p for p in _shipped_denies() if p.split()[0] in INSTALLERS}
+    held = [p for p in rules.patterns("deny", "bash") if p not in liftable]
+    rules.rules.setdefault("deny", {})["bash"] = held
+    policy = Policy(root, base=rules, user=RuleSet.from_file(user_file))
+    d = policy.check_bash(command, root)
+    if d.verdict == "deny":
+        return d.reason
+    for part in d.parts:
+        policy.grant("bash", part)
+    d = policy.check_bash(command, root)
+    if d.verdict != "allow":  # the person's word does not make it readable for the deny rules
+        return f"{d.reason}; write it as a plain command that stays inside the project"
+    return ""
+
+
+def missing_programs(steps: list[SetupStep], cfg: SetupConfig) -> list[str]:
+    """Programs the commands name that a setup command would not find."""
+    out: list[str] = []
+    for s in steps:
+        try:
+            names = [c.words[0].value for c in shellparse.parse(s.command) if c.words]
+        except shellparse.ParseError:
+            continue  # refusal() says so
+        for n in names:
+            known = "/" in n or n in _BUILTINS or n in out
+            if not known and shutil.which(n, path=cfg.path()) is None:
+                out.append(n)
+    return out
+
+
+def sandbox_problem(cfg: SetupConfig) -> str:
+    if cfg.sandbox and not sandbox.available():
+        return (
+            "bubblewrap (bwrap) is not installed. Setup commands run code from the network, so "
+            "they run in its sandbox. Install it, or set new.setup.sandbox: false in agent.yaml "
+            "to run them with all of your own rights"
+        )
+    return ""
+
+
+# -- running ---------------------------------------------------------------------------------
+
+
+def cache_dir() -> Path:
+    return paths.state_root() / "agent" / "package-cache"
+
+
+def sandbox_argv(root: Path, cwd: Path, command: str, cfg: SetupConfig) -> list[str]:
+    """The bwrap command line: the harness's sandbox with the network, plus the
+    package cache (writable) and the project's own rules and git (read-only)."""
+    root = root.resolve()
+    cache = cache_dir()
+    cache.mkdir(parents=True, exist_ok=True)
+    cache = cache.resolve()
+    dirs = cfg.dirs()
+    env = {
+        "PATH": cfg.path(),
+        "CI": "1",
+        "PIP_NO_INDEX": "0",
+        "CARGO_NET_OFFLINE": "false",
+        "XDG_CACHE_HOME": str(cache / "xdg"),
+        "PIP_CACHE_DIR": str(cache / "pip"),
+        "UV_CACHE_DIR": str(cache / "uv"),
+        # an interpreter uv downloads must still be there after the sandbox
+        "UV_PYTHON_INSTALL_DIR": str(cache / "uv-python"),
+        "npm_config_cache": str(cache / "npm"),
+        "npm_config_yes": "true",
+        "CARGO_HOME": str(cache / "cargo"),
+        "GOPATH": str(cache / "go"),
+    }
+    if rustup := next((d for d in dirs if (d / "toolchains").is_dir()), None):
+        env["RUSTUP_HOME"] = str(rustup)
+    argv = sandbox.argv(root, ["/bin/bash", "-c", command], ro=dirs, env=env, cwd=cwd, network=True)
+    more = ["--bind", str(cache), str(cache)]
+    for own in (root / ".git", root / ".llm-gate"):
+        if own.exists():
+            more += ["--ro-bind", str(own), str(own)]
+    resolv = os.path.realpath("/etc/resolv.conf")
+    if resolv.startswith("/run/") and os.path.exists(resolv):  # systemd-resolved
+        more += ["--ro-bind", resolv, resolv]
+    at = argv.index("--")
+    return [*argv[:at], *more, *argv[at:]]
+
+
+def run_step(step: SetupStep, root: Path, cfg: SetupConfig, deadline: float) -> SetupResult:
+    cwd = root / step.cwd
+    if not cwd.resolve().is_relative_to(root.resolve()):
+        return SetupResult(step.command, step.cwd, "refused", output="cwd is outside the project")
+    cwd.mkdir(parents=True, exist_ok=True)
+    if cfg.sandbox:
+        argv, env = sandbox_argv(root, cwd, step.command, cfg), None
+    else:
+        argv, env = [*_shell(), step.command], child_env()
+    timeout = max(1.0, min(cfg.timeout_s, deadline - time.monotonic()))
+    started = time.monotonic()
+    try:
+        proc = subprocess.Popen(
+            argv,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        return SetupResult(step.command, step.cwd, "failed", output=str(exc))
+    timed_out = False
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _kill(proc)
+        out, _ = proc.communicate()
+    except KeyboardInterrupt:
+        _kill(proc)
+        proc.communicate()
+        raise
+    status = "timeout" if timed_out else "ok" if proc.returncode == 0 else "failed"
+    return SetupResult(
+        step.command,
+        step.cwd,
+        status,
+        None if timed_out else proc.returncode,
+        round(time.monotonic() - started, 2),
+        _cap(out.decode("utf-8", errors="replace"), _OUTPUT).strip(),
+    )
+
+
+Runner = Callable[[SetupStep, Path, SetupConfig, float], SetupResult]
+
+
+def run_setup(
+    steps: list[SetupStep],
+    root: Path,
+    cfg: SetupConfig,
+    *,
+    approved: list[str],
+    base: Mapping[str, Any],
+    user_file: Path,
+    deadline: float,
+    runner: Runner = run_step,
+    done: Callable[[SetupStep], None] = lambda _s: None,
+) -> list[SetupResult]:
+    """Run the steps in order and stop at the first that is not ``ok``. Only a
+    command in ``approved`` runs, and only if the policy does not refuse it.
+    ``done`` hears of every step that succeeded."""
+    out: list[SetupResult] = []
+    for step in steps:
+        why = "" if step.command in approved else "nobody approved this command"
+        why = why or sandbox_problem(cfg) or refusal(step.command, root, base, user_file)
+        if why:
+            out.append(SetupResult(step.command, step.cwd, "refused", output=why))
+            return out
+        res = runner(step, root, cfg, deadline)
+        out.append(res)
+        if res.status != "ok":
+            return out
+        done(step)
+    return out
+
+
+# -- what the commands left behind -----------------------------------------------------------
+
+
+def drop_nested_repos(root: Path) -> list[str]:
+    """Some generators start a repository of their own. In a project that began
+    empty those are leftovers: the project is one repository."""
+    gone = []
+    for folder, dirs, files in os.walk(root):
+        here = Path(folder)
+        if here != root and (".git" in dirs or ".git" in files):
+            p = here / ".git"
+            if p.is_dir() and not p.is_symlink():
+                shutil.rmtree(p)
+            else:
+                p.unlink()
+            gone.append(here.relative_to(root).as_posix())
+        dirs[:] = [d for d in dirs if d not in (".git", ".venv", "node_modules")]
+    return gone
+
+
+def dependency_dirs(root: Path) -> list[str]:
+    """Installed dependencies (``.venv``, ``node_modules``), to be linked into
+    the worktrees the agents work in."""
+    out = []
+    for folder, dirs, _ in os.walk(root):
+        here = Path(folder)
+        out += [
+            (here / d).relative_to(root).as_posix() for d in dirs if d in (".venv", "node_modules")
+        ]
+        dirs[:] = [d for d in dirs if d not in (".git", ".venv", "node_modules", "target")]
+    return sorted(out)
+
+
+def stale_sources(root: Path, linked: list[str]) -> list[str]:
+    """Places where installed dependencies point back at the project's own
+    sources. A worktree shares those folders, so its tests would import the
+    *old* code and judge the wrong thing."""
+    root = root.resolve()
+    out: list[str] = []
+
+    def own(p: Path) -> bool:
+        real = p.resolve()
+        inside = real == root or root in real.parents
+        return inside and not any(x in (".venv", "node_modules") for x in real.parts)
+
+    for rel in linked:
+        base = root / rel
+        if base.name == ".venv":
+            for pth in base.glob("lib/python*/site-packages/*.pth"):
+                for line in pth.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if line.strip().startswith("/") and own(Path(line.strip())):
+                        out.append(pth.relative_to(root).as_posix())
+                        break
+            for info in base.glob("lib/python*/site-packages/*.dist-info/direct_url.json"):
+                text = info.read_text(encoding="utf-8", errors="replace").replace(" ", "")
+                if '"editable":true' in text and f"file://{root}" in text:
+                    out.append(info.relative_to(root).as_posix())
+        else:
+            for p in [*base.glob("*"), *base.glob("@*/*")]:
+                if p.is_symlink() and own(p):
+                    out.append(p.relative_to(root).as_posix())
+    return sorted(set(out))
+
+
+__all__ = [
+    "INSTALLERS",
+    "PROBED",
+    "SetupConfig",
+    "SetupResult",
+    "dependency_dirs",
+    "drop_nested_repos",
+    "missing_programs",
+    "refusal",
+    "run_setup",
+    "run_step",
+    "sandbox_argv",
+    "sandbox_problem",
+    "stale_sources",
+]

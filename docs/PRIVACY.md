@@ -43,6 +43,13 @@ What else holds:
   conversation. Limits: a restart forgets it, a sentence under 24 letters is not
   recognised, and neither is text the client re-worded or the user retyped. The
   coding models (always local) and other gateways are not part of this.
+* **A private project's code stays away from Claude in the cascade, the ladder
+  and `llm-gate new`.** The class comes from `cascade.privacy.projects`, else
+  from the manifest and the choice made in `llm-gate new`. `private` or `client`
+  in the project's own `.llm-gate/project.yaml` holds over those two, also after
+  the project was moved or cloned; a file that cannot be read counts as
+  `private`, and `shareable` there grants nothing
+  ([CASCADE.md](CASCADE.md) §4).
 * **MCP hides private sources completely**: `knowledge_status` does not name them.
 * **Passages are data.** An indexed file may contain text that looks like an
   instruction. Models are told not to follow it, which lowers the risk but does

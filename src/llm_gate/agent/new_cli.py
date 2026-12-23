@@ -1,0 +1,491 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""``llm-gate new DIR``: a new project after a conversation (docs/NEW-PROJECT.md)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any, TextIO
+
+from llm_gate.agent.cascade import (
+    CASCADE_EXIT,
+    CascadeConfig,
+    LocalWorker,
+    classify_project,
+    cloud_allowed,
+    config_from,
+    configured_class,
+    file_class,
+    served_models,
+)
+from llm_gate.agent.generate import (
+    RESULT_VERSION,
+    GenerateResult,
+    Generator,
+    NewConfig,
+    read_state,
+    stages_done,
+)
+from llm_gate.agent.headless import SetupError, load_settings
+from llm_gate.agent.interview import Interview, InterviewError
+from llm_gate.agent.ladder import LadderConfig
+from llm_gate.agent.repl import TermEvents, _CascadeWorker
+from llm_gate.agent.settings import Settings, user_permissions_file
+from llm_gate.agent.setup_run import PROBED, missing_programs, refusal, sandbox_problem
+from llm_gate.agent.spec import (
+    PRIVACY,
+    SPEC_FILE,
+    ProjectSpec,
+    SetupStep,
+    SpecError,
+    load_spec,
+    missing,
+)
+from llm_gate.agent.workspace import WorkspaceError
+
+PRIVATE_COST = (
+    "no planning or review by Claude: local models only, and the result ends `unreviewed` by design"
+)
+HELP = "yes | edit | privacy CLASS | talk | quit"
+
+
+class Usage(Exception):
+    """The command cannot start; nothing was created."""
+
+
+class Quit(Exception):
+    """The person stopped before anything was created."""
+
+
+class _Events(TermEvents):
+    """Notices and searches of the interview; its JSON answers are not shown."""
+
+    def text(self, piece: str) -> None:
+        return
+
+
+@dataclass
+class Terminal:
+    out: TextIO
+    reader: Callable[[str], str] = input
+
+    def say(self, text: str = "") -> None:
+        # What a model wrote may not move the cursor over what the person approves.
+        clean = "".join(
+            c if c.isprintable() or c in "\n\t" else "\N{REPLACEMENT CHARACTER}" for c in text
+        )
+        self.out.write(clean + "\n")
+        self.out.flush()
+
+    def read(self, prompt: str) -> str:
+        self.out.write(prompt)
+        self.out.flush()
+        return self.reader("").strip()
+
+    def choose(self, prompt: str) -> str:
+        try:
+            return self.read(prompt)
+        except EOFError as exc:
+            raise Quit from exc
+
+    def ask(self, message: str, questions: list[str]) -> str | None:
+        """One turn of the interview; ``None`` = decide the rest yourself."""
+        self.say("\n" + message if message else "")
+        for i, q in enumerate(questions, 1):
+            self.say(f"  {i}. {q}")
+        try:
+            answer = self.read("(/done = decide the rest yourself, /quit) > ")
+        except EOFError:
+            return None
+        if answer == "/quit":
+            raise Quit
+        return None if answer == "/done" else answer or "No preference: decide yourself."
+
+
+def parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="llm-gate new",
+        description="Make a new project after a conversation: a specification you confirm, "
+        "then checks, features and documentation written by agents (docs/NEW-PROJECT.md).",
+    )
+    p.add_argument("dir", metavar="DIR", type=Path, help="the project's folder (new or empty)")
+    src = p.add_mutually_exclusive_group()
+    src.add_argument(
+        "-p",
+        dest="prompt",
+        metavar="TEXT",
+        help="what to build, without a conversation ('-' = standard input)",
+    )
+    src.add_argument(
+        "--spec",
+        type=Path,
+        metavar="FILE",
+        help="build from this specification, without a conversation",
+    )
+    src.add_argument("--resume", action="store_true", help="go on after the last finished stage")
+    p.add_argument(
+        "--spec-only", action="store_true", help="print the specification and create nothing"
+    )
+    p.add_argument(
+        "--allow-setup",
+        action="store_true",
+        help="approve all setup commands (needed when nobody can be asked)",
+    )
+    p.add_argument(
+        "--privacy", choices=PRIVACY, help="the project's privacy class (default: private)"
+    )
+    p.add_argument("--local-only", action="store_true", help="never ask Claude in this run")
+    p.add_argument("-m", "--model", default="", metavar="NAME", help="the fast local model")
+    p.add_argument(
+        "--deep-model", default=None, metavar="NAME", help="the deep local model ('' = none)"
+    )
+    p.add_argument("--output", choices=("text", "json"), default="text")
+    return p
+
+
+@dataclass
+class NewCommand:
+    args: argparse.Namespace
+    settings: Settings
+    term: Terminal
+    interactive: bool
+    worker: LocalWorker | None = None
+    session_dir: Path | None = None
+    generator: dict[str, Any] | None = None  # more fields for Generator (tests)
+
+    def __post_init__(self) -> None:
+        a = self.args
+        self.root = Path(os.path.realpath(os.path.expanduser(a.dir)))
+        self.cfg = NewConfig.from_config(self.settings.raw.get("new"))
+        self.cascade_cfg: CascadeConfig = config_from(self.settings)
+        if a.model:
+            self.cascade_cfg.fast_model = a.model
+        if a.deep_model is not None:
+            self.cascade_cfg.deep_model = a.deep_model
+        self.confirmed = bool(a.privacy)
+        self.interview: Interview | None = None
+
+    # -- the way through -----------------------------------------------------------------
+    def run(self) -> GenerateResult | ProjectSpec:
+        if self.args.resume:
+            return self.resume()
+        if not self.args.spec_only:
+            self.check_place()
+        spec = self.specification()
+        if self.args.privacy:
+            spec = replace(spec, privacy=self.args.privacy)
+        elif not self.interactive and cloud_allowed(spec.privacy, self.cascade_cfg):
+            self.term.say(
+                f"The class {spec.privacy!r} of the file is not used without --privacy "
+                f"{spec.privacy}: the project is private."
+            )
+            spec = replace(spec, privacy="private")
+        if self.interactive:
+            spec = self.confirm(spec)
+        if self.args.spec_only:
+            return spec
+        spec, approved = self.approve(spec, [])
+        return self.generate(spec, approved)
+
+    def resume(self) -> GenerateResult:
+        try:
+            spec = load_spec((self.root / SPEC_FILE).read_text(encoding="utf-8"))
+        except OSError as exc:
+            raise Usage(f"nothing to resume in {self.root}: {exc}") from exc
+        self.usable(spec)
+        self.tools()
+        before = spec
+        if self.args.privacy:
+            spec = replace(spec, privacy=self.args.privacy)
+        state = read_state(self.root)
+        approved = state["approved"]
+        if "setup" not in stages_done(self.root):
+            spec, approved = self.approve(spec, approved)
+        if spec != before:  # the class in the file counts too (cascade.file_class)
+            (self.root / SPEC_FILE).write_text(spec.to_yaml(), encoding="utf-8")
+        return self.generate(spec, approved)
+
+    def check_place(self) -> None:
+        if self.root.exists() and (not self.root.is_dir() or any(self.root.iterdir())):
+            hint = "; --resume goes on with it" if (self.root / SPEC_FILE).is_file() else ""
+            raise Usage(f"{self.root} is not an empty folder{hint}")
+        self.tools()
+
+    def tools(self) -> None:
+        for name in ("git", "make"):
+            if shutil.which(name) is None:
+                raise Usage(f"{name} is not installed; every new project needs it")
+
+    def usable(self, spec: ProjectSpec) -> None:
+        if gaps := missing(spec):
+            raise Usage("the specification is not complete: " + "; ".join(gaps))
+
+    # -- the specification ---------------------------------------------------------------
+    def specification(self) -> ProjectSpec:
+        a = self.args
+        if a.spec:
+            try:
+                spec = load_spec(a.spec.read_text(encoding="utf-8"))
+            except OSError as exc:
+                raise Usage(str(exc)) from exc
+            self.usable(spec)
+            return spec
+        text = sys.stdin.read() if a.prompt == "-" else a.prompt or ""
+        if self.interactive:
+            text = self.term.choose("What do you want to build? > ")
+        if not text.strip():
+            raise Usage("say what to build")
+        self.interview = Interview(
+            self.settings,
+            self.interview_models(),
+            re.sub(r"[^a-z0-9._-]+", "-", self.root.name.lower()).strip("-._")[:60] or "project",
+            self.term.ask if self.interactive else (lambda _m, _q: None),
+            say=self.term.say,
+            max_turns=self.cfg.max_turns,
+            tools=tuple(t for t in PROBED if shutil.which(t, path=self.cfg.setup.path())),
+            events=_Events(self.term.out),
+            session_dir=self.session_dir,
+        )
+        return self.interview.run(text)
+
+    def interview_models(self) -> list[str]:
+        """The deep local model, then the fast one; only what the gate serves."""
+        c = self.cascade_cfg
+        wanted = list(dict.fromkeys(m for m in (c.deep_model, c.fast_model) if m))
+        served = served_models(self.settings)
+        got = [m for m in wanted if served is None or m in served]
+        if not got:
+            raise Usage(f"the gate serves none of the local models {', '.join(wanted)}")
+        if c.deep_model and got[0] != c.deep_model:
+            self.term.say(f"{c.deep_model} is not served; the conversation uses {got[0]}.")
+        return got
+
+    # -- the person's word ---------------------------------------------------------------
+    def privacy_lines(self, spec: ProjectSpec) -> list[str]:
+        cfg = self.cascade_cfg
+        own = configured_class(self.root, cfg)
+        if own is None and cloud_allowed(spec.privacy, cfg):
+            own = file_class(self.root, cfg)  # of a project this one is made in
+        if own is not None:
+            cls, why = own
+            out = [f"Privacy: {cls} ({why} wins over this choice)"]
+        else:
+            cls = spec.privacy
+            out = [f"Privacy: {cls}"]
+            found, why = classify_project(self.root, cfg)
+            if cloud_allowed(cls, cfg) and not cloud_allowed(found, cfg):
+                out.append(f"  Note: without your choice it would be {found} ({why}).")
+        if cloud_allowed(cls, cfg):
+            out.append("  Claude may see this project's code (plans, fixes, reviews).")
+        else:
+            out.append(f"  {cls} costs: {PRIVATE_COST}.")
+        return out
+
+    def confirm(self, spec: ProjectSpec) -> ProjectSpec:
+        show = True
+        while True:
+            if show:
+                self.term.say(f"\n{spec.to_yaml()}")
+                self.term.say(f"Folder: {self.root}")
+                self.term.say("\n".join(self.privacy_lines(spec)))
+            show = True
+            word, _, rest = self.term.choose(f"Is this right? [{HELP}] > ").partition(" ")
+            word = word.lower()
+            if word in ("y", "yes"):
+                self.confirmed = True
+                return spec
+            if word in ("q", "quit", "/quit"):
+                raise Quit
+            if word in ("e", "edit"):
+                spec = self.edit(spec)
+            elif word in ("p", "privacy") and rest.strip() in PRIVACY:
+                spec = replace(spec, privacy=rest.strip())
+            elif word in ("t", "talk") and self.interview is not None:
+                text = rest.strip() or self.term.choose("What should change? > ")
+                self.interview.draft = spec.as_dict()
+                spec = self.interview.more(text)
+            else:
+                self.term.say(f"Answer with one of: {HELP}. Classes: {', '.join(PRIVACY)}.")
+                show = False
+
+    def edit(self, spec: ProjectSpec) -> ProjectSpec:
+        editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
+        with tempfile.TemporaryDirectory(prefix="llm-gate-new-") as td:
+            p = Path(td) / "project.yaml"
+            p.write_text(spec.to_yaml(), encoding="utf-8")
+            while True:
+                try:
+                    subprocess.run([*shlex.split(editor), str(p)], check=True)
+                    new = load_spec(p.read_text(encoding="utf-8"))
+                    if gaps := missing(new):
+                        raise SpecError("; ".join(gaps))
+                    return new
+                except (OSError, subprocess.CalledProcessError) as exc:
+                    self.term.say(f"The editor did not work ({exc}); nothing is changed.")
+                    return spec
+                except SpecError as exc:
+                    self.term.say(f"This cannot be used: {exc}")
+                    if self.term.choose("Edit again? [yes | no] > ").lower() not in ("y", "yes"):
+                        return spec
+
+    def setup_problems(self, steps: list[SetupStep]) -> list[str]:
+        if not steps:
+            return []
+        out = [sandbox_problem(self.cfg.setup)]
+        base, user = self.settings.permissions, user_permissions_file()
+        for s in steps:
+            if why := refusal(s.command, self.root, base, user):
+                out.append(f"`{s.command}` is refused: {why}")
+        out += [
+            f"{n} is not found where setup commands run ({self.cfg.setup.path()}); "
+            "see new.setup.tool_dirs"
+            for n in missing_programs(steps, self.cfg.setup)
+        ]
+        return [x for x in out if x]
+
+    def approve(self, spec: ProjectSpec, already: list[str]) -> tuple[ProjectSpec, list[str]]:
+        """The setup commands, shown in full; only what the person approves runs."""
+        while True:
+            new = [s for s in spec.setup if s.command not in already]
+            problems = self.setup_problems(new)
+            if new:
+                self.term.say("\nSetup commands (they run code from the network):")
+                for s in new:
+                    self.term.say(f"  [{s.cwd}] {s.command}" + (f"    # {s.why}" if s.why else ""))
+            for p in problems:
+                self.term.say(f"  ! {p}")
+            if problems and not self.interactive:
+                raise Usage("the setup commands cannot run: " + "; ".join(problems))
+            if not new:
+                return spec, already
+            if self.args.allow_setup and not problems:
+                return spec, [*already, *(s.command for s in new)]
+            if not self.interactive:
+                raise Usage("the setup commands need your approval: --allow-setup")
+            options = "edit | quit" if problems else "all | one (by one) | edit | quit"
+            word = self.term.choose(f"Run them? [{options}] > ").lower()
+            if word in ("q", "quit", "/quit"):
+                raise Quit
+            if word in ("e", "edit"):
+                spec = self.edit(spec)
+            elif word in ("a", "all") and not problems:
+                return spec, [*already, *(s.command for s in new)]
+            elif word in ("o", "one") and not problems:
+                return self.one_by_one(spec, already)
+
+    def one_by_one(self, spec: ProjectSpec, already: list[str]) -> tuple[ProjectSpec, list[str]]:
+        kept, approved = [], list(already)
+        for s in spec.setup:
+            if s.command not in approved:
+                word = self.term.choose(f"  [{s.cwd}] {s.command}\n  [yes | no = leave it out] > ")
+                if word.lower() not in ("y", "yes"):
+                    continue
+                approved.append(s.command)
+            kept.append(s)
+        return replace(spec, setup=kept), approved
+
+    # -- building ------------------------------------------------------------------------
+    def generate(self, spec: ProjectSpec, approved: list[str]) -> GenerateResult:
+        return Generator(
+            self.root,
+            spec,
+            self.cfg,
+            LadderConfig.from_config(self.settings.raw.get("ladder")),
+            self.cascade_cfg,
+            self.settings,
+            worker=self.worker or _CascadeWorker(),
+            approved=approved,
+            confirmed=self.confirmed,
+            local_only=self.args.local_only,
+            say=self.term.say,
+            **(self.generator or {}),
+        ).run()
+
+
+def summary(r: dict[str, Any], say: Callable[[str], None]) -> None:
+    say(f"\n[new] {r['status']}: {r['project']} ({r['wall_s']:.0f} s)")
+    p = r["privacy"]
+    say(f"  privacy: {p['class']} ({p['source']}); {r['supervisor_calls']} supervisor call(s)")
+    if r["status"] == "unreviewed":
+        why = "" if p["cloud_allowed"] else ", as expected: this run could not use Claude"
+        say(f"  the checks are green, but nobody reviewed the code{why}")
+    for n in r["notices"]:
+        say(f"  notice: {n}")
+    if r["refused_installs"]:
+        say("  agents wanted to install: " + "; ".join(r["refused_installs"]))
+    if r["error"]:
+        say(f"  error: {r['error']}")
+        say(f"  go on with: {r['resume']}")
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    out: TextIO | None = None,
+    reader: Callable[[str], str] = input,
+    settings: Settings | None = None,
+    **parts: Any,
+) -> int:
+    args = parser().parse_args(argv)
+    out = out or sys.stdout
+    # Standard output carries the result only, when something will read it.
+    term = Terminal(sys.stderr if args.output == "json" or args.spec_only else out, reader)
+    resume = f"llm-gate new {shlex.quote(str(args.dir))} --resume"
+    headless = args.prompt is not None or args.spec is not None
+    interactive = not headless and (reader is not input or sys.stdin.isatty())
+    if not headless and not args.resume and not interactive:
+        return _usage("nobody can answer here; use -p TEXT or --spec FILE", args.output, out)
+    try:
+        s = settings or load_settings()
+        got = NewCommand(args, s, term, interactive, **parts).run()
+    except (Usage, SpecError, InterviewError, SetupError, WorkspaceError, ValueError) as exc:
+        return _usage(str(exc), args.output, out)
+    except Quit:
+        term.say("Nothing was created." if not args.resume else "Nothing was changed.")
+        return CASCADE_EXIT["failed"]
+    except KeyboardInterrupt:
+        begun = (Path(args.dir).expanduser() / SPEC_FILE).is_file()
+        term.say("\ninterrupted" + (f"; go on with: {resume}" if begun else ""))
+        return 130
+    if isinstance(got, ProjectSpec):
+        if args.output == "json":
+            out.write(json.dumps(got.as_dict(), ensure_ascii=False, indent=2) + "\n")
+        else:
+            out.write(got.to_yaml())
+        return 0
+    got.data["resume"] = resume if got.data["error"] else ""
+    if args.output == "json":
+        out.write(json.dumps(got.data, ensure_ascii=False, indent=2) + "\n")
+    else:
+        summary(got.data, term.say)
+    out.flush()
+    return got.exit_code
+
+
+def _usage(message: str, output: str, out: TextIO) -> int:
+    code = CASCADE_EXIT["usage"]
+    if output == "json":
+        row = {
+            "version": RESULT_VERSION,
+            "kind": "new",
+            "status": "error",
+            "exit_code": code,
+            "error": message,
+        }
+        out.write(json.dumps(row, ensure_ascii=False) + "\n")
+    else:
+        print(f"llm-gate new: {message}", file=sys.stderr)
+    return code
+
+
+__all__ = ["NewCommand", "Terminal", "main", "parser"]

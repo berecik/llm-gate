@@ -179,6 +179,12 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   for the whole ladder, `outline_files` (300) and `large_starts_deep` (true).
   Models, privacy and review thresholds are the cascade's. See
   [LADDER.md](LADDER.md) §5.
+* **New projects** (`new:`, read by `llm-gate new`): `max_turns` (12),
+  `max_time_s` (21600), `max_supervisor_calls` (12), `judge_rounds` (3),
+  `accept_repairs` (1) and `setup` (`timeout_s` 900, `sandbox` true,
+  `tool_dirs` `[]`). The classes chosen there are kept in
+  `<state>/agent/privacy.jsonl`, the setup commands' downloads in
+  `<state>/agent/package-cache`. See [NEW-PROJECT.md](NEW-PROJECT.md) §5–6.
 * **The evaluation harness** (`eval:`, read by `llm-gate-eval`): `models`
   (the served names a run may measure, `[gate-code-fast, gate-code]`),
   `pause_on_gamemode` (`[]`), `smoke` (tasks per kind in the smoke subset),

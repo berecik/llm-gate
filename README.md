@@ -53,6 +53,10 @@ product: one maintainer, no stability promises yet.
   agents: a planner splits the job into tasks, each task runs as a cascade in
   its own worktree, and the whole change is checked, then reviewed when it is
   risky or large. See [docs/LADDER.md](docs/LADDER.md).
+* **New projects.** `llm-gate new DIR` talks with you about what you want to
+  build, without templates or fixed questions, and builds it from the
+  specification you confirm: checks and acceptance tests first, then the
+  features. See [docs/NEW-PROJECT.md](docs/NEW-PROJECT.md).
 * **An evaluation harness.** `llm-gate-eval` measures a served model on tasks
   mined from your own held-out repositories (commit reproduction, function
   completion, project questions), with tests run in a bubblewrap sandbox and
@@ -81,6 +85,7 @@ Polish is the first language of the built-in sentences; English is included.
 | Cascade `llm-gate code --cascade` and the MCP worker tools | built; unit-tested with a fake model server and a fake `claude`, not yet run live |
 | Ladder `llm-gate code --ladder` | built; unit-tested with a fake model server and scripted supervisors, not yet run live |
 | Evaluation harness `llm-gate-eval` (held-out lock, mined tasks, sandboxed tests) | built; runners for Python, Rust, Go and JavaScript/TypeScript commits, function and question tasks Python only, local models only (no cloud reference arm), no schedule |
+| New projects `llm-gate new` | built; unit-tested with a fake model server on two tiny specifications, not yet run live |
 | Training dataset, fine-tune experiment | planned |
 | Continuous nightly loop | planned |
 
@@ -146,6 +151,7 @@ read.
 * [docs/CLAUDE-CODE.md](docs/CLAUDE-CODE.md) — `llm-gate code --claude`: Claude Code on the gate
 * [docs/CASCADE.md](docs/CASCADE.md) — the cascade: levels, policy, privacy, costs, MCP worker tools
 * [docs/LADDER.md](docs/LADDER.md) — the ladder: a job split into tasks, one cascade each
+* [docs/NEW-PROJECT.md](docs/NEW-PROJECT.md) — `llm-gate new`: a new project after a conversation
 * [docs/EVAL.md](docs/EVAL.md) — `llm-gate-eval`: held-out lock, tasks, the fixed loop, result files
 * [docs/PRIVACY.md](docs/PRIVACY.md) — what may go where
 * [docs/OWNER-NOTICES.md](docs/OWNER-NOTICES.md) — notices, questions and the spool interface

@@ -284,6 +284,19 @@ ladder:
   outline_files: 300          # file names shown to the planner
   large_starts_deep: true     # a task of size "large" starts on the deep model (level 1b)
 
+# llm-gate new: a new project after a conversation (docs/NEW-PROJECT.md). The
+# models are those of `cascade`, the limits of a ladder those of `ladder`.
+new:
+  max_turns: 12               # turns of the conversation, then the model decides the rest
+  max_time_s: 21600           # of the whole generation, setup included
+  max_supervisor_calls: 12    # Claude calls of the whole generation
+  judge_rounds: 3             # tries to write checks that pass the gate
+  accept_repairs: 1           # ladders to mend red acceptance tests
+  setup:
+    timeout_s: 900            # of each setup command
+    sandbox: true             # false = run them with all of your own rights
+    tool_dirs: []             # toolchains outside /usr (read-only in the sandbox, on PATH)
+
 # llm-gate-eval: the evaluation harness (docs/EVAL.md). It measures a served
 # coding model on tasks mined from your own held-out repositories.
 eval:

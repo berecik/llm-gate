@@ -1,0 +1,826 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""``llm-gate new`` with the fake model server: the conversation, the gate that
+checks the judge, the stages for two tiny synthetic specifications, protected
+files, resuming, the privacy cut and the command line. No network."""
+
+from __future__ import annotations
+
+import io
+import json
+import subprocess
+from collections.abc import Callable
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+from agent_fake import FakeModel, Reply, text, tools
+from test_cascade import FakeSup, _env, make_repo, settings_for  # noqa: F401 — autouse fixture
+from test_ladder import ladder, rules, split, task
+
+from llm_gate.agent import privacy_registry as reg
+from llm_gate.agent import setup_run as sr
+from llm_gate.agent.cascade import CascadeConfig, LocalWorker
+from llm_gate.agent.checks import Check, CheckResult
+from llm_gate.agent.generate import (
+    STAGES,
+    GenerateResult,
+    Generator,
+    NewConfig,
+    count_tests,
+    docs_problems,
+    judge_gate,
+    protected_paths,
+    read_state,
+    stages_done,
+)
+from llm_gate.agent.interview import Interview, InterviewError, find_object
+from llm_gate.agent.ladder import LadderConfig
+from llm_gate.agent.new_cli import main
+from llm_gate.agent.settings import agent_config
+from llm_gate.agent.spec import ProjectSpec, SetupStep, load_spec
+from llm_gate.agent.supervisor import Verdict
+
+FIXTURES = Path(__file__).parent / "fixtures" / "new"
+
+# -- what the fake agents write: a command-line tool --------------------------------------------
+
+MAKEFILE = """\
+.PHONY: check smoke acceptance
+check: smoke
+\tpython3 -m unittest discover -s tests
+smoke:
+\tpython3 -m unittest discover -s smoke
+acceptance:
+\tpython3 -m unittest discover -s acceptance
+"""
+SMOKE = """\
+import subprocess, sys, unittest
+class Smoke(unittest.TestCase):
+    def test_starts(self):
+        subprocess.run([sys.executable, "wordtool.py", "--help"], check=True)
+"""
+UNIT = """\
+import unittest
+class Unit(unittest.TestCase):
+    def test_nothing_yet(self):
+        self.assertTrue(True)
+"""
+CLI_ACCEPTANCE = """\
+import pathlib, subprocess, sys, tempfile, unittest
+def run(*a):
+    return subprocess.run([sys.executable, "wordtool.py", *a], capture_output=True, text=True)
+class Acceptance(unittest.TestCase):
+    def test_f1_counts(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d, "a.txt")
+            p.write_text("one two three")
+            r = run(str(p))
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "3"))
+    def test_f2_missing_file(self):
+        r = run("missing.txt")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("no such file", r.stderr)
+"""
+CLI_STUB = "print('usage: wordtool FILE')\n"
+CLI_BUILT = """\
+import sys
+if sys.argv[1:] == ["--help"]:
+    print("usage: wordtool FILE")
+    sys.exit(0)
+try:
+    print(len(open(sys.argv[1]).read().split()))
+except FileNotFoundError:
+    sys.exit(print("no such file", file=sys.stderr) or 2)
+"""
+README = "# x\n\nRun `make check`, `make smoke` and `make acceptance`.\n"
+
+# -- … and a to-do API --------------------------------------------------------------------------
+
+API_STUB = """\
+import http.server, json, os
+TODOS = []
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def send(self, code, body):
+        data = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+    def do_GET(self):
+        ROUTES
+        self.send(200 if self.path == "/health" else 404, {})
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        CREATE
+        self.send(404, {})
+http.server.HTTPServer(("127.0.0.1", int(os.environ["PORT"])), H).serve_forever()
+"""
+API_BUILT = API_STUB.replace(
+    "ROUTES", 'if self.path == "/todos": return self.send(200, TODOS)'
+).replace(
+    "CREATE",
+    'if not body.get("title"): return self.send(422, {})\n'
+    '        TODOS.append({"id": len(TODOS) + 1, **body}); return self.send(201, TODOS[-1])',
+)
+API_STUB = API_STUB.replace("ROUTES", "pass").replace("CREATE", "pass")
+API_CLIENT = """\
+import json, os, socket, subprocess, sys, time, unittest, urllib.error, urllib.request
+class Api(unittest.TestCase):
+    def setUp(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        self.url = f"http://127.0.0.1:{port}"
+        self.p = subprocess.Popen(
+            [sys.executable, "api/server.py"], env={**os.environ, "PORT": str(port)})
+        for _ in range(200):
+            try:
+                urllib.request.urlopen(self.url + "/health")
+                return
+            except OSError:
+                time.sleep(0.05)
+    def tearDown(self):
+        self.p.kill()
+        self.p.wait()
+    def ask(self, path, body=None):
+        data = None if body is None else json.dumps(body).encode()
+        try:
+            with urllib.request.urlopen(self.url + path, data) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, None
+"""
+API_SMOKE = (
+    API_CLIENT
+    + "    def test_health(self):\n        self.assertEqual(self.ask('/health')[0], 200)\n"
+)
+API_ACCEPTANCE = (
+    API_CLIENT
+    + """\
+    def test_f1_add(self):
+        self.assertEqual(self.ask("/todos", {"title": "milk"})[0], 201)
+        self.assertEqual(self.ask("/todos", {})[0], 422)
+    def test_f2_list(self):
+        self.ask("/todos", {"title": "milk"})
+        self.assertEqual(self.ask("/todos")[1][0]["title"], "milk")
+"""
+)
+
+
+def files(**content: str) -> Reply:
+    return tools(*(("write", {"path": p, "content": c}) for p, c in content.items()))
+
+
+JUDGE = "Prepare how the project will be judged"
+BUILD = "Build the features of this new project"
+REPAIR = "but `make acceptance` still fails"
+DOCS = "Write the documentation of this new project"
+SPLIT = "You split a job into tasks"
+
+CLI_JUDGE = {
+    "Makefile": MAKEFILE,
+    "wordtool.py": CLI_STUB,
+    "smoke/test_smoke.py": SMOKE,
+    "tests/test_unit.py": UNIT,
+    "acceptance/test_acceptance.py": CLI_ACCEPTANCE,
+}
+API_JUDGE = {
+    "Makefile": MAKEFILE,
+    "api/server.py": API_STUB,
+    "smoke/test_smoke.py": API_SMOKE,
+    "tests/test_unit.py": UNIT,
+    "acceptance/test_acceptance.py": API_ACCEPTANCE,
+    "contracts/todo.yaml": "openapi: 3.1.0\npaths: {/todos: {}}\n",
+}
+
+Rule = tuple[str, Any]
+
+
+def script(judge: Any, build: Any, *more: Rule) -> Any:
+    docs = files(**{"README.md": README, "AGENTS.md": README})
+    return rules((SPLIT, text("no")), *more, (JUDGE, judge), (BUILD, build), (DOCS, docs))
+
+
+CLI = script(files(**CLI_JUDGE), files(**{"wordtool.py": CLI_BUILT}))
+
+
+def spec_of(name: str) -> ProjectSpec:
+    return load_spec((FIXTURES / f"{name}.yaml").read_text())
+
+
+def fake_setup(step: SetupStep, root: Path, cfg: sr.SetupConfig, deadline: float) -> sr.SetupResult:
+    """Stands in for the package manager: a lock file and an environment."""
+    cwd = root / step.cwd
+    (cwd / ".venv").mkdir(parents=True, exist_ok=True)
+    (cwd / ".venv" / "pyvenv.cfg").write_text("x")
+    (cwd / "uv.lock").write_text(step.command)
+    return sr.SetupResult(step.command, step.cwd, "ok", 0)
+
+
+def generator(fake: FakeModel, tmp_path: Path, spec: ProjectSpec, **kw: Any) -> Generator:
+    s = settings_for(fake.url)
+    return Generator(
+        tmp_path / "work" / "p",
+        spec,
+        kw.pop("cfg", NewConfig(setup=sr.SetupConfig(sandbox=False))),
+        LadderConfig(),
+        CascadeConfig(
+            escalate_after=1,
+            max_rounds=2,
+            deep_model="",
+            review_sample_rate=0.0,
+            privacy_manifest=str(tmp_path / "none.jsonl"),
+        ),
+        s,
+        **{
+            "worker": LocalWorker(
+                settings_factory=lambda: settings_for(fake.url), session_dir=tmp_path / "sessions"
+            ),
+            "approved": [x.command for x in spec.setup],
+            "supervisors": {"2": [FakeSup([])], "3": [FakeSup([])]},
+            "setup_runner": fake_setup,
+            **kw,
+        },
+    )
+
+
+def go(fake: FakeModel, tmp_path: Path, spec: ProjectSpec, **kw: Any) -> dict[str, Any]:
+    result: GenerateResult = generator(fake, tmp_path, spec, **kw).run()
+    return result.data
+
+
+def git(root: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", *args], cwd=root, check=True, capture_output=True, text=True
+    ).stdout
+
+
+def by_stage(r: dict[str, Any]) -> dict[str, str]:
+    return {s["name"]: s["status"] for s in r["stages"]}
+
+
+# -- from a specification to a project ----------------------------------------------------------
+
+
+def test_cli_tool_from_start_to_end(tmp_path: Path) -> None:
+    with FakeModel(CLI) as fake:
+        r = go(fake, tmp_path, spec_of("cli-tool"))
+        assert all(b["include_private"] for b in fake.rag_bodies)
+    root = tmp_path / "work" / "p"
+    assert r["error"] == "" and r["status"] in ("ok", "unreviewed"), r
+    assert list(by_stage(r)) == list(STAGES) == stages_done(root)
+    assert (r["privacy"]["class"], r["supervisor_calls"]) == ("private", 0)
+    assert not r["privacy"]["cloud_allowed"]
+    assert git(root, "status", "--porcelain") == "" and git(root, "remote") == ""
+    assert len(git(root, "log", "--format=%h").split()) == len(STAGES)
+    assert "make acceptance" in (root / ".llm-gate" / "checks.yaml").read_text()
+    assert (root / "wordtool.py").read_text() == CLI_BUILT
+
+
+def test_todo_api_from_start_to_end(tmp_path: Path) -> None:
+    steps = script(files(**API_JUDGE), files(**{"api/server.py": API_BUILT}))
+    with FakeModel(steps) as fake:
+        r = go(fake, tmp_path, spec_of("todo-api"))
+    root = tmp_path / "work" / "p"
+    assert r["error"] == "" and stages_done(root) == list(STAGES), r
+    assert len(r["stages"][1]["runs"]) == 3
+    tracked = git(root, "ls-files").splitlines()
+    assert "api/uv.lock" in tracked and not any(".venv" in t for t in tracked)
+    assert read_state(root)["ran"][0] == "api: uv init --bare --name todo-api"
+
+
+def test_private_never_asks_claude_and_ends_unreviewed(tmp_path: Path) -> None:
+    risky = CLI_BUILT + "# password\n"  # a review trigger
+    sups = {"2": [FakeSup([])], "3": [FakeSup([])]}
+    with FakeModel(script(files(**CLI_JUDGE), files(**{"wordtool.py": risky}))) as fake:
+        r = go(fake, tmp_path, spec_of("cli-tool"), supervisors=sups)
+    assert (r["status"], r["exit_code"]) == ("unreviewed", 3), r
+    assert not sups["2"][0].calls and not sups["3"][0].calls
+
+
+def test_a_cloud_class_needs_the_persons_word(tmp_path: Path) -> None:
+    spec = replace(spec_of("cli-tool"), privacy="shareable")
+    with FakeModel(CLI) as fake:
+        r = go(fake, tmp_path, spec)
+    assert r["privacy"]["class"] == "private" and r["supervisor_calls"] == 0
+    assert "privacy: private" in (tmp_path / "work/p/.llm-gate/project.yaml").read_text()
+
+
+def test_shareable_shares_one_budget_and_no_private_passages(tmp_path: Path) -> None:
+    top = FakeSup([split(task("a")), Verdict("approve")])
+    look = tools(("search_knowledge", {"query": "x"}))
+    steps = CLI
+
+    def pick(body: dict[str, Any], idx: int) -> Reply:
+        return look if idx == 0 else files(**CLI_JUDGE) if idx == 1 else steps(body, idx)
+
+    with FakeModel(pick) as fake:
+        r = go(
+            fake,
+            tmp_path,
+            replace(spec_of("cli-tool"), privacy="shareable"),
+            confirmed=True,
+            supervisors={"2": [FakeSup([])], "3": [top]},
+            cfg=NewConfig(max_supervisor_calls=2, setup=sr.SetupConfig(sandbox=False)),
+        )
+        assert fake.rag_bodies and not any(b["include_private"] for b in fake.rag_bodies)
+    assert r["error"] == "" and r["privacy"]["class"] == "shareable", r
+    assert len(top.calls) == r["supervisor_calls"] <= 2
+
+
+# -- setup --------------------------------------------------------------------------------------
+
+
+def test_setup_runs_only_what_was_approved(tmp_path: Path) -> None:
+    spec = spec_of("todo-api")
+    with FakeModel([]) as fake:
+        r = go(fake, tmp_path, spec, approved=[spec.setup[0].command])
+        assert not fake.bodies
+    assert by_stage(r) == {"init": "ok", "setup": "failed"} and r["exit_code"] == 1
+    assert "nobody approved" in r["error"]
+
+
+def test_resume_goes_on_with_the_failed_command(tmp_path: Path) -> None:
+    spec, ran = spec_of("todo-api"), []
+
+    def runner(step: SetupStep, root: Path, cfg: Any, deadline: float) -> sr.SetupResult:
+        ran.append(step.command)
+        if len(ran) == 2:
+            return sr.SetupResult(step.command, step.cwd, "failed", 1, output="no network")
+        return fake_setup(step, root, cfg, deadline)
+
+    steps = script(files(**API_JUDGE), files(**{"api/server.py": API_BUILT}))
+    with FakeModel(steps) as fake:
+        first = go(fake, tmp_path, spec, setup_runner=runner)
+        assert "no network" in first["error"]
+        again = go(fake, tmp_path, spec, setup_runner=runner, approved=[])
+    commands = [s.command for s in spec.setup]
+    assert ran == [commands[0], commands[1], commands[1], commands[2]]
+    assert again["error"] == "" and again["stages"][0]["status"] == "done"
+
+
+def test_a_project_installed_into_itself_is_refused(tmp_path: Path) -> None:
+    def runner(step: SetupStep, root: Path, cfg: Any, deadline: float) -> sr.SetupResult:
+        res = fake_setup(step, root, cfg, deadline)
+        site = root / step.cwd / ".venv/lib/python3.12/site-packages"
+        site.mkdir(parents=True, exist_ok=True)
+        (site / "api.pth").write_text(str(root / "api"))
+        return res
+
+    with FakeModel([]) as fake:
+        r = go(fake, tmp_path, spec_of("todo-api"), setup_runner=runner)
+    assert "--no-install-project" in r["error"]
+
+
+# -- the judge ----------------------------------------------------------------------------------
+
+
+def test_the_judge_is_sent_back_until_the_gate_takes_it(tmp_path: Path) -> None:
+    green = CLI_ACCEPTANCE.replace("test_f2_missing_file", "test_other")
+    tries = [files(**{**CLI_JUDGE, "acceptance/test_acceptance.py": green}), files(**CLI_JUDGE)]
+    with FakeModel(script(lambda: tries.pop(0), files(**{"wordtool.py": CLI_BUILT}))) as fake:
+        r = go(fake, tmp_path, spec_of("cli-tool"))
+        asked = [b["messages"][-1]["content"] for b in fake.bodies]
+    assert r["error"] == "" and not tries
+    assert any("no acceptance test names the feature f2" in str(a) for a in asked)
+
+
+def test_a_judge_that_proves_nothing_stops_the_run(tmp_path: Path) -> None:
+    empty = {
+        **CLI_JUDGE,
+        "Makefile": ".PHONY: check smoke acceptance\ncheck:\n\t@true\nsmoke:\n\t@true\nacceptance:\n\t@false\n",
+    }
+    cfg = NewConfig(judge_rounds=1, setup=sr.SetupConfig(sandbox=False))
+    with FakeModel(CLI) as fake:
+        fake.script = script(files(**empty), text("no"))
+        r = go(fake, tmp_path, spec_of("cli-tool"), cfg=cfg)
+        assert by_stage(r)["judge"] == "failed" and "build" not in by_stage(r)
+        assert "0 passed" in r["error"] and "0 failed" in r["error"]
+        # The person mends it by hand; --resume takes it without a model.
+        (tmp_path / "work/p/Makefile").write_text(MAKEFILE)
+        fake.script = script(text("not asked"), files(**{"wordtool.py": CLI_BUILT}))
+        again = go(fake, tmp_path, spec_of("cli-tool"), cfg=cfg)
+    assert again["error"] == "" and "already" in again["stages"][2]["detail"]
+
+
+def _gate(root: Path, **out: tuple[int, str]) -> list[str]:
+    def run(checks: list[Check]) -> list[CheckResult]:
+        return [
+            CheckResult(c.name, c.command, "fail" if code else "pass", code, output=text)
+            for c in checks
+            for code, text in [out[c.name]]
+        ]
+
+    return judge_gate(root, spec_of("cli-tool"), run)
+
+
+def test_judge_gate_verdicts(tmp_path: Path) -> None:
+    assert "no target" in _gate(tmp_path)[0]
+    for p, c in CLI_JUDGE.items():
+        (tmp_path / p).parent.mkdir(exist_ok=True)
+        (tmp_path / p).write_text(c)
+    good = {"check": (0, ""), "smoke": (0, "1 passed"), "acceptance": (1, "2 failed")}
+    assert _gate(tmp_path, **good) == []
+    assert "must be green" in _gate(tmp_path, **{**good, "smoke": (1, "1 failed")})[0]
+    assert "must run" in _gate(tmp_path, **{**good, "smoke": (0, "all fine")})[0]
+    stale = _gate(tmp_path, **{**good, "acceptance": (0, "make: 'acceptance' is up to date.")})
+    assert any(".PHONY" in p for p in stale)
+    assert "make check" in _gate(tmp_path, **{**good, "check": (1, "lint")})[0]
+    assert "is green" in _gate(tmp_path, **{**good, "acceptance": (0, "2 passed")})[0]
+    assert "1 failed" in _gate(tmp_path, **{**good, "acceptance": (1, "1 failed")})[0]
+
+
+@pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        ("===== 2 failed, 3 passed in 0.1s =====", (3, 2)),
+        (" Test Files  1 passed (1)\n      Tests  4 passed (4)", (4, 0)),
+        ("Test Suites: 1 failed, 1 total\nTests:       1 failed, 2 passed, 3 total", (2, 1)),
+        ("test result: ok. 5 passed; 0 failed; 0 ignored", (5, 0)),
+        ("--- PASS: TestA (0.00s)\n    --- FAIL: TestB/x (0.00s)", (1, 1)),
+        ("# pass 3\n# fail 1", (3, 1)),
+        ("Ran 3 tests in 0.1s\n\nFAILED (failures=1, errors=1)", (1, 2)),
+        ("ERROR: x (unittest.loader._FailedTest.x)\nRan 1 test in 0s\nFAILED (errors=1)", (0, 0)),
+        ("\x1b[32m2 passed\x1b[0m", (2, 0)),
+        ("everything is fine", (0, 0)),
+    ],
+)
+def test_count_tests(output: str, expected: tuple[int, int]) -> None:
+    assert count_tests(output) == expected
+
+
+# -- building and accepting ---------------------------------------------------------------------
+
+
+def test_protected_files_hold_against_bash_too(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj", checks="true")
+    (repo / "Makefile").write_text("test:\n\techo '# mine' >> Makefile\n")
+    sneak = tools(("bash", {"command": "make test"}))
+    with FakeModel(rules(("JOB", sneak))) as fake:
+        lad = ladder(
+            fake,
+            repo,
+            tmp_path,
+            top=[split(task("a"))],
+            allow=("bash:true",),
+        )
+        lad.protected = protected_paths(spec_of("cli-tool"))
+        res = lad.run("JOB").data
+        asked = [str(b["messages"][-1]["content"]) for b in fake.bodies]
+    assert res["status"] == "failed" and res["diff"] == ""
+    assert "protected files: Makefile" in res["tasks"][0]["error"]
+    assert sum("but the change was not taken" in a for a in asked) == 1  # max_repairs
+
+
+def test_protected_write_is_refused_and_the_task_can_still_pass(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj", checks="true")
+    both = tools(
+        ("write", {"path": "acceptance/x.py", "content": "x"}),
+        ("write", {"path": "new.py", "content": "x"}),
+    )
+    with FakeModel(rules(("JOB", both))) as fake:
+        lad = ladder(fake, repo, tmp_path, top=[split(task("a"))], allow=("bash:true",))
+        lad.protected = ("acceptance/**",)
+        res = lad.run("JOB").data
+    assert [f["path"] for f in res["files_changed"]] == ["new.py"], res
+
+
+def test_zero_checks_never_start_a_ladder(tmp_path: Path) -> None:
+    with FakeModel(CLI) as fake:
+        gen = generator(fake, tmp_path, spec_of("cli-tool"))
+        gen.write_checks = lambda checks: None  # type: ignore[method-assign]
+        judged = {**CLI_JUDGE, "Makefile": MAKEFILE}
+        fake.script = script(files(**judged), text("never"))
+        real = gen.stage_judge
+
+        def judge(stage: Any) -> None:
+            real(stage)
+            (gen.root / "Makefile").unlink()
+
+        gen.stage_judge = judge  # type: ignore[method-assign]
+        r = gen.run().data
+        assert not any(BUILD in str(b["messages"][-1]["content"]) for b in fake.bodies)
+    assert "no checks" in r["error"]
+
+
+def test_red_acceptance_gets_one_repair(tmp_path: Path) -> None:
+    half = CLI_BUILT.replace("no such file", "oops")
+    steps = script(
+        files(**CLI_JUDGE),
+        files(**{"wordtool.py": half}),
+        (REPAIR, files(**{"wordtool.py": CLI_BUILT})),
+    )
+    with FakeModel(steps) as fake:
+        r = go(fake, tmp_path, spec_of("cli-tool"))
+    assert r["error"] == "" and len(r["stages"][4]["runs"]) == 1
+
+
+def test_still_red_fails_and_keeps_the_checks_of_the_build(tmp_path: Path) -> None:
+    half = CLI_BUILT.replace("no such file", "oops")
+    with FakeModel(script(files(**CLI_JUDGE), files(**{"wordtool.py": half}))) as fake:
+        r = go(fake, tmp_path, spec_of("cli-tool"))
+    root = tmp_path / "work" / "p"
+    assert r["exit_code"] == 1 and "acceptance tests fail" in r["error"]
+    assert stages_done(root)[-1] == "build"
+    assert "make acceptance" not in (root / ".llm-gate" / "checks.yaml").read_text()
+    assert git(root, "status", "--porcelain") == ""
+
+
+def test_docs_may_change_only_documentation(tmp_path: Path) -> None:
+    more = files(**{"README.md": README, "AGENTS.md": README, "wordtool.py": "print(1)\n"})
+    with FakeModel(rules((SPLIT, text("no")), (DOCS, more), default="x")) as fake:
+        cli = script(files(**CLI_JUDGE), files(**{"wordtool.py": CLI_BUILT}))
+        docs = fake.script
+        fake.script = lambda b, i: (
+            docs(b, i) if DOCS in str(b["messages"][-1]["content"]) else cli(b, i)  # type: ignore[operator]
+        )
+        r = go(fake, tmp_path, spec_of("cli-tool"))
+    assert by_stage(r)["docs"] == "failed", r
+    assert (tmp_path / "work/p/wordtool.py").read_text() == CLI_BUILT
+
+
+def test_docs_problems(tmp_path: Path) -> None:
+    (tmp_path / "Makefile").write_text(MAKEFILE)
+    assert len(docs_problems(tmp_path)) == 2
+    for n in ("README.md", "AGENTS.md"):
+        (tmp_path / n).write_text(README + "To make sure, `make deploy`.\n```\nmake run\n```\n")
+    assert all("deploy, run" in p for p in docs_problems(tmp_path))
+
+
+def test_time_is_one_budget(tmp_path: Path) -> None:
+    with FakeModel([]) as fake:
+        cfg = NewConfig(max_time_s=0, setup=sr.SetupConfig(sandbox=False))
+        r = go(fake, tmp_path, spec_of("cli-tool"), cfg=cfg)
+    assert "new.max_time_s" in r["error"] and r["stages"][0]["status"] == "failed"
+
+
+# -- the conversation ---------------------------------------------------------------------------
+
+
+def reply(**kw: Any) -> Reply:
+    return text(json.dumps({"message": "", "questions": [], "ready": False, "spec": {}, **kw}))
+
+
+def full(name: str = "cli-tool") -> dict[str, Any]:
+    d = spec_of(name).as_dict()
+    d.pop("version")
+    d.pop("privacy")
+    return d
+
+
+def interview(
+    fake: FakeModel, tmp_path: Path, answers: list[str | None], **kw: Any
+) -> tuple[Interview, list[tuple[str, list[str]]]]:
+    asked: list[tuple[str, list[str]]] = []
+
+    def ask(message: str, questions: list[str]) -> str | None:
+        asked.append((message, questions))
+        return answers.pop(0) if answers else None
+
+    iv = Interview(
+        settings_for(fake.url), ["gate-code"], "p", ask, session_dir=tmp_path / "s", **kw
+    )
+    return iv, asked
+
+
+def test_a_conversation_until_nothing_is_missing(tmp_path: Path) -> None:
+    turns = [
+        reply(message="Hi", questions=["Which language?"], spec={"summary": "counts words"}),
+        reply(ready=True),  # it says so, but the features are missing
+        reply(spec=full(), ready=True, message="That is it."),
+        reply(spec={"conventions": []}),
+    ]
+    with FakeModel(turns) as fake:
+        iv, asked = interview(fake, tmp_path, ["Python"])
+        spec = iv.run("a word counter")
+        said = [str(b["messages"][-1]["content"]) for b in fake.bodies]
+        offered = {t["function"]["name"] for t in fake.bodies[0].get("tools", [])}
+    assert asked == [("Hi", ["Which language?"])] and spec.features[0].id == "f1"
+    assert "a word counter" in said[0] and "Python" in said[1] and "Still missing" in said[1]
+    assert "Not ready yet" in said[2]
+    assert offered and not list(Path(iv._folder.name).iterdir())
+
+
+def test_unusable_answers_are_sent_back_and_bounded(tmp_path: Path) -> None:
+    turns = [text("hello"), reply(spec={"services": "x"}), reply(spec=full(), ready=True)]
+    with FakeModel([*turns, reply()]) as fake:
+        iv, _ = interview(fake, tmp_path, [])
+        assert iv.run("x").summary
+    with FakeModel([text("a"), text("b"), text("c"), text("d")]) as fake:
+        iv, _ = interview(fake, tmp_path, [])
+        with pytest.raises(InterviewError, match="no usable answer"):
+            iv.run("x")
+        assert len(fake.bodies) == 3
+
+
+def test_done_and_max_turns_turn_questions_into_assumptions(tmp_path: Path) -> None:
+    for answers, turns in (([None], 12), (["a", "b"], 2)):
+        n = len([a for a in answers if a]) or 1
+        ask = [reply(questions=["Which port?"]) for _ in range(n)]
+        with FakeModel([*ask, reply(spec=full(), ready=True), reply()]) as fake:
+            iv, _ = interview(fake, tmp_path, list(answers), max_turns=turns)
+            spec = iv.run("x")
+        assert any("Which port?" in a for a in spec.assumptions)
+
+
+def test_an_incomplete_specification_is_an_error(tmp_path: Path) -> None:
+    with FakeModel(lambda b, i: reply(questions=["?"])) as fake:
+        iv, _ = interview(fake, tmp_path, [None])
+        with pytest.raises(InterviewError, match="not complete"):
+            iv.run("x")
+
+
+def test_the_model_cannot_choose_the_class_or_invent_a_source(tmp_path: Path) -> None:
+    cited = [
+        {"text": "Tests use pytest.", "source": "demo/src/calc.py"},
+        {"text": "Invented.", "source": "other/x.py"},
+    ]
+    turns = [
+        reply(spec={**full(), "privacy": "shareable"}, ready=True),
+        reply(spec={"conventions": cited}),
+    ]
+    with FakeModel(turns) as fake:
+        iv, _ = interview(fake, tmp_path, [])
+        spec = iv.run("x")
+        assert fake.rag_bodies and not any(b["include_private"] for b in fake.rag_bodies)
+    assert spec.privacy == "private"
+    assert [c.source for c in spec.conventions] == ["demo/src/calc.py"]
+
+
+def test_no_knowledge_base_is_no_error(tmp_path: Path) -> None:
+    with FakeModel([reply(spec=full(), ready=True)]) as fake:
+        fake.rag_status = 503
+        said: list[str] = []
+        iv, _ = interview(fake, tmp_path, [], say=said.append)
+        assert iv.run("x").conventions == [] and "without it" in said[-1]
+
+
+def test_find_object() -> None:
+    assert find_object('text {x} ```json\n{"a": {"b": 1}}\n```') == {"a": {"b": 1}}
+    assert find_object("none") is None
+
+
+# -- the command line ---------------------------------------------------------------------------
+
+
+def cli(
+    fake: FakeModel, tmp_path: Path, *argv: str, answers: list[str] | None = None, **parts: Any
+) -> tuple[int, str]:
+    out = io.StringIO()
+    left = list(answers or [])
+
+    def read(_prompt: str) -> str:
+        if not left:
+            raise EOFError
+        return left.pop(0)
+
+    s = settings_for(fake.url)
+    s.raw["cascade"] = {
+        **s.raw["cascade"],
+        "privacy": {"manifest": str(tmp_path / "none.jsonl")},
+    }
+    s.raw["new"] = {"setup": {"sandbox": False}}
+    kw: dict[str, Any] = {"reader": read} if answers is not None else {}
+    code = main(
+        [str(tmp_path / "work" / "p"), *argv],
+        out=out,
+        settings=s,
+        session_dir=tmp_path / "s",
+        worker=LocalWorker(
+            settings_factory=lambda: settings_for(fake.url), session_dir=tmp_path / "s"
+        ),
+        generator={"setup_runner": fake_setup, "supervisors": {}},
+        **{**kw, **parts},
+    )
+    assert not left, f"not asked for: {left}"
+    return code, out.getvalue()
+
+
+def with_interview(rest: Callable[..., Reply], spec: dict[str, Any]) -> Any:
+    def pick(body: dict[str, Any], idx: int) -> Reply:
+        last = body["messages"][-1]
+        said = str(last["content"]) if last["role"] == "user" else ""
+        if "You are preparing a NEW" in said:
+            return reply(spec=spec, ready=True)
+        if "The person says" in said:
+            return reply(spec={"summary": "changed"}, ready=True)
+        return reply() if "passages from the person" in said else rest(body, idx)
+
+    return pick
+
+
+def test_cli_conversation_to_project(tmp_path: Path) -> None:
+    with FakeModel(with_interview(CLI, full())) as fake:
+        fake.served = ["gate-code-fast"]
+        answers = ["a word counter", "huh", "talk please change it", "yes"]
+        code, out = cli(fake, tmp_path, answers=answers)
+    assert code in (0, 3), out
+    assert "gate-code is not served; the conversation uses gate-code-fast" in out
+    assert "no planning or review by Claude" in out and "summary: changed" in out
+    entry = reg.lookup(tmp_path / "work" / "p")
+    assert entry is not None and (entry.cls, entry.confirmed) == ("private", True)
+
+
+def test_cli_choices_at_the_confirmation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("EDITOR", "sed -i s/^summary:.*/summary:\\ by\\ hand/")
+    with FakeModel(with_interview(CLI, full())) as fake:
+        answers = ["x", "privacy shareable", "edit", "quit"]
+        code, out = cli(fake, tmp_path, answers=answers)
+    assert code == 1 and "Nothing was created" in out and not (tmp_path / "work").exists()
+    assert "Claude may see this project's code" in out and "summary: by hand" in out
+    assert not reg.registry_path().exists()
+
+
+def test_cli_setup_is_shown_and_approved_one_by_one(tmp_path: Path) -> None:
+    api = script(files(**API_JUDGE), files(**{"api/server.py": API_BUILT}))
+    with FakeModel(with_interview(api, full("todo-api"))) as fake:
+        answers = ["x", "yes", "one", "yes", "no", "yes"]
+        code, out = cli(fake, tmp_path, answers=answers)
+    assert code in (0, 3) and "[api] uv add fastapi uvicorn" in out, out
+    ran = read_state(tmp_path / "work" / "p")["ran"]
+    assert ran == ["api: uv init --bare --name todo-api", "api: uv add --dev pytest httpx ruff"]
+
+
+def test_cli_headless_needs_allow_setup(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    spec = str(FIXTURES / "todo-api.yaml")
+    api = script(files(**API_JUDGE), files(**{"api/server.py": API_BUILT}))
+    with FakeModel(api) as fake:
+        code, out = cli(fake, tmp_path, "--spec", spec)
+        assert code == 2 and "uv add fastapi uvicorn" in out and not (tmp_path / "work").exists()
+        assert "--allow-setup" in capsys.readouterr().err
+        code, out = cli(fake, tmp_path, "--spec", spec, "--allow-setup", "--output", "json")
+    r = json.loads(out)
+    assert code == r["exit_code"] and r["error"] == "" and r["resume"] == ""
+
+
+def test_cli_a_denied_setup_command_creates_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    f = tmp_path / "s.yaml"
+    f.write_text((FIXTURES / "todo-api.yaml").read_text().replace("uv init", "sudo uv init"))
+    with FakeModel([]) as fake:
+        code, _ = cli(fake, tmp_path, "--spec", str(f), "--allow-setup")
+    assert code == 2 and "is refused" in capsys.readouterr().err
+    assert not (tmp_path / "work").exists()
+
+
+def test_cli_the_class_of_a_file_needs_the_flag(tmp_path: Path) -> None:
+    f = tmp_path / "s.yaml"
+    f.write_text((FIXTURES / "cli-tool.yaml").read_text().replace("private", "shareable"))
+    with FakeModel([]) as fake:
+        _, out = cli(fake, tmp_path, "--spec", str(f), "--spec-only")
+        assert "privacy: private" in out
+        _, out = cli(fake, tmp_path, "--spec", str(f), "--spec-only", "--privacy", "shareable")
+        assert "privacy: shareable" in out
+    assert not (tmp_path / "work").exists()
+
+
+def test_cli_refusals(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (tmp_path / "work" / "p").mkdir(parents=True)
+    (tmp_path / "work" / "p" / "x").write_text("mine")
+    with FakeModel([]) as fake:
+        assert cli(fake, tmp_path, "-p", "x")[0] == 2
+        assert "not an empty folder" in capsys.readouterr().err
+        assert cli(fake, tmp_path, "--resume")[0] == 2
+        assert "nothing to resume" in capsys.readouterr().err
+        (tmp_path / "work" / "p" / "x").unlink()
+        fake.served = ["something-else"]
+        assert cli(fake, tmp_path, "-p", "x")[0] == 2
+        assert "serves none" in capsys.readouterr().err
+        assert not fake.bodies
+
+
+def test_cli_resume(tmp_path: Path) -> None:
+    spec = str(FIXTURES / "cli-tool.yaml")
+    with FakeModel(lambda b, i: text("no")) as fake:
+        code, out = cli(fake, tmp_path, "--spec", spec)
+        assert code == 1 and "go on with: llm-gate new" in out
+        fake.script = CLI
+        code, _ = cli(fake, tmp_path, "--resume")
+    assert code in (0, 3) and stages_done(tmp_path / "work" / "p") == list(STAGES)
+
+
+def test_cli_resume_with_another_class_changes_the_file(tmp_path: Path) -> None:
+    root = tmp_path / "work" / "p"
+    with FakeModel(lambda b, i: text("no")) as fake:
+        cli(fake, tmp_path, "--spec", str(FIXTURES / "cli-tool.yaml"))
+        assert "privacy: private" in (root / ".llm-gate/project.yaml").read_text()
+        args = ("--resume", "--privacy", "shareable", "--local-only", "--output", "json")
+        _, out = cli(fake, tmp_path, *args)
+    assert json.loads(out)["privacy"]["class"] == "shareable"
+    assert "privacy: shareable" in (root / ".llm-gate/project.yaml").read_text()
+
+
+def test_gateway_entry_point(monkeypatch: pytest.MonkeyPatch) -> None:
+    from llm_gate.agent import new_cli
+    from llm_gate.gateway.__main__ import main as entry
+
+    seen: list[list[str]] = []
+    monkeypatch.setattr(new_cli, "main", lambda argv: seen.append(argv) or 0)
+    assert entry(["new", "x", "--resume"]) == 0 and seen == [["x", "--resume"]]
+
+
+def test_shipped_defaults_are_the_code_defaults() -> None:
+    assert NewConfig.from_config(agent_config()["new"]) == NewConfig()

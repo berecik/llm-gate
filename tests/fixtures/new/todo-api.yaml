@@ -1,0 +1,35 @@
+# A tiny synthetic specification: a to-do API with one contract.
+version: 1
+name: todo-api
+summary: A small HTTP API that keeps a to-do list in memory.
+privacy: private
+services:
+  - id: api
+    path: api
+    stack: Python 3, FastAPI, uvicorn, pytest, ruff
+    role: serves the to-do list over HTTP; the port is in $PORT
+contracts:
+  - path: contracts/todo.yaml
+    provider: api
+features:
+  - id: f1
+    text: Add a to-do.
+    acceptance:
+      - 'POST /todos with {"title": "milk"} answers 201 with the new to-do and its id'
+      - POST /todos without a title answers 4xx
+  - id: f2
+    text: List the to-dos.
+    acceptance:
+      - GET /todos answers 200 with a list that holds the to-dos added before
+constraints:
+  - GET /health answers 200
+setup:
+  - command: uv init --bare --name todo-api
+    cwd: api
+    why: the service's project file
+  - command: uv add fastapi uvicorn
+    cwd: api
+    why: run-time dependencies
+  - command: uv add --dev pytest httpx ruff
+    cwd: api
+    why: tests and linter

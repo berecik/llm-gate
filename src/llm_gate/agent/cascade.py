@@ -47,6 +47,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from llm_gate.agent.checks import (
     Check,
     CheckResult,
@@ -264,15 +266,13 @@ def classify_project(project: Path, cfg: CascadeConfig) -> tuple[str, str]:
     ``privacy.projects`` (path → class) first, then the project manifest
     (``origin: client`` → ``client``; ``rag: private`` → ``private``;
     ``rag: yes`` → ``shareable``; otherwise ``unmarked``). The deepest match
-    wins. A project in neither is ``unknown``."""
+    wins. A project in neither is ``unknown``. What ``llm-gate new`` recorded
+    for its projects is held against the manifest's answer (:func:`_registered`),
+    and a local class in the project's own file always holds (:func:`file_class`)."""
     project = _real(project)
+    if (configured := configured_class(project, cfg)) is not None:
+        return configured
     best: tuple[int, str, str] | None = None
-    for path, cls in cfg.privacy_projects.items():
-        p = _real(path)
-        if _inside(project, p) and (best is None or len(p.parts) > best[0]):
-            best = (len(p.parts), cls, f"agent.yaml cascade.privacy.projects[{path}]")
-    if best is not None:
-        return best[1], best[2]
     from llm_gate import paths
     from llm_gate.knowledge.manifest import load_manifest, local_host, map_path
 
@@ -298,9 +298,67 @@ def classify_project(project: Path, cfg: CascadeConfig) -> tuple[str, str]:
         else:
             cls = "unmarked"
         best = (len(p.parts), cls, f"manifest {mpath.name}: {e.id}")
-    if best is not None:
-        return best[1], best[2]
-    return "unknown", "in no manifest"
+    cls, why = _registered(project, best or (0, "unknown", "in no manifest"), cfg)
+    if cloud_allowed(cls, cfg) and (own := file_class(project, cfg)) is not None:
+        return own
+    return cls, why
+
+
+def file_class(project: Path, cfg: CascadeConfig) -> tuple[str, str] | None:
+    """The class in ``.llm-gate/project.yaml`` of the project or a folder above
+    it, if that class stays local. The file moves with the project, but anybody
+    can write one: a class that may reach the cloud grants nothing here. A file
+    that cannot be read, or names no known class, counts as ``private``."""
+    from llm_gate.agent.spec import PRIVACY, SPEC_FILE
+
+    project = _real(project)
+    for folder in (project, *project.parents):
+        p = folder / SPEC_FILE
+        cls, why = "private", f"{p} cannot be read, so it stays local"
+        try:
+            data = yaml.safe_load(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("privacy") in PRIVACY:
+                cls, why = data["privacy"], str(p)
+        except (FileNotFoundError, NotADirectoryError):
+            if not p.is_symlink():
+                continue
+        except (OSError, ValueError, RecursionError, yaml.YAMLError):
+            pass
+        if not cloud_allowed(cls, cfg):
+            return cls, why
+    return None
+
+
+def configured_class(project: Path, cfg: CascadeConfig) -> tuple[str, str] | None:
+    """What ``cascade.privacy.projects`` says about the project, if anything."""
+    project = _real(project)
+    best: tuple[int, str, str] | None = None
+    for path, cls in cfg.privacy_projects.items():
+        p = _real(path)
+        if _inside(project, p) and (best is None or len(p.parts) > best[0]):
+            best = (len(p.parts), cls, f"agent.yaml cascade.privacy.projects[{path}]")
+    return None if best is None else (best[1], best[2])
+
+
+def _registered(project: Path, found: tuple[int, str, str], cfg: CascadeConfig) -> tuple[str, str]:
+    """``found`` (depth, class, source), unless the registry of ``llm-gate
+    new`` makes the project more local, or holds the person's own choice for
+    exactly this project (:mod:`.privacy_registry`)."""
+    from llm_gate.agent import privacy_registry as reg
+
+    depth, cls, why = found
+    try:
+        e = reg.lookup(project)
+    except reg.RegistryError as exc:
+        if not cloud_allowed(cls, cfg):
+            return cls, why
+        return "private", f"the privacy registry cannot be read, so it stays local ({exc})"
+    if e is not None:
+        chosen = e.confirmed and e.path == project and len(e.path.parts) >= depth
+        more_local = cloud_allowed(cls, cfg) and not cloud_allowed(e.cls, cfg)
+        if chosen or more_local:
+            return e.cls, "chosen in llm-gate new" if e.confirmed else "set by llm-gate new"
+    return cls, why
 
 
 def cloud_allowed(cls: str, cfg: CascadeConfig) -> bool:
@@ -1202,7 +1260,9 @@ __all__ = [
     "classify_project",
     "cloud_allowed",
     "config_from",
+    "configured_class",
     "consult",
+    "file_class",
     "first_prompt",
     "fix_prompt",
     "review_triggers",

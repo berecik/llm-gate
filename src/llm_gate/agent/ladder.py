@@ -56,6 +56,7 @@ from llm_gate.agent.checks import (
     run_checks,
 )
 from llm_gate.agent.headless import RESULT_SCHEMA_VERSION, SetupError, load_settings
+from llm_gate.agent.permissions import path_matches
 from llm_gate.agent.settings import Settings
 from llm_gate.agent.supervisor import (
     Request,
@@ -315,6 +316,7 @@ class Ladder:
     rng: Callable[[], float] = random.random
     worktree_link: list[str] | None = None
     keep_worktree: bool = False
+    protected: tuple[str, ...] = ()  # path globs no task may change (contracts, the judge)
 
     def run(self, job: str) -> LadderResult:
         project = find_root(self.project)
@@ -631,6 +633,12 @@ class _Run:
         level = task.start_level or (
             "1b" if self.cfg.large_starts_deep and task.size == "large" else "1"
         )
+        worker = self.ladder.worker
+        if protected := self.ladder.protected:
+            # An early refusal; the change itself is looked at in integrate().
+            worker = replace(worker, deny=(*worker.deny, *(f"write:{p}" for p in protected)))
+            keep = f"Do not change, add or delete these files: {', '.join(protected)}."
+            note = f"{keep}\n\n{note}" if note else keep
         cascade = Cascade(
             self.wt.path,
             replace(
@@ -639,7 +647,7 @@ class _Run:
                 checks_baseline=False,
                 review_enabled=False,  # the whole change is reviewed at the end
             ),
-            worker=self.ladder.worker,
+            worker=worker,
             settings=self.s,
             local_only=self.ladder.local_only,
             plan=False,
@@ -685,22 +693,39 @@ class _Run:
                 o.status = "failed"
                 o.error = "the change touches .llm-gate/ (the project's checks and permissions)"
                 return o
-            problem = self.take(o.diff, moved)
+            touched = self.protected_in(o.files)
+            problem = "" if touched else self.take(o.diff, moved)
+            if touched:
+                problem = f"it changes protected files: {', '.join(touched)}"
             if not problem:
                 o.status = res["status"]
                 return o
             if repairs >= self.cfg.max_repairs or self.meter.remaining() <= 0:
                 o.status = "failed"
-                o.error = f"the change does not fit the other tasks': {problem}"[:600]
+                lead = "" if touched else "the change does not fit the other tasks': "
+                o.error = f"{lead}{problem}"[:600]
                 return o
             repairs += 1
             note = (
-                "This task was done once already, but other tasks changed the project in the "
-                f"meantime and the change does not fit any more:\n{problem[:4000]}\n\nThe earlier "
+                "This task was done once already, but the change was not taken: "
+                if touched
+                else "This task was done once already, but other tasks changed the project in "
+                "the meantime and the change does not fit any more:\n"
+            ) + (
+                f"{problem[:4000]}\n\nThe earlier "
                 f"change, for reference (it is NOT applied here):\n{o.diff[:12000]}"
             )
             res, error = self.attempt(task, note)
             moved = False
+
+    def protected_in(self, files: list[dict[str, str]]) -> list[str]:
+        """The changed files a task had to leave alone, however it changed them."""
+        root = self.wt.path
+        return [
+            f["path"]
+            for f in files
+            if any(path_matches(p, root / f["path"], root) for p in self.ladder.protected)
+        ]
 
     def take(self, diff: str, moved: bool) -> str:
         """Apply one change to the integration worktree; ``""``, or the

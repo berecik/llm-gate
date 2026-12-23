@@ -1,0 +1,806 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Building a new project from its specification (``llm-gate new``). See
+docs/NEW-PROJECT.md.
+
+No templates: the setup commands the person approved create the services with
+each stack's own project generator, and agents write the rest. The judge comes
+first and is not theirs to change. Six stages, one commit each in the *new*
+repository (never pushed); ``--resume`` goes on after the last one:
+
+1. **init** — the repository and the specification.
+2. **setup** — the approved commands (:mod:`.setup_run`).
+3. **judge** — a cascade writes ``make check``, smoke tests, the contracts and
+   acceptance tests; :func:`judge_gate` takes them only when the smoke tests ran
+   and are green and the acceptance tests ran and are red.
+4. **build** — a ladder (:mod:`.ladder`) builds the features. It may not touch
+   the contracts, the acceptance tests, the lock files or the root Makefile.
+5. **accept** — the acceptance tests become checks; what is red gets one more
+   ladder.
+6. **docs** — README and AGENTS.md, then every check once more.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from llm_gate.agent import privacy_registry
+from llm_gate.agent.cascade import (
+    CASCADE_EXIT,
+    Cascade,
+    CascadeConfig,
+    LocalWorker,
+    Parent,
+    apply_diff,
+    classify_project,
+    cloud_allowed,
+)
+from llm_gate.agent.checks import (
+    _MAKE_TARGET,
+    CHECKS_FILE,
+    Check,
+    CheckResult,
+    ChecksError,
+    discover,
+    run_checks,
+)
+from llm_gate.agent.headless import SetupError
+from llm_gate.agent.ladder import Ladder, LadderConfig
+from llm_gate.agent.permissions import Policy
+from llm_gate.agent.settings import Settings, user_permissions_file
+from llm_gate.agent.setup_run import (
+    INSTALLERS,
+    Runner,
+    SetupConfig,
+    dependency_dirs,
+    drop_nested_repos,
+    run_setup,
+    run_step,
+    stale_sources,
+)
+from llm_gate.agent.spec import SPEC_FILE, ProjectSpec
+from llm_gate.agent.supervisor import Supervisor
+from llm_gate.agent.workspace import _GIT_ID, WorkspaceError, git, snapshot, tree_diff
+
+STAGES = ("init", "setup", "judge", "build", "accept", "docs")
+RESULT_VERSION = 1
+_TRAILER = "llm-gate-stage"
+_CHECK_TIMEOUT_S = 900
+#: Characters of a test run that are read for its counts.
+_GATE_OUTPUT = 200_000
+_USABLE = ("ok", "unreviewed")
+
+LOCKFILES = (
+    ("uv.lock", "poetry.lock", "Pipfile.lock", "pdm.lock", "requirements.lock")
+    + ("package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock")
+    + ("bun.lock", "bun.lockb", "Cargo.lock", "go.sum", "Gemfile.lock", "composer.lock")
+    + ("gradle.lockfile", "packages.lock.json", "pubspec.lock")
+)
+
+GITIGNORE = """\
+# written by llm-gate new
+.venv/
+node_modules/
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+target/
+dist/
+coverage/
+.coverage
+.env
+.env.local
+*.sqlite3
+*.db
+*.log
+"""
+
+
+@dataclass
+class NewConfig:
+    max_turns: int = 12
+    max_time_s: float = 21600.0
+    max_supervisor_calls: int = 12
+    judge_rounds: int = 3
+    accept_repairs: int = 1
+    setup: SetupConfig = field(default_factory=SetupConfig)
+
+    @classmethod
+    def from_config(cls, cfg: Mapping[str, Any] | None) -> NewConfig:
+        c = dict(cfg or {})
+        return cls(
+            max_turns=max(1, int(c.get("max_turns", cls.max_turns))),
+            max_time_s=float(c.get("max_time_s", cls.max_time_s)),
+            max_supervisor_calls=int(c.get("max_supervisor_calls", cls.max_supervisor_calls)),
+            judge_rounds=max(1, int(c.get("judge_rounds", cls.judge_rounds))),
+            accept_repairs=max(0, int(c.get("accept_repairs", cls.accept_repairs))),
+            setup=SetupConfig.from_config(c.get("setup")),
+        )
+
+
+class StageError(Exception):
+    """A stage could not be finished. What earlier stages did is committed."""
+
+
+# -- did tests run? --------------------------------------------------------------------------
+
+_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_COUNT = re.compile(r"(\d+) (passed|failed)\b")
+_TAP = re.compile(r"^\W*(pass|fail) (\d+)$")  # node --test
+_FILES = re.compile(r"^\W*(Test Files|Test Suites|Snapshots)\b")
+_UNITTEST = re.compile(r"^Ran (\d+) tests? in", re.MULTILINE)
+_UNITTEST_BAD = re.compile(r"\b(?:failures|errors)=(\d+)")
+
+
+def count_tests(output: str) -> tuple[int, int]:
+    """(passed, failed) tests from the runners' own summaries: pytest, vitest,
+    jest, playwright, cargo, ``go test -v``, ``node --test``, unittest. A runner
+    not known here counts nothing, so its result is not believed."""
+    text = _ANSI.sub("", output)
+    passed = failed = 0
+    for line in text.splitlines():
+        if _FILES.search(line):
+            continue
+        for n, word in _COUNT.findall(line):
+            passed += int(n) if word == "passed" else 0
+            failed += int(n) if word == "failed" else 0
+        if m := _TAP.match(line):
+            passed += int(m[2]) if m[1] == "pass" else 0
+            failed += int(m[2]) if m[1] == "fail" else 0
+        passed += line.lstrip().startswith("--- PASS:")
+        failed += line.lstrip().startswith("--- FAIL:")
+    if "_FailedTest" not in text:  # a module that could not be imported ran nothing
+        ran = sum(int(n) for n in _UNITTEST.findall(text))
+        bad = sum(int(n) for n in _UNITTEST_BAD.findall(text)) if ran else 0
+        passed, failed = passed + max(0, ran - bad), failed + bad
+    return passed, failed
+
+
+SMOKE = Check("smoke", "make smoke", _CHECK_TIMEOUT_S)
+CHECK = Check("check", "make check", _CHECK_TIMEOUT_S)
+ACCEPTANCE = Check("acceptance", "make acceptance", _CHECK_TIMEOUT_S)
+
+
+def judge_gate(
+    root: Path, spec: ProjectSpec, run: Callable[[list[Check]], list[CheckResult]]
+) -> list[str]:
+    """What is wrong with the judge, before anything is built; ``[]`` = good."""
+    out = []
+    makefile = root / "Makefile"
+    text = makefile.read_text(encoding="utf-8", errors="replace") if makefile.is_file() else ""
+    targets = set(_MAKE_TARGET.findall(text))
+    if gone := [t for t in ("check", "smoke", "acceptance") if t not in targets]:
+        return [f"the root Makefile has no target {', '.join(gone)}"]
+    for c in spec.contracts:
+        p = root / c.path
+        if not p.is_file() or not p.read_text(encoding="utf-8", errors="replace").strip():
+            out.append(f"the contract {c.path} is missing or empty")
+        elif p.suffix in (".yaml", ".yml", ".json"):
+            try:
+                yaml.safe_load(p.read_text(encoding="utf-8"))
+            except (yaml.YAMLError, UnicodeDecodeError) as exc:
+                out.append(f"the contract {c.path} cannot be read: {str(exc)[:300]}")
+    tests = "\n".join(
+        p.read_text(encoding="utf-8", errors="replace")
+        for p in sorted((root / "acceptance").rglob("*"))
+        if p.is_file() and p.stat().st_size < 1_000_000 and "__pycache__" not in p.parts
+    )
+    out += [
+        f"no acceptance test names the feature {f.id} (put the id into the test's name)"
+        for f in spec.features
+        if not re.search(rf"(?<![A-Za-z0-9]){re.escape(f.id)}(?![A-Za-z0-9])", tests)
+    ]
+    if out:
+        return out
+    check, smoke, acceptance = run([CHECK, SMOKE, ACCEPTANCE])
+    for r in (check, smoke, acceptance):
+        if "is up to date" in r.output and r.ok:
+            out.append(f"`{r.command}` ran nothing: declare the target .PHONY in the Makefile")
+        if r.status in ("refused", "error", "timeout"):
+            out.append(f"`{r.command}`: {r.status}\n{r.output[-1500:]}")
+    if out:
+        return out
+    passed, failed = count_tests(smoke.output)
+    need = max(1, len(spec.services))
+    if not smoke.ok or failed:
+        out.append(f"`make smoke` must be green:\n{smoke.output[-3000:]}")
+    elif passed < need:
+        out.append(
+            f"`make smoke` shows {passed} passed test(s); at least {need} must run (one for each "
+            "service), and the test runner's own summary must be in the output"
+        )
+    if not check.ok:
+        out.append(
+            f"`make check` must be green before the features are built:\n{check.output[-3000:]}"
+        )
+    passed, failed = count_tests(acceptance.output)
+    if acceptance.ok:
+        out.append(
+            "`make acceptance` is green although nothing is built yet: its tests prove nothing, "
+            "or make hides their exit code"
+        )
+    elif failed < len(spec.features):
+        out.append(
+            f"`make acceptance` shows {failed} failed test(s), {passed} passed; every one of the "
+            f"{len(spec.features)} features needs a test that runs and fails now. A test file that "
+            f"cannot be loaded does not count:\n{acceptance.output[-3000:]}"
+        )
+    return out
+
+
+# -- what the agents are told ----------------------------------------------------------------
+
+
+def describe(spec: ProjectSpec) -> str:
+    """The specification as the agents read it."""
+    d = spec.as_dict()
+    for k in ("version", "privacy", "setup"):
+        d.pop(k)
+    return yaml.safe_dump(
+        {k: v for k, v in d.items() if v}, sort_keys=False, allow_unicode=True, width=100
+    )
+
+
+_INSTALLED = (
+    "All dependencies are installed already, and nothing can be installed now. If you need "
+    "something that is not there, do without it or say so in your final reply.\n"
+    ".venv and node_modules may be links to a shared folder: never change what is in them, and "
+    "use the tools in them directly (`.venv/bin/python -m pytest`, `npm test`), not commands "
+    "that synchronise first (`uv run` needs --no-sync)."
+)
+
+
+def judge_job(spec: ProjectSpec) -> str:
+    ids = ", ".join(f.id for f in spec.features)
+    contracts = ", ".join(c.path for c in spec.contracts)
+    wanted = f"\n4. The contracts between the services: {contracts}." if contracts else ""
+    return f"""\
+This is a new project. Its services were just created with their stacks' own generators; no \
+feature exists yet. Prepare how the project will be judged. Do NOT build the features.
+
+The specification:
+{describe(spec)}
+Write:
+1. A root Makefile with the targets `check` (formatters in check mode, linters, type checkers, \
+the unit tests and the smoke tests of every service), `smoke` and `acceptance`, all three \
+declared .PHONY (folders have the same names). No target may hide an exit code or cut a test \
+runner's summary.
+2. Smoke tests: for every service at least one real test that it starts (or loads) and answers. \
+`make check` and `make smoke` must pass at the end of this task. Change the generated code \
+only as far as that needs.
+3. Acceptance tests in the folder acceptance/, run by `make acceptance` only, never by `make \
+check`. They look at the project from outside: they start the real program or services on a \
+free port, use only commands and requests, and stop them again. They must not import the \
+project's code, so that they can load now. Cover every line of `acceptance` in the \
+specification. Every test's name holds the id of its feature ({ids}), for example \
+`test_{spec.features[0].id}_...`. They must run and FAIL now, because nothing is built.{wanted}
+
+Later agents build against these files and cannot change them, so they must say exactly what \
+is expected: names, paths, status codes, the command that starts each service.
+
+{_INSTALLED}"""
+
+
+def build_job(spec: ProjectSpec) -> str:
+    return f"""\
+Build the features of this new project. The services exist, but do nothing yet.
+
+The specification:
+{describe(spec)}
+- The root Makefile, the contracts and the tests in acceptance/ are given. Build to them and \
+do not change them. `make acceptance` shows what is still missing; it is red until all is done.
+- Every feature needs unit tests of its own, run by `make check`, which must stay green.
+- Under `conventions` is how the owner usually builds; follow it where it fits.
+
+{_INSTALLED}"""
+
+
+def accept_job(spec: ProjectSpec) -> str:
+    return f"""\
+The features of this new project are built, but `make acceptance` still fails. Find out why \
+and fix the project. The tests in acceptance/, the contracts and the root Makefile are given: \
+do not change them.
+
+The specification:
+{describe(spec)}
+{_INSTALLED}"""
+
+
+def docs_job(spec: ProjectSpec) -> str:
+    return f"""\
+Write the documentation of this new project; change nothing else. Read the code first and \
+describe what is there, not what was planned.
+- README.md: what it is, what it needs, how to install, start and use it, the folders.
+- AGENTS.md: rules for coding agents: the layout, the commands (`make check`, `make smoke`, \
+`make acceptance`), the conventions of the code, and that the contracts, acceptance/ and \
+.llm-gate/ are changed only when the owner asks.
+Name only make targets and commands that exist.
+
+The specification it was built from:
+{describe(spec)}"""
+
+
+def docs_problems(root: Path) -> list[str]:
+    out = []
+    targets = set(_MAKE_TARGET.findall((root / "Makefile").read_text(encoding="utf-8")))
+    for name in ("README.md", "AGENTS.md"):
+        p = root / name
+        text = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
+        if "make check" not in text:
+            out.append(f"{name} is missing or does not name `make check`")
+        code = "\n".join(re.findall(r"```.*?```", text, re.DOTALL))
+        named = re.findall(r"`make ([a-z][\w.-]*)", text)
+        named += re.findall(r"^\s*(?:\$ )?make ([a-z][\w.-]*)", code, re.MULTILINE)
+        if gone := sorted(set(named) - targets):
+            out.append(f"{name} names make targets that do not exist: {', '.join(gone)}")
+    return out
+
+
+# -- the generator ---------------------------------------------------------------------------
+
+
+@dataclass
+class Stage:
+    name: str
+    status: str = "ok"  # ok | unreviewed | failed | done (in an earlier run)
+    seconds: float = 0.0
+    detail: str = ""
+    commit: str = ""
+    runs: list[dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass
+class GenerateResult:
+    data: dict[str, Any]
+
+    @property
+    def status(self) -> str:
+        return str(self.data["status"])
+
+    @property
+    def exit_code(self) -> int:
+        return int(self.data["exit_code"])
+
+
+def protected_paths(spec: ProjectSpec) -> tuple[str, ...]:
+    # GNU make reads the other two spellings before "Makefile".
+    return (
+        *("Makefile", "GNUmakefile", "makefile", "acceptance/**"),
+        *(c.path for c in spec.contracts),
+        *(f"**/{name}" for name in LOCKFILES),
+    )
+
+
+def state_file(root: Path) -> Path:
+    """What a resumed run must know and the project need not: the commands the
+    person approved, and which of them have run."""
+    return root / ".git" / "llm-gate" / "new.json"
+
+
+def read_state(root: Path) -> dict[str, list[str]]:
+    try:
+        data = json.loads(state_file(root).read_text(encoding="utf-8"))
+        return {k: [str(x) for x in data.get(k) or []] for k in ("approved", "ran")}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {"approved": [], "ran": []}
+
+
+def write_state(root: Path, state: dict[str, list[str]]) -> None:
+    p = state_file(root)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def stages_done(root: Path) -> list[str]:
+    if not (root / ".git").exists():
+        return []
+    fmt = f"--format=%(trailers:key={_TRAILER},valueonly)"
+    r = git(root, "log", fmt, check=False)
+    found = set(r.stdout.split())
+    return [s for s in STAGES if s in found]
+
+
+@dataclass
+class Generator:
+    """Builds ``spec`` in ``root``. ``approved`` are the setup commands the
+    person allowed; ``supervisors`` and ``setup_runner`` replace the real ones
+    in tests."""
+
+    root: Path
+    spec: ProjectSpec
+    cfg: NewConfig
+    ladder_cfg: LadderConfig
+    cascade_cfg: CascadeConfig
+    settings: Settings
+    worker: LocalWorker = field(default_factory=LocalWorker)
+    approved: list[str] = field(default_factory=list)
+    confirmed: bool = False  # the person chose ``spec.privacy``
+    local_only: bool = False
+    say: Callable[[str], None] = lambda _t: None
+    supervisors: dict[str, list[Supervisor]] | None = None
+    setup_runner: Runner = run_step
+
+    def __post_init__(self) -> None:
+        self.root = Path(os.path.realpath(self.root))
+        self.started = time.monotonic()
+        self.deadline = self.started + self.cfg.max_time_s
+        self.calls_left = self.cfg.max_supervisor_calls
+        self.stages: list[Stage] = []
+        self.notices: list[str] = []
+        self.refused_installs: list[str] = []
+        self.privacy = ("private", "not decided yet")
+        self.links: list[str] = []
+
+    # -- the run -------------------------------------------------------------------------
+    def run(self) -> GenerateResult:
+        done = stages_done(self.root)
+        if "init" not in done or self.confirmed:
+            # Before anything else: an unlisted project may reach the cloud.
+            if not self.confirmed and cloud_allowed(self.spec.privacy, self.cascade_cfg):
+                self.spec = replace(self.spec, privacy="private")
+            privacy_registry.record(self.root, self.spec.privacy, confirmed=self.confirmed)
+        self.privacy = classify_project(self.root, self.cascade_cfg)
+        allow = ("bash:make check", "bash:make smoke", "bash:make acceptance")
+        # Code written after private passages could reach Claude in a diff.
+        private = False if cloud_allowed(self.privacy[0], self.cascade_cfg) else None
+        self.worker = replace(
+            self.worker, allow=(*self.worker.allow, *allow), knowledge_private=private
+        )
+        error = ""
+        for name in STAGES:
+            if name in done:
+                self.stages.append(Stage(name, "done"))
+                continue
+            stage = Stage(name)
+            self.stages.append(stage)
+            self.say(f"[{STAGES.index(name) + 1}/{len(STAGES)}] {name} …")
+            t0 = time.monotonic()
+            try:
+                if self.remaining() <= 0:
+                    raise StageError(f"new.max_time_s {self.cfg.max_time_s:g} reached")
+                self.links = dependency_dirs(self.root)
+                getattr(self, f"stage_{name}")(stage)
+                stage.commit = self.commit(name)
+            except (
+                *(StageError, SetupError, WorkspaceError, ChecksError),
+                *(OSError, ValueError, subprocess.SubprocessError),
+            ) as exc:
+                stage.status, stage.detail = "failed", str(exc)
+                error = f"{name}: {exc}"
+            stage.seconds = round(time.monotonic() - t0, 2)
+            self.say(f"      {stage.status}" + (f": {stage.detail}" if stage.detail else ""))
+            if error:
+                break
+        return self.result(error)
+
+    def remaining(self) -> float:
+        return self.deadline - time.monotonic()
+
+    def result(self, error: str) -> GenerateResult:
+        unreviewed = any(s.status == "unreviewed" for s in self.stages)
+        status = "failed" if error else "unreviewed" if unreviewed else "ok"
+        cls, why = self.privacy
+        return GenerateResult(
+            {
+                "version": RESULT_VERSION,
+                "kind": "new",
+                "status": status,
+                "exit_code": CASCADE_EXIT[status],
+                "error": error,
+                "project": str(self.root),
+                "name": self.spec.name,
+                "privacy": {
+                    "class": cls,
+                    "source": why,
+                    "cloud_allowed": not self.local_only and cloud_allowed(cls, self.cascade_cfg),
+                },
+                "stages": [vars(s) for s in self.stages],
+                "supervisor_calls": self.cfg.max_supervisor_calls - self.calls_left,
+                "refused_installs": self.refused_installs,
+                "notices": self.notices,
+                "wall_s": round(time.monotonic() - self.started, 2),
+            }
+        )
+
+    # -- shared pieces -------------------------------------------------------------------
+    def commit(self, name: str) -> str:
+        git(self.root, "add", "-A")
+        message = f"llm-gate new: {name}\n\n{_TRAILER}: {name}"
+        args = ("commit", "--no-gpg-sign", "--allow-empty", "-q", "-m", message)
+        git(self.root, *args, env=_GIT_ID)
+        return git(self.root, "rev-parse", "--short", "HEAD").stdout.strip()
+
+    def checks(self, checks: list[Check]) -> list[CheckResult]:
+        """Run checks in the project; files they leave behind are taken out."""
+        try:
+            policy = Policy.load(self.root, self.settings.permissions, user_permissions_file())
+        except ValueError as exc:
+            raise SetupError(f"permissions: {exc}") from exc
+        for c in checks:
+            policy.grant("bash", c.command)
+        before = snapshot(self.root)
+        res = run_checks(
+            checks, self.root, policy, output_chars=_GATE_OUTPUT, deadline=self.deadline
+        )
+        left, _ = tree_diff(self.root, before, snapshot(self.root))
+        if err := apply_diff(self.root, left, reverse=True):
+            raise WorkspaceError(f"cannot take back what the checks wrote: {err}")
+        return res
+
+    def cascade(self, job: str, stage: Stage, *, judged: bool) -> dict[str, Any]:
+        """One cascade on the project. ``judged: False`` = the checks it is
+        there to write do not exist yet, so none are looked for."""
+        parent = Parent("new", stage.name, self.root, self.privacy, (), "none")
+        c = self.cascade_cfg
+        res = (
+            Cascade(
+                self.root,
+                replace(
+                    c,
+                    max_supervisor_calls=min(c.max_supervisor_calls, self.calls_left),
+                    max_time_s=max(1.0, min(c.max_time_s, self.remaining())),
+                ),
+                worker=self.worker,
+                settings=self.settings,
+                local_only=self.local_only,
+                plan=False,
+                supervisors=self.supervisors,
+                worktree_link=self.links,
+                parent=None if judged else parent,
+                start_level="1b",
+            )
+            .run(job)
+            .data
+        )
+        self.account(res, stage)
+        return res
+
+    def ladder(self, job: str, stage: Stage) -> dict[str, Any]:
+        if not discover(self.root)[0]:
+            raise StageError("the project has no checks, so nothing could judge the work")
+        c = self.ladder_cfg
+        res = (
+            Ladder(
+                self.root,
+                replace(
+                    c,
+                    max_supervisor_calls=min(c.max_supervisor_calls, self.calls_left),
+                    max_time_s=max(1.0, min(c.max_time_s, self.remaining())),
+                ),
+                self.cascade_cfg,
+                worker=self.worker,
+                settings=self.settings,
+                local_only=self.local_only,
+                supervisors=self.supervisors,
+                worktree_link=self.links,
+                protected=protected_paths(self.spec),
+            )
+            .run(job)
+            .data
+        )
+        self.account(res, stage)
+        if res["status"] == "failed" and res["diff"]:
+            kept = state_file(self.root).with_name(f"{stage.name}-failed.diff")
+            kept.parent.mkdir(parents=True, exist_ok=True)
+            kept.write_text(res["diff"], encoding="utf-8")
+            self.notices.append(f"the work of the finished tasks, not applied: {kept}")
+        return res
+
+    def account(self, res: dict[str, Any], stage: Stage) -> None:
+        self.calls_left -= int(res["supervisor_calls"])
+        self.notices += [n for n in res["notices"] if n not in self.notices]
+        for r in res["refused"]:
+            target = str(r.get("target") or "")
+            install = r.get("tool") == "bash" and target.split(" ")[0] in INSTALLERS
+            if install and target not in self.refused_installs:
+                self.refused_installs.append(target)
+        kind = str(res["kind"])
+        stage.runs.append(
+            {
+                "kind": kind,
+                "id": res[kind],
+                **{
+                    k: res[k]
+                    for k in ("status", "error", "chain_end", "by_level", "rounds")
+                    + ("supervisor_calls", "cost", "wall_s")
+                },
+            }
+        )
+        if res["status"] == "unreviewed":
+            stage.status = "unreviewed"
+            stage.detail = str(((res["chain_end"] or {}).get("cut") or {}).get("why") or "")
+
+    def take(self, res: dict[str, Any]) -> None:
+        if err := apply_diff(self.root, res["diff"]):
+            raise StageError(f"the change cannot be applied: {err}")
+
+    def write_checks(self, checks: list[Check]) -> None:
+        rows = [{"name": c.name, "command": c.command, "timeout_s": c.timeout_s} for c in checks]
+        head = "# What judges every change. Agents cannot edit this folder.\n"
+        text = head + yaml.safe_dump({"checks": rows}, sort_keys=False)
+        (self.root / CHECKS_FILE).write_text(text, encoding="utf-8")
+
+    # -- the stages ----------------------------------------------------------------------
+    def stage_init(self, stage: Stage) -> None:
+        own = self.root / ".llm-gate"
+        own.mkdir(parents=True, exist_ok=True)
+        if not (self.root / ".git").exists():
+            git(self.root, "init", "-q", "-b", "main")
+        write_state(self.root, {"approved": self.approved, "ran": []})
+        (self.root / ".gitignore").write_text(GITIGNORE, encoding="utf-8")
+        (self.root / SPEC_FILE).write_text(self.spec.to_yaml(), encoding="utf-8")
+        rules = {"allow": {"bash": [SMOKE.command, ACCEPTANCE.command]}}
+        (own / "permissions.yaml").write_text(yaml.safe_dump(rules), encoding="utf-8")
+
+    def stage_setup(self, stage: Stage) -> None:
+        state = read_state(self.root)
+        state["approved"] = list(dict.fromkeys([*state["approved"], *self.approved]))
+        write_state(self.root, state)
+        # The same command may be there twice (one per service): keep the folder.
+        keys = [f"{s.cwd}: {s.command}" for s in self.spec.setup]
+        todo = [s for s, k in zip(self.spec.setup, keys, strict=True) if k not in state["ran"]]
+
+        def ran(step: Any) -> None:
+            state["ran"].append(f"{step.cwd}: {step.command}")
+            write_state(self.root, state)
+
+        results = run_setup(
+            todo,
+            self.root,
+            self.cfg.setup,
+            approved=state["approved"],
+            base=self.settings.permissions,
+            user_file=user_permissions_file(),
+            deadline=self.deadline,
+            runner=self.setup_runner,
+            done=ran,
+        )
+        stage.runs = [r.as_dict() for r in results]
+        if results and results[-1].status != "ok":
+            r = results[-1]
+            raise StageError(f"`{r.command}` in {r.cwd}: {r.status}\n{r.output[-2000:]}")
+        for where in drop_nested_repos(self.root):
+            self.notices.append(f"a generator started its own git repository in {where}; removed")
+        self.links = dependency_dirs(self.root)
+        if stale := stale_sources(self.root, self.links):
+            raise StageError(
+                "the project itself is installed into its dependencies, so tests in a worktree "
+                f"would run the old code: {', '.join(stale[:5])}. Install the dependencies only "
+                "(for example `uv sync --no-install-project`, no npm workspaces)"
+            )
+        names = git(self.root, "ls-files", "-co", "--exclude-standard").stdout.splitlines()
+        if self.spec.setup and not any(Path(n).name in LOCKFILES for n in names):
+            self.notices.append("setup left no lock file: the dependencies' versions are not fixed")
+
+    def stage_judge(self, stage: Stage) -> None:
+        problems = [] if not (self.root / "Makefile").is_file() else self.gate()
+        if (self.root / "Makefile").is_file() and not problems:
+            stage.detail = "the judge was there already"
+        else:
+            self.write_judge(stage, problems)
+        self.write_checks([CHECK, SMOKE])
+
+    def gate(self) -> list[str]:
+        return judge_gate(self.root, self.spec, self.checks)
+
+    def write_judge(self, stage: Stage, problems: list[str]) -> None:
+        for _ in range(self.cfg.judge_rounds):
+            if self.remaining() <= 0:
+                break
+            job = judge_job(self.spec)
+            if problems:
+                job += "\n\nSome of it is there already, but this is wrong:\n" + "\n".join(
+                    f"- {p}" for p in problems
+                )
+            stage.status, stage.detail = "ok", ""
+            res = self.cascade(job, stage, judged=False)
+            if res["status"] not in (*_USABLE, "no_change"):
+                raise StageError(f"the judge could not be written: {res['error']}")
+            if any(f["path"].startswith(".llm-gate/") for f in res["files_changed"]):
+                problems = ["the change touched .llm-gate/, so none of it was taken"]
+                continue
+            self.take(res)
+            problems = self.gate()
+            if not problems:
+                return
+        raise StageError(
+            "the judge is not good enough to build on (its files are left uncommitted; mend them "
+            "and use --resume):\n" + "\n".join(f"- {p}" for p in problems)
+        )
+
+    def stage_build(self, stage: Stage) -> None:
+        res = self.ladder(build_job(self.spec), stage)
+        if res["status"] not in _USABLE:
+            raise StageError(self.why(res))
+        self.take(res)
+
+    def why(self, res: dict[str, Any]) -> str:
+        out = str(res["error"] or res["stop_reason"])
+        if self.refused_installs:
+            out += (
+                "; agents wanted to install packages: "
+                + ", ".join(self.refused_installs[:5])
+                + " (install them in the project yourself, then use --resume)"
+            )
+        return out
+
+    def stage_accept(self, stage: Stage) -> None:
+        checks_file = self.root / CHECKS_FILE
+        before = checks_file.read_text(encoding="utf-8")
+        try:
+            self.write_checks([CHECK, SMOKE, ACCEPTANCE])
+            left = self.cfg.accept_repairs
+            while problem := self.not_accepted():
+                if left <= 0:
+                    raise StageError(f"the acceptance tests fail:\n{problem}")
+                left -= 1
+                stage.status, stage.detail = "ok", ""
+                res = self.ladder(accept_job(self.spec), stage)
+                if res["status"] not in _USABLE:
+                    raise StageError(f"the acceptance tests fail; {self.why(res)}")
+                self.take(res)
+        except BaseException:
+            checks_file.write_text(before, encoding="utf-8")
+            raise
+
+    def not_accepted(self) -> str:
+        res = self.checks([CHECK, SMOKE, ACCEPTANCE])
+        if bad := [r for r in res if not r.ok]:
+            return "\n".join(f"`{r.command}`: {r.status}\n{r.output[-2000:]}" for r in bad)
+        passed, _ = count_tests(res[-1].output)
+        if passed < len(self.spec.features):
+            return f"`make acceptance` shows only {passed} passed test(s)"
+        return ""
+
+    def stage_docs(self, stage: Stage) -> None:
+        problems: list[str] = []
+        for _ in range(2):
+            job = docs_job(self.spec)
+            if problems:
+                job += "\n\nThis was wrong:\n" + "\n".join(f"- {p}" for p in problems)
+            stage.status, stage.detail = "ok", ""
+            res = self.cascade(job, stage, judged=True)
+            if res["status"] not in (*_USABLE, "no_change"):
+                raise StageError(f"the documentation could not be written: {res['error']}")
+            other = [
+                f["path"]
+                for f in res["files_changed"]
+                if not (f["path"].endswith(".md") or f["path"].startswith("docs/"))
+                or f["path"].startswith(("acceptance/", ".llm-gate/"))
+            ]
+            if other:
+                problems = [f"only documentation may change, not {', '.join(other[:5])}"]
+                continue
+            self.take(res)
+            problems = docs_problems(self.root)
+            if not problems:
+                break
+        if problems:
+            raise StageError("; ".join(problems))
+        if problem := self.not_accepted():
+            raise StageError(f"the finished project does not pass its checks:\n{problem}")
+
+
+__all__ = [
+    "STAGES",
+    "GenerateResult",
+    "Generator",
+    "NewConfig",
+    "StageError",
+    "count_tests",
+    "docs_problems",
+    "judge_gate",
+    "protected_paths",
+    "read_state",
+    "stages_done",
+]

@@ -1,0 +1,223 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+# A new project: `llm-gate new`
+
+A conversation with a local model ends in a specification that you confirm.
+Then agents build the project from it. There are no templates and no fixed
+questions: each stack's own project generator creates the services, and
+agents write the rest. What judges the work is written first, and the agents
+that build the features cannot change it.
+
+```sh
+llm-gate new shop                                # talk, confirm, build
+llm-gate new shop -p "…"                         # no conversation: the model decides
+llm-gate new shop -p "…" --spec-only > shop.yaml # only the specification
+llm-gate new shop --spec shop.yaml --allow-setup # build from a file, unattended
+llm-gate new shop --resume                       # go on after the last finished stage
+```
+
+| Option | |
+|---|---|
+| `DIR` | the project's folder; it must not exist yet, or be empty |
+| `-p TEXT` | what to build, without a conversation (`-` = standard input) |
+| `--spec FILE` | build from this specification (§3) |
+| `--spec-only` | print the specification and create nothing |
+| `--allow-setup` | approve all setup commands; needed when nobody can be asked |
+| `--privacy CLASS` | `private` (default), `client` or `shareable` (§5) |
+| `--resume` | go on after the last finished stage |
+| `--local-only` | never ask Claude in this run |
+| `-m NAME`, `--deep-model NAME` | the local models, as for `--cascade` |
+| `--output json` | the result as JSON (§6) |
+
+It needs `git` and `make`, bubblewrap for the setup commands, and a gate that
+serves a local coding model.
+
+## 1. The conversation
+
+The deep local model (`cascade.models.deep`) asks; when the gate does not
+serve it, the fast one does, and says so. Claude is never asked here. The
+model can write no file and run no command.
+
+Each turn it says what it now knows and what is still open. Code checks the
+parts and tells the model what is missing. The conversation ends when nothing
+is missing and nothing is open, when you answer `/done`, or after
+`new.max_turns`. Then the model decides the rest; every question you did not
+answer is listed under `assumptions`. `/quit` leaves; nothing is created.
+
+Then the knowledge base is searched for how you usually build this kind of
+service. What the model finds goes into `conventions` as one sentence with its
+source (project and path, no code). A source that was not among the passages is
+dropped. Only shareable passages are searched, because you choose the privacy
+class later, and it may be one that reaches Claude.
+
+## 2. Your word
+
+You see the whole specification, the folder, the privacy class and what it
+costs. Answer `yes`, `edit` (in `$EDITOR`), `privacy CLASS`, `talk` (go on with
+the conversation) or `quit`. Nothing exists on disk before `yes`.
+
+Then you see every setup command in full and approve all of them, go through
+them one by one, or edit them. A specification cannot approve its own commands.
+
+## 3. The specification — `.llm-gate/project.yaml`
+
+```yaml
+version: 1
+name: todo
+summary: A to-do list with an API and a web page.
+privacy: private
+services:
+- {id: api, path: api, stack: "Python, FastAPI, pytest", role: the API, depends_on: []}
+- {id: web, path: web, stack: "TypeScript, React, vitest", role: the page, depends_on: [api]}
+contracts:
+- {path: contracts/api.yaml, provider: api, consumers: [web]}
+features:
+- id: f1
+  text: Add a to-do.
+  acceptance: ['POST /todos with {"title": "milk"} answers 201 with an id']
+constraints: []
+conventions: []
+assumptions: []
+setup:
+- {command: uv init --bare --name todo-api, cwd: api, why: the project file}
+```
+
+Needed are `summary`, at least one service with `stack` and `role`, at least
+one feature with `acceptance`, and a contract when one service uses another.
+Paths stay inside the project.
+
+## 4. The stages
+
+Each finished stage is one commit in the *new* repository. Nothing is pushed
+and no remote is set. `--resume` goes on after the last commit; within the
+setup it goes on with the command that failed.
+
+| Stage | What | Goes on when |
+|---|---|---|
+| `init` | repository, `.gitignore`, the specification, the privacy class | |
+| `setup` | your approved commands | every command succeeded |
+| `judge` | a cascade writes a root `Makefile` (`check`, `smoke`, `acceptance`), smoke tests, contracts and acceptance tests | the gate below |
+| `build` | a ladder ([LADDER.md](LADDER.md)) builds the features | its checks pass |
+| `accept` | the acceptance tests become checks; red ones get `new.accept_repairs` more ladders | all are green |
+| `docs` | a cascade writes `README.md` and `AGENTS.md` | the make targets they name exist, all checks pass |
+
+**The gate for the judge.** Tests that pass without testing anything are worse
+than none. So the judge counts only when `make check` is green, `make smoke` is
+green and ran at least one test per service, `make acceptance` is *red* and at
+least one test per feature ran and failed, an acceptance test names every
+feature's id, and the contracts exist and can be read. The numbers come from
+the test runner's own summary (pytest, unittest, vitest, jest, cargo, `go test
+-v`, `node --test`); a runner that is not known counts as zero tests. The
+reasons go back to the model up to `new.judge_rounds` times in all. When it
+still fails, its files stay there uncommitted: mend them and use `--resume`.
+
+**What the builders cannot change:** the root `Makefile`, the contracts,
+`acceptance/`, every lock file and `.llm-gate/`. Writing there is refused, and
+every task's change is compared afterwards, so a change made through a command
+is found too. Such a task is done once more, then it fails.
+
+**Setup commands** are the only step that installs anything. An approved
+command is still held against the permission rules
+([CODING-AGENT.md](CODING-AGENT.md) §3). Your approval lifts only the shipped
+denies of package installs. Your own deny rules, `sudo`, `git push`, `curl … |
+sh`, writes outside the project and lines that cannot be read with confidence
+are refused, and a refused command stops the stage.
+
+The commands run in bubblewrap with the network. They see the system
+read-only, the project, and a package cache of llm-gate's own
+(`<state>/agent/package-cache`), not your home directory; the project's `.git`
+and `.llm-gate` are read-only. Toolchains outside `/usr` go into
+`new.setup.tool_dirs` (for Rust from rustup: `~/.rustup`). Without bubblewrap nothing runs, unless you set
+`new.setup.sandbox: false`: the commands then have all of your rights.
+
+Later stages work in git worktrees that share `.venv` and `node_modules` with
+the project. An environment that holds the project itself (an editable install,
+npm workspaces) would test the old code, so it is refused.
+
+## 5. Privacy
+
+A new project is `private` unless you choose otherwise. **What `private`
+costs:** no planning or review by Claude. Local models do everything, and the
+result ends `unreviewed` by design, although its checks are green.
+
+The class is written to `<state>/agent/privacy.jsonl` before any agent works on
+the project, because an unlisted project may reach Claude. An entry can make a
+project more local than the manifest says. It can make it less local only when
+you chose the class yourself (at the confirmation, or with `--privacy`), and
+only for exactly that folder. `cascade.privacy.projects` in the configuration
+wins over it. When the file cannot be read, projects it might concern stay
+local. A `shareable` in a `--spec` file counts only together with `--privacy`.
+
+The project's own `.llm-gate/project.yaml` counts as well, wherever the project
+sits: `private` or `client` there keeps it, and everything in it, local after a
+move or a clone. A file that cannot be read or names no known class counts as
+`private`. `shareable` in the file grants nothing by itself. A moved
+`shareable` project is therefore judged like any other folder: by the
+configuration and the manifest. To change the class later, change the file, and
+for a class that may reach Claude also list the project in
+`cascade.privacy.projects`.
+
+The builders of a `private` project may see private passages of your knowledge
+base. For a class that may reach Claude they see shareable passages only.
+
+## 6. Result and configuration
+
+Exit codes: 0 `ok`, 1 `failed`, 2 bad options or nothing created, 3
+`unreviewed`, 130 interrupted. `--output json` prints `kind: "new"`, `status`,
+`error`, `project`, `privacy`, `stages` (each with `status`, `detail`,
+`seconds`, `commit` and its `runs`), `supervisor_calls`, `refused_installs`
+(packages the agents wanted), `notices` and `resume`. The runs' traces are
+shown by `llm-gate code trace ID`. When a ladder fails, the work of its
+finished tasks is kept as a diff in the project's `.git/llm-gate/`.
+
+`agent.yaml`, `new:`
+
+| Key | Default | |
+|---|---|---|
+| `max_turns` | 12 | turns of the conversation |
+| `max_time_s` | 21600 | the whole generation; a resumed run starts again at zero |
+| `max_supervisor_calls` | 12 | Claude calls of the whole generation |
+| `judge_rounds` | 3 | tries to write a judge that passes the gate |
+| `accept_repairs` | 1 | ladders to mend red acceptance tests |
+| `setup.timeout_s` | 900 | each setup command |
+| `setup.sandbox` | true | false = with all of your own rights |
+| `setup.tool_dirs` | `[]` | toolchains outside `/usr`, read-only in the sandbox |
+
+Models, privacy and review thresholds are the `cascade:` keys, the ladder's
+bounds the `ladder:` keys.
+
+## 7. Coming from a template generator
+
+| You used to | Now |
+|---|---|
+| pick a template and answer its questions | describe the project; stacks are free text |
+| keep house rules in the templates | the knowledge base finds them in your projects; add what must hold to `constraints` |
+| ask a service's own agent | `llm-gate code -C DIR/api`, or `llm-gate code --cascade -p "…"` |
+| add a service | install its dependencies yourself, then `llm-gate code --ladder -p "add a service …"` in the project |
+| upgrade a project to a newer template | there is no template to follow: `llm-gate code --ladder -p "bring the project to …"` |
+| carry a change back into the template | nothing to do: once indexed, the project is an example for the next one |
+
+## 8. Limits of this version
+
+* **Not yet run on live models.** It is tested with a fake model server and two
+  tiny specifications. How good a project a local model builds from nothing is
+  **not measured**. The defaults are guesses.
+* The same class of model writes the acceptance tests and the code. The gate
+  proves that the tests run and can fail, not that they ask for the right
+  thing. Read `acceptance/` before you trust a green result.
+* Two runs of one specification give two different projects. Nothing keeps
+  projects alike over time, as a shared template did.
+* Installs run third-party code. The sandbox keeps your files from them, not
+  the network: they can reach the internet and services on this machine and
+  its network. **Afterwards the installed code runs without that sandbox**,
+  with your rights, whenever checks run or you start the project.
+* Agents cannot install a package that turns out to be missing. The run says
+  which ones they wanted; install them yourself and resume.
+* Counting tests relies on the runners' summaries and can be fooled.
+* Not there yet: adding a service as a command of its own, deployment files,
+  development containers, mobile stacks, several tasks at once, approving new
+  dependencies during the build.
+
+**Planned measurement.** A fixed set of synthetic specifications with *hidden*
+black-box acceptance tests, three repeats each, local models alone and with
+Claude: how many hidden tests pass, how far that is from what the project's own
+checks say, the time, and the highest level that was needed.

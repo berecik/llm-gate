@@ -202,7 +202,12 @@ deepest match wins), else from the project manifest
 ([KNOWLEDGE.md](KNOWLEDGE.md), `privacy.manifest`, default
 `<state>/corpus/manifest.jsonl`): `origin: client` → `client`, `rag: private`
 → `private`, `rag: yes` → `shareable`, other entries → `unmarked`; a project in
-neither is `unknown`. A class in `privacy.local_only` (default `private` and
+neither is `unknown`. For projects made by `llm-gate new`, a class recorded at
+their creation counts as well: it can make the project more local, or less local
+when you chose it yourself ([NEW-PROJECT.md](NEW-PROJECT.md) §5). Last, the
+`privacy` in `.llm-gate/project.yaml` of the project (or of a folder above it)
+can only make it more local; a file that cannot be read counts as `private`.
+`cascade.privacy.projects` wins over all of these. A class in `privacy.local_only` (default `private` and
 `client`) ends at the local levels — no plan, no fix, no review is sent to
 Claude — unless the class is also in `privacy.allow_cloud`. The result says
 so: `chain_end.cut = {kind: privacy, why: …}` and `privacy = {class, source,
