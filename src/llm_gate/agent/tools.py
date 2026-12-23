@@ -16,7 +16,6 @@ import fnmatch
 import json
 import os
 import re
-import signal
 import subprocess
 import time
 from collections.abc import Callable
@@ -26,6 +25,7 @@ from typing import Any
 
 from llm_gate.agent.client import ChatClient, GateError
 from llm_gate.agent.permissions import Decision, Policy, path_matches
+from llm_gate.agent.procgroup import drain, stop_group
 from llm_gate.agent.settings import Settings
 from llm_gate.knowledge.secrets import is_forbidden
 
@@ -547,11 +547,9 @@ def _bash(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         out, _ = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         timed_out = True
-        _kill(proc)
-        out, _ = proc.communicate()
+        out = _kill(proc)
     except KeyboardInterrupt:
         _kill(proc)
-        proc.communicate()
         ctx.commands.append(
             {"command": command, "exit_code": None, "seconds": time.monotonic() - started}
         )
@@ -576,15 +574,10 @@ def _bash(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     )
 
 
-def _kill(proc: subprocess.Popen[bytes]) -> None:
-    try:
-        os.killpg(proc.pid, signal.SIGTERM)
-        try:
-            proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        pass
+def _kill(proc: subprocess.Popen[bytes]) -> bytes:
+    """Stop a command with its process group; what it had written."""
+    stop_group(proc)
+    return drain(proc)
 
 
 def _check_bash(args: dict[str, Any], ctx: ToolContext) -> Decision:

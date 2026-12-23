@@ -253,11 +253,9 @@ def _execute(
         out, _ = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         timed_out = True
-        _kill(proc)
-        out, _ = proc.communicate()
+        out = _kill(proc)
     except KeyboardInterrupt:
         _kill(proc)
-        proc.communicate()
         raise
     status = "timeout" if timed_out else "ok" if proc.returncode == 0 else "failed"
     return SetupResult(

@@ -115,8 +115,9 @@ inside a string are unpacked; tool calls that a model writes as
 `<tool_call>{…}</tool_call>` text are read too.
 
 `bash` never keeps state between calls (each starts in the root), never
-outlives the task's time limit, kills the whole process group on a timeout or
-Ctrl-C, keeps the head and tail of long output, and does not pass the gate
+outlives the task's time limit, stops the whole process group on a timeout or
+Ctrl-C (SIGTERM, SIGKILL after at most 5 s), keeps the head and tail of long
+output, and does not pass the gate
 token or Claude/OpenAI API keys to the command. `PAGER` and `GIT_PAGER` are
 `cat`; git never prompts.
 

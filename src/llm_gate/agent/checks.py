@@ -214,8 +214,7 @@ def run_check(
     try:
         out, _ = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        _kill(proc)
-        out, _ = proc.communicate()
+        out = _kill(proc)
         text = _cap(out.decode("utf-8", errors="replace"), output_chars)
         return CheckResult(
             check.name,

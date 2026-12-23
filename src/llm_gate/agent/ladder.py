@@ -29,7 +29,6 @@ import http.client
 import os
 import random
 import re
-import signal
 import socket
 import subprocess
 import tempfile
@@ -70,6 +69,7 @@ from llm_gate.agent.checks import (
 from llm_gate.agent.client import ChatClient, GateError
 from llm_gate.agent.headless import RESULT_SCHEMA_VERSION, SetupError, load_settings
 from llm_gate.agent.permissions import path_matches
+from llm_gate.agent.procgroup import run_group
 from llm_gate.agent.settings import NoGateError, Settings
 from llm_gate.agent.supervisor import (
     Request,
@@ -432,43 +432,6 @@ class Meter:
     def give_back(self) -> None:
         with self._lock:
             self.used -= 1
-
-
-def run_group(
-    argv: list[str], stdin: str, cwd: Path, env: dict[str, str], timeout: float
-) -> tuple[int, str, str]:
-    """:func:`~.supervisor.run_child`, but nothing of the process group outlives
-    the call: a command that ``claude`` left in the background may ignore the
-    SIGINT, and would hold the pipes (and the ladder) until its own end."""
-    with subprocess.Popen(
-        argv,
-        cwd=cwd,
-        env=env,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    ) as proc:
-        try:
-            out, err = proc.communicate(stdin, timeout=timeout)
-        except subprocess.TimeoutExpired:
-            _signal_group(proc.pid, signal.SIGINT)  # ends the turn cleanly
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
-            raise
-        finally:
-            _signal_group(proc.pid, signal.SIGKILL)
-    return proc.returncode, out, err
-
-
-def _signal_group(pid: int, sig: signal.Signals) -> None:
-    try:
-        os.killpg(pid, sig)
-    except (ProcessLookupError, PermissionError):
-        pass
 
 
 @dataclass

@@ -35,7 +35,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import signal
 import subprocess
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -44,6 +43,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from llm_gate.agent.checks import CheckResult
+from llm_gate.agent.procgroup import run_group
 from llm_gate.agent.tools import SECRET_ENV, _cap
 from llm_gate.knowledge.secrets import redact
 
@@ -487,37 +487,7 @@ def run_child(
 ) -> tuple[int, str, str]:
     """Run a child to its end or until ``timeout`` (then its whole process
     group is stopped and :class:`subprocess.TimeoutExpired` raised)."""
-    proc = subprocess.Popen(
-        argv,
-        cwd=cwd,
-        env=env,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
-    try:
-        out, err = proc.communicate(stdin, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGINT)  # ends the turn cleanly
-            proc.wait(timeout=5)
-        except (subprocess.TimeoutExpired, ProcessLookupError, PermissionError):
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
-        proc.communicate()
-        raise
-    except KeyboardInterrupt:  # its own process group: the terminal's Ctrl-C misses it
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-        proc.wait()
-        raise
-    return proc.returncode, out or "", err or ""
+    return run_group(argv, stdin, cwd, env, timeout)
 
 
 @dataclass
