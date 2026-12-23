@@ -259,9 +259,16 @@ cascade:
   api_backup: false
   api:
     purpose: cascade          # the spend ledger's purpose for these calls
-    daily_usd: 1.0            # its own daily cap, checked before every call
+    daily_usd: 1.0            # its own daily cap, checked before every call; a lower
+                              # one in llm.yaml budget.daily_caps wins
+    max_usd_per_run: null     # the most one run may spend (--max-usd); null = no limit
     models: {level2: "", level3: ""}   # '' = the Claude backend's default model
     max_tokens: 4096
+  # A caller's own budget line (--purpose NAME): API dollars a day from llm.yaml
+  # budget.daily_caps.NAME, subscription calls a day from here. What is not set is
+  # 0 (none); a name with neither is refused. Both stay inside the global limits.
+  purpose: ""                 # '' = api.purpose and the global limits only
+  purposes: {}                # e.g. nightly: {subscription_daily_calls: 10}
   privacy:
     manifest: ""              # '' = <state>/corpus/manifest.jsonl
     local_only: [private, client]   # classes that never reach Claude

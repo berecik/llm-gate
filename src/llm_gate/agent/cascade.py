@@ -38,6 +38,7 @@ The policy (thresholds under ``cascade:`` in ``agent.yaml``)
 
 from __future__ import annotations
 
+import math
 import os
 import random
 import re
@@ -49,6 +50,14 @@ from typing import Any
 
 import yaml
 
+from llm_gate.agent.allowance import (
+    RunSpend,
+    check_max_usd,
+    check_purpose,
+    purpose_calls,
+    routes,
+    subscription_refusal,
+)
 from llm_gate.agent.checks import (
     Check,
     CheckResult,
@@ -75,7 +84,7 @@ from llm_gate.agent.supervisor import (
     Supervisor,
     Verdict,
 )
-from llm_gate.agent.trace import Trace, subscription_calls_today
+from llm_gate.agent.trace import Trace
 from llm_gate.agent.workspace import Worktree, find_root
 
 #: Exit codes of ``llm-gate code --cascade``.
@@ -170,6 +179,9 @@ class CascadeConfig:
     api_backup: bool = False
     api_purpose: str = "cascade"
     api_daily_usd: float = 1.0
+    api_max_usd: float | None = None  # of one run (--max-usd)
+    purpose: str = ""  # the caller's budget line (--purpose); "" = api_purpose
+    purposes: dict[str, int] = field(default_factory=dict)  # → subscription calls a day
     api_level2_model: str = ""
     api_level3_model: str = ""
     api_max_tokens: int = 4096
@@ -230,6 +242,9 @@ class CascadeConfig:
             api_backup=bool(c.get("api_backup", d.api_backup)),
             api_purpose=str(api.get("purpose", d.api_purpose)),
             api_daily_usd=float(api.get("daily_usd", d.api_daily_usd)),
+            api_max_usd=check_max_usd(api.get("max_usd_per_run")),
+            purpose=check_purpose(str(c["purpose"])) if c.get("purpose") else "",
+            purposes=purpose_calls(sub("purposes")),
             api_level2_model=str(api_models.get("level2", "") or ""),
             api_level3_model=str(api_models.get("level3", "") or ""),
             api_max_tokens=int(api.get("max_tokens", d.api_max_tokens)),
@@ -243,6 +258,16 @@ class CascadeConfig:
             mcp_max_steps=int(mcp.get("max_steps", d.mcp_max_steps)),
             mcp_max_time_s=float(mcp.get("max_time_s", d.mcp_max_time_s)),
         )
+
+    @property
+    def ledger_purpose(self) -> str:
+        return self.purpose or self.api_purpose
+
+    @property
+    def purpose_daily_calls(self) -> int | None:
+        """The caller's own bound on subscription calls; ``None`` without a
+        purpose, 0 for one that was given none."""
+        return self.purposes.get(self.purpose, 0) if self.purpose else None
 
 
 # -- privacy ---------------------------------------------------------------------------------
@@ -600,24 +625,17 @@ def consult(
     enabled): the answer and how many calls were made."""
     calls = 0
     last = Verdict("unavailable", detail="no supervisor configured")
+    booked = {"purpose": cfg.purpose} if cfg.purpose else {}
     for sup in supervisors:
-        if (
-            sup.route == "subscription"
-            and cfg.subscription_daily_calls
-            and subscription_calls_today(trace_dir) >= cfg.subscription_daily_calls
-        ):
-            last = Verdict(
-                "budget",
-                route="subscription",
-                detail=f"{cfg.subscription_daily_calls} subscription calls today "
-                "(cascade.supervisor.subscription_daily_calls)",
-            )
+        if sup.route == "subscription" and (why := subscription_refusal(cfg, trace_dir)):
+            last = Verdict("budget", route="subscription", detail=why)
             trace.hop(
                 level=level,
                 role=req.mode,
                 route="subscription",
                 verdict="budget",
                 detail=last.detail,
+                **booked,
             )
             continue
         v = sup.ask(req)
@@ -634,6 +652,8 @@ def consult(
             verdict=v.outcome,
             seconds=v.seconds,
             detail=("; ".join(x for x in (v.summary, v.detail) if x) or "; ".join(v.changes))[:400],
+            **booked,
+            **({"usd_unsettled": v.usd_unsettled} if v.usd_unsettled else {}),
         )
         if v.outcome in ("limit", "auth"):
             notices.append(
@@ -673,6 +693,9 @@ class Cascade:
     parent: Parent | None = None  # set by the ladder
     start_level: str = "1"  # "1b" = start on the deep model when it is served
 
+    def __post_init__(self) -> None:
+        self.spend = RunSpend(self.cfg.api_max_usd)  # one Cascade = one run
+
     # -- building ------------------------------------------------------------------------
     def _supervisors(self, level: str) -> list[Supervisor]:
         if self.supervisors is not None:
@@ -691,15 +714,21 @@ class Cascade:
             from llm_gate.routing.cloud_budget import CloudBudget
 
             budget = CloudBudget.from_config()
+            purpose = self.cfg.ledger_purpose
+            if self.cfg.purpose:  # a caller's purpose without a cap has none to spend
+                cap = budget.daily_caps.get(purpose, 0.0)
+            else:
+                cap = min(self.cfg.api_daily_usd, budget.daily_caps.get(purpose, math.inf))
             # Also held against calls of other cascades that are running now.
-            budget.daily_caps[self.cfg.api_purpose] = self.cfg.api_daily_usd
+            budget.daily_caps[purpose] = cap
             out.append(
                 ApiSupervisor(
                     budget=budget,
-                    purpose=self.cfg.api_purpose,
-                    daily_cap_usd=self.cfg.api_daily_usd,
+                    purpose=purpose,
+                    daily_cap_usd=cap,
                     model=self.cfg.api_level2_model if two else self.cfg.api_level3_model,
                     max_tokens=self.cfg.api_max_tokens,
+                    run=self.spend,
                 )
             )
         return out
@@ -1138,6 +1167,8 @@ class Cascade:
                 "usd": rec_end["usd"],
                 "usd_notional": round(sum(float(h.get("usd_notional") or 0) for h in hops), 6),
             },
+            "cost_by_route": routes(hops),
+            "purpose": cfg.ledger_purpose,
             "notices": st.notices,
             "trail": st.trail,
         }

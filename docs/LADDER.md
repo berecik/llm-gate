@@ -100,7 +100,8 @@ A project can declare such files itself (§10).
 `ladder.max_time_s` (§9) and `ladder.max_supervisor_calls` hold for the whole
 ladder; one call is kept back for the review. A call refused at once (a plan
 limit, no login, no budget) does not use up the bound. Within a task the
-cascade's own bounds still apply. Spending has no ladder limit of its own: the
+cascade's own bounds still apply. `--max-usd` bounds the API dollars of the whole
+ladder, and `--purpose` gives it daily allowances of its own; the
 API backup's daily cap and the Claude budget count every ladder and cascade
 together ([CASCADE.md](CASCADE.md) §3), as does `subscription_daily_calls`.
 
@@ -159,7 +160,8 @@ shows the ladder, then its cascades (`--json`: the ladder's records only).
   `dropped`: stopped by the time limit, `skipped`: never started), `error`, `started_at_level`, `chain_end`, `attempts`,
   `cascades`, `rounds`, `by_level`, `files_changed`, `final`, and for a failed
   or dropped task its `diff`;
-* `levels` (the ladder's own hops), `by_level` and `cost` (with every task's);
+* `levels` (the ladder's own hops), `by_level`, `cost` and `cost_by_route`
+  ([CASCADE.md](CASCADE.md) §7), all with every task's; `purpose`;
 * `chain_end`, `privacy`, `checks`, `checks_before`, `checks_source`,
   `review`, `replans`, `rounds`, `supervisor_calls`, `notices`, `trail`,
   `applied`;
@@ -173,7 +175,7 @@ until `schema` changes: `schema`, `kind`, `status`, `exit_code`, `error`,
 all of `branch`. New fields and new values of `cut.kind` may appear without a
 new version. Everything else may change. A usage error (exit 2) has only
 `version`, `schema`, `kind`, `status: "error"`, `stop_reason: "usage"`,
-`exit_code` and `error`.
+`exit_code` and `error`; so has a busy slot (exit 5), with `busy` for both.
 
 ## 7. Limits of this version
 

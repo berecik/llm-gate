@@ -179,8 +179,35 @@ Messages API call through llm-gate's Claude backend with `ANTHROPIC_API_KEY`
 the check output and answers with a verdict (changes go down to the local
 levels). Before each call the cascade checks the ledger: today's spend under
 the purpose `cascade` plus an upper estimate of the call must stay under
-`api.daily_usd`, and the overall Claude budget (`llm.yaml budget`) must allow
-it; after the call the tokens and dollars are recorded under that purpose.
+`api.daily_usd` (or `budget.daily_caps.cascade` in `llm.yaml` when that is
+lower), and the overall Claude budget (`llm.yaml budget`) must allow
+it; after the call the tokens and dollars are recorded under that purpose. A
+call that failed but may have been billed (a timeout, a broken connection) is
+recorded at its upper estimate, marked `unsettled`.
+
+**A budget line of the caller's own.** `--purpose NAME` (or `cascade.purpose`)
+books a cascade or ladder run apart from the others, so a nightly job and your
+own runs do not use up each other's allowance:
+
+```yaml
+# llm.yaml                          # agent.yaml
+budget:                             cascade:
+  daily_caps: { nightly: 0.5 }        purposes: { nightly: { subscription_daily_calls: 10 } }
+```
+
+* Both bounds stay **inside** the global ones: a purpose's calls also count
+  towards `supervisor.subscription_daily_calls` and the Claude budget.
+* What is not set is 0, and **0 means none** here. A name with neither setting
+  is refused before any work (exit code 2). `cascade.api.daily_usd` does not
+  apply to it, and it does not switch `api_backup` on.
+* A name is 1 to 32 lowercase letters, digits and dashes; `day`, `night`,
+  `ide`, `openai`, `code` and `eval` are taken.
+
+`--max-usd USD` (or `api.max_usd_per_run`) bounds the API dollars of one run, a
+ladder with all its tasks: the upper estimate of a call must fit before it is
+made. 0 allows no API call. The days of the daily bounds are calendar days: a run
+that passes midnight goes on with the next day's; `--max-usd` and
+`max_supervisor_calls` hold for all of it.
 
 **Honest limits.**
 
@@ -233,6 +260,8 @@ models are local); nothing the supervisor sees comes from the knowledge base.
 | `supervisor.extra_args` | `[]` | more `claude -p` arguments |
 | `api_backup` | false | §3 |
 | `api.purpose`, `api.daily_usd`, `api.models.level2`, `api.models.level3`, `api.max_tokens` | `cascade`, 1.0, `""`, `""`, 4096 | `""` = the Claude backend's default model |
+| `api.max_usd_per_run` | null | §3, `--max-usd`; null = no limit of its own |
+| `purpose`, `purposes` | `""`, `{}` | §3, `--purpose`; `purposes: {NAME: {subscription_daily_calls: N}}` |
 | `privacy.manifest`, `privacy.local_only`, `privacy.allow_cloud`, `privacy.projects` | `""`, `[private, client]`, `[]`, `{}` | §4 |
 | `mcp.roots`, `mcp.max_steps`, `mcp.max_time_s` | `[]`, 30, 600 | §6 |
 
@@ -281,7 +310,10 @@ route; `llm-gate code trace [ID] [--json] [--list]` shows one cascade.
 `levels` (every hop), `by_level` (hops, tokens and dollars per level),
 `chain_end`, `privacy`, `checks`, `checks_before`, `checks_source`, `plan`,
 `review` (`wanted` triggers, `done`), `rounds`, `supervisor_calls`, `cost`
-(`usd`, `usd_notional`), `notices`, `trail`, and `applied`.
+(`usd`, `usd_notional`), `cost_by_route` (`subscription`: `calls`,
+`usd_notional`; `api`: `calls`, `usd` and `usd_unsettled`, the part of `usd`
+that is an upper estimate), `purpose`, `notices`, `trail`, and `applied`.
+Calls that did no work (a plan limit, no login, no budget) are not in `calls`.
 
 ## 8. Limits of this version
 

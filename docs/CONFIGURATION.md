@@ -91,7 +91,9 @@ The commented shipped file is the reference; the important parts:
   leave out keep their list value). OpenAI calls are recorded without
   a price and do not count. `daily_caps` caps further purposes per day, inside
   the allowance: `code` (default 1.0, the coding models' `cloud_fallback`) and
-  `eval` (default 0, `gateway.cloud_models`); 0 allows none.
+  `eval` (default 0, `gateway.cloud_models`); 0 allows none. A name of your own
+  is a budget line for `llm-gate code --cascade`/`--ladder --purpose NAME`
+  ([CASCADE.md](CASCADE.md) §3).
 * **`gateway.models`** — the served conversation model names and the task
   chain each runs. The defaults are `gate-command`, `gate-chat`, `gate-rag`;
   rename them freely (clients see only these names). The command model is not
@@ -189,6 +191,7 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
 * **The cascade** (`cascade:`): models per level, rounds and escalation,
   review triggers, the supervisors (`claude -p` on the subscription; the API
   backup off by default, with its ledger purpose `cascade` and daily cap),
+  budget lines of a caller's own (`purpose`, `purposes`, `api.max_usd_per_run`),
   privacy classes that stay local, and `mcp.roots` for the gateway's worker
   tools (empty = not offered). Every key and default:
   [CASCADE.md](CASCADE.md) §5.

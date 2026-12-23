@@ -42,6 +42,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
+from llm_gate.agent.allowance import RunSpend
 from llm_gate.agent.checks import CheckResult
 from llm_gate.agent.procgroup import run_group
 from llm_gate.agent.tools import SECRET_ENV, _cap
@@ -145,6 +146,7 @@ class Verdict:
     tokens_in: int = 0
     tokens_out: int = 0
     usd: float = 0.0  # money actually spent (the API route)
+    usd_unsettled: float = 0.0  # of `usd`: the upper bound of calls that failed
     usd_notional: float = 0.0  # what Claude Code reports a subscription call would cost
     seconds: float = 0.0
     detail: str = ""
@@ -549,6 +551,7 @@ class ApiSupervisor:
     llm_factory: Callable[..., Any] | None = None
     api_key: str | None = None
     route: str = "api"
+    run: RunSpend = field(default_factory=RunSpend)  # shared by a run's supervisors
 
     def estimate(self, prompt: str) -> float:
         """An upper estimate of one call's cost."""
@@ -556,6 +559,7 @@ class ApiSupervisor:
         return float((len(prompt) / 3.0 * p["input"] + self.max_tokens * p["output"]) / 1e6)
 
     def ask(self, req: Request) -> Verdict:
+        from llm_gate.llm.anthropic_llm import BudgetError
         from llm_gate.routing.cloud_budget import DAY
 
         key = os.environ.get("ANTHROPIC_API_KEY", "") if self.api_key is None else self.api_key
@@ -569,7 +573,7 @@ class ApiSupervisor:
                 "budget",
                 route=self.route,
                 model=self.model,
-                detail=f"cascade API cap: ${spent:.2f} spent today of ${self.daily_cap_usd:.2f}, "
+                detail=f"{self.purpose} API cap: ${spent:.2f} spent today of ${self.daily_cap_usd:.2f}, "
                 f"next call up to ${est:.2f}",
             )
         if not self.budget.allows(DAY, est):
@@ -589,19 +593,37 @@ class ApiSupervisor:
             timeout=self.timeout_s,
             budget=self.budget,
             purpose=self.purpose,
+            charge_failed=True,
         )
         started = time.monotonic()
         system = PROMPTS[req.mode].split("\n", 1)[0]
-        try:
-            text, usage, usd = llm.chat_with_usage(prompt, system=system)
-        except Exception as exc:  # noqa: BLE001 — any failure is an outcome, not a crash
+        model = str(getattr(llm, "model", self.model))
+        most = self.budget.estimate(model, len(prompt) + len(system), self.max_tokens)
+        if not self.run.reserve(most):
             return Verdict(
-                classify_failure(str(exc)),
+                "budget",
                 route=self.route,
                 model=self.model,
+                detail=f"the run's own limit (--max-usd): ${self.run.usd:.2f} used of "
+                f"${self.run.max_usd or 0.0:.2f}, next call up to ${most:.2f}",
+            )
+        spent = most  # until it is known
+        try:
+            text, usage, usd = llm.chat_with_usage(prompt, system=system)
+            spent = float(usd)
+        except Exception as exc:  # noqa: BLE001 — any failure is an outcome, not a crash
+            spent = float(getattr(exc, "usd", 0.0))
+            return Verdict(
+                "budget" if isinstance(exc, BudgetError) else classify_failure(str(exc)),
+                route=self.route,
+                model=self.model,
+                usd=round(spent, 6),
+                usd_unsettled=round(spent, 6) if getattr(exc, "unsettled", False) else 0.0,
                 seconds=round(time.monotonic() - started, 2),
                 detail=_cap(str(exc), 600),
             )
+        finally:
+            self.run.settle(most, spent)
         obj = find_verdict_json(text)
         v = (
             verdict_from(obj, req.mode)

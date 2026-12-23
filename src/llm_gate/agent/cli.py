@@ -98,6 +98,16 @@ def parser() -> argparse.ArgumentParser:
         help="cascade: the level-1b model ('' = none; default cascade.models.deep); "
         "-m sets the level-1 model",
     )
+    c.add_argument(
+        "--purpose", default="", metavar="NAME", help="book Claude calls under this budget line"
+    )
+    c.add_argument(
+        "--max-usd",
+        type=float,
+        default=None,
+        metavar="USD",
+        help="the most this run may spend on the API (0 = no API call)",
+    )
     n = p.add_argument_group("ladder only (docs/LADDER.md; --max-time bounds a ladder too)")
     n.add_argument("--tasks", metavar="FILE", help="your own tasks (JSON list); nobody splits")
     n.add_argument("--branch", metavar="NAME", help="leave the result as this new git branch")
@@ -166,6 +176,8 @@ def main(argv: list[str] | None = None) -> int:
             branch_force=a.branch_force,
             deadline=a.deadline or "",
             max_time=a.max_time,
+            purpose=a.purpose,
+            max_usd=a.max_usd,
         )
     if a.cascade:
         from llm_gate.agent.cascade_cli import run_cascade
@@ -185,7 +197,15 @@ def main(argv: list[str] | None = None) -> int:
             allow=tuple(a.allow),
             deny=tuple(a.deny),
             keep_worktree=a.keep_worktree,
+            purpose=a.purpose,
+            max_usd=a.max_usd,
         )
+    if a.purpose or a.max_usd is not None:
+        print(
+            "llm-gate code: --purpose and --max-usd need --cascade or --ladder",
+            file=sys.stderr,
+        )
+        return EXIT_CODES["usage"]
     opts = Options(
         cwd=Path(a.cwd).resolve(),
         model=a.model,

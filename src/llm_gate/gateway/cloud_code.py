@@ -37,7 +37,7 @@ from datetime import date
 from typing import Any
 
 from llm_gate import env
-from llm_gate.routing.cloud_budget import DEFAULT_PRICES, CloudBudget
+from llm_gate.routing.cloud_budget import DEFAULT_PRICES, CloudBudget, not_billed
 
 log = logging.getLogger("llm_gate.gateway")
 
@@ -64,8 +64,6 @@ _USAGE_KEYS = (
     "cache_read_input_tokens",
     "cache_creation_input_tokens",
 )
-#: causes of an SDK connection error that mean the request was never sent
-_NOT_SENT = frozenset({"ConnectError", "ConnectTimeout"})
 
 
 class CloudRefused(Exception):
@@ -586,7 +584,7 @@ class CloudCoder:
                 call.close()
             return reply
         except BaseException as exc:
-            if not call.usage and _not_billed(exc):
+            if not call.usage and not_billed(exc):
                 call.release()
             call.close()
             if not isinstance(exc, Exception):
@@ -597,14 +595,6 @@ class CloudCoder:
             refused = CloudRefused(f"the cloud call failed: {why}")
             refused.cost_usd = call.cost_usd or 0.0
             raise refused from exc
-
-
-def _not_billed(exc: BaseException) -> bool:
-    """The API answered with an error status, or was never reached."""
-    code = getattr(exc, "status_code", None)
-    if isinstance(code, int) and code >= 400:
-        return True
-    return type(exc.__cause__).__name__ in _NOT_SENT
 
 
 def _budget_notice(purpose: str) -> None:

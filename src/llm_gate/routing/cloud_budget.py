@@ -62,6 +62,8 @@ BATCH_FACTOR = 0.5
 # Characters per token for an upper estimate (code and Polish run 2.5-4).
 ESTIMATE_CHARS_PER_TOKEN = 2.5
 HOLD_TTL_S = 900.0  # longer than any single call
+# Causes of an SDK connection error that mean the request was never sent.
+_NOT_SENT = frozenset({"ConnectError", "ConnectTimeout"})
 
 DAY = "day"
 NIGHT = "night"
@@ -73,6 +75,15 @@ DEFAULT_DAILY_CAPS: dict[str, float] = {"code": 1.0, "eval": 0.0}
 
 def default_ledger_path() -> Path:
     return state_root() / "cloud-spend.jsonl"
+
+
+def not_billed(exc: BaseException) -> bool:
+    """A failed call that cost nothing: the API answered with an error status,
+    or was never reached."""
+    code = getattr(exc, "status_code", None)
+    if isinstance(code, int) and code >= 400:
+        return True
+    return type(exc.__cause__).__name__ in _NOT_SENT
 
 
 def _usage_dict(usage: Any) -> dict[str, int]:
@@ -283,6 +294,17 @@ class CloudBudget:
         except OSError:
             pass  # it expires
 
+    def charge(self, key: str) -> None:
+        """Book a reservation made with ``book`` as spent, now: its call may
+        have been billed, but never said for how much."""
+        try:
+            with self._holds() as holds:
+                if key in holds:
+                    self._book(holds[key])
+                    del holds[key]
+        except OSError:
+            pass  # it is booked when it expires
+
     def held(self, purpose: str | None = None) -> float:
         """Dollars reserved by calls that are running now."""
         try:
@@ -362,4 +384,4 @@ class CloudBudget:
         return self.left(purpose) > estimate_usd
 
 
-__all__ = ["DAY", "IDE", "NIGHT", "OPENAI", "CloudBudget", "default_ledger_path"]
+__all__ = ["DAY", "IDE", "NIGHT", "OPENAI", "CloudBudget", "default_ledger_path", "not_billed"]

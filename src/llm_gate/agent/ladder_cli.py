@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, TextIO
 
+from llm_gate.agent.allowance import for_caller
 from llm_gate.agent.cascade import CASCADE_EXIT, LocalWorker, apply_diff, config_from
 from llm_gate.agent.checks import ChecksError
 from llm_gate.agent.headless import RESULT_SCHEMA_VERSION, SetupError, load_settings
@@ -53,6 +54,8 @@ def run_ladder(
     branch_force: bool = False,
     deadline: str = "",
     max_time: float = 0.0,
+    purpose: str = "",
+    max_usd: float | None = None,
     out: TextIO | None = None,
     ladder: Ladder | None = None,
 ) -> int:
@@ -65,6 +68,7 @@ def run_ladder(
                 cfg.fast_model = model
             if deep_model is not None:
                 cfg.deep_model = deep_model
+            cfg = for_caller(cfg, purpose, max_usd)
             ladder = Ladder(
                 cwd,
                 LadderConfig.from_config(s.raw.get("ladder")),

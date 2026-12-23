@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from llm_gate.agent import trace as tr
+from llm_gate.agent.allowance import for_caller
 from llm_gate.agent.cascade import CASCADE_EXIT, Cascade, LocalWorker, apply_diff, config_from
 from llm_gate.agent.checks import ChecksError
 from llm_gate.agent.headless import SetupError, load_settings
@@ -33,6 +34,8 @@ def run_cascade(
     allow: tuple[str, ...] = (),
     deny: tuple[str, ...] = (),
     keep_worktree: bool = False,
+    purpose: str = "",
+    max_usd: float | None = None,
     out: TextIO | None = None,
     cascade: Cascade | None = None,
 ) -> int:
@@ -45,6 +48,7 @@ def run_cascade(
                 cfg.fast_model = model
             if deep_model is not None:
                 cfg.deep_model = deep_model
+            cfg = for_caller(cfg, purpose, max_usd)
             cascade = Cascade(
                 cwd,
                 cfg,

@@ -42,6 +42,7 @@ from typing import Any
 
 import yaml
 
+from llm_gate.agent.allowance import NOT_A_CALL, purpose_refusal, routes
 from llm_gate.agent.cascade import (
     CASCADE_EXIT,
     Cascade,
@@ -98,8 +99,6 @@ LADDER_SCHEMA = 1
 PROTECTED_FILE = ".llm-gate/protected.yaml"
 #: Task statuses after which the tasks that depend on it may start.
 DONE = ("ok", "no_change")
-#: Outcomes of a call that did no work: they do not use up the call bound.
-_NOT_A_CALL = ("limit", "auth", "budget", "unavailable")
 #: Characters of the split prompt for a local planner (a smaller window).
 _LOCAL_SPLIT_CHARS = 24000
 _JOB_CONTEXT_CHARS = 2000
@@ -392,6 +391,9 @@ class Meter:
         *,
         grace: float = 0.0,
         reason: str = "ladder.max_time_s reached",
+        purpose: str = "",
+        purpose_calls: int | None = None,  # the purpose's own daily bound; None = none
+        purpose_today: int = 0,
     ) -> None:
         self.max_calls = max_calls
         self.deadline = deadline
@@ -400,6 +402,8 @@ class Meter:
         self.daily_calls = daily_calls
         self.used = 0
         self._subscription = today
+        self.purpose, self.purpose_calls = purpose, purpose_calls
+        self._for_purpose = purpose_today
         self._lock = threading.Lock()
 
     def remaining(self) -> float:
@@ -425,7 +429,10 @@ class Meter:
                         f"{self.daily_calls} subscription calls today "
                         "(cascade.supervisor.subscription_daily_calls)"
                     )
+                if self.purpose_calls is not None and self._for_purpose >= self.purpose_calls:
+                    return purpose_refusal(self.purpose, self.purpose_calls)
                 self._subscription += 1
+                self._for_purpose += 1
             self.used += 1
             return ""
 
@@ -458,7 +465,7 @@ class Metered:
         if getattr(sup, "runner", None) is run_child:
             sup = replace(sup, runner=run_group)
         v: Verdict = sup.ask(req)
-        if v.outcome in _NOT_A_CALL:
+        if v.outcome in NOT_A_CALL:
             self.meter.give_back()
         return v
 
@@ -720,6 +727,9 @@ class _Run:
             subscription_calls_today(ladder.trace_dir),
             grace=self.cfg.deadline_grace_s,
             reason=why,
+            purpose=self.ccfg.purpose,
+            purpose_calls=self.ccfg.purpose_daily_calls,
+            purpose_today=subscription_calls_today(ladder.trace_dir, self.ccfg.purpose),
         )
         self.alarm = _Alarm(self.meter.stop_at)
         self.worker = _timed(ladder.worker, self.alarm)
@@ -1491,6 +1501,8 @@ class _Run:
             "rounds": sum(r["rounds"] for r in results),
             "supervisor_calls": self.meter.used,
             "cost": cost,
+            "cost_by_route": routes([*own, *(h for r in results for h in r["levels"])]),
+            "purpose": self.ccfg.ledger_purpose,
             "notices": self.notices,
             "trail": self.trail,
         }

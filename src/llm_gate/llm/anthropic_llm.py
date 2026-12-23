@@ -21,7 +21,7 @@ from typing import Any
 
 from llm_gate import env
 from llm_gate.llm.localllm import LlmError
-from llm_gate.routing.cloud_budget import _usage_dict
+from llm_gate.routing.cloud_budget import _usage_dict, not_billed
 
 DEFAULT_MODEL = "claude-opus-5-5"
 # A conversation turn, not an essay — low effort keeps the latency down.
@@ -31,7 +31,15 @@ _FALLBACK_BETA = "server-side-fallback-2026-07-01"
 
 
 class AnthropicError(LlmError):
-    """A Claude call failed; the router tries the next backend."""
+    """A Claude call failed; the router tries the next backend. ``usd``: what
+    it cost all the same (``unsettled``: at most that much)."""
+
+    usd: float = 0.0
+    unsettled: bool = False
+
+
+class BudgetError(AnthropicError):
+    """The call was not made: it does not fit in the budget."""
 
 
 class AnthropicLlm:
@@ -48,6 +56,7 @@ class AnthropicLlm:
         client: Any = None,
         budget: Any = None,
         purpose: str = "day",
+        charge_failed: bool = False,
     ) -> None:
         self.api_key = api_key if api_key is not None else os.environ.get("ANTHROPIC_API_KEY", "")
         self.model = model or env.get("CLAUDE_MODEL") or DEFAULT_MODEL
@@ -59,6 +68,9 @@ class AnthropicLlm:
         # when the allowance is used up; every answered call is recorded.
         self.budget = budget
         self.purpose = purpose
+        # A non-streamed call that failed but may have been billed goes into the
+        # ledger at the most it could cost, and the SDK does not repeat it.
+        self.charge_failed = charge_failed
 
     @property
     def available(self) -> bool:
@@ -73,7 +85,8 @@ class AnthropicLlm:
                 import anthropic
             except ImportError as exc:
                 raise AnthropicError("anthropic SDK not installed (cloud extra)") from exc
-            self._client = anthropic.Anthropic(api_key=self.api_key, timeout=self.timeout)
+            more: dict[str, Any] = {"max_retries": 0} if self.charge_failed else {}
+            self._client = anthropic.Anthropic(api_key=self.api_key, timeout=self.timeout, **more)
         return self._client
 
     @staticmethod
@@ -103,18 +116,21 @@ class AnthropicLlm:
         return kwargs
 
     # -- spend -------------------------------------------------------------------
+    def _most(self, kwargs: dict[str, Any]) -> float:
+        """The most a call can cost."""
+        chars = len(str(kwargs.get("system") or "")) + sum(
+            len(m["content"]) for m in kwargs["messages"]
+        )
+        return float(self.budget.estimate(self.model, chars, self.max_tokens))
+
     def _reserve(self, kwargs: dict[str, Any]) -> str:
         """Set the call's highest possible cost aside; no room, no call."""
         if self.budget is None:
             return ""
-        chars = len(str(kwargs.get("system") or "")) + sum(
-            len(m["content"]) for m in kwargs["messages"]
-        )
-        hold = self.budget.reserve(
-            self.purpose, self.budget.estimate(self.model, chars, self.max_tokens)
-        )
+        book = self.model if self.charge_failed else ""
+        hold = self.budget.reserve(self.purpose, self._most(kwargs), book=book)
         if not hold:
-            raise AnthropicError("the call does not fit in what is left of the Claude budget")
+            raise BudgetError("the call does not fit in what is left of the Claude budget")
         return str(hold)
 
     def _release(self, hold: str) -> None:
@@ -123,15 +139,27 @@ class AnthropicLlm:
 
     def _create(self, kwargs: dict[str, Any]) -> Any:
         """One non-streaming call, reserved before and recorded after."""
-        hold = self._reserve(kwargs)
         try:
-            resp = self._sdk().beta.messages.create(**kwargs)
-            self._record(resp)
-            return resp
+            sdk = self._sdk()
         except AnthropicError:
             raise
         except Exception as exc:
             raise AnthropicError(f"claude call failed: {type(exc).__name__}: {exc}") from exc
+        hold = self._reserve(kwargs)
+        try:
+            resp = sdk.beta.messages.create(**kwargs)
+            if not self._record(resp) and self.charge_failed:
+                hold = ""  # not written down: it stays reserved, and is booked later
+            return resp
+        except BaseException as exc:
+            err = AnthropicError(f"claude call failed: {type(exc).__name__}: {exc}")
+            if hold and self.charge_failed and not not_billed(exc):
+                self.budget.charge(hold)
+                hold = ""
+                err.usd, err.unsettled = self._most(kwargs), True
+            if not isinstance(exc, Exception):
+                raise
+            raise err from exc
         finally:
             self._release(hold)
 
@@ -146,17 +174,19 @@ class AnthropicLlm:
         usage["output_tokens"] = max(usage["output_tokens"], chars // 3)
         self._record(SimpleNamespace(model=getattr(snap, "model", ""), usage=usage))
 
-    def _record(self, resp: Any) -> None:
+    def _record(self, resp: Any) -> bool:
+        """Write a call down; ``False`` when that failed."""
         if self.budget is not None and getattr(resp, "usage", None) is not None:
             try:
                 self.budget.record(
                     self.purpose,
                     str(getattr(resp, "model", "") or self.model),
                     resp.usage,
-                    who=self.purpose if self.purpose in ("ide", "cascade") else "chat",
+                    who="chat" if self.purpose in ("day", "night") else self.purpose,
                 )
             except OSError:
-                pass  # a ledger write failure must not cost the answer
+                return False  # a ledger write failure must not cost the answer
+        return True
 
     def chat(
         self,
@@ -195,7 +225,9 @@ class AnthropicLlm:
         if self.budget is not None and usage is not None:
             usd = float(self.budget.cost(str(getattr(resp, "model", "") or self.model), usage))
         if getattr(resp, "stop_reason", None) == "refusal":
-            raise AnthropicError("claude declined the request")
+            err = AnthropicError("claude declined the request")
+            err.usd = usd
+            raise err
         text = "".join(
             getattr(block, "text", "")
             for block in getattr(resp, "content", []) or []
@@ -248,4 +280,4 @@ class AnthropicLlm:
             raise AnthropicError("claude declined the request")
 
 
-__all__ = ["AnthropicError", "AnthropicLlm"]
+__all__ = ["AnthropicError", "AnthropicLlm", "BudgetError"]

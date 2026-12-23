@@ -121,12 +121,15 @@ def start_of_today() -> float:
     return now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
 
 
-def subscription_calls_today(directory: Path | None = None) -> int:
-    """Calls made on the subscription today (a call skipped for the cap is not one)."""
+def subscription_calls_today(directory: Path | None = None, purpose: str | None = None) -> int:
+    """Calls made on the subscription today (a call skipped for the cap is not
+    one); with ``purpose``, only those made for it."""
     return sum(
         1
         for h in hops_since(start_of_today(), directory)
-        if h.get("route") == "subscription" and h.get("verdict") != "budget"
+        if h.get("route") == "subscription"
+        and h.get("verdict") != "budget"
+        and (purpose is None or h.get("purpose", "") == purpose)
     )
 
 
