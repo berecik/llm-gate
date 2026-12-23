@@ -2,7 +2,8 @@
 """The setup commands of a new project: project generators and package installs.
 
 Agents may not install packages. Here the *person* approves command lines, and
-llm-gate runs exactly those, in bubblewrap with the network: a command sees the
+llm-gate runs exactly those, in bubblewrap (on macOS ``sandbox-exec``,
+:mod:`.setup_macos`) with the network: a command sees the
 system read-only, the project, and a package cache of llm-gate's own
 (``<state>/agent/package-cache``), not the home directory. The project's
 ``.git`` and ``.llm-gate`` are read-only, so an install script can leave no git
@@ -18,6 +19,8 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
+import tempfile
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
@@ -27,7 +30,7 @@ from typing import Any
 import yaml
 
 from llm_gate import paths
-from llm_gate.agent import shellparse
+from llm_gate.agent import setup_macos, shellparse
 from llm_gate.agent.permissions import Policy, RuleSet
 from llm_gate.agent.spec import SetupStep
 from llm_gate.agent.tools import _cap, _kill, _shell, child_env
@@ -70,7 +73,8 @@ class SetupConfig:
         if not self.sandbox:
             return os.environ.get("PATH", os.defpath)
         own = [str(d / "bin" if (d / "bin").is_dir() else d) for d in self.dirs()]
-        return ":".join([*own, *SANDBOX_PATH])
+        homebrew = setup_macos.HOMEBREW_PATH if sandbox_backend() == "sandbox-exec" else ()
+        return ":".join([*own, *homebrew, *SANDBOX_PATH])
 
 
 @dataclass
@@ -127,8 +131,21 @@ def missing_programs(steps: list[SetupStep], cfg: SetupConfig) -> list[str]:
     return out
 
 
+def sandbox_backend() -> str:
+    """``bwrap``, on macOS ``sandbox-exec``, or ``""`` when there is neither."""
+    if sandbox.available():
+        return "bwrap"
+    return "sandbox-exec" if setup_macos.available() else ""
+
+
 def sandbox_problem(cfg: SetupConfig) -> str:
-    if cfg.sandbox and not sandbox.available():
+    if cfg.sandbox and not sandbox_backend():
+        if sys.platform == "darwin":
+            return (
+                f"{setup_macos.SANDBOX_EXEC} is not there. Setup commands run code from the "
+                "network, so they run in its sandbox. Set new.setup.sandbox: false in agent.yaml "
+                "to run them with all of your own rights"
+            )
         return (
             "bubblewrap (bwrap) is not installed. Setup commands run code from the network, so "
             "they run in its sandbox. Install it, or set new.setup.sandbox: false in agent.yaml "
@@ -144,14 +161,13 @@ def cache_dir() -> Path:
     return paths.state_root() / "agent" / "package-cache"
 
 
-def sandbox_argv(root: Path, cwd: Path, command: str, cfg: SetupConfig) -> list[str]:
-    """The bwrap command line: the harness's sandbox with the network, plus the
-    package cache (writable) and the project's own rules and git (read-only)."""
-    root = root.resolve()
+def _cache() -> Path:
     cache = cache_dir()
     cache.mkdir(parents=True, exist_ok=True)
-    cache = cache.resolve()
-    dirs = cfg.dirs()
+    return cache.resolve()
+
+
+def _sandbox_env(cache: Path, cfg: SetupConfig) -> dict[str, str]:
     env = {
         "PATH": cfg.path(),
         "CI": "1",
@@ -167,8 +183,18 @@ def sandbox_argv(root: Path, cwd: Path, command: str, cfg: SetupConfig) -> list[
         "CARGO_HOME": str(cache / "cargo"),
         "GOPATH": str(cache / "go"),
     }
-    if rustup := next((d for d in dirs if (d / "toolchains").is_dir()), None):
+    if rustup := next((d for d in cfg.dirs() if (d / "toolchains").is_dir()), None):
         env["RUSTUP_HOME"] = str(rustup)
+    return env
+
+
+def sandbox_argv(root: Path, cwd: Path, command: str, cfg: SetupConfig) -> list[str]:
+    """The bwrap command line: the harness's sandbox with the network, plus the
+    package cache (writable) and the project's own rules and git (read-only)."""
+    root = root.resolve()
+    cache = _cache()
+    dirs = cfg.dirs()
+    env = _sandbox_env(cache, cfg)
     argv = sandbox.argv(root, ["/bin/bash", "-c", command], ro=dirs, env=env, cwd=cwd, network=True)
     more = ["--bind", str(cache), str(cache)]
     for own in (root / ".git", root / ".llm-gate"):
@@ -186,10 +212,28 @@ def run_step(step: SetupStep, root: Path, cfg: SetupConfig, deadline: float) -> 
     if not cwd.resolve().is_relative_to(root.resolve()):
         return SetupResult(step.command, step.cwd, "refused", output="cwd is outside the project")
     cwd.mkdir(parents=True, exist_ok=True)
+    if cfg.sandbox and sandbox_backend() == "sandbox-exec":
+        cache = _cache()
+        # bubblewrap gives each command an empty /tmp and home; here it is a folder.
+        with tempfile.TemporaryDirectory(dir=cache, prefix="tmp-", ignore_cleanup_errors=True) as t:
+            env = _sandbox_env(cache, cfg)
+            argv = setup_macos.argv(
+                root.resolve(), cache, Path(t), step.command, ro=cfg.dirs(), env=env
+            )
+            return _execute(step, cwd, argv, None, cfg, deadline)
     if cfg.sandbox:
-        argv, env = sandbox_argv(root, cwd, step.command, cfg), None
-    else:
-        argv, env = [*_shell(), step.command], child_env()
+        return _execute(step, cwd, sandbox_argv(root, cwd, step.command, cfg), None, cfg, deadline)
+    return _execute(step, cwd, [*_shell(), step.command], child_env(), cfg, deadline)
+
+
+def _execute(
+    step: SetupStep,
+    cwd: Path,
+    argv: list[str],
+    env: dict[str, str] | None,
+    cfg: SetupConfig,
+    deadline: float,
+) -> SetupResult:
     timeout = max(1.0, min(cfg.timeout_s, deadline - time.monotonic()))
     started = time.monotonic()
     try:
@@ -335,6 +379,7 @@ __all__ = [
     "run_setup",
     "run_step",
     "sandbox_argv",
+    "sandbox_backend",
     "sandbox_problem",
     "stale_sources",
 ]

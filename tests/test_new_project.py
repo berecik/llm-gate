@@ -30,6 +30,8 @@ from llm_gate.agent.generate import (
     count_tests,
     docs_problems,
     judge_gate,
+    judge_steps,
+    leftovers,
     protected_paths,
     read_state,
     stages_done,
@@ -379,12 +381,50 @@ def test_a_project_installed_into_itself_is_refused(tmp_path: Path) -> None:
 
 def test_the_judge_is_sent_back_until_the_gate_takes_it(tmp_path: Path) -> None:
     green = CLI_ACCEPTANCE.replace("test_f2_missing_file", "test_other")
-    tries = [files(**{**CLI_JUDGE, "acceptance/test_acceptance.py": green}), files(**CLI_JUDGE)]
+    bad = {**CLI_JUDGE, "acceptance/test_acceptance.py": green}
+    # The first round is one task for each part, the second mends the whole.
+    parts = [files(**{p: c for p, c in bad.items() if "acceptance" not in p}), text("Done.")]
+    tries = [*parts, files(**bad), files(**CLI_JUDGE)]
     with FakeModel(script(lambda: tries.pop(0), files(**{"wordtool.py": CLI_BUILT}))) as fake:
         r = go(fake, tmp_path, spec_of("cli-tool"))
         asked = [b["messages"][-1]["content"] for b in fake.bodies]
     assert r["error"] == "" and not tries
-    assert any("no acceptance test names the feature f2" in str(a) for a in asked)
+    jobs = [str(a) for a in asked if JUDGE in str(a)]
+    assert ["This is part" in j for j in jobs] == [True, True, True, False]
+    assert "no acceptance test names the feature f2" in jobs[-1]
+
+
+def test_the_judge_is_split_in_order() -> None:
+    api, cli_tool = judge_steps(spec_of("todo-api")), judge_steps(spec_of("cli-tool"))
+    heads = ["A root Makefile", "Smoke tests", "The contracts", "Acceptance tests"]
+    for steps, want in ((api, heads), (cli_tool, [h for h in heads if "contracts" not in h])):
+        assert len(steps) == len(want)
+        for n, (step, head) in enumerate(zip(steps, want, strict=True), 1):
+            assert f"This is part {n} of {len(want)}. Write only this:\n{head}" in step
+            assert JUDGE in step and "Do NOT build the features" in step
+
+
+def test_a_judge_part_that_touches_the_rules_is_done_again(tmp_path: Path) -> None:
+    root = tmp_path / "work" / "p"
+    with FakeModel(CLI) as fake:
+        gen = generator(fake, tmp_path, spec_of("cli-tool"))
+        real, jobs = gen.cascade, []
+
+        def cascade(job: str, stage: Any, *, judged: bool) -> dict[str, Any]:
+            res = real(job, stage, judged=judged)
+            if not judged:
+                jobs.append(job)
+                if len(jobs) == 2:
+                    res["files_changed"] = [{"path": ".llm-gate/checks.yaml", "change": "added"}]
+            return res
+
+        gen.cascade = cascade  # type: ignore[method-assign]
+        r = gen.run().data
+    assert r["error"] == "" and stages_done(root) == list(STAGES), r
+    assert ["part 1 of", "part 2 of", "part 2 of", "part 3 of"] == [
+        j[j.index("part ") :][:9] for j in jobs
+    ]
+    assert "none of it was taken" in jobs[2]
 
 
 def test_a_judge_that_proves_nothing_stops_the_run(tmp_path: Path) -> None:
@@ -451,6 +491,24 @@ def test_count_tests(output: str, expected: tuple[int, int]) -> None:
     assert count_tests(output) == expected
 
 
+def test_leftovers() -> None:
+    names = ["api/src/README-remove-me.txt", "api/app.py.orig", "to_be_deleted.py", "api/a.py"]
+    assert len(leftovers(names)) == 3
+    twice = [f"api/{d}pkg/{f}" for d in ("", "src/") for f in ("__init__.py", "app.py")]
+    assert leftovers(twice) == [
+        "api/pkg/ and api/src/pkg/ look like two copies (__init__.py, app.py)"
+    ]
+    fine = ["api/tests/__init__.py", "web/tests/__init__.py", "api/tests/a.py", "web/tests/a.py"]
+    assert leftovers([*fine, "x/x/__init__.py", "x/__init__.py", "src/remover.py"]) == []
+
+
+def test_leftovers_of_the_build_are_reported(tmp_path: Path) -> None:
+    built = files(**{"wordtool.py": CLI_BUILT, "old/README-remove-me.txt": "x\n"})
+    with FakeModel(script(files(**CLI_JUDGE), built)) as fake:
+        r = go(fake, tmp_path, spec_of("cli-tool"))
+    assert r["error"] == "" and "old/README-remove-me.txt looks like a leftover" in r["notices"]
+
+
 # -- building and accepting ---------------------------------------------------------------------
 
 
@@ -485,6 +543,21 @@ def test_protected_write_is_refused_and_the_task_can_still_pass(tmp_path: Path) 
         lad.protected = ("acceptance/**",)
         res = lad.run("JOB").data
     assert [f["path"] for f in res["files_changed"]] == ["new.py"], res
+
+
+def test_a_task_can_delete_a_file_but_not_a_protected_one(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj", checks="true")
+    for name in ("acceptance/x.py", "old.py"):
+        (repo / name).parent.mkdir(exist_ok=True)
+        (repo / name).write_text("x\n")
+    gone = tools(("delete", {"path": "acceptance/x.py"}), ("delete", {"path": "old.py"}))
+    with FakeModel(rules(("JOB", gone))) as fake:
+        lad = ladder(fake, repo, tmp_path, top=[split(task("a"))], allow=("bash:true",))
+        lad.protected = ("acceptance/**",)
+        res = lad.run("JOB").data
+    assert res["files_changed"] == [{"path": "old.py", "change": "deleted"}], res
+    assert [r["tool"] for r in res["refused"]] == ["delete"]
+    assert (repo / "old.py").exists()  # the work is a diff until it is applied
 
 
 def test_zero_checks_never_start_a_ladder(tmp_path: Path) -> None:

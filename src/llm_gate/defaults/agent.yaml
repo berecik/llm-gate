@@ -295,7 +295,7 @@ new:
   accept_repairs: 1           # ladders to mend red acceptance tests
   setup:
     timeout_s: 900            # of each setup command
-    sandbox: true             # false = run them with all of your own rights
+    sandbox: true             # bubblewrap, on macOS sandbox-exec; false = run them with all of your own rights
     tool_dirs: []             # toolchains outside /usr (read-only in the sandbox, on PATH)
 
 # llm-gate-eval: the evaluation harness (docs/EVAL.md). It measures a served

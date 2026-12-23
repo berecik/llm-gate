@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """The agent's tools: ``read``, ``glob``, ``grep``, ``edit``, ``write``,
-``bash``, ``search_knowledge``, ``todo``.
+``delete``, ``bash``, ``search_knowledge``, ``todo``.
 
 Schemas are kept small and close to what local models already know. Errors
 are returned as text that starts with ``Error:`` and says what to do next, so a
@@ -64,6 +64,11 @@ TOOL_ALIASES = {
     "edit_file": "edit",
     "str_replace": "edit",
     "replace": "edit",
+    "delete_file": "delete",
+    "remove_file": "delete",
+    "remove": "delete",
+    "rm": "delete",
+    "unlink": "delete",
     "shell": "bash",
     "run": "bash",
     "run_command": "bash",
@@ -464,6 +469,39 @@ def _check_write(args: dict[str, Any], ctx: ToolContext) -> Decision:
     return ctx.policy.check_write(_resolve(ctx, args.get("path")))
 
 
+# -- delete ----------------------------------------------------------------------------
+
+#: Folders in which nothing is ever deleted, whatever the write rules say.
+_KEPT = frozenset({".git", ".llm-gate"})
+
+
+def _delete(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    p = _resolve(ctx, args.get("path"))
+    if p.is_dir():
+        raise ToolError(f"{_rel(ctx, p)} is a folder; delete its files one by one")
+    if not p.is_file():
+        raise ToolError(f"{_rel(ctx, p)} does not exist; nothing to delete")
+    _remember(ctx, p)
+    p.unlink()
+    return ToolResult(f"Deleted {_rel(ctx, p)}.", changed=[_rel(ctx, p)])
+
+
+def _check_delete(args: dict[str, Any], ctx: ToolContext) -> Decision:
+    """A delete is a write to that path, and some deletes no rule can allow."""
+    p = _resolve(ctx, args.get("path"))
+    named = ctx.root / os.path.expanduser(str(args["path"]).strip())
+    why = ""
+    if not ctx.policy.inside(p):
+        why = f"{p} is outside the project"
+    elif _KEPT.intersection(x.casefold() for x in p.relative_to(ctx.policy.root).parts):
+        why = "nothing in .git or .llm-gate is deleted"
+    elif named.is_symlink():  # the rules see where a link leads, not the link
+        why = f"{named.name} is a link, and links are not deleted"
+    if why:
+        return Decision("deny", why, [str(p)], "write", str(p))
+    return ctx.policy.check_write(p)
+
+
 # -- bash ------------------------------------------------------------------------------
 
 
@@ -752,6 +790,14 @@ def all_tools(*, knowledge: bool = True) -> dict[str, Tool]:
             _check_write,
         ),
         Tool(
+            "delete",
+            "Delete one file of the project. Use this, not rm in bash.",
+            {"path": {**_S, "description": "file path, relative to the project root"}},
+            ["path"],
+            _delete,
+            _check_delete,
+        ),
+        Tool(
             "bash",
             "Run a shell command in the project root (each call starts there). "
             "Returns output and exit code. Use for tests, linters, git status.",
@@ -785,7 +831,7 @@ def all_tools(*, knowledge: bool = True) -> dict[str, Tool]:
     ]
     if knowledge:
         tools.insert(
-            6,
+            7,
             Tool(
                 "search_knowledge",
                 "Search the owner's knowledge base (code, docs, past decisions) "

@@ -28,8 +28,9 @@ llm-gate new shop --resume                       # go on after the last finished
 | `-m NAME`, `--deep-model NAME` | the local models, as for `--cascade` |
 | `--output json` | the result as JSON (§6) |
 
-It needs `git` and `make`, bubblewrap for the setup commands, and a gate that
-serves a local coding model.
+It needs `git` and `make`, a sandbox for the setup commands (bubblewrap; on
+macOS the system's `sandbox-exec`, §4), and a gate that serves a local coding
+model.
 
 ## 1. The conversation
 
@@ -95,7 +96,7 @@ setup it goes on with the command that failed.
 |---|---|---|
 | `init` | repository, `.gitignore`, the specification, the privacy class | |
 | `setup` | your approved commands | every command succeeded |
-| `judge` | a cascade writes a root `Makefile` (`check`, `smoke`, `acceptance`), smoke tests, contracts and acceptance tests | the gate below |
+| `judge` | cascades write, one after the other, a root `Makefile` (`check`, `smoke`, `acceptance`), smoke tests, contracts and acceptance tests | the gate below |
 | `build` | a ladder ([LADDER.md](LADDER.md)) builds the features | its checks pass |
 | `accept` | the acceptance tests become checks; red ones get `new.accept_repairs` more ladders | all are green |
 | `docs` | a cascade writes `README.md` and `AGENTS.md` | the make targets they name exist, all checks pass |
@@ -109,6 +110,16 @@ the test runner's own summary (pytest, unittest, vitest, jest, cargo, `go test
 -v`, `node --test`); a runner that is not known counts as zero tests. The
 reasons go back to the model up to `new.judge_rounds` times in all. When it
 still fails, its files stay there uncommitted: mend them and use `--resume`.
+
+The first round is one cascade for each part, in this order: the `Makefile`,
+the smoke tests, the contracts, the acceptance tests. Each has its own step
+budget (`cascade.worker.max_steps`), and a review looks at one part at a time.
+A later round mends the whole in one cascade. The gate looks at everything
+together, after each round.
+
+**Leftovers.** After the build, files whose name asks to be removed
+(`…-remove-me…`, `.orig`) and a folder that is there twice (`api/pkg` and
+`api/src/pkg`) are listed under `notices`. Nothing is deleted.
 
 **What the builders cannot change:** the root `Makefile`, the contracts,
 `acceptance/`, every lock file and `.llm-gate/`. Writing there is refused, and
@@ -128,6 +139,17 @@ read-only, the project, and a package cache of llm-gate's own
 and `.llm-gate` are read-only. Toolchains outside `/usr` go into
 `new.setup.tool_dirs` (for Rust from rustup: `~/.rustup`). Without bubblewrap nothing runs, unless you set
 `new.setup.sandbox: false`: the commands then have all of your rights.
+
+On macOS the same commands run under `sandbox-exec`. **This is written from
+documentation and has not yet been run on a Mac.** The profile allows the
+network, and writes only in the project (not its `.git` and `.llm-gate`) and
+the package cache; home folders, other disks and shared temporary folders
+cannot be read. It differs from bubblewrap in three ways: the rest of the
+system stays readable, a process that a command leaves in the background is
+not stopped with it, and the keychain service is out of reach, which a tool
+that checks certificates through it may not survive. Apple marks `sandbox-exec`
+as deprecated and does not support profiles of others; an update of macOS may
+break it. When it is missing, setup is refused as it is without bubblewrap.
 
 Later stages work in git worktrees that share `.venv` and `node_modules` with
 the project. An environment that holds the project itself (an editable install,
@@ -198,9 +220,12 @@ bounds the `ladder:` keys.
 
 ## 8. Limits of this version
 
-* **Not yet run on live models.** It is tested with a fake model server and two
-  tiny specifications. How good a project a local model builds from nothing is
-  **not measured**. The defaults are guesses.
+* **One live run so far**: a small to-do API, built by local models in 22
+  minutes; its checks and acceptance tests pass. How good a project a local
+  model builds from nothing is **not measured**. The defaults are guesses.
+* That run led to the `delete` tool, the leftovers notice and the judge in
+  parts. These three have not been run on live models yet.
+* The macOS sandbox has never run on a Mac (§4).
 * The same class of model writes the acceptance tests and the code. The gate
   proves that the tests run and can fail, not that they ask for the right
   thing. Read `acceptance/` before you trust a green result.

@@ -27,7 +27,7 @@ from llm_gate.agent import headless
 from llm_gate.agent import launcher as la
 from llm_gate.agent.cascade import LocalWorker
 from llm_gate.agent.client import ChatClient
-from llm_gate.agent.cloud import bash_stays_inside, fallback_allowed
+from llm_gate.agent.cloud import bash_stays_inside, fallback_allowed, stays_inside
 from llm_gate.agent.headless import Built, Options, build, run_headless
 from llm_gate.agent.permissions import Policy
 from llm_gate.agent.session import Session
@@ -457,3 +457,10 @@ def test_launcher_keeps_other_headers_and_drops_a_smuggled_one() -> None:
     only = {la.HEADERS_VAR: "X-LLM-Gate-Cloud: allow"}
     assert la.HEADERS_VAR not in la.child_env(only, "http://g", "t", {})
     assert la.HEADERS_VAR not in la.child_env({}, "http://g", "t", {})
+
+
+def test_a_delete_in_the_project_brings_nothing_private(tmp_path: Path) -> None:
+    policy = Policy(tmp_path)
+    assert stays_inside("delete", {"path": "a.py"}, policy)
+    assert not stays_inside("delete", {"path": "../a.py"}, policy)
+    assert not stays_inside("delete", {"path": ".env"}, policy)

@@ -100,6 +100,7 @@ Options:
 | `grep` | `pattern`, `path`, `glob`, `ignore_case` | `path:line: text`; an invalid regular expression is searched as literal text |
 | `edit` | `path`, `old_string`, `new_string`, `replace_all` | exact replacement; must occur once unless `replace_all` |
 | `write` | `path`, `content` | creates or replaces a whole file |
+| `delete` | `path` | removes one file (no folders, no links) |
 | `bash` | `command`, `timeout` | runs in the project root, output and exit code |
 | `search_knowledge` | `query`, `project`, `top_k` | passages from the knowledge base |
 | `todo` | `items` (`text`, `status`: `pending`/`in_progress`/`done`) | the task list |
@@ -138,6 +139,10 @@ Built in:
 * edits and new files inside the project are free; writes outside it are
   **denied**; writing `.llm-gate/**` (the agent's own permissions) is denied;
   writing `.git/**` asks;
+* `delete` counts as a write to that path, so every write rule holds for it. No
+  rule or answer lets it remove a file outside the project, in `.git` or in
+  `.llm-gate`. `rm` in `bash` stays a command that asks, so headless agents
+  remove files with `delete`;
 * commands ask, unless a rule allows them;
 * `sudo`, `su`, `doas`, `pkexec` are denied; a download piped into an
   interpreter (`curl … | sh`) is denied;

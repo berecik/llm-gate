@@ -156,6 +156,53 @@ def test_write_creates_and_replaces(ctx: ToolContext) -> None:
     assert "must be the whole file" in run(ctx, "write", path="a", content=None).text
 
 
+# -- delete --------------------------------------------------------------------------------
+
+
+def may_delete(ctx: ToolContext, path: str) -> str:
+    check = TOOLS["delete"].check
+    assert check is not None
+    d = check({"path": path}, ctx)
+    assert d.verdict == "allow" or d.kind == "write"
+    return d.verdict
+
+
+def test_delete(ctx: ToolContext) -> None:
+    p = ctx.root / "src" / "calc.py"
+    before = p.read_text()
+    assert may_delete(ctx, "src/calc.py") == "allow"
+    r = run(ctx, "delete", file_path="src/calc.py")
+    assert r.ok and r.changed == ["src/calc.py"] and not p.exists()
+    assert ctx.originals[str(p)] == before
+    assert "nothing to delete" in run(ctx, "delete", path="src/calc.py").text
+    assert "is a folder" in run(ctx, "delete", path="src").text and (ctx.root / "src").is_dir()
+    assert resolve_tool(TOOLS, "delete_file") is TOOLS["delete"]
+
+
+def test_delete_never_leaves_the_project(ctx: ToolContext, tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "mine.txt").write_text("x")
+    (ctx.root / "dir").symlink_to(out)
+    (ctx.root / "file").symlink_to(out / "mine.txt")
+    (ctx.root / "inner").symlink_to(ctx.root / "README.md")
+    ctx.policy.grant("write", "/**")  # a write rule cannot lift it
+    ctx.policy.grant("write", "**")
+    for path in ("../out/mine.txt", str(out / "mine.txt"), "dir/mine.txt", "file", "inner"):
+        assert may_delete(ctx, path) == "deny", path
+    for path in (".git/config", ".git", ".GIT/config", ".llm-gate/checks.yaml", "sub/.git/x"):
+        assert may_delete(ctx, path) == "deny", path
+
+
+def test_delete_follows_the_write_rules(ctx: ToolContext) -> None:
+    ctx.policy.forbid("write", "acceptance/**")
+    ctx.policy.project.add("ask", "write", "docs/**")
+    assert may_delete(ctx, "acceptance/x.py") == "deny"
+    assert may_delete(ctx, "docs/x.md") == "ask"
+    ctx.policy.forbid("write", "**")  # a read-only run (a planner)
+    assert may_delete(ctx, "README.md") == "deny"
+
+
 # -- bash ----------------------------------------------------------------------------------
 
 

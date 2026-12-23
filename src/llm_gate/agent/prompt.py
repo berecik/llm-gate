@@ -23,6 +23,8 @@ you checked it, without calling a tool.
 
 Rules:
 - Paths are relative to the project root. Every bash call starts in the project root.
+- Remove a file with the delete tool, not with rm. When you move or replace a file, \
+delete the old one; leave no copies and no notes that something should be removed.
 - Do one thing per tool call and read each result before the next step.
 - If a tool answers "not permitted", do not try the same thing another way; \
 go on without it, or say in your final reply what you could not do.

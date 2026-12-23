@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from itertools import pairwise
 from pathlib import Path
@@ -14,6 +15,7 @@ import pytest
 from test_cascade import _env  # noqa: F401 — an autouse fixture
 
 from llm_gate.agent import privacy_registry as reg
+from llm_gate.agent import setup_macos as mac
 from llm_gate.agent import setup_run as sr
 from llm_gate.agent.cascade import CascadeConfig, classify_project, cloud_allowed
 from llm_gate.agent.settings import agent_config
@@ -209,6 +211,74 @@ def test_a_command_in_the_sandbox_cannot_leave_a_git_hook(tmp_path: Path) -> Non
     got = [sr.run_step(s, root, sr.SetupConfig(), time.monotonic() + 30) for s in steps]
     assert [r.status for r in got] == ["ok", "failed"], got
     assert (root / "made").exists() and not list((root / ".git" / "hooks").iterdir())
+
+
+# -- the macOS sandbox: what is written, not that macOS obeys it ---------------------------------
+
+
+def _mac_params(argv: list[str]) -> dict[str, str]:
+    return dict(argv[i + 1].split("=", 1) for i, a in enumerate(argv) if a == "-D")
+
+
+def test_the_macos_profile_is_well_formed_and_ordered() -> None:
+    text = mac.profile(1, 2)
+    depth = 0
+    for ch in text:
+        depth += {"(": 1, ")": -1}.get(ch, 0)
+        assert depth >= 0
+    assert depth == 0 and text.startswith("(version 1)\n(deny default)\n")
+    order = [
+        "(allow file-read* file-map-executable)",
+        "(deny file-read* ",
+        '(allow file-read* (subpath (param "PROJECT"))',
+        '(allow file-write* (subpath (param "PROJECT")) (subpath (param "CACHE")))',
+        '(deny file-write* (subpath (param "GIT")) (subpath (param "RULES")))',
+        '(deny file-write-unlink (literal (param "PROJECT"))',
+    ]
+    at = [text.index(rule) for rule in order]
+    assert at == sorted(at)  # the last matching rule wins
+    # Nothing else may be written but the two null devices.
+    writes = [ln for ln in text.splitlines() if ln.startswith("(allow file-write")]
+    assert len(writes) == 2 and '"/dev/null"' in writes[1]
+    assert "(allow default)" not in text and "SecurityServer" not in text
+    assert '(allow network-outbound (remote ip "*:*"))' in text and "unix-socket" not in text
+
+
+def test_the_macos_command_line(tmp_path: Path) -> None:
+    root, cache = tmp_path / 'a "b) c', tmp_path / "cache"
+    tool = tmp_path / "tool"
+    tool.mkdir()
+    args = mac.argv(root, cache, cache / "t", "uv init", ro=[tool], env={"CI": "1"}, home=tmp_path)
+    assert args[:2] == [mac.SANDBOX_EXEC, "-p"] and args[-3:] == ["/bin/bash", "-c", "uv init"]
+    text, params = args[2], _mac_params(args)
+    assert 'a "b) c' not in text  # paths are parameters, so none can change the profile
+    assert set(re.findall(r'\(param "(\w+)"\)', text)) == set(params)
+    assert params["PROJECT"] == str(root) and params["GIT"] == str(root / ".git")
+    assert params["RULES"] == str(root / ".llm-gate") and params["RO_0"] == str(tool)
+    assert "/" in params.values() and str(tmp_path) in params.values()  # the folders above
+    env = args[args.index("/usr/bin/env") + 1 : -3]
+    assert env[0] == "-i" and {"CI=1", f"HOME={cache / 't'}", f"TMPDIR={cache / 't'}"} <= set(env)
+
+
+def test_macos_uses_its_own_backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sandbox, "available", lambda: False)
+    monkeypatch.setattr(mac, "available", lambda: True)
+    assert sr.sandbox_backend() == "sandbox-exec" and sr.sandbox_problem(sr.SetupConfig()) == ""
+    assert "/opt/homebrew/bin" in sr.SetupConfig().path()
+    seen: list[list[str]] = []
+
+    def execute(step: SetupStep, cwd: Path, argv: list[str], *_: Any) -> sr.SetupResult:
+        seen.append(argv)
+        home = next(Path(a[5:]) for a in argv if a.startswith("HOME="))
+        assert home.is_dir() and home.parent == sr.cache_dir().resolve()
+        return sr.SetupResult(step.command, step.cwd, "ok", 0)
+
+    monkeypatch.setattr(sr, "_execute", execute)
+    assert _run(tmp_path, [SetupStep("touch a")], sr.SetupConfig())[0].status == "ok"
+    assert seen[0][0] == mac.SANDBOX_EXEC and "PIP_NO_INDEX=0" in seen[0]
+    assert not list(sr.cache_dir().glob("tmp-*"))
+    monkeypatch.setattr(sandbox, "available", lambda: True)
+    assert sr.sandbox_backend() == "bwrap"  # bubblewrap goes first
 
 
 def test_missing_programs(tmp_path: Path) -> None:

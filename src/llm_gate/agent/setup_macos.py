@@ -1,0 +1,130 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""The setup sandbox on macOS: ``sandbox-exec`` with a profile of our own.
+
+**Written from documentation, not yet run on a Mac.** ``sandbox-exec(1)`` calls
+itself deprecated, and Apple does not document the profile language for others.
+It still ships, and other coding agents use it the same way.
+
+The profile denies everything, then allows what a package manager needs:
+
+* reading the system, but not ``/Users``, ``/Volumes`` or the shared temporary
+  folders, apart from the project, the package cache and ``new.setup.tool_dirs``;
+* writing in the project and the package cache, except the project's ``.git``
+  and ``.llm-gate``;
+* TCP and UDP to anywhere. Of the Unix sockets only the resolver's: a container
+  engine listens on one, and whoever reaches it has all of the user's files.
+
+A rule the system does not know makes ``sandbox-exec`` fail, so nothing runs
+outside the sandbox by mistake. Everything here is a pure function of its
+arguments except :func:`available`.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+
+SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+#: Where package managers live on Apple silicon, before the system's folders.
+HOMEBREW_PATH = ("/opt/homebrew/bin",)
+#: Not readable: people's files, other disks, other programs' temporary files.
+HIDDEN = ("/Users", "/Volumes", "/private/tmp", "/private/var/tmp", "/private/var/folders")
+
+# Services a command may talk to: user and group names, the DNS and proxy
+# settings, certificate checks. Not on the list, on purpose: LaunchServices,
+# launchd and Apple Events (they start programs outside the sandbox) and
+# SecurityServer (the keychain).
+_SERVICES = (
+    "com.apple.system.opendirectoryd.libinfo",
+    "com.apple.system.opendirectoryd.membership",
+    "com.apple.bsd.dirhelper",
+    "com.apple.system.logger",
+    "com.apple.system.notification_center",
+    "com.apple.SystemConfiguration.DNSConfiguration",
+    "com.apple.SystemConfiguration.configd",
+    "com.apple.trustd.agent",
+    "com.apple.ocspd",
+)
+
+
+def available() -> bool:
+    return sys.platform == "darwin" and os.access(SANDBOX_EXEC, os.X_OK)
+
+
+def profile(n_readonly: int, n_parents: int) -> str:
+    """The profile's text. Paths come in as parameters (``-D``), never as text.
+    The last rule that matches wins, so the order counts."""
+    readonly = "".join(f' (subpath (param "RO_{i}"))' for i in range(n_readonly))
+    parents = "".join(f' (literal (param "PARENT_{i}"))' for i in range(n_parents))
+    hidden = " ".join(f'(subpath "{p}")' for p in HIDDEN)
+    services = " ".join(f'(global-name "{s}")' for s in _SERVICES)
+    return f"""\
+(version 1)
+(deny default)
+(allow process-exec)
+(allow process-fork)
+(allow signal (target same-sandbox))
+(allow process-info* (target same-sandbox))
+(allow sysctl-read)
+(deny sysctl-read (sysctl-name-prefix "kern.procargs"))
+(allow ipc-posix-sem)
+(allow mach-lookup {services})
+(allow file-read* file-map-executable)
+(deny file-read* {hidden} (subpath (param "HOME_DIR")))
+(allow file-read-metadata{parents})
+(allow file-read* (subpath (param "PROJECT")) (subpath (param "CACHE")){readonly})
+(allow file-write* (subpath (param "PROJECT")) (subpath (param "CACHE")))
+(deny file-write* (subpath (param "GIT")) (subpath (param "RULES")))
+(deny file-write-unlink (literal (param "PROJECT")) (literal (param "CACHE")))
+(allow file-write-data file-ioctl (literal "/dev/null") (literal "/dev/zero"))
+(allow system-socket (require-all (socket-domain AF_SYSTEM) (socket-protocol 2)))
+(allow network-outbound (remote ip "*:*"))
+(allow network-outbound (literal "/private/var/run/mDNSResponder"))
+(allow network-bind (local ip "*:*"))
+(allow network-inbound (local ip "*:*"))
+"""
+
+
+def argv(
+    root: Path,
+    cache: Path,
+    tmp: Path,
+    command: str,
+    *,
+    ro: Sequence[Path] = (),
+    env: Mapping[str, str] | None = None,
+    home: Path | None = None,
+) -> list[str]:
+    """The ``sandbox-exec`` command line. ``root``, ``cache`` and ``tmp`` (an
+    empty folder in the cache, the command's home and temporary folder) are
+    real paths: the sandbox compares paths after links are followed."""
+    readonly = [p.resolve() for p in ro]
+    # Programs look at each folder above the one they work in.
+    parents = sorted({q for p in (root, cache, *readonly) for q in p.parents})
+    params = {
+        "PROJECT": root,
+        "CACHE": cache,
+        "GIT": root / ".git",
+        "RULES": root / ".llm-gate",
+        "HOME_DIR": (home or Path.home()).resolve(),
+        **{f"RO_{i}": p for i, p in enumerate(readonly)},
+        **{f"PARENT_{i}": p for i, p in enumerate(parents)},
+    }
+    out = [SANDBOX_EXEC, "-p", profile(len(readonly), len(parents))]
+    for k, v in params.items():
+        out += ["-D", f"{k}={v}"]
+    base = {
+        "HOME": str(tmp),
+        "TMPDIR": str(tmp),
+        "LANG": "en_US.UTF-8",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "TZ": "UTC",
+    }
+    # `env -i`: the command must not inherit tokens from this process.
+    out += ["/usr/bin/env", "-i", *(f"{k}={v}" for k, v in {**base, **(env or {})}.items())]
+    return [*out, "/bin/bash", "-c", command]
+
+
+__all__ = ["HIDDEN", "HOMEBREW_PATH", "SANDBOX_EXEC", "argv", "available", "profile"]

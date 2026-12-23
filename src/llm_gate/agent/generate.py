@@ -9,9 +9,10 @@ repository (never pushed); ``--resume`` goes on after the last one:
 
 1. **init** — the repository and the specification.
 2. **setup** — the approved commands (:mod:`.setup_run`).
-3. **judge** — a cascade writes ``make check``, smoke tests, the contracts and
-   acceptance tests; :func:`judge_gate` takes them only when the smoke tests ran
-   and are green and the acceptance tests ran and are red.
+3. **judge** — cascades write ``make check``, smoke tests, the contracts and
+   acceptance tests, one after the other (:func:`judge_steps`); :func:`judge_gate`
+   takes them only when the smoke tests ran and are green and the acceptance
+   tests ran and are red.
 4. **build** — a ladder (:mod:`.ladder`) builds the features. It may not touch
    the contracts, the acceptance tests, the lock files or the root Makefile.
 5. **accept** — the acceptance tests become checks; what is red gets one more
@@ -21,6 +22,7 @@ repository (never pushed); ``--resume`` goes on after the last one:
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import re
@@ -260,35 +262,83 @@ _INSTALLED = (
 )
 
 
-def judge_job(spec: ProjectSpec) -> str:
+def _judge_parts(spec: ProjectSpec) -> list[tuple[str, str]]:
+    """(short name, what to write), in the order it is written."""
     ids = ", ".join(f.id for f in spec.features)
     contracts = ", ".join(c.path for c in spec.contracts)
-    wanted = f"\n4. The contracts between the services: {contracts}." if contracts else ""
+    parts = [
+        (
+            "the root Makefile",
+            """\
+A root Makefile with the targets `check` (formatters in check mode, linters, type checkers, \
+the unit tests and the smoke tests of every service), `smoke` and `acceptance`, all three \
+declared .PHONY (folders have the same names). No target may hide an exit code or cut a test \
+runner's summary.""",
+        ),
+        (
+            "the smoke tests",
+            """\
+Smoke tests: for every service at least one real test that it starts (or loads) and answers. \
+`make check` and `make smoke` must pass once they are written. Change the generated code \
+only as far as that needs.""",
+        ),
+        ("the contracts", f"The contracts between the services: {contracts}."),
+        (
+            "the acceptance tests",
+            f"""\
+Acceptance tests in the folder acceptance/, run by `make acceptance` only, never by `make \
+check`. They look at the project from outside: they start the real program or services on a \
+free port, use only commands and requests, and stop them again. They must not import the \
+project's code, so that they can load now. Cover every line of `acceptance` in the \
+specification. Every test's name holds the id of its feature ({ids}), for example \
+`test_{spec.features[0].id}_...`. They must run and FAIL now, because nothing is built.""",
+        ),
+    ]
+    return [p for p in parts if contracts or p[0] != "the contracts"]
+
+
+def _judge_text(spec: ProjectSpec, what: str) -> str:
     return f"""\
 This is a new project. Its services were just created with their stacks' own generators; no \
 feature exists yet. Prepare how the project will be judged. Do NOT build the features.
 
 The specification:
 {describe(spec)}
-Write:
-1. A root Makefile with the targets `check` (formatters in check mode, linters, type checkers, \
-the unit tests and the smoke tests of every service), `smoke` and `acceptance`, all three \
-declared .PHONY (folders have the same names). No target may hide an exit code or cut a test \
-runner's summary.
-2. Smoke tests: for every service at least one real test that it starts (or loads) and answers. \
-`make check` and `make smoke` must pass at the end of this task. Change the generated code \
-only as far as that needs.
-3. Acceptance tests in the folder acceptance/, run by `make acceptance` only, never by `make \
-check`. They look at the project from outside: they start the real program or services on a \
-free port, use only commands and requests, and stop them again. They must not import the \
-project's code, so that they can load now. Cover every line of `acceptance` in the \
-specification. Every test's name holds the id of its feature ({ids}), for example \
-`test_{spec.features[0].id}_...`. They must run and FAIL now, because nothing is built.{wanted}
+{what}
 
 Later agents build against these files and cannot change them, so they must say exactly what \
 is expected: names, paths, status codes, the command that starts each service.
 
 {_INSTALLED}"""
+
+
+def judge_job(spec: ProjectSpec) -> str:
+    """All of the judge in one task: to mend what is there."""
+    parts = "\n".join(f"{n}. {p}" for n, (_, p) in enumerate(_judge_parts(spec), 1))
+    return _judge_text(spec, f"Write:\n{parts}")
+
+
+def judge_steps(spec: ProjectSpec) -> list[str]:
+    """The judge as small tasks in order, each for an agent of its own. In one
+    task a local model ran out of steps before anything could be checked."""
+    parts = _judge_parts(spec)
+    out = []
+    for n, (_, part) in enumerate(parts):
+        what = f"This is part {n + 1} of {len(parts)}. Write only this:\n{part}"
+        if n:
+            before = ", ".join(name for name, _ in parts[:n])
+            what += (
+                f"\n\nOther agents have written these parts: {before}. Read them first and "
+                "change them only where they are wrong."
+            )
+        if n + 1 < len(parts):
+            what += (
+                "\n\nOther agents write the rest after you: "
+                + ", ".join(name for name, _ in parts[n + 1 :])
+                + ". Until then a target that runs tests which are not there yet may fail."
+            )
+        out.append(_judge_text(spec, what))
+    return out
 
 
 def build_job(spec: ProjectSpec) -> str:
@@ -343,6 +393,28 @@ def docs_problems(root: Path) -> list[str]:
         named += re.findall(r"^\s*(?:\$ )?make ([a-z][\w.-]*)", code, re.MULTILINE)
         if gone := sorted(set(named) - targets):
             out.append(f"{name} names make targets that do not exist: {', '.join(gone)}")
+    return out
+
+
+_LEFTOVER = re.compile(
+    r"(remove|delete)[-_ ]?(me|this)\b|to[-_ ]?be[-_ ]?(removed|deleted)|\.(orig|rej|bak)$",
+    re.IGNORECASE,
+)
+
+
+def leftovers(names: list[str]) -> list[str]:
+    """What in a project's file list looks forgotten: files whose name asks to
+    be removed, and a folder that is there twice, once deeper (``api/pkg`` and
+    ``api/src/pkg``), with at least two files of the same name."""
+    out = [f"{n} looks like a leftover" for n in names if _LEFTOVER.search(Path(n).name)]
+    folders: dict[Path, set[str]] = {}
+    for n in names:
+        folders.setdefault(Path(n).parent, set()).add(Path(n).name)
+    for a, b in itertools.permutations(sorted(folders), 2):
+        if a.name and a.name == b.name and a.parent in b.parent.parents:
+            same = folders[a] & folders[b]
+            if len(same) > 1:
+                out.append(f"{a}/ and {b}/ look like two copies ({', '.join(sorted(same)[:5])})")
     return out
 
 
@@ -694,22 +766,29 @@ class Generator:
         return judge_gate(self.root, self.spec, self.checks)
 
     def write_judge(self, stage: Stage, problems: list[str]) -> None:
+        """The first round writes the parts one by one; a later one mends the
+        whole. A resumed run does the parts again unless the last one is there."""
+        steps = [] if any((self.root / "acceptance").glob("*")) else judge_steps(self.spec)
         for _ in range(self.cfg.judge_rounds):
             if self.remaining() <= 0:
                 break
-            job = judge_job(self.spec)
-            if problems:
-                job += "\n\nSome of it is there already, but this is wrong:\n" + "\n".join(
-                    f"- {p}" for p in problems
-                )
-            stage.status, stage.detail = "ok", ""
-            res = self.cascade(job, stage, judged=False)
-            if res["status"] not in (*_USABLE, "no_change"):
-                raise StageError(f"the judge could not be written: {res['error']}")
-            if any(f["path"].startswith(".llm-gate/") for f in res["files_changed"]):
-                problems = ["the change touched .llm-gate/, so none of it was taken"]
+            refused = False
+            for job in list(steps) or [judge_job(self.spec)]:
+                if problems:
+                    job += "\n\nSome of it is there already, but this is wrong:\n" + "\n".join(
+                        f"- {p}" for p in problems
+                    )
+                res = self.cascade(job, stage, judged=False)
+                if res["status"] not in (*_USABLE, "no_change"):
+                    raise StageError(f"the judge could not be written: {res['error']}")
+                if any(f["path"].startswith(".llm-gate/") for f in res["files_changed"]):
+                    problems = ["the change touched .llm-gate/, so none of it was taken"]
+                    refused = True
+                    break
+                self.take(res)
+                steps = steps[1:]
+            if refused:
                 continue
-            self.take(res)
             problems = self.gate()
             if not problems:
                 return
@@ -723,6 +802,8 @@ class Generator:
         if res["status"] not in _USABLE:
             raise StageError(self.why(res))
         self.take(res)
+        names = git(self.root, "ls-files", "-coz", "--exclude-standard").stdout.split("\0")
+        self.notices += leftovers(sorted(n for n in names if (self.root / n).is_file()))[:10]
 
     def why(self, res: dict[str, Any]) -> str:
         out = str(res["error"] or res["stop_reason"])
