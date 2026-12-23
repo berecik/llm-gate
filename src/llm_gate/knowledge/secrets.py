@@ -135,7 +135,8 @@ def is_forbidden(path: str | PurePath) -> bool:
     return low.endswith(_FORBIDDEN_SUFFIXES)
 
 
-_PATTERNS: tuple[re.Pattern[str], ...] = (
+#: Strings that are a credential by their shape alone.
+TOKEN_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"sk-ant-[A-Za-z0-9_\-]{16,}"),  # Anthropic
     re.compile(r"\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_\-]{20,}"),  # OpenAI
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}"),  # GitHub
@@ -148,6 +149,7 @@ _PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"eyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"),  # JWT
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)"),
 )
+_PATTERNS = TOKEN_PATTERNS  # the older name
 # KEY=value / "key": "value" where the key name says secret. The value is
 # replaced, the key name kept (useful context: "LLM_GATE_TOKEN=[REDACTED]").
 _ASSIGN = re.compile(
@@ -184,4 +186,4 @@ def redact(text: str) -> str:
     return _BLOB.sub(lambda m: m.group(1) + REDACTED, text)
 
 
-__all__ = ["REDACTED", "is_forbidden", "redact"]
+__all__ = ["REDACTED", "TOKEN_PATTERNS", "is_forbidden", "redact"]

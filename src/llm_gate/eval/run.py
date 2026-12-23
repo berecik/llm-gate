@@ -169,7 +169,8 @@ def run_commit(
     }
 
 
-def _window(text: str, lineno: int, limit: int) -> str:
+def window_text(text: str, lineno: int, limit: int) -> str:
+    """At most about ``limit`` characters of ``text``, whole lines around ``lineno``."""
     if len(text) <= limit:
         return text
     lines = text.splitlines()
@@ -189,6 +190,9 @@ def _window(text: str, lineno: int, limit: int) -> str:
         + "\n".join(out)
         + ("\n# … (later lines omitted)" if hi < len(lines) else "")
     )
+
+
+_window = window_text  # the older name
 
 
 def run_function(

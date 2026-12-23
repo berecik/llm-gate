@@ -86,6 +86,7 @@ What llm-gate's own clients send:
 | `llm-gate code --claude` | the same class rule, in a new session without `--add-dir` ([CLAUDE-CODE.md](CLAUDE-CODE.md) §2) |
 | Local levels of the cascade and the ladder (its planner too), `/cascade`, MCP worker tools | never: a "local" step is never silently Claude |
 | `llm-gate-eval` | never for a local model; the cloud arm only on tasks from repositories whose manifest id and source folder are both `shareable` |
+| `llm-gate-dataset` | never: its questions and its session judge are for a local model only |
 
 Projects of class `private`, `client`, `unmarked` and `unknown` never fall back
 unless you list the class in `allow_cloud`; nor does a project that contains one.

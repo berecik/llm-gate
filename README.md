@@ -86,7 +86,8 @@ Polish is the first language of the built-in sentences; English is included.
 | Ladder `llm-gate code --ladder` | built; unit-tested with a fake model server and scripted supervisors, not yet run live |
 | Evaluation harness `llm-gate-eval` (held-out lock, mined tasks, sandboxed tests) | built; runners for Python, Rust, Go and JavaScript/TypeScript commits, function and question tasks Python only, cloud reference arm built but not yet run, no schedule |
 | New projects `llm-gate new` | built; unit-tested with a fake model server on two tiny specifications, not yet run live |
-| Training dataset, fine-tune experiment | planned |
+| Training datasets `llm-gate-dataset` (commits, functions, checked questions, session logs) | built; it trains nothing, names of people are not detected |
+| Fine-tune experiment | planned |
 | Continuous nightly loop | planned |
 
 See [docs/ROADMAP.md](docs/ROADMAP.md).
@@ -153,6 +154,7 @@ read.
 * [docs/LADDER.md](docs/LADDER.md) — the ladder: a job split into tasks, one cascade each
 * [docs/NEW-PROJECT.md](docs/NEW-PROJECT.md) — `llm-gate new`: a new project after a conversation
 * [docs/EVAL.md](docs/EVAL.md) — `llm-gate-eval`: held-out lock, tasks, the fixed loop, result files
+* [docs/DATASET.md](docs/DATASET.md) — `llm-gate-dataset`: what may be trained on, example types, format, the held-out and secret gates
 * [docs/PRIVACY.md](docs/PRIVACY.md) — what may go where
 * [docs/OWNER-NOTICES.md](docs/OWNER-NOTICES.md) — notices, questions and the spool interface
 * [docs/MIGRATING.md](docs/MIGRATING.md) — compatibility with the earlier embedded version

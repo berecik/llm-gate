@@ -30,14 +30,18 @@ test. What it does not do yet:
 * **No schedule.** Runs are started by hand; the continuous loop (§4) is
   where it would run nightly as a gate.
 
-## 2. Training dataset
+## 2. Training dataset — built
 
-A reproducible pipeline from the project manifest to a versioned dataset
-(never in git) with a data card: only projects marked for training, canonical
-copies, minus everything held out by the harness; examples built from commits
-(message + diff), review fixes and agent instructions rather than raw files;
-secrets excluded by path and pattern, with a test that fails if a held-out file
-or commit appears in the dataset.
+`llm-gate-dataset` ([DATASET.md](DATASET.md)) is built: from the project
+manifest to a versioned dataset (never in git) with a data card; only projects
+you marked for training, canonical copies, your own commits, functions, checked
+questions and requests to agents. A build fails when a secret-shaped string, or
+a commit or content the harness holds out, is in its files. What it does not
+do yet:
+
+* **Names of people and postal addresses are not detected**; read a sample.
+* **Review fixes are not an example type of their own.**
+* **No general coding examples** are mixed in, and nothing is trained (§3).
 
 ## 3. Fine-tune experiment
 
