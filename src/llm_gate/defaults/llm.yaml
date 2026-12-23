@@ -80,13 +80,16 @@ routing:
 # <state>/cloud-spend.jsonl (or `ledger`). Month-to-date spend may not pass
 # daily_avg_usd × day + headroom_usd (nor monthly_usd); daytime calls keep
 # night_reserve_usd aside for a nightly batch; purpose `ide` also has its own
-# daily cap. Example values (about $200 a month):
+# daily cap, and so has every purpose in daily_caps: `code` (the coding models'
+# cloud_fallback below) and `eval` (gateway.cloud_models); 0 = none of it.
+# Example values (about $200 a month):
 # budget:
 #   monthly_usd: 200
 #   daily_avg_usd: 2.0
 #   headroom_usd: 2.0
 #   night_reserve_usd: 0.6
 #   ide_daily_usd: 1.0
+#   daily_caps: { code: 1.0, eval: 0 }
 #   ledger: ""
 #   prices: {}            # USD per million tokens, per model, to override
 
@@ -112,7 +115,18 @@ gateway:
   # rag: off | first. Example:
   #   gate-code:      { upstreams: [laptop-coder, gpu-box-coder] }
   #   gate-code-fast: { upstreams: [gpu-box-coder, laptop-coder], rag: first }
+  # cloud_fallback: true on a model lets Claude answer when no upstream does. It
+  # needs the budget block above, a request sent with `X-LLM-Gate-Cloud: allow`,
+  # and a conversation without private passages (docs/PRIVACY.md §2).
   code_models: {}
+  cloud_fallback:
+    model: ""                   # "" = the Claude backend's default; needs a price
+    max_tokens: 16000           # reserved as output for every call
+    effort: medium
+  # Routes that go to Claude directly, for llm-gate-eval's cloud arm: same header
+  # and privacy rule, budget purpose `eval`, not listed in /v1/models. Example:
+  #   gate-claude: { model: claude-opus-5-5 }   (max_tokens, effort as above)
+  cloud_models: {}
   passthrough:
     connect_timeout_s: 3
     first_byte_timeout_s: 600
@@ -123,8 +137,9 @@ gateway:
   # code_models above. Auth: the gateway token as `x-api-key` or Bearer.
   # `models` maps a requested name (exact, or a glob like "claude-opus-*") to a
   # served code model; a code model's own name always works; anything else is a
-  # 404 naming what is served. Only code models are targets, so this door never
-  # reaches Anthropic's cloud. `max_tokens_cap` clamps the client's max_tokens.
+  # 404 naming what is served. Only code models are targets, so this door reaches
+  # Anthropic's cloud only through a model's cloud_fallback. `max_tokens_cap`
+  # clamps the client's max_tokens.
   # Example: models: { "claude-haiku-*": gate-code-fast, "claude-*": gate-code }
   anthropic:
     models: {}

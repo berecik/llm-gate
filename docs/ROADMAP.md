@@ -23,11 +23,10 @@ test. What it does not do yet:
   implemented"). A further language is one entry in `eval/languages.py`.
 * **One prepared environment per repository.** Dependencies are never fetched
   during a build or a run, so commits that need other versions are dropped.
-* **No cloud reference arm.** Only the local models in `eval.models` are run.
-  A ceiling reference needs a gate route that serves a cloud coding model with
-  tools and books every call in the spend ledger, and tasks from shareable
-  repositories only. `estimate-cloud` prices such a run from local token
-  counts in the meantime.
+* **The cloud reference arm is built but not yet measured.** A gate route to
+  Claude with tools, booked in the spend ledger, on tasks from shareable
+  repositories only, with a cap per run ([EVAL.md](EVAL.md) §5). It is off by
+  default and unit-tested with a fake API; no paid run has been made.
 * **No schedule.** Runs are started by hand; the continuous loop (§4) is
   where it would run nightly as a gate.
 

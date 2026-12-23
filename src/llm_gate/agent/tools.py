@@ -27,6 +27,7 @@ from typing import Any
 from llm_gate.agent.client import ChatClient, GateError
 from llm_gate.agent.permissions import Decision, Policy, path_matches
 from llm_gate.agent.settings import Settings
+from llm_gate.knowledge.secrets import is_forbidden
 
 SKIP_DIRS = frozenset(
     {
@@ -106,6 +107,8 @@ class ToolContext:
     commands: list[dict[str, Any]] = field(default_factory=list)
     knowledge_search: Callable[[str, str, int], str] | None = None
     deadline: float | None = None  # time.monotonic() at which the task's time is up
+    # a result held private passages, or ones whose class is not known
+    private_seen: bool = False
 
 
 class ToolError(Exception):
@@ -347,6 +350,9 @@ def _grep(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
             continue
         for n, line in enumerate(text.splitlines(), 1):
             if rx.search(line):
+                real = ctx.policy.resolve(f)
+                if not ctx.policy.inside(real) or is_forbidden(real.relative_to(ctx.policy.root)):
+                    ctx.private_seen = True  # a link out of the project, or secrets
                 out.append(f"{_rel(ctx, f)}:{n}: {line[:300]}")
                 if len(out) > cap:
                     break
@@ -560,6 +566,8 @@ def _knowledge(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     project = args.get("project")
     top_k = _int(args, "top_k", int(ctx.settings.knowledge.get("top_k", 6))) or 6
     top_k = min(max(1, top_k), 20)
+    if ctx.knowledge_search is not None:
+        ctx.private_seen = True  # plain text: its class is not known
     search = ctx.knowledge_search or default_knowledge_search(ctx)
     return ToolResult(search(query.strip(), str(project or ""), top_k))
 
@@ -588,6 +596,8 @@ def default_knowledge_search(ctx: ToolContext) -> Callable[[str, str, int], str]
                     f"the knowledge base is not reachable ({why or 'no gate'}) and there is "
                     "no local store; search the files with grep instead"
                 )
+        if any(h.get("private") is not False for h in hits):
+            ctx.private_seen = True
         return render_hits(hits, max_chars)
 
     return search

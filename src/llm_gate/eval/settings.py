@@ -71,6 +71,14 @@ def allowed_models(cfg: Mapping[str, Any] | None = None) -> frozenset[str]:
     return frozenset(_names(cfg.get("models")))
 
 
+def cloud_models(cfg: Mapping[str, Any] | None = None) -> tuple[frozenset[str], float]:
+    """``eval.cloud``: the gate routes of the cloud arm and the cap per run (USD)."""
+    cfg = eval_config() if cfg is None else cfg
+    raw = cfg.get("cloud")
+    c = raw if isinstance(raw, Mapping) else {}
+    return frozenset(_names(c.get("models"))), float(c.get("max_usd_per_run") or 0.0)
+
+
 def pause_on_gamemode(cfg: Mapping[str, Any] | None = None) -> tuple[str, ...]:
     if (raw := env.get("EVAL_PAUSE_ON_GAMEMODE")) is not None:
         return tuple(_names(raw))
@@ -117,6 +125,7 @@ def gate_token() -> str:
 __all__ = [
     "DEFAULT_SMOKE",
     "allowed_models",
+    "cloud_models",
     "default_manifest",
     "eval_config",
     "eval_dir",

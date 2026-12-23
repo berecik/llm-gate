@@ -37,6 +37,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from llm_gate.agent.client import ChatClient, Completion, GateError, StreamBroken, ToolCall
+from llm_gate.agent.cloud import stays_inside
 from llm_gate.agent.permissions import Decision
 from llm_gate.agent.session import Session, close_open_calls
 from llm_gate.agent.settings import Settings
@@ -172,6 +173,11 @@ class Agent:
         self.messages: list[dict[str, Any]] = [{"role": "system", "content": system}]
         self.totals = Totals()
         self.refused: list[dict[str, Any]] = []
+        # May the gate fall back to Claude for this project (agent/cloud.py)?
+        # Off unless the builder says so; a private session never may.
+        self.cloud = False
+        self.private = session is None or session.may_hold_private(ctx.root)
+        self.cloud_answers = 0
         self._logged = 0  # messages already written to the session
         self._log_new()
 
@@ -188,6 +194,19 @@ class Agent:
         """Continue an earlier conversation (system prompt kept from now)."""
         self.messages = [self.messages[0], *close_open_calls(messages)]
         self._logged = len(self.messages)
+
+    def resume(self, session: Session) -> None:
+        """Continue ``session``, with what it is known to hold."""
+        self.session = session
+        self.private = session.may_hold_private(self.ctx.root)
+        self.ctx.private_seen = False
+        self.load_history(session.messages())
+
+    def _note_private(self, why: str) -> None:
+        """From now on this session is for local models only."""
+        if not self.private:
+            self.private = True
+            self._log({"type": "private", "why": why})
 
     def _log(self, record: dict[str, Any]) -> None:
         if self.session is not None:
@@ -273,8 +292,12 @@ class Agent:
         broken = 0
         while True:
             try:
+                last = self.model_index + 1 == len(self.models)
                 return self.client.chat(
-                    self._body(), on_text=self.events.text, on_reasoning=self.events.reasoning
+                    self._body(),
+                    on_text=self.events.text,
+                    on_reasoning=self.events.reasoning,
+                    cloud=self.cloud and last and not self.private,
                 )
             except StreamBroken as exc:
                 broken += 1
@@ -371,7 +394,12 @@ class Agent:
                             ok=False,
                         )
                     else:
+                        # Before and after: a command may remove the link it read.
+                        if not stays_inside(name, args, self.ctx.policy):
+                            self._note_private(name)
                         result = self._run_tool(tool, args)
+                        if self.ctx.private_seen or not stays_inside(name, args, self.ctx.policy):
+                            self._note_private(name)
         self.totals.tool_calls[name] += 1
         if not result.ok:
             self.totals.tool_errors[name] += 1
@@ -465,6 +493,9 @@ class Agent:
         t = self.totals
         t.requests += 1
         t.seconds += comp.seconds
+        if comp.upstream.startswith("cloud:"):
+            self.cloud_answers += 1
+            self.events.notice(f"no local model answered; {comp.upstream[6:]} did (paid)")
         if "prompt_tokens" in comp.usage:
             t.prompt_tokens += comp.usage.get("prompt_tokens", 0)
             t.completion_tokens += comp.usage.get("completion_tokens", 0)
@@ -479,6 +510,7 @@ class Agent:
                 "type": "usage",
                 "model": self.model,
                 "served_by": comp.model,
+                "upstream": comp.upstream,
                 "usage": comp.usage,
                 "finish_reason": comp.finish_reason,
                 "seconds": round(comp.seconds, 3),

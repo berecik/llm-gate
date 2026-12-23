@@ -494,6 +494,7 @@ class LocalWorker:
             settings=s,
             client=self.client,
             session_dir=self.session_dir,
+            cloud=False,  # a local level (or MCP worker) is never silently Claude
         )
         result = built.agent.run(task)
         t = built.agent.totals

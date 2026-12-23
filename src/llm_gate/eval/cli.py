@@ -29,8 +29,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from llm_gate.eval import agent, lock, mine, run, sandbox, settings
-from llm_gate.eval.repos import RepoSpec, git_text, mirror
+from llm_gate.eval import agent, cloud, lock, mine, run, sandbox, settings
+from llm_gate.eval.repos import RepoSpec, by_name, git_text, mirror
 
 log = logging.getLogger("llm_gate.eval")
 
@@ -127,6 +127,7 @@ def cmd_build(a: argparse.Namespace) -> int:
                 extra=dict(r.get("extra") or {}),
             )
         )
+    by_name(specs)  # no two under one name
     mirrors = work_dir() / "mirrors"
     scratch = work_dir() / "mine"
     tasks: list[dict[str, Any]] = []
@@ -204,6 +205,7 @@ def cmd_merge(a: argparse.Namespace) -> int:
     if any(p.get("lock_id") != lk.lock_id for p in parts):
         _say("a part was built under another lock")
         return 2
+    by_name([RepoSpec.from_json(r) for p in parts for r in p["repos"]])
     tasks = [t for p in parts for t in p["tasks"]]
     mine.assign_smoke(tasks, per_kind=settings.smoke_per_kind())
     body = json.dumps(tasks, sort_keys=True).encode()
@@ -239,11 +241,12 @@ def cmd_run(a: argparse.Namespace) -> int:
         )
         return 2
     allowed = settings.allowed_models()
-    if a.model not in allowed:
+    routes, cap = settings.cloud_models()
+    if a.model not in allowed | routes:
         _say(
             f"{a.model}: only the local models in agent.yaml eval.models "
-            f"({sorted(allowed)}) are run; there is no cloud reference arm yet (it would "
-            f"need a gate route that books the spend ledger)"
+            f"({sorted(allowed)}) and the cloud routes in eval.cloud.models "
+            f"({sorted(routes)}) are run"
         )
         return 2
     if missing := _need_tools(style=not a.no_style):
@@ -257,7 +260,13 @@ def cmd_run(a: argparse.Namespace) -> int:
     except GateConfigError as e:
         _say(str(e))
         return 2
-    gw = agent.Gateway(url, token=token)
+    arm = None
+    if a.model in routes:
+        arm, why = _cloud_arm(a, ts, cap)
+        if arm is None:
+            _say(f"not starting the cloud run: {why}")
+            return 2
+        _say(f"cloud run: ≈ ${arm.estimate_usd:.2f} each, at most about ${cap:.2f}")
     pause = settings.pause_on_gamemode()
     scratch = settings.rag_scratch()
 
@@ -278,6 +287,12 @@ def cmd_run(a: argparse.Namespace) -> int:
             allowed_models=allowed,
             rag_scratch=scratch,
             style=not a.no_style,
+            cloud=arm,
+        )
+        gw = (
+            agent.Gateway(url, token=token)
+            if arm is None
+            else cloud.CloudGateway(url, token, max_usd=arm.max_usd)
         )
         if stop():
             _say(f"not starting: {stop()}")
@@ -295,7 +310,52 @@ def cmd_run(a: argparse.Namespace) -> int:
         )
         paths.append(p)
         _say(f"run → {p}")
+        if arm is not None and not json.loads(p.read_text("utf-8"))["complete"]:
+            _say("the cloud run is incomplete; no further repeats")
+            return 4
     return 0
+
+
+def _cloud_arm(
+    a: argparse.Namespace, ts: dict[str, Any], cap: float
+) -> tuple[cloud.CloudArm | None, str]:
+    """The cloud arm, or the reason it may not start."""
+    from llm_gate.config import load
+    from llm_gate.gateway.cloud_code import PURPOSE_EVAL, CloudRoute
+    from llm_gate.routing.cloud_budget import CloudBudget
+
+    if cap <= 0:
+        return None, "agent.yaml eval.cloud.max_usd_per_run is 0"
+    specs = [RepoSpec.from_json(s) for s in ts["repos"]]
+    try:
+        names = by_name(specs)
+    except ValueError as e:
+        return None, str(e)
+    shareable = cloud.shareable_repos(specs, settings.default_manifest())
+    cfg = run.RunConfig(
+        a.model, a.rag, 1, agent.Sampling(), subset=a.subset, kinds=tuple(a.kinds), limit=a.limit
+    )
+    ids = [str(t["id"]) for t in run.select(ts["tasks"], cfg) if names[t["repo"]].id in shareable]
+    if not ids:
+        return None, "no selected task comes from a shareable repository"
+    runs = cloud.local_usage(eval_dir() / "runs", str(ts.get("sha256")), a.rag, ids)
+    if not runs:
+        return None, (
+            "no complete local run of these tasks to estimate the cost from; run a local "
+            "model on the same task set, subset and --rag first"
+        )
+    llm = load("llm")
+    routes = (llm.get("gateway") or {}).get("cloud_models") or {}
+    model = CloudRoute.from_config(routes.get(a.model), purpose=PURPOSE_EVAL).model_id()
+    budget = CloudBudget.from_config(llm)
+    usd = run.cloud_estimate(runs, budget.price(model))
+    if usd > cap:
+        return None, f"it would cost about ${usd:.2f}, over eval.cloud.max_usd_per_run ${cap:.2f}"
+    # The gate checks its ledger at every call; here only when it is this machine's.
+    if llm.get("budget") and budget.left(PURPOSE_EVAL) < usd:
+        left = budget.left(PURPOSE_EVAL)
+        return None, f"it would cost about ${usd:.2f}; the ledger leaves ${left:.2f} for eval today"
+    return cloud.CloudArm(cap, usd, shareable), ""
 
 
 def cmd_report(a: argparse.Namespace) -> int:
@@ -317,7 +377,7 @@ def cmd_estimate(a: argparse.Namespace) -> int:
         _say(f"no price for {a.price_model}; known: {sorted(DEFAULT_PRICES)}")
         return 2
     usd = run.cloud_estimate(runs, prices)
-    _say(f"one run of these tasks on {a.price_model} ≈ ${usd} (no caching; upper bound)")
+    _say(f"one run of these tasks on {a.price_model} ≈ ${usd} (from local tokens; no caching)")
     return 0
 
 

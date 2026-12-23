@@ -12,13 +12,17 @@ asks :meth:`CloudBudget.allows`:
 * daytime calls keep ``night_reserve_usd`` aside for a nightly batch job;
 * IDE traffic (purpose ``ide``, e.g. the gateway's RAG model for IDEs) also
   stays under its own ``ide_daily_usd`` per day, so coding can't eat the money
-  meant for conversation.
+  meant for conversation;
+* any purpose in ``daily_caps`` stays under its own cap per day (``code``: the
+  coding models' cloud fallback, ``eval``: the evaluation harness's cloud arm).
 
 A check alone does not hold when several requests run at once, so a caller
 **reserves** the most a call can cost (:meth:`CloudBudget.reserve`) before it is
 sent and releases that when the real cost is in the ledger. Reservations live in
 ``<ledger>.holds`` beside the ledger, under the same kind of lock, so they count
-across threads and processes; one left behind by a crash expires.
+across threads and processes; one left behind by a crash expires. A reservation made
+with ``book=model`` is then written to the ledger at its full amount, marked
+``unsettled``, because the call may have been billed.
 
 OpenAI calls are recorded too (purpose ``openai``, tokens only, ``usd`` 0): they
 are visible, but not part of Claude's allowance and not capped.
@@ -63,6 +67,8 @@ DAY = "day"
 NIGHT = "night"
 IDE = "ide"
 OPENAI = "openai"
+# Purposes that always have a daily cap; 0 = no such call. ``budget.daily_caps``.
+DEFAULT_DAILY_CAPS: dict[str, float] = {"code": 1.0, "eval": 0.0}
 
 
 def default_ledger_path() -> Path:
@@ -124,12 +130,17 @@ class CloudBudget:
             night_reserve_usd=float(b.get("night_reserve_usd", 0.6)),
             ide_daily_usd=float(b.get("ide_daily_usd", 1.0)),
             prices=b.get("prices") or None,
+            daily_caps={
+                **DEFAULT_DAILY_CAPS,
+                **{str(k): float(v) for k, v in (b.get("daily_caps") or {}).items()},
+            },
         )
 
     # -- cost ------------------------------------------------------------------
     def price(self, model: str) -> Mapping[str, float]:
-        table = {**DEFAULT_PRICES, **(self.prices or {})}
-        return table.get(model, _FALLBACK_PRICE)
+        listed = DEFAULT_PRICES.get(model, _FALLBACK_PRICE)
+        own = (self.prices or {}).get(model) or {}  # may set only some of them
+        return {**listed, **{k: v for k, v in own.items() if v is not None}}
 
     def cost(self, model: str, usage: Any, *, batch: bool = False) -> float:
         u = _usage_dict(usage)
@@ -200,29 +211,69 @@ class CloudBudget:
                 data = json.loads(f.read() or "{}")
             except ValueError:
                 data = {}
-            now = time.time()
-            holds = {
-                k: h
-                for k, h in (data.items() if isinstance(data, dict) else ())
-                if isinstance(h, dict) and now - float(h.get("at", 0)) < self.hold_ttl_s
-            }
-            yield holds
-            f.seek(0)
-            f.truncate()
-            f.write(json.dumps(holds))
 
-    def reserve(self, purpose: str, usd: float) -> str | None:
+            def save(left: dict[str, Any]) -> None:
+                f.seek(0)
+                f.truncate()
+                f.write(json.dumps(left))
+                f.flush()
+
+            now = time.time()
+            holds: dict[str, Any] = {}
+            booked = False
+            for k, h in data.items() if isinstance(data, dict) else ():
+                if not isinstance(h, dict):
+                    continue
+                if now - float(h.get("at", 0)) < self.hold_ttl_s:
+                    holds[k] = h
+                elif h.get("book"):
+                    try:
+                        self._book(h)
+                        booked = True
+                    except OSError:
+                        holds[k] = h  # not written down: it stays reserved
+            if booked:
+                save(holds)  # at once, so that no row is written twice
+            yield holds
+            save(holds)
+
+    def _book(self, hold: Mapping[str, Any]) -> None:
+        """A call that never said what it cost, as spent, on the day it was made."""
+        self._append(
+            {
+                "ts": hold.get("ts") or self.clock().isoformat(timespec="seconds"),
+                "purpose": hold.get("purpose"),
+                "who": f"{hold.get('purpose')} (unsettled)",
+                "model": hold["book"],
+                "batch": False,
+                "usd": float(hold.get("usd", 0.0)),
+                "unsettled": True,
+                **_usage_dict({}),
+            }
+        )
+
+    def reserve(self, purpose: str, usd: float, *, book: str = "") -> str | None:
         """Set ``usd`` aside for a call about to be made; ``None`` when it does
         not fit (or cannot be written down: money that can't be counted isn't
-        spent). Release it after :meth:`record`."""
+        spent). Release it after :meth:`record`. With ``book`` (the model's
+        name), one never released becomes a ledger row when it expires."""
         try:
             with self._holds() as holds:
+                # The ledger must be there to append to, and readable to the end:
+                # :meth:`_rows` takes one it can't read for an empty one.
+                with self.path.open("a+", encoding="utf-8") as f:
+                    f.seek(0)
+                    for _ in f:
+                        pass
                 if self._left(purpose, holds) < usd:
                     return None
                 key = secrets.token_hex(8)
                 holds[key] = {"purpose": purpose, "usd": round(usd, 6), "at": time.time()}
+                if book:
+                    ts = self.clock().isoformat(timespec="seconds")
+                    holds[key] |= {"book": book, "ts": ts}
                 return key
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             return None
 
     def release(self, key: str) -> None:

@@ -16,9 +16,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from llm_gate.eval import agent, languages, mine, score
+from llm_gate.eval import agent, cloud, languages, mine, score
 from llm_gate.eval.repos import (
     RepoSpec,
+    by_name,
     export,
     mirror,
     show,
@@ -71,6 +72,7 @@ class RunConfig:
     allowed_models: frozenset[str] = LOCAL_MODELS
     rag_scratch: tuple[str, ...] = agent.RAG_SCRATCH_SEGMENTS
     style: bool = True  # ruff style check (False: style_ok is null)
+    cloud: cloud.CloudArm | None = None  # the cloud reference arm (cloud.py)
 
     @property
     def arm(self) -> str:
@@ -342,14 +344,18 @@ def run_taskset(
     progress: Callable[[str], None] | None = None,
     should_stop: Callable[[], str] = lambda: "",
 ) -> Path:
-    if cfg.model not in cfg.allowed_models:
+    if cfg.cloud is None and cfg.model not in cfg.allowed_models:
         raise ValueError(
             f"{cfg.model!r} is not a local model this harness may run "
-            f"({sorted(cfg.allowed_models)}); a cloud reference arm is not "
-            f"built yet (it would have to book the gate's spend ledger)"
+            f"({sorted(cfg.allowed_models)}); a cloud route needs eval.cloud"
         )
-    specs = {s["name"]: RepoSpec.from_json(s) for s in taskset["repos"]}
+    if (cfg.cloud is not None) != isinstance(gw, cloud.CloudGateway):
+        raise ValueError("a cloud arm runs through a CloudGateway, a local one never does")
+    specs = by_name([RepoSpec.from_json(s) for s in taskset["repos"]])
     tasks = select(taskset["tasks"], cfg)
+    selected = len(tasks)
+    if cfg.cloud is not None:
+        tasks = [t for t in tasks if specs[t["repo"]].id in cfg.cloud.shareable]
     for name in sorted({str(t["repo"]) for t in tasks}):
         mirror(specs[name], mirrors)  # clone once / fetch new commits
     started = datetime.now(UTC)
@@ -359,6 +365,7 @@ def run_taskset(
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / f"{run_id}.json"
     t_run = time.monotonic()
+    stopped = ""
     for i, task in enumerate(tasks, 1):
         why = should_stop()
         if why:
@@ -373,6 +380,12 @@ def run_taskset(
         t0 = time.monotonic()
         try:
             r = RUNNERS[str(task["kind"])](task, spec, mdir, twork, gw, cfg)
+        except cloud.CloudStop as e:
+            log.warning("run %s stopped in task %d: %s", run_id, i, e)
+            if progress:
+                progress(f"[{cfg.arm} r{cfg.repeat}] stopped: {e}")
+            stopped = str(e)
+            break
         except Exception as e:
             log.exception("task %s failed", task["id"])
             r = {
@@ -409,6 +422,8 @@ def run_taskset(
             results,
             complete=False,
         )
+        if cfg.cloud is not None:
+            doc["cloud"] = True
         path.write_text(json.dumps(doc, indent=1, ensure_ascii=False) + "\n", "utf-8")
     shutil.rmtree(run_work, ignore_errors=True)
     doc = _doc(
@@ -421,6 +436,18 @@ def run_taskset(
         results,
         complete=len(results) == len(tasks),
     )
+    if cfg.cloud is not None and isinstance(gw, cloud.CloudGateway):
+        doc |= {
+            "cloud": True,
+            "cloud_model": gw.upstream.removeprefix("cloud:"),
+            "usd": round(gw.spent_usd, 4),
+            "usd_is_upper_bound": gw.unsettled,
+            "max_usd": cfg.cloud.max_usd,
+            "estimate_usd": cfg.cloud.estimate_usd,
+            "ignored_sampling": list(cloud.IGNORED_SAMPLING),
+            "excluded_not_shareable": selected - len(tasks),
+            "stopped": stopped,
+        }
     path.write_text(json.dumps(doc, indent=1, ensure_ascii=False) + "\n", "utf-8")
     path.with_suffix(".md").write_text(summary_md([json.loads(path.read_text("utf-8"))]), "utf-8")
     return path
@@ -540,6 +567,17 @@ def summary_md(runs: Sequence[Mapping[str, Any]]) -> str:
             else f"| {arm} | {len(rs)} | {statistics.fmean(walls):.0f} | – | "
             f"{statistics.fmean(tok):.0f} |"
         )
+    paid = [r for r in runs if r.get("cloud")]
+    if paid:
+        lines += [
+            "",
+            "Cloud reference runs (Claude, shareable repositories only): "
+            + ", ".join(
+                f"{r['run_id']} on {r.get('cloud_model') or '?'}, ${float(r.get('usd') or 0):.2f}"
+                f", {r.get('excluded_not_shareable', 0)} task(s) left out"
+                for r in paid
+            ),
+        ]
     incomplete = [str(r["run_id"]) for r in runs if not r.get("complete")]
     if incomplete:
         lines += ["", f"Incomplete runs (partial numbers): {', '.join(incomplete)}"]
@@ -549,9 +587,9 @@ def summary_md(runs: Sequence[Mapping[str, Any]]) -> str:
 def cloud_estimate(runs: Sequence[Mapping[str, Any]], prices: Mapping[str, float]) -> float:
     """USD a cloud model would cost on the same tasks, from local token counts.
 
-    Uses the mean tokens of the given runs; no prompt caching assumed (an upper
-    bound: an agent loop resends its prefix every step, caching would cut input
-    cost by up to ~90%)."""
+    Uses the mean tokens of the given runs. No prompt caching is assumed, which
+    puts it high; the cloud model's thinking, its own tokenizer and any extra steps
+    are not in it, which puts it low. An estimate, not a bound."""
     if not runs:
         return 0.0
     pin = statistics.fmean(int(r["summary"].get("all", {}).get("prompt_tokens", 0)) for r in runs)

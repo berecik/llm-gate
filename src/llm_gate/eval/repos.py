@@ -10,6 +10,7 @@ the work directory; task copies are made with ``git archive`` — plain files, n
 from __future__ import annotations
 
 import io
+import os
 import shutil
 import subprocess
 import tarfile
@@ -75,10 +76,29 @@ def git_text(repo: Path, *args: str) -> str:
     return git(repo, *args).decode("utf-8", "replace")
 
 
+def by_name(specs: Sequence[RepoSpec]) -> dict[str, RepoSpec]:
+    """The specs by name, which is how tasks and mirrors refer to them. Two
+    different repositories under one name are an error."""
+    out: dict[str, RepoSpec] = {}
+    for s in specs:
+        had = out.setdefault(s.name, s)
+        if (had.id, had.source) != (s.id, s.source):
+            raise ValueError(f"two repositories are named {s.name!r}: {had.id} and {s.id}")
+    return out
+
+
+def _same_source(a: str, b: str) -> bool:
+    return a == b or os.path.realpath(a) == os.path.realpath(b)
+
+
 def mirror(spec: RepoSpec, mirrors: Path) -> Path:
-    """A local mirror of ``spec.source`` (cloned once, fetched on later calls)."""
+    """A local mirror of ``spec.source`` (cloned once, fetched on later calls).
+    One that was cloned from somewhere else is an error."""
     dest = mirrors / f"{spec.name}.git"
     if dest.exists():
+        origin = git_text(dest, "config", "--get", "remote.origin.url").strip()
+        if not _same_source(origin, spec.source):
+            raise ValueError(f"{dest} is a mirror of {origin}, not of {spec.source}: remove it")
         subprocess.run(
             ["git", "-C", str(dest), "fetch", "--quiet", "--prune"],
             check=False,

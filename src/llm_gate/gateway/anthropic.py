@@ -8,11 +8,13 @@ translated to OpenAI chat-completions, sent down the same pass-through path
 (upstreams in order, failover only before the first byte, opt-in RAG) and the
 answer is translated back — a stream event by event.
 
-* **Local only.** A requested Claude name is looked up in ``llm.yaml
+* **Local models.** A requested Claude name is looked up in ``llm.yaml
   gateway.anthropic.models`` (name or glob → a served *code model*). A code
   model only has local upstreams (``cloud: true`` mesh resources are refused
-  in ``code_models_from_config``), so this endpoint can never reach Anthropic's
-  cloud. An unmapped name is a 404 naming what is served.
+  in ``code_models_from_config``). Claude answers only as the fallback of a code
+  model with ``cloud_fallback: true``, for a request sent with
+  ``X-LLM-Gate-Cloud: allow`` that holds nothing private (:mod:`.cloud_code`).
+  An unmapped name is a 404 naming what is served.
 * Wire format from the official docs (platform.claude.com, Messages API,
   streaming, errors), checked against what Claude Code 2.1.357 sends:
   ``system`` as string or blocks, ``system`` messages mid-conversation, text /
@@ -48,6 +50,7 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler
 from typing import Any
 
+from llm_gate.gateway.cloud_code import COST_HEADER, CloudReply, max_usd
 from llm_gate.gateway.passthrough import (
     NoUpstream,
     Passthrough,
@@ -756,11 +759,19 @@ def serve(
         send_error(h, exc.status, str(exc), rid)
         return
     stream = bool(oai.get("stream"))
-    fwd, passages = pt.prepare(
+    fwd, passages, private = pt.prepare(
         oai, model, rag=pt.wants_rag(model, suffix, oai), trusted=trusted, query_of=query_of
     )
     try:
-        reply = pt.open(model, fwd, stream=stream)
+        ok = pt.cloud_ok(h.headers, oai, private)
+        reply = pt.open(
+            model,
+            fwd,
+            stream=stream,
+            cloud_ok=ok,
+            private=private,
+            limit_usd=max_usd(h.headers),
+        )
     except NoUpstream as exc:
         log.info("gateway %s anthropic %s → 503 (%s)", client, model.name, exc)
         send_error(h, 503, str(exc), rid)
@@ -793,6 +804,8 @@ def serve(
             h.send_header("request-id", rid)
             h.send_header("X-LLM-Gate-Upstream", reply.upstream.name)
             h.send_header("X-LLM-Gate-Passages", str(passages))
+            if isinstance(reply, CloudReply):
+                h.send_header(COST_HEADER, f"{reply.cost_usd:.6f}")
             h.send_header("Content-Length", str(len(payload)))
             h.end_headers()
             h.wfile.write(payload)

@@ -306,7 +306,12 @@ class Repl:
                 f"tokens: {t.prompt_tokens} in, {t.completion_tokens} out"
                 f"{' (estimated)' if t.estimated else ''}, {t.cached_tokens} cached; "
                 f"{t.requests} requests, {t.seconds:.1f} s of model time; "
-                f"{calls} tool calls, {errs} failed. Local models: no money spent."
+                f"{calls} tool calls, {errs} failed. "
+                + (
+                    f"{a.cloud_answers} answer(s) came from Claude: see the gate's spend ledger."
+                    if a.cloud_answers
+                    else "Local models: no money spent."
+                )
             )
         elif cmd == "/compact":
             n, saved = a.compact(force=True)
@@ -440,8 +445,7 @@ class Repl:
             self._w(str(exc))
             return
         self.b.session = s
-        self.b.agent.session = s
-        self.b.agent.load_history(s.messages())
+        self.b.agent.resume(s)
         self._w(f"resumed {s.id} ({len(self.b.agent.messages) - 1} messages)")
 
 

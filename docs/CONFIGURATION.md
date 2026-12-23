@@ -86,8 +86,11 @@ The commented shipped file is the reference; the important parts:
   When the allowance is spent, the chain skips Claude and the next backend
   answers. Running calls hold a reservation in `<ledger>.holds` (it expires
   after 15 minutes if a process dies). A model without a known price is counted
-  at the dearest list price; `prices` sets it. OpenAI calls are recorded without
-  a price and do not count.
+  at the dearest list price; `prices` sets it (rates you
+  leave out keep their list value). OpenAI calls are recorded without
+  a price and do not count. `daily_caps` caps further purposes per day, inside
+  the allowance: `code` (default 1.0, the coding models' `cloud_fallback`) and
+  `eval` (default 0, `gateway.cloud_models`); 0 allows none.
 * **`gateway.models`** — the served conversation model names and the task
   chain each runs. The defaults are `gate-command`, `gate-chat`, `gate-rag`;
   rename them freely (clients see only these names). The command model is not
@@ -98,8 +101,22 @@ The commented shipped file is the reference; the important parts:
 * **`gateway.code_models`** — coding models forwarded untouched to OpenAI-
   compatible upstreams from the mesh, with failover before the first byte and
   opt-in RAG (see [KNOWLEDGE.md](KNOWLEDGE.md) §4.2). Each entry:
-  `upstreams` (mesh resource names, in order), `rag: off | first` and
-  `rag_private`.
+  `upstreams` (mesh resource names, in order), `rag: off | first`,
+  `rag_private`, and `cloud_fallback` (default `false`): Claude answers when no
+  upstream does, for requests sent with `X-LLM-Gate-Cloud: allow` that hold
+  nothing private ([PRIVACY.md](PRIVACY.md) §2). Needs a `budget` block,
+  `ANTHROPIC_API_KEY` and the `cloud` extra.
+* **`gateway.cloud_fallback`** — how that call is made: `model` (`""` = the
+  Claude backend's default, `LLM_GATE_CLAUDE_MODEL`), `max_tokens` (16000),
+  `effort` (`medium`). Every call first reserves the most it can cost, one input
+  token per byte plus all of `max_tokens`, several times the usual price: at $5 /
+  $20 per million a $1 `code` cap takes requests up to about 135 KB. Raise the cap
+  for longer sessions. A caller can lower the limit for one call with the header
+  `X-LLM-Gate-Max-USD`.
+* **`gateway.cloud_models`** — default `{}`. Routes that go to Claude directly, for
+  the evaluation harness: name → `{model, max_tokens, effort}`. Same header and
+  privacy rule, budget purpose `eval`; not listed in `/v1/models` and not a target
+  of the Anthropic door.
 * **`gateway.anthropic`** — the Anthropic Messages door (`POST /v1/messages`)
   onto the coding models: `models` maps requested names or globs to served code
   models (default: nothing mapped), `max_tokens_cap` clamps `max_tokens`. See
@@ -187,6 +204,7 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   `<state>/agent/package-cache`. See [NEW-PROJECT.md](NEW-PROJECT.md) §5–6.
 * **The evaluation harness** (`eval:`, read by `llm-gate-eval`): `models`
   (the served names a run may measure, `[gate-code-fast, gate-code]`),
+  `cloud` (`{models: [], max_usd_per_run: 0}`, the cloud reference arm: off),
   `pause_on_gamemode` (`[]`), `smoke` (tasks per kind in the smoke subset),
   `manifest` (`''` = `<state>/corpus/manifest.jsonl`) and
   `rag_exclude_paths`. See [EVAL.md](EVAL.md) §5. Test environments and

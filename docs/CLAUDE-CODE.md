@@ -65,6 +65,20 @@ Nothing is written to your shell, profile or Claude Code settings. Plain
 | `ANTHROPIC_DEFAULT_OPUS_MODEL` / `_SONNET_` / `_FABLE_` | `…models.opus` / `sonnet` / `fable` |
 | `ANTHROPIC_DEFAULT_HAIKU_MODEL`, `ANTHROPIC_SMALL_FAST_MODEL` | `…models.haiku` (also the background model) |
 | `CLAUDE_CODE_SUBAGENT_MODEL` | `…models.subagent` |
+| `ANTHROPIC_CUSTOM_HEADERS` | your own lines, plus `X-LLM-Gate-Cloud: allow` when the project permits it |
+
+**The cloud fallback.** When a code model on the gate has `cloud_fallback: true`,
+Claude may answer (through your API key and budget) while no local server does.
+The launcher allows it only when the project's class is `shareable` or listed in
+`cascade.privacy.allow_cloud` ([CASCADE.md](CASCADE.md) §4), and not with
+`--add-dir` or for a session that is continued (`--continue`, `--resume`,
+`--from-pr`, `--fork-session`, `--session-id`, `--teleport`); otherwise it sends
+nothing and removes such a line you had set. This is decided once, at the start:
+the launcher does not see what the session reads later, so in a session of a
+shareable project do not open files of other projects, and do not use `/add-dir`
+or `/resume`.
+A settings file with its own `ANTHROPIC_CUSTOM_HEADERS` may override this. The
+variable needs Claude Code 2.1.227 or later.
 
 `ANTHROPIC_AUTH_TOKEN` ranks above `ANTHROPIC_API_KEY`, `apiKeyHelper`,
 `CLAUDE_CODE_OAUTH_TOKEN`, profiles and the subscription login in Claude Code's
@@ -136,8 +150,8 @@ alone, pointing at `gate-code` and `gate-code-fast`, needs no gate change.
   summaries, classifiers) on its small/fast model, the `haiku` alias. Map that
   role (`claude.models.haiku` or a `claude-haiku-*` glob on the gate) to
   your fast local model; an unmapped name makes those calls fail with a 404
-  (the launcher warns at start). They never go to Anthropic: the door has no
-  route to the cloud.
+  (the launcher warns at start). They go to Anthropic only through the cloud
+  fallback (§2).
 * **Does not work:** images and binary documents (the local models read text;
   the door replaces them with a short note), web search and other server-side
   tools, Claude-account features (claude.ai connectors, `/schedule`, remote

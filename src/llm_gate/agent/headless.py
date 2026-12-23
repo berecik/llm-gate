@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from llm_gate.agent.client import ChatClient, Completion
+from llm_gate.agent.cloud import fallback_allowed
 from llm_gate.agent.loop import Agent, Events, RunResult
 from llm_gate.agent.permissions import Decision, Policy, parse_rule
 from llm_gate.agent.prompt import system_prompt
@@ -96,7 +97,11 @@ def build(
     settings: Settings | None = None,
     client: ChatClient | None = None,
     session_dir: Path | None = None,
+    project: Path | None = None,
+    cloud: bool = True,
 ) -> Built:
+    """``project``: whose privacy class counts, when ``root`` is a worktree of it.
+    ``cloud=False``: never let the gate fall back to Claude, whatever the class."""
     s = settings or load_settings()
     if opts.model:
         s.model = opts.model
@@ -144,9 +149,19 @@ def build(
         events=events,
         interactive=interactive,
     )
+    agent.cloud = cloud and _cloud_allowed(project or root, root, s)
     if resumed:
-        agent.load_history(session.messages())
+        agent.resume(session)
     return Built(agent, s, policy, ctx, session, resumed)
+
+
+def _cloud_allowed(project: Path, root: Path, s: Settings) -> bool:
+    """By the project's class; and its instruction files, which go into the
+    system prompt, must be its own (not links to somewhere else)."""
+    top = root.resolve()
+    if any(top not in (root / f).resolve().parents for f in s.instruction_files):
+        return False
+    return fallback_allowed(project, s.raw)[0]
 
 
 def load_settings() -> Settings:
@@ -235,6 +250,7 @@ def run_headless(
             settings=s,
             client=client,
             session_dir=session_dir,
+            project=project,
         )
         tracker = Tracker(root)
         if wt is None:

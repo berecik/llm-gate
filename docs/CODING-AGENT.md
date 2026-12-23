@@ -122,9 +122,9 @@ token or Claude/OpenAI API keys to the command. `PAGER` and `GIT_PAGER` are
 `search_knowledge` asks the gate (`POST /v1/rag/search`); when the gate does
 not answer it reads the local knowledge store directly (if `rag.yaml` enables
 one on this machine). Private passages are included by default because the
-coding models are local by construction (the gate refuses a cloud upstream
-for them); set `agent.knowledge.include_private: false` if you point the
-agent at anything else.
+coding models run on local upstreams, and a session that received one is never
+sent to Claude (§6); set `agent.knowledge.include_private: false` if you point
+the agent at anything else.
 
 ## 3. Permissions
 
@@ -277,11 +277,12 @@ started is asked again (`stream_retries`); nothing of that turn has run.
 One JSONL file per session, `<state>/agent/sessions/<id>.jsonl` (mode 600;
 `<state>` is `LLM_GATE_STATE_DIR` or `~/.local/share/llm-gate`). Records:
 `meta` (id, created, root, model, version), `message` (every message as sent),
-`tool` (name, arguments, verdict and reason, ok, size, seconds), `usage`
+`private` (see below), `tool` (name, arguments, verdict and reason, ok, size,
+seconds), `usage`
 (model, tokens, finish reason, seconds), `compact`, `end` (stop reason, steps,
 seconds, token totals, tool calls and failures per tool). **Every string is
 redacted** with the knowledge base's secret patterns before it is written.
-The model itself saw the real text (it is local).
+The model itself saw the real text.
 
 ```sh
 llm-gate code sessions            # this project's sessions, newest first
@@ -293,6 +294,32 @@ llm-gate code --resume 20261223-1012   # by id or prefix
 A resumed session gets a fresh system prompt and the stored conversation
 (redacted); tool calls left without a result (a crash, Ctrl-C) are closed
 with an "interrupted" result.
+
+### Claude as the last resort, and what ends it
+
+If the gate has `cloud_fallback` on a coding model, it may ask Claude (paid) when
+no local server answers, but only when the agent allows it. The agent does so on
+its **last** model, and only while both hold:
+
+* the project's class (as in the cascade, [CASCADE.md](CASCADE.md) §4) is
+  `shareable` or listed in `cascade.privacy.allow_cloud`, no project of another
+  class lies inside it, and its instruction files are not links to elsewhere;
+* **nothing private has entered the session.** It ends for good with the first
+  tool result that is private or whose origin is not certain: a private passage
+  (or one without a class) from `search_knowledge`; a read, glob or grep outside
+  the project or through a link that leaves it; a secrets file; any command that
+  is not a known reader, git query or test/lint/build run with known options and
+  all its paths in the project, checked before and after it runs. `curl`,
+  `python script.py`, `$HOME`, `xargs`, here-documents, recursive or link-following
+  options (`grep -r`, `cp -L`; use the `grep` tool instead), abbreviated options,
+  and reading after `mv` or `git checkout` in one command all end it.
+
+**A limit:** test, lint and build runs do not end it, although they run the
+project's code, which may read and print something from outside the project.
+
+The session file records it (`private`, with the tool), so a resumed session
+keeps it; a session from before this record, or from another folder, counts as
+private. When Claude answered, the agent says so, and `/cost` counts it.
 
 ## 7. Headless
 

@@ -4,7 +4,10 @@
 
 Each line is one record with a ``type``:
 
-* ``meta`` — first line: id, created, project root, model, llm-gate version;
+* ``meta`` — first line: id, created, project root, model, llm-gate version,
+  ``private: false`` (it starts with nothing private in it);
+* ``private`` — from here on it may hold private material (and why), so it is
+  never sent to the cloud again (docs/PRIVACY.md);
 * ``message`` — a chat message exactly as sent to the model (system, user,
   assistant with tool calls, tool results);
 * ``tool`` — one tool call: name, arguments, the permission verdict and its
@@ -78,6 +81,7 @@ class Session:
             "root": str(root),
             "model": model,
             "version": __version__,
+            "private": False,
         }
         s.append({"type": "meta", **s.meta})
         return s
@@ -107,6 +111,13 @@ class Session:
             if info.get("root") == str(root):
                 return cls.open(str(info["id"]), directory=directory)
         return None
+
+    def may_hold_private(self, root: Path) -> bool:
+        """True unless the file says it started clean, in this project, and
+        nothing private entered it since. An older session does not say."""
+        if self.meta.get("private") is not False or self.meta.get("root") != str(root):
+            return True
+        return any(rec.get("type") == "private" for rec in self.records())
 
     def append(self, record: dict[str, Any]) -> None:
         rec = {"ts": round(time.time(), 3), **scrub(record)}

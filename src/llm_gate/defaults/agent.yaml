@@ -72,9 +72,10 @@ knowledge:
   enabled: true
   top_k: 6
   max_chars: 8000
-  # The coding models are local by construction (the gate refuses a cloud
-  # upstream for them), so private passages may be shown to them. Set false
-  # when `model` points at anything else.
+  # The coding models run on local upstreams, so private passages may be shown to
+  # them. A session that got one never lets the gate fall back to Claude again
+  # (gateway.code_models.<name>.cloud_fallback; docs/CODING-AGENT.md §6). Set
+  # false when `model` points at anything else.
   include_private: true
 
 # --headless --worktree: runs in a fresh git worktree under the state
@@ -301,8 +302,13 @@ new:
 # coding model on tasks mined from your own held-out repositories.
 eval:
   # The served model names a run may measure ($LLM_GATE_EVAL_MODELS, comma-
-  # separated, wins). Local models only: there is no cloud arm yet.
+  # separated, wins). Local models only.
   models: [gate-code-fast, gate-code]
+  # The cloud reference arm: routes of the gate's gateway.cloud_models, on tasks
+  # from shareable repositories only (docs/EVAL.md §5). 0 = no cloud run.
+  cloud:
+    models: []
+    max_usd_per_run: 0
   # Runs on models whose name starts with one of these do not start, and stop
   # between tasks, while Feral GameMode is active (a GPU shared with games).
   # $LLM_GATE_EVAL_PAUSE_ON_GAMEMODE wins.

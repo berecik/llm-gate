@@ -238,7 +238,11 @@ as it was sent, so code models are served on a second path
   relayed line by line; a client that disconnects closes the upstream
   connection, which stops generation.
 - **Upstreams**: mesh `llm` resources of `kind: openai`, in the model's order,
-  each with `url` and `fallback_urls`. A `cloud: true` resource is refused.
+  each with `url` and `fallback_urls`. A `cloud: true` resource is refused. With
+  `cloud_fallback: true`, Claude may answer after the last of them
+  ([PRIVACY.md](PRIVACY.md) §2): tools and streaming work; a forced `tool_choice`
+  or an image is refused (503); sampling fields and reasoning are not passed on.
+  The header `X-LLM-Gate-Cost-USD` gives the price of a non-streamed answer.
 - **Failover only before the first byte**: a refused or timed-out connection
   (`connect_timeout_s` 3), an HTTP 404/408/429/5xx, or a stream that ends
   before its first line moves on. A URL whose connection failed is skipped for
@@ -281,11 +285,12 @@ byte becomes an in-stream `error` event. A request with an empty list
 (`"messages": []`), as Claude Code's probes send, gets the usual 400 but is
 logged at debug level only.
 
-- **Local only.** `gateway.anthropic.models` maps a requested name (exact, or
+- **Local models.** `gateway.anthropic.models` maps a requested name (exact, or
   a glob such as `"claude-opus-*"`) to a served code model; a code model's own
   name always works; anything else is a 404 that lists the valid names. Targets
-  can only be code models, whose upstreams can't be cloud services, so this
-  door has no route to Anthropic's cloud. The shipped default maps nothing.
+  can only be code models, whose upstreams can't be cloud services; Anthropic's
+  cloud is reached only through a code model's `cloud_fallback` (§4.2). The
+  shipped default maps nothing.
 - **Auth**: the gateway token, as `x-api-key` or `Authorization: Bearer`. The
   `?beta=true` query that some clients add is ignored.
 - **Translated**: `system` (string or blocks), `system` messages in the middle

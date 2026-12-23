@@ -26,6 +26,7 @@ from urllib.parse import urlsplit
 
 FAILOVER_STATUS = frozenset({404, 408, 429, 500, 502, 503, 504})
 CHAT_PATH = "/v1/chat/completions"
+CLOUD_HEADER = "X-LLM-Gate-Cloud"  # may the gate fall back to Claude? allow | never
 
 
 class GateError(Exception):
@@ -62,6 +63,7 @@ class Completion:
     usage: dict[str, int] = field(default_factory=dict)
     model: str = ""
     seconds: float = 0.0
+    upstream: str = ""  # the server that answered; "cloud:<model>" = Claude, paid
 
     def message(self) -> dict[str, Any]:
         msg: dict[str, Any] = {"role": "assistant", "content": self.content or None}
@@ -132,8 +134,10 @@ class ChatClient:
         *,
         on_text: TextSink | None = None,
         on_reasoning: TextSink | None = None,
+        cloud: bool = False,
     ) -> Completion:
-        """One streamed request. Raises :class:`GateError` / :class:`StreamBroken`."""
+        """One streamed request. ``cloud``: the gate may fall back to Claude for
+        it (it is told "never" otherwise). Raises :class:`GateError` / :class:`StreamBroken`."""
         started = time.monotonic()
         body = {**body, "stream": True, "stream_options": {"include_usage": True}}
         conn, prefix = self._connect(self.connect_s)
@@ -142,7 +146,8 @@ class ChatClient:
                 conn.connect()
                 if conn.sock is not None:
                     conn.sock.settimeout(self.first_byte_s)
-                conn.request("POST", prefix + CHAT_PATH, json.dumps(body).encode(), self.headers())
+                headers = {**self.headers(), CLOUD_HEADER: "allow" if cloud else "never"}
+                conn.request("POST", prefix + CHAT_PATH, json.dumps(body).encode(), headers)
                 resp = conn.getresponse()
             except (OSError, http.client.HTTPException) as exc:
                 raise GateError(
@@ -172,6 +177,7 @@ class ChatClient:
         finally:
             conn.close()
         out.seconds = time.monotonic() - started
+        out.upstream = resp.getheader("X-LLM-Gate-Upstream") or ""
         return out
 
 
@@ -327,6 +333,7 @@ def _usage(u: dict[str, Any]) -> dict[str, int]:
 
 __all__ = [
     "CHAT_PATH",
+    "CLOUD_HEADER",
     "ChatClient",
     "Completion",
     "GateError",

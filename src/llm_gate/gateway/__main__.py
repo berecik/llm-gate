@@ -36,9 +36,11 @@ from typing import Any
 from llm_gate import env
 from llm_gate.config import load
 from llm_gate.gateway import anthropic
+from llm_gate.gateway.cloud_code import PURPOSE_CODE, CloudCoder, CloudRoute
 from llm_gate.gateway.passthrough import (
     Passthrough,
     Timeouts,
+    cloud_models_from_config,
     code_models_from_config,
     knowledge_context,
 )
@@ -163,7 +165,10 @@ def _token(which: str) -> str:
 def _code_models(cfg: dict[str, Any], knowledge: Any, *, reserved: list[str]) -> Passthrough | None:
     """``gateway.code_models`` → the pass-through, or None (none configured)."""
     spec = cfg.get("code_models") or {}
-    if not spec:
+    direct = cloud_models_from_config(
+        cfg.get("cloud_models"), reserved=[*reserved, *(str(n) for n in spec)]
+    )
+    if not spec and not direct:
         return None
     try:
         from llm_gate.mesh import Mesh
@@ -173,7 +178,7 @@ def _code_models(cfg: dict[str, Any], knowledge: Any, *, reserved: list[str]) ->
         log.warning("gateway: mesh registry unavailable (%s) — no code models", exc)
         return None
     models = code_models_from_config(spec, mesh, reserved=reserved)
-    if not models:
+    if not models and not direct:
         return None
     context = (
         None
@@ -193,8 +198,28 @@ def _code_models(cfg: dict[str, Any], knowledge: Any, *, reserved: list[str]) ->
             " → ".join(f"{u.name} [{', '.join(u.urls)}]" for u in m.upstreams),
             m.rag,
         )
+    for name in direct:
+        log.info("cloud model %s → Claude (needs X-LLM-Gate-Cloud: allow)", name)
     return Passthrough(
-        models, timeouts=Timeouts.from_config(cfg.get("passthrough")), context=context
+        models,
+        timeouts=Timeouts.from_config(cfg.get("passthrough")),
+        context=context,
+        cloud=_cloud(cfg) if direct or any(m.cloud_fallback for m in models.values()) else None,
+        cloud_models=direct,
+    )
+
+
+def _cloud(cfg: dict[str, Any]) -> CloudCoder:
+    """Claude for the coding models, metered by the ``budget`` block (without one
+    it refuses every call)."""
+    from llm_gate.routing.cloud_budget import CloudBudget
+
+    llm = load("llm")
+    budget = CloudBudget.from_config(llm) if llm.get("budget") else None
+    if budget is None:
+        log.warning("gateway: cloud coding models need a budget block in llm.yaml — refused")
+    return CloudCoder(
+        budget, CloudRoute.from_config(cfg.get("cloud_fallback"), purpose=PURPOSE_CODE)
     )
 
 

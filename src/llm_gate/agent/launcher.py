@@ -25,7 +25,14 @@ run as shell). It is never printed, logged or put on a command line: it reaches
 the child only as ``ANTHROPIC_AUTH_TOKEN``.
 
 Which variables are set and removed, and why: see :data:`REMOVED_VARS` and
-docs/CLAUDE-CODE.md. Usage::
+docs/CLAUDE-CODE.md.
+
+The gate may answer from Claude when no local model does (``cloud_fallback`` on
+the gate) only for requests that say so. The launcher makes Claude Code say it
+(``ANTHROPIC_CUSTOM_HEADERS``) only when the project's privacy class permits it
+(:func:`llm_gate.agent.cloud.fallback_allowed`), and removes it otherwise.
+
+Usage::
 
     llm-gate code --claude [--gate URL] [--check | --print-env] [--] [claude args…]
 """
@@ -43,8 +50,11 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
+from llm_gate.agent.client import CLOUD_HEADER
+from llm_gate.agent.cloud import fallback_allowed
 from llm_gate.agent.settings import (
     GateConfigError,
     GateSettings,
@@ -57,6 +67,7 @@ from llm_gate.agent.settings import (
 from llm_gate.agent.settings import candidate_urls as _candidate_urls
 from llm_gate.agent.settings import find_token as _find_token
 from llm_gate.agent.settings import normalize_url as _normalize_url
+from llm_gate.agent.workspace import find_root
 
 PROG = "llm-gate code --claude"
 
@@ -141,6 +152,9 @@ EXIT_NO_GATE = 3
 EXIT_DOOR = 4
 EXIT_NO_CLAUDE = 5
 EXIT_CHECK_FAILED = 1
+
+#: Extra request headers, ``Name: value`` lines (code.claude.com/docs/en/env-vars).
+HEADERS_VAR = "ANTHROPIC_CUSTOM_HEADERS"
 
 _VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
 
@@ -360,11 +374,47 @@ def check_door(url: str, token: str, settings: Settings, served: Sequence[str]) 
 # -- the child ------------------------------------------------------------------------------
 
 
+#: Options of ``claude`` that bring in other folders or an earlier session.
+NOT_FROM_HERE = frozenset(
+    ["--add-dir", "--continue", "--resume", "--from-pr", "--fork-session", "--session-id"]
+    + ["--teleport"]
+)
+
+
+def cloud_allowed(cwd: Path, claude_args: Sequence[str], cfg: Mapping[str, Any]) -> bool:
+    """May this session's requests fall back to Claude? By the project's class;
+    never with ``--add-dir``, which brings in folders of another class, and never
+    for a session that is continued: what it read before is not known here."""
+    for a in claude_args:
+        if a.split("=", 1)[0] in NOT_FROM_HERE:
+            return False
+        # -c, -r, -rID, and -c or -r in a cluster of short options (-pc)
+        if re.match(r"-[A-Za-z]*[cr]", a):
+            return False
+    return fallback_allowed(find_root(cwd), cfg)[0]
+
+
+def custom_headers(environ: Mapping[str, str], cloud: bool) -> str:
+    """The caller's own custom headers; the cloud one only when ``cloud``."""
+    lines = [
+        ln
+        for ln in environ.get(HEADERS_VAR, "").splitlines()
+        if ln.strip() and ln.partition(":")[0].strip().lower() != CLOUD_HEADER.lower()
+    ]
+    return "\n".join([*lines, f"{CLOUD_HEADER}: allow"] if cloud else lines)
+
+
 def child_env(
-    environ: Mapping[str, str], url: str, token: str, models: Mapping[str, str]
+    environ: Mapping[str, str],
+    url: str,
+    token: str,
+    models: Mapping[str, str],
+    *,
+    cloud: bool = False,
 ) -> dict[str, str]:
     """The environment for ``claude``: the caller's, without paid or provider
-    credentials, plus the gate's endpoint, its token and the model mapping."""
+    credentials, plus the gate's endpoint, its token and the model mapping.
+    ``cloud``: the gate may fall back to Claude for this session."""
     out = {
         k: v
         for k, v in environ.items()
@@ -373,6 +423,9 @@ def child_env(
     out["ANTHROPIC_BASE_URL"] = url
     out["ANTHROPIC_AUTH_TOKEN"] = token
     out["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+    out.pop(HEADERS_VAR, None)
+    if headers := custom_headers(environ, cloud):
+        out[HEADERS_VAR] = headers
     for role, name in models.items():
         for var in MODEL_VARS[role]:
             out[var] = name
@@ -492,9 +545,12 @@ def run(
     load: Callable[[], Mapping[str, Any]] = agent_config,
 ) -> int:
     opts = parse_args(argv)
-    settings = settings_from(load())
+    cfg = load()
+    settings = settings_from(cfg)
+    cloud = cloud_allowed(Path.cwd(), opts.claude_args, cfg)
     if opts.print_env:
-        print("set:   " + " ".join(set_names(settings.models)))
+        names = set_names(settings.models) + ([HEADERS_VAR] if cloud else [])
+        print("set:   " + " ".join(names))
         print("unset: " + (" ".join(removed_names(environ)) or "(none present)"))
         return 0
     token = find_token(environ, settings)
@@ -513,7 +569,7 @@ def run(
             if warn := version_warning(claude_version(path, environ)):
                 _say(warn)
         return 0 if ok else EXIT_CHECK_FAILED
-    child = child_env(environ, url, token, settings.models)
+    child = child_env(environ, url, token, settings.models, cloud=cloud)
     path = find_claude(settings.command, child)
     if warn := version_warning(claude_version(path, child)):
         _say(warn)

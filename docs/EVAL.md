@@ -8,13 +8,13 @@ models passes through: a new model, a fine-tuned adapter, a retrieval change.
 It talks to the gate over HTTP only (`POST /v1/chat/completions`, and
 `POST /v1/rag/search` in the `+rag` arm), so it measures what an agent would
 see, whatever upstream serves the name. Code: `src/llm_gate/eval/`; tests:
-`tests/test_eval.py`, `tests/test_eval_languages.py`.
+`tests/test_eval.py`, `tests/test_eval_languages.py`, `tests/test_eval_cloud.py`.
 
 **What it is not (yet).** Commit tasks exist for Python, Rust, Go, JavaScript
 and TypeScript (§3); other languages are counted and dropped, and function and
-question tasks are Python only. There is no cloud reference arm: a run
-refuses any model name not listed in `agent.yaml eval.models`. Nothing runs on
-a schedule; you start every run.
+question tasks are Python only. A run refuses any model name not listed in
+`agent.yaml eval.models` or `eval.cloud.models`. Nothing runs on a schedule; you
+start every run.
 
 ## 1. Requirements
 
@@ -221,7 +221,48 @@ llm-gate-eval estimate-cloud <eval dir>/runs/<run>.json [--price-model claude-op
 `python -m llm_gate.eval` is the same command. `estimate-cloud` prices a run
 from the token counts of a local run of the same tasks, with the spend
 ledger's price table (`llm_gate.routing.cloud_budget.DEFAULT_PRICES`), without
-caching — an upper bound.
+caching. **It is an estimate, not an upper bound**: Claude's thinking tokens,
+cache writes, its different tokenizer and any extra steps it takes are not in it.
+
+### The cloud reference arm
+
+Claude on the same tasks, as a ceiling to compare with. Off by default. On the
+gate (`llm.yaml`) add a route and a daily cap, in `agent.yaml` name the route and
+a cap per run:
+
+```yaml
+# llm.yaml, on the gate
+gateway: { cloud_models: { gate-claude: { model: claude-opus-5-5 } } }
+budget: { daily_caps: { eval: 5 } }
+```
+
+```yaml
+# agent.yaml, where the harness runs
+eval: { cloud: { models: [gate-claude], max_usd_per_run: 5 } }
+```
+
+`llm-gate-eval run --taskset v1 --model gate-claude --repeats 1` then:
+
+* runs only tasks from repositories the manifest marks shareable by id (`rag: yes`,
+  not `client`) and whose `source` is a local folder of class `shareable` too
+  (manifest or `cascade.privacy.projects`); the others
+  are left out and counted (`excluded_not_shareable`). Compare arms on the same
+  tasks;
+* does not start without a complete local run that covers these tasks (same task
+  set and `--rag`), or when the estimate from it is over `max_usd_per_run` or
+  over what the ledger leaves (checked here when this machine has the ledger);
+* sends what is left of `max_usd_per_run` with every call; the gate refuses one
+  whose highest possible cost is over that or over its ledger. This bound is
+  several times the usual price, so leave room above the estimate. The run stops
+  there, when the dearest call so far would not fit, or when the gate fails or
+  does not report a cost; such a failed call counts at the most it can have cost
+  (`usd_is_upper_bound`). Such a run
+  is marked `complete: false` with the reason in `stopped`, the task it was in is
+  not scored, no further repeats start, and the exit code is 4.
+
+Claude rejects sampling fields, so temperature, top_p and seed do not apply
+(`ignored_sampling`); repeats differ by chance only. Local arms send
+`X-LLM-Gate-Cloud: never`, so a local model's score is never Claude's.
 
 ### Files
 
@@ -235,6 +276,7 @@ caching — an upper bound.
 | key | default | meaning |
 |---|---|---|
 | `models` | `[gate-code-fast, gate-code]` | the served names a run may measure; `LLM_GATE_EVAL_MODELS` (comma-separated) wins |
+| `cloud.models`, `cloud.max_usd_per_run` | `[]`, `0` | the gate routes of the cloud arm, and its cap in dollars per run (0 = none runs) |
 | `pause_on_gamemode` | `[]` | model-name prefixes whose runs do not start, and stop between tasks, while Feral GameMode is active (a GPU shared with games); `LLM_GATE_EVAL_PAUSE_ON_GAMEMODE` wins |
 | `smoke` | `{commit: 6, function: 8, question: 8}` | tasks per kind in the smoke subset |
 | `manifest` | `''` = `<state>/corpus/manifest.jsonl` | the project manifest |
@@ -253,7 +295,9 @@ A run file holds `run_id`, `model`, `rag`, `arm`, `repeat`, `sampling`,
 and `results` (one object per task). It is rewritten after every task, so an
 interrupted run leaves a partial file with `complete: false`; `report` marks
 those. A commit task whose tests
-could not run at all says why in `tests_problem`.
+could not run at all says why in `tests_problem`. A cloud run also has
+`cloud: true`, `cloud_model`, `usd`, `usd_is_upper_bound`, `max_usd`, `estimate_usd`,
+`ignored_sampling`, `excluded_not_shareable` and `stopped`.
 
 ## 7. What a set can and cannot tell
 

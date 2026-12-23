@@ -60,7 +60,10 @@ SKIP_DIRS = {
 
 
 class ModelError(Exception):
-    """The gateway/model failed in a way that ends the task."""
+    """The gateway/model failed in a way that ends the task. ``cost_usd``: what
+    the call cost, where that is known (0 when it was never sent)."""
+
+    cost_usd: float | None = None
 
 
 @dataclass
@@ -84,6 +87,11 @@ class Usage:
 class Gateway:
     """Minimal OpenAI-compatible client for the gate (``/chat/completions``, ``/rag/search``)."""
 
+    #: a measured local model must never be answered by Claude in its place
+    cloud_header = "never"
+    #: ``X-LLM-Gate-Max-USD``, sent when set: the gate refuses a dearer cloud call
+    limit_usd: float | None = None
+
     def __init__(
         self, base_url: str = GATEWAY_URL, token: str | None = None, timeout_s: float = 600.0
     ) -> None:
@@ -100,6 +108,8 @@ class Gateway:
             method="POST",
             headers={
                 "Content-Type": "application/json",
+                "X-LLM-Gate-Cloud": self.cloud_header,
+                **({} if self.limit_usd is None else {"X-LLM-Gate-Max-USD": f"{self.limit_usd:f}"}),
                 **({"Authorization": f"Bearer {self.token}"} if self.token else {}),
             },
         )
@@ -108,9 +118,18 @@ class Gateway:
                 return json.loads(r.read()), {k.lower(): v for k, v in r.headers.items()}
         except urllib.error.HTTPError as e:
             detail = e.read()[:300].decode("utf-8", "replace")
-            raise ModelError(f"HTTP {e.code}: {detail}") from e
+            err = ModelError(f"HTTP {e.code}: {detail}")
+            try:
+                err.cost_usd = float(e.headers["X-LLM-Gate-Cost-USD"])
+            except (KeyError, TypeError, ValueError):
+                # A 4xx is the request's own error: nobody was asked.
+                err.cost_usd = 0.0 if e.code < 500 else None
+            raise err from e
         except (urllib.error.URLError, TimeoutError, OSError) as e:
-            raise ModelError(f"gateway unreachable: {e}") from e
+            err = ModelError(f"gateway unreachable: {e}")
+            if isinstance(getattr(e, "reason", e), ConnectionRefusedError):
+                err.cost_usd = 0.0
+            raise err from e
 
     def chat(self, body: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, str]]:
         return self._post("/chat/completions", body)

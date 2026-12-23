@@ -28,6 +28,13 @@ and a stream must reach the client chunk by chunk.
 * **Privacy**: upstreams are local machines (a mesh resource marked ``cloud:
   true`` is refused). Private passages are added only when the model allows it
   (``rag_private: true``) *and* the caller is in ``gateway.private_from``.
+* **Cloud fallback** (only for a model with ``cloud_fallback: true``): when no
+  upstream answers, Claude may (:mod:`.cloud_code`), but only for a request
+  whose caller sent ``X-LLM-Gate-Cloud: allow`` and whose conversation holds
+  nothing private that this gateway put there. A conversation it can't vouch for
+  (a restart, say) counts as private. ``gateway.cloud_models`` are routes that
+  go to Claude directly, for the evaluation harness: same header, same rule, not
+  listed in ``/v1/models``.
 * Never takes the conversation path's locks: a long coding stream doesn't
   wait for a conversation turn and a conversation doesn't wait for it.
 * Logs metadata only: model, upstream, status, tokens, cached tokens, timings.
@@ -49,6 +56,18 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler
 from typing import Any
 from urllib.parse import urlsplit
+
+from llm_gate.gateway.cloud_code import (
+    CLOUD_HEADER,
+    COST_HEADER,
+    PURPOSE_EVAL,
+    CloudCoder,
+    CloudRefused,
+    CloudReply,
+    CloudRoute,
+    header_allows,
+    max_usd,
+)
 
 log = logging.getLogger("llm_gate.gateway")
 
@@ -81,6 +100,8 @@ class CodeModel:
     upstreams: tuple[Upstream, ...]
     rag: str = "off"  # off | first
     rag_private: bool = False  # private passages for private_from callers
+    cloud_fallback: bool = False  # Claude when no upstream answers (cloud_code.py)
+    cloud: CloudRoute | None = None  # a gateway.cloud_models route: Claude only
 
 
 @dataclass(frozen=True)
@@ -155,8 +176,26 @@ def code_models_from_config(
             log.warning("gateway: %s: rag %r unknown — off", name, rag)
             rag = "off"
         out[name] = CodeModel(
-            name, tuple(ups), rag=rag, rag_private=bool(spec.get("rag_private", False))
+            name,
+            tuple(ups),
+            rag=rag,
+            rag_private=bool(spec.get("rag_private", False)),
+            cloud_fallback=spec.get("cloud_fallback") is True,
         )
+    return out
+
+
+def cloud_models_from_config(
+    models_cfg: Mapping[str, Any] | None, *, reserved: Sequence[str] = ()
+) -> dict[str, CodeModel]:
+    """``gateway.cloud_models`` → routes that go to Claude directly."""
+    out: dict[str, CodeModel] = {}
+    for name, spec in (models_cfg or {}).items():
+        name = str(name)
+        if name in reserved or name.endswith(RAG_SUFFIX) or not isinstance(spec, Mapping):
+            log.warning("gateway: cloud model %r skipped (reserved name or bad entry)", name)
+            continue
+        out[name] = CodeModel(name, (), cloud=CloudRoute.from_config(spec, purpose=PURPOSE_EVAL))
     return out
 
 
@@ -189,27 +228,56 @@ class BlockCache:
         ttl_s: float = 12 * 3600.0,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self._d: OrderedDict[str, tuple[float, str, int]] = OrderedDict()
+        self._d: OrderedDict[str, tuple[float, str, int, bool]] = OrderedDict()
         self._size, self._ttl, self._clock = size, ttl_s, clock
         self._lock = threading.Lock()
 
-    def get(self, key: str) -> tuple[str, int] | None:
+    def get(self, key: str) -> tuple[str, int, bool] | None:
         now = self._clock()
         with self._lock:
             hit = self._d.get(key)
             if hit is None or now - hit[0] > self._ttl:
                 self._d.pop(key, None)
                 return None
-            self._d[key] = (now, hit[1], hit[2])
+            self._d[key] = (now, *hit[1:])
             self._d.move_to_end(key)
-            return hit[1], hit[2]
+            return hit[1:]
 
-    def put(self, key: str, block: str, n: int) -> None:
+    def put(self, key: str, block: str, n: int, private: bool) -> None:
         with self._lock:
-            self._d[key] = (self._clock(), block, n)
+            self._d[key] = (self._clock(), block, n, private)
             self._d.move_to_end(key)
             while len(self._d) > self._size:
                 self._d.popitem(last=False)
+
+
+class PrivateSeen:
+    """Which conversations ever got a private passage (sliding TTL). A mark is
+    only ever raised, in one step, so parallel requests can't undo it."""
+
+    def __init__(
+        self,
+        size: int = 4096,
+        ttl_s: float = 12 * 3600.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._d: OrderedDict[str, tuple[float, bool]] = OrderedDict()
+        self._size, self._ttl, self._clock = size, ttl_s, clock
+        self._lock = threading.Lock()
+
+    def note(self, key: str, private: bool, *, unknown: bool) -> bool:
+        """The mark of ``key`` after raising it by ``private``, or by
+        ``unknown`` when it is not remembered."""
+        now = self._clock()
+        with self._lock:
+            hit = self._d.get(key)
+            known = hit is not None and now - hit[0] <= self._ttl
+            mark = private or (hit[1] if hit is not None and known else unknown)
+            self._d[key] = (now, mark)
+            self._d.move_to_end(key)
+            while len(self._d) > self._size:
+                self._d.popitem(last=False)
+            return mark
 
 
 # -- upstream connection ----------------------------------------------------------------
@@ -226,6 +294,9 @@ class Reply:
     first: bytes = b""  # streaming: the first line, read before committing
     body: bytes = b""  # non-streaming: the whole answer
     tried: list[str] = field(default_factory=list)
+    # Gets the answer's text at the end (an answer made from private passages).
+    remember: Callable[[str], None] | None = None
+    _sent: list[bytes] = field(default_factory=list)
 
     @property
     def status(self) -> int:
@@ -237,20 +308,97 @@ class Reply:
 
     def lines(self) -> Iterator[bytes]:
         """The streamed answer, line by line, starting with ``first``."""
-        if self.first:
-            yield self.first
-        while True:
-            line = self.resp.readline()
-            if not line:
-                return
+        line = self.first or self.resp.readline()
+        while line:
+            if self.remember is not None:
+                self._sent.append(line)
+                if line.strip() == b"data: [DONE]":
+                    self.note()  # before the client can send it back
             yield line
+            line = self.resp.readline()
+
+    def note(self) -> None:
+        """Hand the answer so far to ``remember``, once."""
+        if self.remember is not None:
+            self.remember(answer_text([self.body, *self._sent]))
+            self.remember = None
 
     def close(self) -> None:
         """Drop the upstream connection — a server that streams stops generating."""
+        self.note()
         try:
             self.conn.close()
         except OSError:
             pass
+
+
+def content_of(part: Any) -> str:
+    return str(part.get("text") or "") if isinstance(part, dict) else ""
+
+
+def strings(v: Any) -> Iterator[str]:
+    """Every string inside a JSON value."""
+    if isinstance(v, str):
+        yield v
+    elif isinstance(v, dict | list):
+        for x in v.values() if isinstance(v, dict) else v:
+            yield from strings(x)
+
+
+def unpacked(raw: str) -> list[str]:
+    """``raw`` and, if it is JSON, the strings in it (without their escapes),
+    JSON inside those too."""
+    out, todo = [], [raw]
+    while todo:
+        text = todo.pop()
+        out.append(text)
+        if text.lstrip()[:1] in ("{", "[", '"'):
+            try:
+                todo += strings(json.loads(text))
+            except (ValueError, RecursionError):
+                pass
+    return out
+
+
+def said_in(message: Mapping[str, Any]) -> Iterator[str]:
+    """All a message carries to the model: its text (a tool result too) and the
+    arguments of its tool calls."""
+    c = message.get("content")
+    for text in [c] if isinstance(c, str) else map(content_of, c if isinstance(c, list) else ()):
+        yield from unpacked(text) if message.get("role") == "tool" else [text]
+    calls = message.get("tool_calls")
+    for tc in calls if isinstance(calls, list) else ():
+        fn = tc.get("function") if isinstance(tc, dict) else None
+        args = fn.get("arguments") if isinstance(fn, dict) else None
+        if args:
+            yield from unpacked(args if isinstance(args, str) else json.dumps(args))
+
+
+def answer_text(raw: Sequence[bytes]) -> str:
+    """What the model said, out of a JSON answer or its SSE lines: the text and
+    the strings inside tool-call arguments (a sub-agent's prompt is one)."""
+    text: list[str] = []
+    args: dict[int, str] = {}
+    for line in raw:
+        try:
+            choices = json.loads(line.strip().removeprefix(b"data:")).get("choices") or []
+        except (ValueError, AttributeError):
+            continue
+        for c in choices:
+            m = c.get("message") or c.get("delta") or {}
+            text.append(str(m.get("content") or ""))
+            for i, tc in enumerate(m.get("tool_calls") or []):
+                n = int(tc.get("index", i))
+                part = (tc.get("function") or {}).get("arguments")
+                args[n] = args.get(n, "") + str(part or "")
+
+    said = ["".join(text)]
+    for a in args.values():
+        try:
+            said += strings(json.loads(a))
+        except ValueError:
+            said.append(a)
+    return "\n".join(said)
 
 
 class _Failed(Exception):
@@ -276,18 +424,28 @@ class Passthrough:
         models: Mapping[str, CodeModel],
         *,
         timeouts: Timeouts | None = None,
-        context: Callable[[str, bool], tuple[str, int]] | None = None,
+        context: Callable[[str, bool], tuple[str, int] | tuple[str, int, bool]] | None = None,
         clock: Callable[[], float] = time.monotonic,
+        cloud: CloudCoder | None = None,
+        cloud_models: Mapping[str, CodeModel] | None = None,
     ) -> None:
         self.models = dict(models)
+        self.cloud = cloud
+        self.cloud_models = dict(cloud_models or {}) if cloud is not None else {}
+        # Set by the gateway: remember an answer made from private passages, and
+        # ask whether a text quotes one (its own or a conversation model's).
+        self.remember: Callable[[str], None] | None = None
+        self.quotes_private: Callable[[str], bool] = lambda _text: False
         self.timeouts = timeouts or Timeouts()
-        # (query, include_private) → (prompt block, passages); the gateway wires
-        # its knowledge-base call in; None = no RAG on this host.
+        # (query, include_private) → (prompt block, passages, any private); the
+        # gateway wires its knowledge-base call in; None = no RAG on this host.
         self._context = context
         self._clock = clock
         self._down: dict[str, float] = {}
         self._down_lock = threading.Lock()
         self.blocks = BlockCache(clock=clock)
+        # by first user message: what the cloud fallback goes by
+        self._private_seen = PrivateSeen(clock=clock)
 
     # -- names ---------------------------------------------------------------------------
     def names(self) -> list[str]:
@@ -304,6 +462,11 @@ class Passthrough:
             return self.models[served[: -len(RAG_SUFFIX)]], True
         return None
 
+    def resolve_cloud(self, served: str) -> CodeModel | None:
+        """A ``gateway.cloud_models`` route. Kept out of :meth:`resolve`, so the
+        Anthropic door can't map a name to one."""
+        return self.cloud_models.get(served)
+
     # -- request -------------------------------------------------------------------------
     def wants_rag(self, model: CodeModel, suffix: bool, body: Mapping[str, Any]) -> bool:
         asked = body.get("x_rag")
@@ -319,31 +482,50 @@ class Passthrough:
         rag: bool,
         trusted: bool,
         query_of: Callable[[Any], str],
-    ) -> tuple[dict[str, Any], int]:
-        """The body to forward (``x_rag`` dropped) and how many passages it got.
+    ) -> tuple[dict[str, Any], int, bool]:
+        """The body to forward (``x_rag`` dropped), how many passages it got, and
+        whether the conversation has, or may have, private ones.
         ``query_of`` turns the first user message's content into retrieval text."""
         out = {k: v for k, v in body.items() if k != "x_rag"}
-        if not rag or self._context is None:
-            return out, 0
         messages = body.get("messages")
         idx = first_user_index(messages) if isinstance(messages, list) else None
         if idx is None or not isinstance(messages, list):
-            return out, 0
+            return out, 0, trusted  # nothing to know the conversation by
         include_private = bool(model.rag_private and trusted)
         query = query_of(messages[idx].get("content"))
-        if not query.strip():
-            return out, 0
+        roles = [m.get("role") if isinstance(m, dict) else "" for m in messages]
+        # One under way that is not remembered (a restart, eviction, an edited first
+        # message) may hold private passages, whatever the models are set to now.
+        unknown = trusted and sum(r not in ("system", "developer") for r in roles) > 1
+        conv = hashlib.sha256(query.encode()).hexdigest()
+        if self._context is None or not rag or not query.strip():
+            return out, 0, self._private_seen.note(conv, False, unknown=unknown)
         key = hashlib.sha256(f"{int(include_private)}\0{query}".encode()).hexdigest()
         cached = self.blocks.get(key)
         if cached is None:
-            cached = self._context(query, include_private)
+            got = self._context(query, include_private)
+            # A context that does not say counts as private when that was allowed.
+            private = got[2] if len(got) > 2 else include_private and bool(got[0])
+            cached = (got[0], got[1], private)
             self.blocks.put(key, *cached)
-        block, n = cached
+        block, n, private = cached
         if block:
             msgs = list(messages)
             msgs[idx] = with_block(messages[idx], block)
             out["messages"] = msgs
-        return out, n
+        return out, n, self._private_seen.note(conv, private, unknown=unknown)
+
+    def cloud_ok(self, headers: Any, body: Mapping[str, Any], private: bool) -> bool:
+        """May this request go to Claude? The caller said so, its conversation got
+        no private passage, and it quotes no answer made from one, also not in
+        a tool result or in a tool call's arguments."""
+        if self.cloud is None or private or not header_allows(headers):
+            return False
+        for m in body.get("messages") or ():
+            if isinstance(m, dict) and any(map(self.quotes_private, said_in(m))):
+                log.info("gateway: the request quotes a private answer — not to the cloud")
+                return False
+        return True
 
     # -- forwarding ----------------------------------------------------------------------
     def _is_down(self, url: str) -> bool:
@@ -397,9 +579,28 @@ class Passthrough:
                 mark_down=not isinstance(exc, (TimeoutError, socket.timeout)),
             ) from exc
 
-    def open(self, model: CodeModel, body: Mapping[str, Any], *, stream: bool) -> Reply:
+    def open(
+        self,
+        model: CodeModel,
+        body: Mapping[str, Any],
+        *,
+        stream: bool,
+        cloud_ok: bool = False,
+        private: bool = False,
+        limit_usd: float | None = None,
+    ) -> Reply | CloudReply:
         """The first upstream URL that accepts the request (failover happens
-        only here, before anything reached the client)."""
+        only here, before anything reached the client). With none left, Claude,
+        if the model has the fallback and :meth:`cloud_ok` agreed. ``private``:
+        remember the answer as made from private passages. ``limit_usd``: the
+        most a cloud call may cost."""
+        if model.cloud is not None and self.cloud is not None:
+            if not cloud_ok:
+                raise CloudRefused(
+                    f"a cloud model takes only requests with {CLOUD_HEADER}: allow "
+                    "and no private passages"
+                )
+            return self.cloud.open(body, stream=stream, route=model.cloud, limit_usd=limit_usd)
         tried: list[str] = []
         for up in model.upstreams:
             fwd = dict(body)
@@ -424,7 +625,19 @@ class Passthrough:
                     )
                     continue
                 reply.tried = tried
+                if private and self.cloud is not None:
+                    reply.remember = self.remember
+                    if reply.body:
+                        reply.note()
                 return reply
+        if cloud_ok and model.cloud_fallback and self.cloud is not None:
+            try:
+                answer = self.cloud.open(body, stream=stream, limit_usd=limit_usd)
+            except CloudRefused as exc:
+                log.info("gateway: %s: no cloud fallback (%s)", model.name, exc)
+            else:
+                answer.tried = tried
+                return answer
         raise NoUpstream(f"no upstream answered for {model.name} ({'; '.join(tried)})")
 
 
@@ -464,12 +677,13 @@ def sse_usage(line: bytes) -> dict[str, Any]:
 
 def knowledge_context(
     knowledge: Any, *, header: str, budget_ms: float, top_k: int, max_chars: int
-) -> Callable[[str, bool], tuple[str, int]]:
-    """The knowledge base as a :class:`Passthrough` context: (block, passages).
+) -> Callable[[str, bool], tuple[str, int, bool]]:
+    """The knowledge base as a :class:`Passthrough` context: (block, passages,
+    whether any of them is private).
     A failure or a search over budget gives no block (and the session keeps
     that, so its prompt stays the same on every turn)."""
 
-    def context(query: str, include_private: bool) -> tuple[str, int]:
+    def context(query: str, include_private: bool) -> tuple[str, int, bool]:
         try:
             k = knowledge.context_for(
                 query,
@@ -481,10 +695,11 @@ def knowledge_context(
             )
         except Exception as exc:  # noqa: BLE001 — answer without it
             log.warning("gateway: knowledge failed for a code model (%s)", exc)
-            return "", 0
+            return "", 0, False
         if k is None or not k.hits:
-            return "", 0
-        return str(k.local), len(k.hits)
+            return "", 0, False
+        private = any(getattr(h, "private", True) is not False for h in k.hits)
+        return str(k.local), len(k.hits), private
 
     return context
 
@@ -509,22 +724,33 @@ def relay(
     """Answer one chat-completions request for a code model on handler ``h``.
     Errors in the request itself propagate (the caller turns them into 4xx)."""
     started = time.monotonic()
-    found = pt.resolve(str(body.get("model") or "").removesuffix(":latest"))
+    name = str(body.get("model") or "").removesuffix(":latest")
+    direct = pt.resolve_cloud(name)
+    found = pt.resolve(name) if direct is None else (direct, False)
     if found is None:
         raise KeyError(body.get("model"))
     model, suffix = found
     stream = bool(body.get("stream"))
-    fwd, passages = pt.prepare(
-        body, model, rag=pt.wants_rag(model, suffix, body), trusted=trusted, query_of=query_of
-    )
+    rag = direct is None and pt.wants_rag(model, suffix, body)
+    fwd, passages, private = pt.prepare(body, model, rag=rag, trusted=trusted, query_of=query_of)
     try:
-        reply = pt.open(model, fwd, stream=stream)
-    except NoUpstream as exc:
+        ok = pt.cloud_ok(h.headers, body, private)
+        reply = pt.open(
+            model,
+            fwd,
+            stream=stream,
+            cloud_ok=ok,
+            private=private,
+            limit_usd=max_usd(h.headers),
+        )
+    except (NoUpstream, CloudRefused) as exc:
         log.info("gateway %s %s → 503 (%s)", client, model.name, exc)
         data = json.dumps({"error": {"message": str(exc), "code": 503}}).encode()
         h.close_connection = True
         h.send_response(503)
         h.send_header("Content-Type", "application/json")
+        if isinstance(exc, CloudRefused):
+            h.send_header(COST_HEADER, f"{exc.cost_usd:.6f}")
         h.send_header("Content-Length", str(len(data)))
         h.end_headers()
         h.wfile.write(data)
@@ -538,6 +764,8 @@ def relay(
         h.send_header("X-LLM-Gate-Upstream", reply.upstream.name)
         h.send_header("X-LLM-Gate-Passages", str(passages))
         if not (stream and 200 <= reply.status < 300):
+            if isinstance(reply, CloudReply):
+                h.send_header(COST_HEADER, f"{reply.cost_usd:.6f}")
             h.send_header("Content-Length", str(len(reply.body)))
             h.end_headers()
             h.wfile.write(reply.body)
@@ -614,6 +842,7 @@ __all__ = [
     "Reply",
     "Timeouts",
     "Upstream",
+    "cloud_models_from_config",
     "code_models_from_config",
     "first_user_index",
     "knowledge_context",

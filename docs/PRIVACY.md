@@ -23,6 +23,7 @@ Every knowledge source is either shareable or private (`private: true`).
 | Coding models (pass-through) | when RAG is on | only if the model has `rag_private: true` **and** the caller is in `gateway.private_from` |
 | `POST /v1/rag/search` (token) | yes | only with `"include_private": true` |
 | MCP `search_knowledge` (token) | yes | **never** (its results go into a cloud agent's context) |
+| Coding models answered by Claude (`cloud_fallback`, `gateway.cloud_models`) | when RAG is on | **never**: see "The cloud fallback" below |
 | Ollama port (no token) | yes | only for callers in `gateway.ollama.private_from` |
 | Spend ledger, usage log | — | no text at all: model, tokens, cost; salted question hashes and chunk ids |
 
@@ -41,8 +42,9 @@ What else holds:
   client sends it back as history; the gateway recognises it (by hashes of the
   answer and its sentences, kept in memory only) and uses local models for that
   conversation. Limits: a restart forgets it, a sentence under 24 letters is not
-  recognised, and neither is text the client re-worded or the user retyped. The
-  coding models (always local) and other gateways are not part of this.
+  recognised, and neither is text the client re-worded or the user retyped. For
+  the coding models it only decides about the cloud fallback; other gateways are
+  not part of this.
 * **A private project's code stays away from Claude in the cascade, the ladder
   and `llm-gate new`.** The class comes from `cascade.privacy.projects`, else
   from the manifest and the choice made in `llm-gate new`. `private` or `client`
@@ -56,6 +58,45 @@ What else holds:
   not remove it. What limits the damage is structural: a cloud model is never
   given private passages, and the gateway itself runs no tools. An agent that
   runs commands needs its own permission rules.
+
+### The cloud fallback of the coding models
+
+Off by default. With `cloud_fallback: true` on a code model, Claude may answer
+when none of its local servers does. **It never carries private material**; a
+request goes to Claude only when all of this holds, and otherwise gets the same
+503 as without the feature:
+
+1. **The caller said so**: exactly one header `X-LLM-Gate-Cloud: allow`. No header,
+   a second one, `never` or anything else means the request stays local. The gate cannot know what a
+   client's files are, so it never assumes.
+2. **The gate put nothing private into the conversation.** One private passage in
+   any turn keeps the whole conversation local (12 hours, in memory). A
+   conversation already past its first message that the gate does not remember,
+   after a restart for example, counts as private.
+3. **It quotes no answer made from private passages**, in any message, tool result
+   or tool-call argument (a sub-agent's answer comes back as a tool result).
+   Recognised as above, so an answer that was re-worded or summarised is **not**
+   caught, nor is any answer from before a restart.
+
+What llm-gate's own clients send:
+
+| Client | `allow` when |
+|---|---|
+| `llm-gate code` | the project's class is `shareable` or listed in `cascade.privacy.allow_cloud`, nothing private has entered the session, and it is on its last model ([CODING-AGENT.md](CODING-AGENT.md) §6) |
+| `llm-gate code --claude` | the same class rule, in a new session without `--add-dir` ([CLAUDE-CODE.md](CLAUDE-CODE.md) §2) |
+| Local levels of the cascade and the ladder (its planner too), `/cascade`, MCP worker tools | never: a "local" step is never silently Claude |
+| `llm-gate-eval` | never for a local model; the cloud arm only on tasks from repositories whose manifest id and source folder are both `shareable` |
+
+Projects of class `private`, `client`, `unmarked` and `unknown` never fall back
+unless you list the class in `allow_cloud`; nor does a project that contains one.
+`X-LLM-Gate-Upstream: cloud:<model>` marks every answer Claude gave.
+
+Limits: rules 2 and 3 cover what this gate added. What a client reads by itself
+(files, its own tools) is covered only by its header, so send `allow` only from a
+client that knows its material. `llm-gate code` judges a command by its program,
+options and paths. **Test, lint and build runs do not end a session**, although the
+project's own code runs in them and may print something from outside the project;
+that is a stated limit, not a check.
 
 ## 3. Network
 
@@ -78,7 +119,8 @@ What else holds:
   refused: a foreign `Origin`, or a `Host` that is a public DNS name (DNS
   rebinding). `gateway.ollama.allow_hosts` lists names of your own that need it.
 * Coding-model upstreams marked `cloud: true` are refused: the pass-through
-  path only reaches your own model servers.
+  path only reaches your own model servers. Claude is reached from it only
+  through `cloud_fallback` and `cloud_models` (§2).
 
 ## 4. Money
 
@@ -91,6 +133,16 @@ calls are recorded (tokens, no price) but **not capped**: remove `gpt-5.5` from 
 chain to stop them. When the allowance is spent the chain moves on to the next
 (local) backend instead of failing. IDE use (`purpose: ide`) has its own daily
 cap so it cannot eat the conversation budget.
+
+The coding models' fallback (purpose `code`) and the evaluation's cloud arm
+(`eval`) each need a cap in `budget.daily_caps` and a `budget` block; without
+them, or for a model without a price, Claude is not called. A reached cap looks
+to the client like "no model answered", and you get one notice a day. When the
+API did not say what a broken or abandoned call used, its upper bound is
+recorded (all of `max_tokens`), because hidden thinking is billed too. A call cut
+off by a stop of the gate is recorded at its reservation, marked `unsettled`, once
+that expires (15 minutes). No call is made while the ledger can't be read and
+appended to.
 
 ## 5. What you still decide
 

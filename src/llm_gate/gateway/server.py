@@ -248,6 +248,12 @@ class Gateway:
         self._lock = threading.Lock()
         self._route_lock = threading.Lock()
         self._private_answers = PrivateAnswers()
+        if code is not None:
+            # Kept apart: code repeats whole lines everywhere, which would pull
+            # unrelated conversations onto the local models.
+            code_answers = PrivateAnswers()
+            code.remember = code_answers.add
+            code.quotes_private = lambda t: t in code_answers or t in self._private_answers
 
     def models(self) -> dict[str, Any]:
         return {
@@ -865,7 +871,10 @@ def make_handler(
                     )
                     self._send(200, result)
                     return
-                if gateway.code and gateway.code.resolve(served_model(body.get("model"))):
+                asked = served_model(body.get("model"))
+                if gateway.code and (
+                    gateway.code.resolve(asked) or gateway.code.resolve_cloud(asked)
+                ):
                     relay(
                         self,
                         gateway.code,
