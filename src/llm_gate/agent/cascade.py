@@ -550,9 +550,12 @@ class Cascade:
         if self.cfg.api_backup:
             from llm_gate.routing.cloud_budget import CloudBudget
 
+            budget = CloudBudget.from_config()
+            # Also held against calls of other cascades that are running now.
+            budget.daily_caps[self.cfg.api_purpose] = self.cfg.api_daily_usd
             out.append(
                 ApiSupervisor(
-                    budget=CloudBudget.from_config(),
+                    budget=budget,
                     purpose=self.cfg.api_purpose,
                     daily_cap_usd=self.cfg.api_daily_usd,
                     model=self.cfg.api_level2_model if two else self.cfg.api_level3_model,

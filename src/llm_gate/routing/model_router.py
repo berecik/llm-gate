@@ -169,13 +169,19 @@ class ModelRouter:
 
     def is_cloud(self, name: str) -> bool:
         """Whether ``name`` sends the conversation off-site: a built-in cloud
-        backend, or one marked ``cloud: true`` in llm.yaml (e.g. another gateway
-        that may pass the conversation on to Claude/ChatGPT)."""
-        return (
+        backend, or one marked ``cloud: true`` in llm.yaml or on its mesh
+        resource (e.g. another gateway that may pass the conversation on to
+        Claude/ChatGPT)."""
+        if (
             name in _CLOUD
             or self._is_claude(name)
             or bool(self._backend_entry(name).get("cloud", False))
-        )
+        ):
+            return True
+        if name in _LOCAL:
+            return False
+        res = self._mesh_resource("llm", name)
+        return bool(res is not None and (getattr(res, "attrs", None) or {}).get("cloud", False))
 
     def _is_claude(self, name: str) -> bool:
         """``claude`` itself, or any entry with ``kind: claude`` (its own
@@ -226,7 +232,14 @@ class ModelRouter:
                     OpenAiClient,
                 )
 
-                inst = OpenAiClient()
+                on_usage = None
+                if self._budget_cfg is not None:
+                    from llm_gate.routing.cloud_budget import (
+                        CloudBudget,
+                    )
+
+                    on_usage = CloudBudget.from_config(self._budget_cfg).record_openai
+                inst = OpenAiClient(on_usage=on_usage)
             elif self._is_claude(name):
                 from llm_gate.llm.anthropic_llm import (
                     AnthropicLlm,

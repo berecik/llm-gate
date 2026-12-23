@@ -51,6 +51,44 @@ messages:
     pl: "Węzeł {node} znowu odpowiada."
     en: "Node {node} is responding again."
 
+  # -- `llm-gate health --sentence` -------------------------------------------
+  health.ok:
+    pl: "Brama modeli działa, wszystko w porządku."
+    en: "The model gate is running and everything is fine."
+  health.problem:
+    pl: "Brama modeli wymaga uwagi: {parts}."
+    en: "The model gate needs attention: {parts}."
+  health.gate:
+    pl: "sama brama"
+    en: "the gate itself"
+  health.chat:
+    pl: "modele do rozmowy"
+    en: "the conversation models"
+  health.code:
+    pl: "modele do kodu"
+    en: "the coding models"
+  health.embed:
+    pl: "wyszukiwanie znaczeniowe"
+    en: "semantic search"
+  health.index:
+    pl: "indeks bazy wiedzy"
+    en: "the knowledge index"
+  health.eval:
+    pl: "ocena modeli"
+    en: "the model evaluation"
+  health.spend:
+    pl: "budżet na Claude"
+    en: "the Claude budget"
+  health.disk:
+    pl: "dysk"
+    en: "the disk"
+  health.units:
+    pl: "usługi systemowe"
+    en: "system services"
+  health.notices:
+    pl: "powiadomienia"
+    en: "notices"
+
 prompts:
   # Appended to the system prompt before the knowledge-base passages
   # (the gateway's chat model).

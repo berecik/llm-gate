@@ -16,10 +16,12 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterator, Sequence
+from types import SimpleNamespace
 from typing import Any
 
 from llm_gate import env
 from llm_gate.llm.localllm import LlmError
+from llm_gate.routing.cloud_budget import _usage_dict
 
 DEFAULT_MODEL = "claude-opus-5-5"
 # A conversation turn, not an essay — low effort keeps the latency down.
@@ -100,6 +102,50 @@ class AnthropicLlm:
             kwargs["system"] = system
         return kwargs
 
+    # -- spend -------------------------------------------------------------------
+    def _reserve(self, kwargs: dict[str, Any]) -> str:
+        """Set the call's highest possible cost aside; no room, no call."""
+        if self.budget is None:
+            return ""
+        chars = len(str(kwargs.get("system") or "")) + sum(
+            len(m["content"]) for m in kwargs["messages"]
+        )
+        hold = self.budget.reserve(
+            self.purpose, self.budget.estimate(self.model, chars, self.max_tokens)
+        )
+        if not hold:
+            raise AnthropicError("the call does not fit in what is left of the Claude budget")
+        return str(hold)
+
+    def _release(self, hold: str) -> None:
+        if hold:
+            self.budget.release(hold)
+
+    def _create(self, kwargs: dict[str, Any]) -> Any:
+        """One non-streaming call, reserved before and recorded after."""
+        hold = self._reserve(kwargs)
+        try:
+            resp = self._sdk().beta.messages.create(**kwargs)
+            self._record(resp)
+            return resp
+        except AnthropicError:
+            raise
+        except Exception as exc:
+            raise AnthropicError(f"claude call failed: {type(exc).__name__}: {exc}") from exc
+        finally:
+            self._release(hold)
+
+    def _record_partial(self, stream: Any, chars: int) -> None:
+        """A stream that ended early is billed for what was generated: the input
+        tokens it reported, the output estimated from the text that came."""
+        try:
+            snap = stream.current_message_snapshot
+            usage = _usage_dict(snap.usage)
+        except Exception:  # noqa: BLE001 — it broke before the first event
+            return
+        usage["output_tokens"] = max(usage["output_tokens"], chars // 3)
+        self._record(SimpleNamespace(model=getattr(snap, "model", ""), usage=usage))
+
     def _record(self, resp: Any) -> None:
         if self.budget is not None and getattr(resp, "usage", None) is not None:
             try:
@@ -119,14 +165,7 @@ class AnthropicLlm:
         system: str | None = None,
         history: Sequence[tuple[str, str]] | None = None,
     ) -> str:
-        kwargs = self._kwargs(user, system, history)
-        try:
-            resp = self._sdk().beta.messages.create(**kwargs)
-        except AnthropicError:
-            raise
-        except Exception as exc:
-            raise AnthropicError(f"claude call failed: {type(exc).__name__}: {exc}") from exc
-        self._record(resp)
+        resp = self._create(self._kwargs(user, system, history))
         if getattr(resp, "stop_reason", None) == "refusal":
             raise AnthropicError("claude declined the request")
         text = "".join(
@@ -143,14 +182,7 @@ class AnthropicLlm:
     ) -> tuple[str, dict[str, int], float]:
         """One answer with what it used: (text, ``usage`` as plain ints, dollars).
         Recorded in the ledger under :attr:`purpose` like :meth:`chat`."""
-        kwargs = self._kwargs(user, system, None)
-        try:
-            resp = self._sdk().beta.messages.create(**kwargs)
-        except AnthropicError:
-            raise
-        except Exception as exc:
-            raise AnthropicError(f"claude call failed: {type(exc).__name__}: {exc}") from exc
-        self._record(resp)
+        resp = self._create(self._kwargs(user, system, None))
         usage = getattr(resp, "usage", None)
         keys = (
             "input_tokens",
@@ -192,15 +224,26 @@ class AnthropicLlm:
         Fails with :class:`AnthropicError` before the first piece, so the caller
         can still move on to the next backend; the spend is recorded at the end."""
         kwargs = self._kwargs(user, system, history)
+        hold = self._reserve(kwargs)
+        final: Any = None
+        chars = 0
         try:
             with self._sdk().beta.messages.stream(**kwargs) as stream:
-                yield from stream.text_stream
-                final = stream.get_final_message()
+                try:
+                    for piece in stream.text_stream:
+                        chars += len(piece)
+                        yield piece
+                    final = stream.get_final_message()
+                    self._record(final)
+                finally:
+                    if final is None:  # the client left, or the stream broke
+                        self._record_partial(stream, chars)
         except AnthropicError:
             raise
         except Exception as exc:
             raise AnthropicError(f"claude stream failed: {type(exc).__name__}: {exc}") from exc
-        self._record(final)
+        finally:
+            self._release(hold)
         if getattr(final, "stop_reason", None) == "refusal":
             raise AnthropicError("claude declined the request")
 

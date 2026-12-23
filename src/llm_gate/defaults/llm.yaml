@@ -135,3 +135,15 @@ gateway:
     enabled: false
     port: 11500
     private_from: [127.0.0.1, "::1"]
+    # Requests a web page makes are refused (this port has no token). Names
+    # with a dot that clients use for this port, or serve a page of yours from.
+    # IP addresses, plain host names, .local, .lan, .internal and .ts.net work
+    # without being listed.
+    allow_hosts: []
+
+# What `llm-gate health` asks for beyond the configuration above.
+health:
+  index_max_age_h: 30           # the last full index run may be this old
+  min_free_gb: 20               # free space where the state lives
+  mounts: []                    # paths that must be mounted, e.g. [/data]
+  units: []                     # systemd user units that must run, e.g. [llm-gate.service]

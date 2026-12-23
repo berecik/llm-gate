@@ -86,6 +86,10 @@ def in_window(now: datetime, window: tuple[int, int]) -> bool:
     return (start <= h < end) if start < end else (h >= start or h < end)
 
 
+# How often bulk work asks again whether a shared GPU is still free for it.
+RECHECK_S = 5.0
+
+
 class ComputePool[B, R]:
     def __init__(
         self,
@@ -207,6 +211,7 @@ class ComputePool[B, R]:
         """Run every batch on whichever allowed worker is free; results in order.
         A batch nobody could run comes back as ``None``."""
         workers = self.available()
+        started = self._mono()
         results: list[R | None] = [None] * len(batches)
         if not workers or not batches:
             return results
@@ -215,9 +220,24 @@ class ComputePool[B, R]:
             todo.put((i, 0))
         failures: dict[str, int] = {}
         lock = threading.Lock()
+        checked: dict[str, tuple[float, bool]] = {}
+
+        def still_ok(w: Worker) -> bool:
+            """A game (or the morning) may have come since the run began."""
+            if w.when not in (NIGHT, IDLE):
+                return True
+            with lock:
+                at, ok = checked.get(w.name, (started, True))
+                if self._mono() - at >= RECHECK_S:
+                    ok = self._policy_ok(w)
+                    checked[w.name] = (self._mono(), ok)
+                return ok
 
         def run(w: Worker) -> None:
             while not stop():
+                if not still_ok(w):
+                    log.info("pool: %s is needed for something else — leaving it", w.name)
+                    return
                 try:
                     i, tries = todo.get_nowait()
                 except queue.Empty:

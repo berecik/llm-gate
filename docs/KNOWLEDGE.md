@@ -31,6 +31,10 @@ shareable), `notes` and `documents` (private), `transcripts` (private, see §2.2
 `archive` / `archive_private` (a project manifest, §2.3) and `system` (a
 redacted snapshot of the machine, §2.4).
 
+A source folder that is missing or empty is taken for a disk that is not
+mounted: what was indexed from it stays, with a warning. To forget a folder, take
+it out of `paths`.
+
 ## 2. How it works
 
 ```
@@ -167,7 +171,9 @@ direct cable first, then a VPN address); the choice is re-checked every minute
 (`llm-gate-rag status` shows the URL in use). A question's embedding prefers an
 `always` worker; bulk embedding is spread over **all** allowed workers at once
 (work-stealing threads; a failed batch moves to another worker). A machine
-joins with one mesh entry:
+joins with one mesh entry (bulk work re-checks a shared GPU every few seconds:
+when a game starts, the current batch ends and the rest waits for another worker
+or the next run):
 
 ```yaml
   newnode:

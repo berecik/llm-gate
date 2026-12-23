@@ -61,7 +61,10 @@ class OpenAiClient:
         model: str | None = None,
         temperature: float | None = 0.4,
         transport: Transport | None = None,
+        on_usage: Callable[[str, Any], None] | None = None,
     ):
+        # (model, the response's ``usage``) after each answered call: the ledger.
+        self._on_usage = on_usage
         # CHAT_GPT_KEY is read first (an older name for the same key);
         # OPENAI_API_KEY is the conventional one.
         self.api_key = (
@@ -126,7 +129,15 @@ class OpenAiClient:
                 raise
             del body["temperature"]
             resp = self._transport(_ENDPOINT, headers, body)
+        self._record(resp)
         return _extract_text(resp)
+
+    def _record(self, resp: dict[str, Any]) -> None:
+        if self._on_usage is not None:
+            try:
+                self._on_usage(str(resp.get("model") or self.model), resp.get("usage") or {})
+            except OSError:
+                pass  # a ledger write failure must not cost the answer
 
     def research(self, user: str, *, system: str | None = None) -> str:
         """Web-grounded answer: the Responses API with the hosted ``web_search``
@@ -147,6 +158,7 @@ class OpenAiClient:
             "Authorization": f"Bearer {self.api_key}",
         }
         resp = self._transport(_RESPONSES_ENDPOINT, headers, body)
+        self._record(resp)
         parts: list[str] = []
         for item in resp.get("output") or []:
             if item.get("type") != "message":
@@ -175,7 +187,9 @@ def _extract_text(resp: dict[str, Any]) -> str:
     try:
         text = str(resp["choices"][0]["message"]["content"]).strip()
     except (KeyError, IndexError, TypeError) as e:
-        raise OpenAiError(f"unexpected OpenAI response shape: {resp!r}"[:300]) from e
+        # Keys only: errors are logged, and logs hold no question or answer text.
+        keys = sorted(resp) if isinstance(resp, dict) else type(resp).__name__
+        raise OpenAiError(f"unexpected OpenAI response shape: {keys}"[:300]) from e
     if not text:
         raise OpenAiError("OpenAI returned an empty response")
     return text
