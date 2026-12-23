@@ -37,6 +37,7 @@ llm-gate = "llm_gate.gateway.__main__:main"
 llm-gate-rag = "llm_gate.knowledge.cli:main"
 llm-gate-owner = "llm_gate.owner.cli:main"
 llm-gate-eval = "llm_gate.eval.cli:main"
+llm-gate-dataset = "llm_gate.dataset.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

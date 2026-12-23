@@ -46,6 +46,7 @@ spelling (see [MIGRATING.md](MIGRATING.md)).
 | `LLM_GATE_URL` | where `llm-gate code` (and `--claude`) finds the gate; wins over `gate_urls` in `agent.yaml` (default `http://127.0.0.1:<gateway.port>`) |
 | `LLM_GATE_EVAL_DIR`, `LLM_GATE_EVAL_WORK` | the evaluation harness's data (default `<state>/eval`) and scratch (default `<eval dir>/work`), see [EVAL.md](EVAL.md) |
 | `LLM_GATE_EVAL_MODELS`, `LLM_GATE_EVAL_PAUSE_ON_GAMEMODE` | override `agent.yaml eval.models` / `eval.pause_on_gamemode` (comma-separated) |
+| `LLM_GATE_DATASET_DIR` | training datasets (default `<state>/corpus/datasets`), see [DATASET.md](DATASET.md) |
 | `LLM_GATE_PERMISSIONS` | the per-user permission rules of `llm-gate code` (default `$XDG_CONFIG_HOME/llm-gate/permissions.yaml`) |
 | `LLM_GATE_CONFIG_ROOT` | config directories (above) |
 | `LLM_GATE_STATE_DIR` | state root (default `~/.local/share/llm-gate`): `rag/`, `proxy/`, `cloud-spend.jsonl`, `corpus/`, `models/`, `agent/` (coding-agent sessions and worktrees) |
@@ -153,3 +154,6 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   `pause_on_gamemode` (`[]`), `smoke` (tasks per kind in the smoke subset),
   `manifest` (`''` = `<state>/corpus/manifest.jsonl`) and
   `rag_exclude_paths`. See [EVAL.md](EVAL.md) §5.
+* **Training datasets** (`dataset:`, read by `llm-gate-dataset`): where
+  projects, held-out clones and session logs are, what may not appear, the
+  local model that writes questions. See [DATASET.md](DATASET.md) §5.

@@ -290,3 +290,38 @@ eval:
   # search_knowledge (the +rag arm) never shows passages whose path contains
   # one of these (scratch copies of repositories, which hold the answer).
   rag_exclude_paths: ["/_test_projects/", "/.claude/worktrees/"]
+
+# llm-gate-dataset: training datasets from your own projects (docs/DATASET.md).
+# It reads the manifest and the held-out lock of `eval` unless told otherwise.
+dataset:
+  manifest: ""                # '' = eval.manifest, else <state>/corpus/manifest.jsonl
+  lock: ""                    # '' = <eval dir>/heldout.lock.json
+  cache: ""                   # '' = <datasets>/../dataset-cache
+  # Mirrors of projects that live on another machine: host: [{from: , to: }].
+  # A copy the manifest records as identical is found without this.
+  host_roots: {}
+  # Clones of the held-out repositories (manifest id: path) for the held-out
+  # check, when they are not at the lock's own path on this machine.
+  heldout_sources: {}
+  owner_emails: []            # besides each project's git.owner_emails in the manifest
+  owner_names: []             # as in copyright notices; a file with anyone else's is left out
+  sessions: []                # directories of Claude Code session logs (*.jsonl)
+  session_judge: ""           # a local model that says if a request led to a commit
+  # Manifest classes to take although their projects are not `train: yes`: your
+  # word that you may train on that work, on your own machines. Remove a class
+  # from deny_classes when you add it here.
+  include_classes: []
+  # No example may contain a name of a project of these classes, or a term.
+  deny_classes: [client, unknown]
+  deny_terms: []
+  deny_terms_file: ""         # one term per line
+  generic_names: []           # project names too common to forbid
+  skip_projects: []           # manifest ids
+  # A second secret scanner, as an argument list with {path} and {report}
+  # (gitleaks' JSON report format). [] = the built-in patterns only.
+  secret_scanner: []
+  # Commits whose trailers name an AI assistant: tag | exclude.
+  ai_coauthored: tag
+  limits: {}                  # see docs/DATASET.md
+  # Questions written by a local model (a name from eval.models; '' = none).
+  qa: {model: "", max_examples: 300, per_project: 40, language: "", second_language_share: 0.0}
