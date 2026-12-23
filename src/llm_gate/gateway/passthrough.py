@@ -68,6 +68,7 @@ from llm_gate.gateway.cloud_code import (
     header_allows,
     max_usd,
 )
+from llm_gate.slots import PRIORITY_HEADER, Slots, slot_of
 
 log = logging.getLogger("llm_gate.gateway")
 
@@ -76,6 +77,7 @@ RAG_MODES = ("off", "first")
 # 404 = a model alias missing mid-switch, 408/429 = busy, 5xx = loading / broken.
 FAILOVER_STATUS = frozenset({404, 408, 429, 500, 502, 503, 504})
 CHAT_PATH = "/v1/chat/completions"
+WANT_EVERY_S = 10.0  # between two marks that a person needs a GPU
 
 
 class NoUpstream(Exception):
@@ -90,6 +92,7 @@ class Upstream:
     urls: tuple[str, ...]
     model: str = ""
     token: str = field(default="", repr=False)
+    slot: str = ""  # its GPU's slot (llm_gate.slots)
 
 
 @dataclass(frozen=True)
@@ -166,6 +169,7 @@ def code_models_from_config(
                     tuple(u.rstrip("/") for u in urls),
                     model=str(attrs.get("model", "") or ""),
                     token=environ.get(token_env, "") if token_env else "",
+                    slot=slot_of(attrs),
                 )
             )
         if not ups:
@@ -443,6 +447,9 @@ class Passthrough:
         self._clock = clock
         self._down: dict[str, float] = {}
         self._down_lock = threading.Lock()
+        # Tells jobs that hold a GPU's slot that a person needs it.
+        self.want: Callable[[str], None] = lambda slot: Slots().want(slot)
+        self._wanted: dict[str, float] = {}
         self.blocks = BlockCache(clock=clock)
         # by first user message: what the cloud fallback goes by
         self._private_seen = PrivateSeen(clock=clock)
@@ -537,6 +544,26 @@ class Passthrough:
         with self._down_lock:
             self._down[url] = self._clock() + self.timeouts.down_ttl_s
 
+    def _mark_wanted(self, slot: str) -> None:
+        """Note that a person needs the GPU of ``slot``. In a thread of its own and
+        at most every ``WANT_EVERY_S``: a request never waits for it or fails."""
+
+        def mark() -> None:
+            try:
+                self.want(slot)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("gateway: slot %s not marked as wanted (%s)", slot, exc)
+
+        now = self._clock()
+        with self._down_lock:
+            if now - self._wanted.get(slot, -1e18) < WANT_EVERY_S:
+                return
+            self._wanted[slot] = now
+        try:
+            threading.Thread(target=mark, daemon=True).start()
+        except RuntimeError as exc:
+            log.debug("gateway: slot %s not marked as wanted (%s)", slot, exc)
+
     def _try(self, up: Upstream, url: str, payload: bytes, stream: bool) -> Reply:
         t = self.timeouts
         try:
@@ -588,12 +615,13 @@ class Passthrough:
         cloud_ok: bool = False,
         private: bool = False,
         limit_usd: float | None = None,
+        batch: bool = False,
     ) -> Reply | CloudReply:
         """The first upstream URL that accepts the request (failover happens
         only here, before anything reached the client). With none left, Claude,
         if the model has the fallback and :meth:`cloud_ok` agreed. ``private``:
         remember the answer as made from private passages. ``limit_usd``: the
-        most a cloud call may cost."""
+        most a cloud call may cost. ``batch``: a job asks, not a person."""
         if model.cloud is not None and self.cloud is not None:
             if not cloud_ok:
                 raise CloudRefused(
@@ -611,6 +639,8 @@ class Passthrough:
                 if self._is_down(url):
                     tried.append(f"{up.name}@{_host(url)}: down")
                     continue
+                if up.slot and not batch:
+                    self._mark_wanted(up.slot)
                 try:
                     reply = self._try(up, url, payload, stream)
                 except _Failed as exc:
@@ -742,6 +772,7 @@ def relay(
             cloud_ok=ok,
             private=private,
             limit_usd=max_usd(h.headers),
+            batch=str(h.headers.get(PRIORITY_HEADER) or "").strip().lower() == "batch",
         )
     except (NoUpstream, CloudRefused) as exc:
         log.info("gateway %s %s → 503 (%s)", client, model.name, exc)

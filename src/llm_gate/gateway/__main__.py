@@ -74,6 +74,10 @@ def main(argv: list[str] | None = None) -> int:
         from llm_gate.health import main as health_main
 
         return health_main(list(args[1:]))
+    if args[:1] == ["slot"]:  # `llm-gate slot …` — one big job at a time on a GPU
+        from llm_gate.slots import main as slot_main
+
+        return slot_main(list(args[1:]))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     token = env.get_str("TOKEN", legacy="BLAZEN_GATEWAY_TOKEN").strip()
     if not token:

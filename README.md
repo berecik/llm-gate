@@ -155,6 +155,7 @@ read.
 * [docs/NEW-PROJECT.md](docs/NEW-PROJECT.md) — `llm-gate new`: a new project after a conversation
 * [docs/EVAL.md](docs/EVAL.md) — `llm-gate-eval`: held-out lock, tasks, the fixed loop, result files
 * [docs/DATASET.md](docs/DATASET.md) — `llm-gate-dataset`: what may be trained on, example types, format, the held-out and secret gates
+* [docs/SLOTS.md](docs/SLOTS.md) — `llm-gate slot`: one big job at a time on a GPU
 * [docs/PRIVACY.md](docs/PRIVACY.md) — what may go where
 * [docs/OWNER-NOTICES.md](docs/OWNER-NOTICES.md) — notices, questions and the spool interface
 * [docs/MIGRATING.md](docs/MIGRATING.md) — compatibility with the earlier embedded version

@@ -105,6 +105,12 @@ ladder, and `--purpose` gives it daily allowances of its own; the
 API backup's daily cap and the Claude budget count every ladder and cascade
 together ([CASCADE.md](CASCADE.md) §3), as does `subscription_daily_calls`.
 
+With `--slot NAME` (or `cascade.slot`) the ladder holds a GPU slot from before
+the split to the end ([SLOTS.md](SLOTS.md)). It gives the slot back between two
+local rounds when a person needs the GPU; when it is not free again within
+`cascade.slot_wait_s`, the tasks that are left fail with `cut.kind: slot`, and no
+supervisor is asked.
+
 The privacy class is decided **once, on the real project**, and handed to every
 task. A project that stays local makes no supervisor call at any level: no
 split, no fix, no review. A local planner is given no private passages from
@@ -117,6 +123,7 @@ the knowledge base, because the text of a task may later reach a supervisor.
 | — | 2 | bad options or configuration |
 | `unreviewed` | 3 | the checks pass, a review was wanted but could not be had |
 | `no_change` | 4 | nothing was changed |
+| `busy` | 5 | the GPU slot (`--slot`) was not free in time: nothing was run and Claude was not called |
 
 `--apply` applies `ok` and `unreviewed` results. A failed ladder is **never**
 applied; its result holds the partial diff of the tasks that were done.

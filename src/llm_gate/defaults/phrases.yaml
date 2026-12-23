@@ -88,6 +88,9 @@ messages:
   health.notices:
     pl: "powiadomienia"
     en: "notices"
+  health.slots:
+    pl: "przydział karty graficznej"
+    en: "the GPU slots"
 
 prompts:
   # Appended to the system prompt before the knowledge-base passages

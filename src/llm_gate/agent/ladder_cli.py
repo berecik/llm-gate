@@ -6,17 +6,20 @@ from __future__ import annotations
 import json
 import re
 import sys
+import time
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, TextIO
 
 from llm_gate.agent.allowance import for_caller
-from llm_gate.agent.cascade import CASCADE_EXIT, LocalWorker, apply_diff, config_from
+from llm_gate.agent.cascade import CASCADE_EXIT, LocalWorker, apply_diff, config_from, slot_for
 from llm_gate.agent.checks import ChecksError
 from llm_gate.agent.headless import RESULT_SCHEMA_VERSION, SetupError, load_settings
 from llm_gate.agent.ladder import LADDER_SCHEMA, Ladder, LadderConfig, Task, read_tasks
 from llm_gate.agent.workspace import WorkspaceError, find_root
+from llm_gate.slots import SlotBusy
 
 
 def parse_deadline(text: str, now: datetime | None = None) -> float:
@@ -56,6 +59,8 @@ def run_ladder(
     max_time: float = 0.0,
     purpose: str = "",
     max_usd: float | None = None,
+    slot: str | None = None,
+    slot_wait: float | None = None,
     out: TextIO | None = None,
     ladder: Ladder | None = None,
 ) -> int:
@@ -69,14 +74,16 @@ def run_ladder(
             if deep_model is not None:
                 cfg.deep_model = deep_model
             cfg = for_caller(cfg, purpose, max_usd)
+            held = slot_for(s, "llm-gate-ladder", name=slot, wait_s=slot_wait, purpose=cfg.purpose)
             ladder = Ladder(
                 cwd,
                 LadderConfig.from_config(s.raw.get("ladder")),
                 cfg,
-                worker=LocalWorker(allow=allow, deny=deny),
+                worker=LocalWorker(allow=allow, deny=deny, batch=held is not None),
                 settings=s,
                 local_only=local_only,
                 keep_worktree=keep_worktree,
+                slot=held,
             )
         if tasks is not None:
             ladder = replace(ladder, tasks=load_tasks(tasks, ladder.cfg.max_tasks))
@@ -86,7 +93,13 @@ def run_ladder(
             ladder = replace(ladder, deadline=parse_deadline(deadline))
         if max_time:
             ladder = replace(ladder, cfg=replace(ladder.cfg, max_time_s=max_time))
-        result = ladder.run(job).data
+        if ladder.slot is not None and ladder.deadline is not None:
+            left = max(0.0, ladder.deadline - time.time())
+            ladder.slot.wait_s = min(ladder.slot.wait_s, left)
+        with ladder.slot or nullcontext():
+            result = ladder.run(job).data
+    except SlotBusy as exc:
+        return _usage(str(exc), output, out, status="busy")
     except (SetupError, WorkspaceError, ChecksError, ValueError) as exc:
         return _usage(str(exc), output, out)
     applied = ""
@@ -107,15 +120,16 @@ def run_ladder(
     return int(result["exit_code"])
 
 
-def _usage(message: str, output: str, out: TextIO) -> int:
-    code = CASCADE_EXIT["usage"]
+def _usage(message: str, output: str, out: TextIO, *, status: str = "error") -> int:
+    reason = "usage" if status == "error" else status
+    code = CASCADE_EXIT[reason]
     if output == "json":
         report = {
             "version": RESULT_SCHEMA_VERSION,
             "kind": "ladder",
             "schema": LADDER_SCHEMA,
-            "status": "error",
-            "stop_reason": "usage",
+            "status": status,
+            "stop_reason": reason,
             "exit_code": code,
             "error": message,
         }

@@ -18,11 +18,14 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
+
+from llm_gate.slots import LEASE_ENV, PRIORITY_HEADER
 
 FAILOVER_STATUS = frozenset({404, 408, 429, 500, 502, 503, 504})
 CHAT_PATH = "/v1/chat/completions"
@@ -94,6 +97,8 @@ class ChatClient:
         self.connect_s = connect_s
         self.first_byte_s = first_byte_s
         self.idle_s = idle_s
+        # A job that holds a GPU slot, not a person who needs the GPU.
+        self.batch = bool(os.environ.get(LEASE_ENV))
 
     # -- transport ---------------------------------------------------------------------
     def _connect(self, timeout: float) -> tuple[http.client.HTTPConnection, str]:
@@ -108,6 +113,8 @@ class ChatClient:
         h = {"Content-Type": "application/json", "User-Agent": "llm-gate-code"}
         if self.token:
             h["Authorization"] = f"Bearer {self.token}"
+        if self.batch:
+            h[PRIORITY_HEADER] = "batch"
         return h
 
     def post_json(self, path: str, body: dict[str, Any], *, timeout: float = 30.0) -> Any:

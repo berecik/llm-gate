@@ -44,6 +44,7 @@ import random
 import re
 import time
 from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -86,9 +87,10 @@ from llm_gate.agent.supervisor import (
 )
 from llm_gate.agent.trace import Trace
 from llm_gate.agent.workspace import Worktree, find_root
+from llm_gate.slots import Held, SlotBusy
 
 #: Exit codes of ``llm-gate code --cascade``.
-CASCADE_EXIT = {"ok": 0, "failed": 1, "usage": 2, "unreviewed": 3, "no_change": 4}
+CASCADE_EXIT = {"ok": 0, "failed": 1, "usage": 2, "unreviewed": 3, "no_change": 4, "busy": 5}
 
 #: Risk areas: a change touching one of these (by path, or by a line it adds
 #: or removes) is reviewed at level 3 although its checks pass.
@@ -487,6 +489,7 @@ class LocalWorker:
     allow: tuple[str, ...] = ()
     deny: tuple[str, ...] = ()
     knowledge_private: bool | None = None  # None = agent.yaml's choice
+    batch: bool = False  # part of a job that holds a GPU slot
 
     def run(
         self,
@@ -521,6 +524,8 @@ class LocalWorker:
             session_dir=self.session_dir,
             cloud=False,  # a local level (or MCP worker) is never silently Claude
         )
+        if self.batch:
+            built.agent.client.batch = True
         result = built.agent.run(task)
         t = built.agent.totals
         return WorkerRun(
@@ -692,6 +697,7 @@ class Cascade:
     extra_checks: list[Check] = field(default_factory=list)  # run after the discovered ones
     parent: Parent | None = None  # set by the ladder
     start_level: str = "1"  # "1b" = start on the deep model when it is served
+    slot: Held | None = None  # the GPU slot the local rounds run under
 
     def __post_init__(self) -> None:
         self.spend = RunSpend(self.cfg.api_max_usd)  # one Cascade = one run
@@ -942,14 +948,24 @@ class Cascade:
                     later = [i for i in alive if i > st.level_idx]
                     st.level_idx = later[0] if later else alive[0]
                 level, model = local_levels[st.level_idx]
-                wr = self.worker.run(
-                    root,
-                    st.prompt,
-                    model,
-                    resume=st.session,
-                    max_steps=self.worker_steps(),
-                    max_time=min(cfg.worker_max_time_s, max(30.0, deadline - time.monotonic())),
-                )
+                try:
+                    with gpu_round(self.slot, deadline):
+                        if self.clock() - started > cfg.max_time_s:  # it waited too long
+                            why = {"kind": "time", "why": f"max_time_s {cfg.max_time_s:g} reached"}
+                            raise _End(level, "time limit", why)
+                        wr = self.worker.run(
+                            root,
+                            st.prompt,
+                            model,
+                            resume=st.session,
+                            max_steps=self.worker_steps(),
+                            max_time=min(
+                                cfg.worker_max_time_s, max(30.0, deadline - time.monotonic())
+                            ),
+                        )
+                except SlotBusy as exc:  # not the model's fault: no supervisor is asked
+                    why = {"kind": "slot", "why": str(exc)[:400]}
+                    raise _End(level, "the GPU slot was not free", why) from exc
                 st.rounds += 1
                 st.add(wr)
                 trace.hop(
@@ -1070,7 +1086,9 @@ class Cascade:
         diff, files = wt.diff()
         final_checks = st.last_checks or results
         error = ""
-        if not st.worked and not st.fixed_by_supervisor:
+        if end.cut is not None and end.cut["kind"] == "slot":
+            ok, error = False, f"{end.reason}: {end.cut['why']}"
+        elif not st.worked and not st.fixed_by_supervisor:
             # nothing ran: never a success, whatever the (unchanged) checks say
             ok = False
             asked = ", ".join(
@@ -1176,6 +1194,31 @@ class Cascade:
 
     def worker_steps(self) -> int:
         return self.cfg.worker_max_steps
+
+
+def slot_for(
+    settings: Settings,
+    owner: str,
+    *,
+    name: str | None = None,
+    wait_s: float | None = None,
+    purpose: str = "",
+) -> Held | None:
+    """The GPU slot a run from the command line works under: ``name`` and
+    ``wait_s``, else ``cascade.slot`` and ``cascade.slot_wait_s``."""
+    c = settings.raw.get("cascade") or {}
+    name = str(c.get("slot") or "") if name is None else name
+    if not name:
+        return None
+    wait = float(c.get("slot_wait_s", 600) if wait_s is None else wait_s)
+    if not 0 <= wait < math.inf:
+        raise ValueError("the time to wait for a slot is a number of seconds, 0 or more")
+    return Held(name, owner, purpose=purpose, wait_s=wait)
+
+
+def gpu_round(slot: Held | None, deadline: float) -> AbstractContextManager[None]:
+    """One stretch of local model work, under ``slot`` when there is one."""
+    return nullcontext() if slot is None else slot.round(deadline - time.monotonic())
 
 
 def served_models(s: Settings, timeout: float = 10.0) -> list[str] | None:
@@ -1297,5 +1340,7 @@ __all__ = [
     "file_class",
     "first_prompt",
     "fix_prompt",
+    "gpu_round",
     "review_triggers",
+    "slot_for",
 ]

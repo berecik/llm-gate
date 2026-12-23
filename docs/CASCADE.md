@@ -97,7 +97,9 @@ or removed line matches one of `content`, or a removed line matches one of
 The result says how the chain ended: `chain_end = {level, reason, cut}`, with
 `cut = {kind, why}` when it stopped short — `privacy`, `budget`,
 `supervisor` (a plan limit, no login, a timeout, an unusable answer),
-`rounds`, `time`, `local` (no local model answered) or `local_only`.
+`rounds`, `time`, `local` (no local model answered), `slot` (the GPU slot was
+given back to a person and not free again in time; Claude is not asked instead)
+or `local_only`.
 
 | `status` | exit code | |
 |---|---|---|
@@ -106,6 +108,7 @@ The result says how the chain ended: `chain_end = {level, reason, cut}`, with
 | — | 2 | bad options or configuration (no git repository, unreadable `checks.yaml`) |
 | `unreviewed` | 3 | the checks pass, a review was wanted but the chain was cut before it |
 | `no_change` | 4 | the checks pass but the project is unchanged (nothing was done) |
+| `busy` | 5 | the GPU slot (`--slot`) was not free in time: nothing was run and Claude was not called ([SLOTS.md](SLOTS.md)) |
 
 **Nothing ran is never a success.** The models must be the names *your* gate
 serves: before the first round the cascade reads the gate's model list
@@ -262,6 +265,7 @@ models are local); nothing the supervisor sees comes from the knowledge base.
 | `api.purpose`, `api.daily_usd`, `api.models.level2`, `api.models.level3`, `api.max_tokens` | `cascade`, 1.0, `""`, `""`, 4096 | `""` = the Claude backend's default model |
 | `api.max_usd_per_run` | null | §3, `--max-usd`; null = no limit of its own |
 | `purpose`, `purposes` | `""`, `{}` | §3, `--purpose`; `purposes: {NAME: {subscription_daily_calls: N}}` |
+| `slot`, `slot_wait_s` | `""`, 600 | the GPU slot a command-line run holds, `--slot`, `--slot-wait` ([SLOTS.md](SLOTS.md)) |
 | `privacy.manifest`, `privacy.local_only`, `privacy.allow_cloud`, `privacy.projects` | `""`, `[private, client]`, `[]`, `{}` | §4 |
 | `mcp.roots`, `mcp.max_steps`, `mcp.max_time_s` | `[]`, 30, 600 | §6 |
 

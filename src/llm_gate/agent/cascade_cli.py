@@ -7,15 +7,24 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, TextIO
 
 from llm_gate.agent import trace as tr
 from llm_gate.agent.allowance import for_caller
-from llm_gate.agent.cascade import CASCADE_EXIT, Cascade, LocalWorker, apply_diff, config_from
+from llm_gate.agent.cascade import (
+    CASCADE_EXIT,
+    Cascade,
+    LocalWorker,
+    apply_diff,
+    config_from,
+    slot_for,
+)
 from llm_gate.agent.checks import ChecksError
 from llm_gate.agent.headless import SetupError, load_settings
 from llm_gate.agent.workspace import WorkspaceError, find_root
+from llm_gate.slots import SlotBusy
 
 #: What the headless summary says about a diff it did not apply.
 NOT_APPLIED = "not applied (--apply applies it when the checks pass)"
@@ -36,6 +45,8 @@ def run_cascade(
     keep_worktree: bool = False,
     purpose: str = "",
     max_usd: float | None = None,
+    slot: str | None = None,
+    slot_wait: float | None = None,
     out: TextIO | None = None,
     cascade: Cascade | None = None,
 ) -> int:
@@ -49,16 +60,21 @@ def run_cascade(
             if deep_model is not None:
                 cfg.deep_model = deep_model
             cfg = for_caller(cfg, purpose, max_usd)
+            held = slot_for(s, "llm-gate-cascade", name=slot, wait_s=slot_wait, purpose=cfg.purpose)
             cascade = Cascade(
                 cwd,
                 cfg,
-                worker=LocalWorker(allow=allow, deny=deny),
+                worker=LocalWorker(allow=allow, deny=deny, batch=held is not None),
                 settings=s,
                 local_only=local_only,
                 plan=plan,
                 keep_worktree=keep_worktree,
+                slot=held,
             )
-        result = cascade.run(task).data
+        with cascade.slot or nullcontext():
+            result = cascade.run(task).data
+    except SlotBusy as exc:
+        return _usage(str(exc), output, out, status="busy")
     except (SetupError, WorkspaceError, ChecksError, ValueError) as exc:
         return _usage(str(exc), output, out)
     applied = ""
@@ -82,16 +98,17 @@ def run_cascade(
     return int(result["exit_code"])
 
 
-def _usage(message: str, output: str, out: TextIO) -> int:
-    code = CASCADE_EXIT["usage"]
+def _usage(message: str, output: str, out: TextIO, *, status: str = "error") -> int:
+    reason = "usage" if status == "error" else status
+    code = CASCADE_EXIT[reason]
     if output == "json":
         out.write(
             json.dumps(
                 {
                     "version": 1,
                     "kind": "cascade",
-                    "status": "error",
-                    "stop_reason": "usage",
+                    "status": status,
+                    "stop_reason": reason,
                     "exit_code": code,
                     "error": message,
                 }

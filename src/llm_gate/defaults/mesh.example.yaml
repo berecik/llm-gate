@@ -12,7 +12,8 @@
 # Attributes: url, fallback_urls (tried in order), model (the served alias),
 # token_env (the environment variable holding a bearer token), cloud: true
 # (refused as a coding upstream), when (embed: always | idle | night |
-# reachable).
+# reachable), slot (a name for the GPU it runs on, the same for every server on
+# that GPU: big jobs take turns, docs/SLOTS.md).
 nodes:
   gpu-box:
     host: 192.0.2.10
@@ -25,12 +26,14 @@ nodes:
           kind: openai
           url: "http://192.0.2.10:12000"
           model: coder
+          slot: gpu-box
       embed:
         gpu-box-bge-m3:
           kind: ollama
           url: "http://192.0.2.10:11434"
           model: bge-m3
           when: idle            # off it while a game or another big job runs
+          slot: gpu-box
   laptop:
     host: 192.0.2.20
     resources:

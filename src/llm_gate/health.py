@@ -36,6 +36,7 @@ from urllib.parse import urlsplit
 
 from llm_gate.config import load
 from llm_gate.paths import state_root
+from llm_gate.slots import Slots, configured
 
 OK, WARN, FAIL, OFF = "ok", "warn", "fail", "off"
 PROBE_TIMEOUT_S = 3.0
@@ -280,6 +281,13 @@ class Health:
                 continue
         return Check("notices", OK, f"on, {n} question(s) waiting for you" if n else "on")
 
+    def slots(self) -> Check:
+        s = Slots()
+        return Check("slots", OK, ", ".join(f"{n} {s.words(n)}" for n in self._slots()))
+
+    def _slots(self) -> list[str]:
+        return sorted({*Slots().names(), *configured(self.mesh)})
+
     def all(self) -> list[Check]:
         self._sockets = on_demand_ports(self.run)
         checks: list[Callable[[], Check]] = [
@@ -294,6 +302,8 @@ class Health:
             self.units,
             self.notices,
         ]
+        if self._slots():
+            checks.append(self.slots)
         out = []
         for fn in checks:
             try:

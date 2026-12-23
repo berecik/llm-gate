@@ -33,7 +33,8 @@ file (each a function returning a path, or `None` for no opinion); the
 file, looked up at `LLM_GATE_MESH`, then `/etc/llm-gate/mesh.yaml`, then
 `~/.config/llm-gate/mesh.yaml`. Without one the mesh is empty and only
 environment-configured backends exist. See
-`src/llm_gate/defaults/mesh.example.yaml`.
+`src/llm_gate/defaults/mesh.example.yaml`. A resource's `slot: NAME` names the
+GPU it runs on, so that big jobs take turns ([SLOTS.md](SLOTS.md)).
 
 ## 2. Environment
 
@@ -53,6 +54,7 @@ spelling (see [MIGRATING.md](MIGRATING.md)).
 | `LLM_GATE_CONFIG_ROOT` | config directories (above) |
 | `LLM_GATE_STATE_DIR` | state root (default `~/.local/share/llm-gate`): `rag/`, `proxy/`, `cloud-spend.jsonl`, `corpus/`, `models/`, `agent/` (coding-agent sessions and worktrees) |
 | `LLM_GATE_RUNTIME_DIR` | runtime dir (default `$XDG_RUNTIME_DIR/llm-gate`): the notice spool, the language file |
+| `LLM_GATE_SLOT_DIR` | the GPU slots' directory (default `$XDG_RUNTIME_DIR/llm-gate/slots`, whatever the two above say); the same for every job, see [SLOTS.md](SLOTS.md) §4 |
 | `LLM_GATE_MESH`, `LLM_GATE_NODE` | the mesh file; which of its nodes this machine is (default: the mesh file's `self:` key) |
 | `LLM_GATE_HOST` | this machine's name in a project manifest (default: the hostname) |
 | `LLM_GATE_OLLAMA_URL`, `LLM_GATE_OLLAMA_MODEL`, `LLM_GATE_OLLAMA_KEEP_ALIVE` | the `ollama-11b` backend when the mesh doesn't name it |
@@ -142,7 +144,8 @@ OK    code     big away, coder on demand
 
 Ten lines: the gate, the conversation, coding and embedding model servers, the
 age of the index, the last evaluation, today's and this month's spend, disk and
-mounts, units, notices. Exit code 1 when something needs you; `--json` for a
+mounts, units, notices; an eleventh, who holds which GPU slot, when there are
+any. Exit code 1 when something needs you; `--json` for a
 program, `--sentence [--lang pl|en]` for one sentence a voice assistant can say.
 It asks no model anything and spends nothing. A server that systemd starts on
 demand is not connected to, because that would load the model. Run it with the
@@ -192,6 +195,7 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   review triggers, the supervisors (`claude -p` on the subscription; the API
   backup off by default, with its ledger purpose `cascade` and daily cap),
   budget lines of a caller's own (`purpose`, `purposes`, `api.max_usd_per_run`),
+  the GPU slot of command-line runs (`slot`, `slot_wait_s`, [SLOTS.md](SLOTS.md)),
   privacy classes that stay local, and `mcp.roots` for the gateway's worker
   tools (empty = not offered). Every key and default:
   [CASCADE.md](CASCADE.md) §5.

@@ -269,6 +269,11 @@ cascade:
   # 0 (none); a name with neither is refused. Both stay inside the global limits.
   purpose: ""                 # '' = api.purpose and the global limits only
   purposes: {}                # e.g. nightly: {subscription_daily_calls: 10}
+  # The GPU slot a run from the command line holds (--slot, docs/SLOTS.md): one
+  # big job at a time. '' = none.
+  slot: ""
+  slot_wait_s: 600            # how long to wait for it, at the start and after giving it
+                              # back to a person; then the run ends without calling Claude
   privacy:
     manifest: ""              # '' = <state>/corpus/manifest.jsonl
     local_only: [private, client]   # classes that never reach Claude

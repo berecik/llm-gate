@@ -30,10 +30,12 @@ import logging
 import queue
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
+
+from llm_gate.slots import Held, SlotBusy, slot_of
 
 log = logging.getLogger("llm_gate.knowledge.pool")
 
@@ -101,6 +103,7 @@ class ComputePool[B, R]:
         night: tuple[int, int] = (23, 7),
         probe_ttl_s: float = 60.0,
         monotonic: Callable[[], float] = time.monotonic,
+        hold: Callable[[str], Held] = lambda slot: Held(slot, "llm-gate-embed"),
     ) -> None:
         self.workers = sorted(workers, key=lambda w: -w.priority)
         self._probe = probe
@@ -109,6 +112,7 @@ class ComputePool[B, R]:
         self._night = night
         self._ttl = probe_ttl_s
         self._mono = monotonic
+        self._hold = hold  # a GPU slot's name → a claim to it that does not wait
         self._cache: dict[str, tuple[float, str | None]] = {}  # name → (checked, url)
         self._lock = threading.Lock()
 
@@ -209,11 +213,48 @@ class ComputePool[B, R]:
         stop: Callable[[], bool] = lambda: False,
     ) -> list[R | None]:
         """Run every batch on whichever allowed worker is free; results in order.
-        A batch nobody could run comes back as ``None``."""
-        workers = self.available()
+        A batch nobody could run comes back as ``None``. A worker whose GPU slot
+        another job holds, or a person needs, is left out (docs/SLOTS.md)."""
+        if not batches:
+            return []
+        held: dict[str, Held] = {}
+        try:
+            workers = self._with_slots(self.available(), held)
+            return self._map(fn, batches, workers, held, max_failures=max_failures, stop=stop)
+        finally:
+            for h in held.values():
+                h.close()
+
+    def _with_slots(self, workers: Sequence[Worker], held: dict[str, Held]) -> list[Worker]:
+        """The workers whose slot is ours now; the slots taken go into ``held``."""
+        out: list[Worker] = []
+        busy: set[str] = set()
+        for w in workers:
+            slot = slot_of(w.attrs)
+            if slot and slot not in held and slot not in busy:
+                h = self._hold(slot)
+                try:
+                    held[slot] = h.acquire()
+                except SlotBusy as exc:
+                    log.info("pool: %s left out: %s", w.name, exc)
+                    busy.add(slot)
+            if slot not in busy:
+                out.append(w)
+        return out
+
+    def _map(
+        self,
+        fn: Callable[[Worker, B], R],
+        batches: Sequence[B],
+        workers: Sequence[Worker],
+        held: Mapping[str, Held],
+        *,
+        max_failures: int,
+        stop: Callable[[], bool],
+    ) -> list[R | None]:
         started = self._mono()
         results: list[R | None] = [None] * len(batches)
-        if not workers or not batches:
+        if not workers:
             return results
         todo: queue.Queue[tuple[int, int]] = queue.Queue()
         for i in range(len(batches)):
@@ -223,7 +264,10 @@ class ComputePool[B, R]:
         checked: dict[str, tuple[float, bool]] = {}
 
         def still_ok(w: Worker) -> bool:
-            """A game (or the morning) may have come since the run began."""
+            """A game (or the morning, or a person) may have come since the run began."""
+            slot = slot_of(w.attrs)
+            if slot in held and held[slot].asked:
+                return False
             if w.when not in (NIGHT, IDLE):
                 return True
             with lock:

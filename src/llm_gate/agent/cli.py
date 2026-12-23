@@ -108,6 +108,15 @@ def parser() -> argparse.ArgumentParser:
         metavar="USD",
         help="the most this run may spend on the API (0 = no API call)",
     )
+    c.add_argument(
+        "--slot",
+        default=None,
+        metavar="NAME",
+        help="hold this GPU slot while running (docs/SLOTS.md; '' = none; default cascade.slot)",
+    )
+    c.add_argument(
+        "--slot-wait", type=float, default=None, metavar="S", help="seconds to wait for the slot"
+    )
     n = p.add_argument_group("ladder only (docs/LADDER.md; --max-time bounds a ladder too)")
     n.add_argument("--tasks", metavar="FILE", help="your own tasks (JSON list); nobody splits")
     n.add_argument("--branch", metavar="NAME", help="leave the result as this new git branch")
@@ -178,6 +187,8 @@ def main(argv: list[str] | None = None) -> int:
             max_time=a.max_time,
             purpose=a.purpose,
             max_usd=a.max_usd,
+            slot=a.slot,
+            slot_wait=a.slot_wait,
         )
     if a.cascade:
         from llm_gate.agent.cascade_cli import run_cascade
@@ -199,10 +210,13 @@ def main(argv: list[str] | None = None) -> int:
             keep_worktree=a.keep_worktree,
             purpose=a.purpose,
             max_usd=a.max_usd,
+            slot=a.slot,
+            slot_wait=a.slot_wait,
         )
-    if a.purpose or a.max_usd is not None:
+    if a.purpose or any(x is not None for x in (a.max_usd, a.slot, a.slot_wait)):
         print(
-            "llm-gate code: --purpose and --max-usd need --cascade or --ladder",
+            "llm-gate code: --purpose, --max-usd, --slot and --slot-wait need "
+            "--cascade or --ladder",
             file=sys.stderr,
         )
         return EXIT_CODES["usage"]

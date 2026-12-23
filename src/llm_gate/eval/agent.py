@@ -33,6 +33,7 @@ from llm_gate import env
 from llm_gate.eval import score
 from llm_gate.eval.languages import CACHE_DIR, PYTHON
 from llm_gate.eval.repos import RepoSpec
+from llm_gate.slots import LEASE_ENV, PRIORITY_HEADER
 
 GATEWAY_URL = "http://127.0.0.1:18100/v1"  # the gate's default port
 #: Path segments of scratch copies (eval work trees, agent worktrees): passages
@@ -109,6 +110,8 @@ class Gateway:
             headers={
                 "Content-Type": "application/json",
                 "X-LLM-Gate-Cloud": self.cloud_header,
+                # inside `llm-gate slot run`: a job, not a person who needs the GPU
+                **({PRIORITY_HEADER: "batch"} if os.environ.get(LEASE_ENV) else {}),
                 **({} if self.limit_usd is None else {"X-LLM-Gate-Max-USD": f"{self.limit_usd:f}"}),
                 **({"Authorization": f"Bearer {self.token}"} if self.token else {}),
             },

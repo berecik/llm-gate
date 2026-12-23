@@ -56,6 +56,7 @@ from llm_gate.agent.cascade import (
     cloud_allowed,
     consult,
     fix_prompt,
+    gpu_round,
     review_triggers,
     served_models,
 )
@@ -92,6 +93,7 @@ from llm_gate.agent.workspace import (
     snapshot,
     tree_diff,
 )
+from llm_gate.slots import Held, SlotBusy
 
 #: Version of the ladder's JSON result (docs/LADDER.md §6 lists its stable fields).
 LADDER_SCHEMA = 1
@@ -611,6 +613,7 @@ class Ladder:
     rng: Callable[[], float] = random.random
     worktree_link: list[str] | None = None
     keep_worktree: bool = False
+    slot: Held | None = None  # the GPU slot the local work runs under
     protected: tuple[str, ...] = ()  # path globs no task may change (contracts, the judge)
     tasks: list[Task] | None = None  # the caller's own (read_tasks): nobody splits
     branch: str = ""  # leave the result as this branch
@@ -893,14 +896,19 @@ class _Run:
             session: str | None = None
             prompt = build_prompt(req, max_chars=_LOCAL_SPLIT_CHARS)
             for _ in range(2):
-                wr = worker.run(
-                    self.wt.path,
-                    prompt,
-                    model,
-                    resume=session,
-                    max_steps=self.ccfg.worker_max_steps,
-                    max_time=max(30.0, min(self.ccfg.worker_max_time_s, self.meter.left())),
-                )
+                limit = max(30.0, min(self.ccfg.worker_max_time_s, self.meter.left()))
+                try:
+                    with gpu_round(self.ladder.slot, self.meter.deadline):
+                        wr = worker.run(
+                            self.wt.path,
+                            prompt,
+                            model,
+                            resume=session,
+                            max_steps=self.ccfg.worker_max_steps,
+                            max_time=limit,
+                        )
+                except SlotBusy as exc:
+                    return None, f"{why}; local planner: {exc}"
                 self.trace.hop(
                     level=level,
                     role="split",
@@ -992,8 +1000,8 @@ class _Run:
         return now if now < self.meter.deadline else now + self.cfg.deadline_grace_s + 1.0
 
     def attempt(self, task: Task, note: str = "") -> _Attempt:
-        """One cascade for ``task`` from the integration state. (The place to
-        wait for a GPU slot, should there be one.)"""
+        """One cascade for ``task`` from the integration state. Its local
+        rounds run under the ladder's GPU slot, when there is one."""
         done = [o.task for o in self.outcomes if o.status in DONE]
         level = task.start_level or (
             "1b" if self.cfg.large_starts_deep and task.size == "large" else "1"
@@ -1035,6 +1043,7 @@ class _Run:
             ),
             start_level=level,
             clock=self.clock,
+            slot=self.ladder.slot,
         )
         res: dict[str, Any] | None = None
         error = ""
@@ -1051,7 +1060,7 @@ class _Run:
         if self.meter.remaining() > 0 or res is None or res["status"] in DONE:
             return False
         cut = res["chain_end"]["cut"] or {}
-        return cut.get("kind") == "time" or self.meter.reason in cut.get("why", "")
+        return cut.get("kind") in ("time", "slot") or self.meter.reason in cut.get("why", "")
 
     def integrate(self, task: Task, a: _Attempt, moved: bool) -> _Outcome:
         """Take a task's change into the integration worktree. One that does
