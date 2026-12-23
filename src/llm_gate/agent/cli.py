@@ -1,0 +1,169 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""``llm-gate code`` — the terminal coding agent (also ``python -m llm_gate.agent``).
+
+llm-gate code                      interactive, in the current project
+llm-gate code -p "task"            one task, headless (--output text|json)
+llm-gate code --continue           continue the last session of this project
+llm-gate code --resume [ID]        continue a session (no ID: the last one here)
+llm-gate code sessions             list sessions
+llm-gate code --claude [ARGS…]     start Claude Code on the gate instead
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+import json
+import sys
+from datetime import datetime
+from pathlib import Path
+
+from llm_gate.agent.headless import (
+    EXIT_CODES,
+    Options,
+    SetupError,
+    build,
+    run_headless,
+    sessions_table,
+)
+from llm_gate.agent.session import list_sessions
+from llm_gate.agent.workspace import find_root
+
+
+def parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="llm-gate code",
+        description="A coding agent on your own models, through llm-gate.",
+        epilog="llm-gate code sessions — list sessions; llm-gate code --claude — Claude Code "
+        "on the gate. See docs/CODING-AGENT.md.",
+    )
+    p.add_argument(
+        "-p", "--print", dest="task", metavar="TASK", help="run TASK headless ('-' = stdin)"
+    )
+    p.add_argument("--output", choices=("text", "json"), default="text", help="headless output")
+    p.add_argument("-m", "--model", default="", help="served model (default: agent.model)")
+    p.add_argument("-C", "--cwd", default=".", help="project folder (default: here)")
+    p.add_argument(
+        "-c", "--continue", dest="cont", action="store_true", help="continue the last session here"
+    )
+    p.add_argument(
+        "-r", "--resume", nargs="?", const="", default=None, metavar="ID", help="continue a session"
+    )
+    p.add_argument("--worktree", action="store_true", help="headless: work in a fresh git worktree")
+    p.add_argument("--keep-worktree", action="store_true", help="do not remove the worktree")
+    p.add_argument("--max-steps", type=int, default=0)
+    p.add_argument("--max-time", type=float, default=0.0, help="seconds")
+    p.add_argument(
+        "--allow",
+        action="append",
+        default=[],
+        metavar="KIND:PATTERN",
+        help="allow for this run, e.g. 'bash:make build'",
+    )
+    p.add_argument("--deny", action="append", default=[], metavar="KIND:PATTERN")
+    p.add_argument("-v", "--verbose", action="store_true", help="headless: progress on stderr")
+    p.add_argument("--show-reasoning", action="store_true", help="show the model's reasoning")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args_in = list(sys.argv[1:] if argv is None else argv)
+    if _wants_claude(args_in):
+        rest = list(args_in)
+        rest.remove("--claude")
+        return _launch_claude(rest)
+    if args_in[:1] == ["sessions"]:
+        return _sessions(args_in[1:])
+    a = parser().parse_args(args_in)
+    task = a.task
+    if task == "-":
+        task = sys.stdin.read()
+    opts = Options(
+        cwd=Path(a.cwd).resolve(),
+        model=a.model,
+        max_steps=a.max_steps,
+        max_time=a.max_time,
+        allow=tuple(a.allow),
+        deny=tuple(a.deny),
+        resume="" if a.cont else a.resume,
+        worktree=a.worktree,
+        keep_worktree=a.keep_worktree,
+    )
+    if task is not None:
+        if not task.strip():
+            print("llm-gate code: the task is empty", file=sys.stderr)
+            return EXIT_CODES["usage"]
+        return run_headless(opts, task, output=a.output, verbose=a.verbose)
+    if a.worktree:
+        print("llm-gate code: --worktree works with -p only", file=sys.stderr)
+        return EXIT_CODES["usage"]
+    return _interactive(opts, show_reasoning=a.show_reasoning)
+
+
+def _wants_claude(argv: list[str]) -> bool:
+    for i, a in enumerate(argv):
+        if a == "--claude" and not (i > 0 and argv[i - 1] in ("-p", "--print")):
+            return True
+    return False
+
+
+def _launch_claude(rest: list[str]) -> int:
+    try:
+        launcher = importlib.import_module("llm_gate.agent.launcher")
+    except ModuleNotFoundError as exc:
+        if exc.name != "llm_gate.agent.launcher":
+            raise
+        print(
+            "llm-gate code --claude: the Claude Code launcher is not installed in this "
+            "version of llm-gate (llm_gate.agent.launcher is missing)",
+            file=sys.stderr,
+        )
+        return EXIT_CODES["usage"]
+    return int(launcher.main(rest) or 0)
+
+
+def _interactive(opts: Options, *, show_reasoning: bool) -> int:
+    from llm_gate.agent.repl import Repl, TermEvents
+
+    root = find_root(opts.cwd)
+    events = TermEvents(show_reasoning=show_reasoning)
+    if opts.resume == "" and not _has_session(root):
+        opts.resume = None
+        print("(no earlier session here; starting a new one)", file=sys.stderr)
+    try:
+        built = build(opts, root, interactive=True, events=events)
+    except SetupError as exc:
+        print(f"llm-gate code: {exc}", file=sys.stderr)
+        return EXIT_CODES["usage"]
+    return Repl(built, events).loop()
+
+
+def _has_session(root: Path) -> bool:
+    return any(i.get("root") == str(root) for i in list_sessions())
+
+
+def _sessions(argv: list[str]) -> int:
+    p = argparse.ArgumentParser(prog="llm-gate code sessions", description="List sessions.")
+    p.add_argument("--all", action="store_true", help="every project, not only this one")
+    p.add_argument("-n", "--limit", type=int, default=20)
+    p.add_argument("--json", action="store_true")
+    a = p.parse_args(argv)
+    root = None if a.all else find_root(Path.cwd())
+    items = sessions_table(root, limit=a.limit)
+    if a.json:
+        print(json.dumps(items, ensure_ascii=False, indent=2))
+        return 0
+    if not items:
+        print("no sessions" + ("" if a.all else " in this project (--all for every project)"))
+        return 0
+    for i in items:
+        when = datetime.fromtimestamp(float(i["updated"])).strftime("%Y-%m-%d %H:%M")
+        where = f"  {i.get('root', '')}" if a.all else ""
+        stop = i.get("stop") or "-"
+        print(
+            f"{i['id']}  {when}  {i.get('steps', 0):>3} steps  {stop:<14} {i.get('prompt', '')}{where}"
+        )
+    return 0
+
+
+__all__ = ["main", "parser"]

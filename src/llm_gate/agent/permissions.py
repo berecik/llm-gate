@@ -1,0 +1,775 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""What the agent may do without asking.
+
+Every tool call is checked before it runs and gets a :class:`Decision`:
+``allow`` (run it), ``ask`` (the owner says yes or no; headless mode cannot
+ask and refuses) or ``deny`` (refused).
+
+Rules come in layers:
+
+* **base** — ``agent.yaml permissions`` (shipped defaults + site config);
+* **user** — ``~/.config/llm-gate/permissions.yaml``: trusted, may lift a base deny;
+* **project** — ``<root>/.llm-gate/permissions.yaml``: comes with the
+  repository, so it is *not* trusted to lift a base deny or a built-in one;
+* **session** — granted while the agent runs (``/permissions``, the ``a``
+  answer at a prompt, ``--allow``); lifts denies for this run only.
+
+Order of evaluation for one action (a command line is checked part by part,
+and the worst verdict of its parts wins):
+
+1. a deny rule of the user, the project or the session → **deny**;
+2. a base deny or a built-in deny (``sudo``, writes outside the project, a
+   download piped into a shell) → **deny**, unless the session or the user
+   file allows it;
+3. something the check cannot trust (an unreadable command, a dynamic word
+   where a path matters) → **ask**, whatever allow rules say;
+4. a session allow → **allow**;
+5. an ask rule (any layer) → **ask**;
+6. an allow rule (any layer) → **allow**;
+7. the built-in verdict: reads and edits inside the project are free, reads
+   outside it ask, commands ask.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import os
+import re
+import shlex
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+
+from llm_gate.agent import shellparse
+from llm_gate.agent.shellparse import SimpleCommand, Word
+from llm_gate.knowledge.secrets import is_forbidden
+
+Verdict = Literal["allow", "ask", "deny"]
+KINDS = ("bash", "read", "write")
+_RANK: dict[str, int] = {"allow": 0, "ask": 1, "deny": 2}
+
+PRIVILEGE = frozenset({"sudo", "su", "doas", "pkexec", "run0"})
+# Commands that change files: an argument outside the project is a write there.
+WRITERS = frozenset(
+    {
+        "rm",
+        "rmdir",
+        "mv",
+        "cp",
+        "touch",
+        "mkdir",
+        "chmod",
+        "chown",
+        "chgrp",
+        "ln",
+        "tee",
+        "truncate",
+        "install",
+        "rsync",
+        "shred",
+        "unlink",
+        "patch",
+    }
+)
+DOWNLOADERS = frozenset({"curl", "wget", "fetch", "aria2c"})
+INTERPRETERS = frozenset(
+    {"sh", "bash", "zsh", "dash", "ksh", "fish", "python", "perl", "ruby", "node", "php"}
+)
+SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
+# Leading wrappers that run the rest of the words as the command.
+WRAPPERS = frozenset({"time", "nohup", "command", "exec", "builtin"})
+# Assignments in front of a command that change what it runs.
+DANGEROUS_VARS = frozenset(
+    {
+        "PATH",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "LD_AUDIT",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+        "BASH_ENV",
+        "ENV",
+        "PROMPT_COMMAND",
+        "IFS",
+        "GIT_SSH_COMMAND",
+        "GIT_SSH",
+        "GIT_EXEC_PATH",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_COUNT",
+        "PYTHONSTARTUP",
+        "PYTHONPATH",
+        "NODE_OPTIONS",
+        "PAGER",
+        "GIT_PAGER",
+        "EDITOR",
+        "VISUAL",
+    }
+)
+# Harmless redirect targets.
+DEVICES = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"})
+# Bin folders whose programs are matched by their bare name.
+SYSTEM_BIN = ("/usr/bin/", "/bin/", "/usr/local/bin/", "/usr/sbin/", "/sbin/", "/opt/homebrew/bin/")
+PROJECT_BIN = (".venv/bin/", "venv/bin/", "node_modules/.bin/")
+# Built-in allow rules hold only while none of these options is used: they make
+# a read-only command write, delete or run another program.
+GUARDS: dict[str, tuple[str, ...]] = {
+    "find": (
+        "-exec",
+        "-execdir",
+        "-ok",
+        "-okdir",
+        "-delete",
+        "-fprint",
+        "-fprint0",
+        "-fprintf",
+        "-fls",
+    ),
+    "sort": ("-o", "--output"),
+    "tree": ("-o",),
+    "rg": ("--pre", "--hostname-bin", "--search-zip", "-z"),
+    "git diff": ("--output", "--ext-diff", "--textconv"),
+    "git log": ("--output", "--ext-diff", "--textconv"),
+    "git show": ("--output", "--ext-diff", "--textconv"),
+    "git grep": ("-O", "--open-files-in-pager", "--textconv"),
+    "git branch": (
+        "-d",
+        "-D",
+        "--delete",
+        "-m",
+        "-M",
+        "--move",
+        "-c",
+        "-C",
+        "--copy",
+        "-f",
+        "--force",
+        "-u",
+        "--set-upstream-to",
+        "--unset-upstream",
+        "--edit-description",
+        "-t",
+        "--track",
+    ),
+    "date": ("-s", "--set"),
+}
+# git options before the subcommand.
+_GIT_FLAGS = frozenset({"--no-pager", "-P", "-p", "--paginate", "--no-optional-locks", "--bare"})
+_GIT_UNSAFE = ("-c", "--exec-path", "--git-dir", "--work-tree", "--namespace", "--config-env")
+
+
+@dataclass(slots=True)
+class Decision:
+    """The verdict on one action. ``parts`` lists what was checked (the
+    normalised commands of a line, or the path); ``reason`` says why."""
+
+    verdict: Verdict
+    reason: str = ""
+    parts: list[str] = field(default_factory=list)
+    kind: str = ""
+    target: str = ""
+
+    @property
+    def allowed(self) -> bool:
+        return self.verdict == "allow"
+
+
+def worst(decisions: Iterable[Decision], *, kind: str = "", target: str = "") -> Decision:
+    ds = list(decisions)
+    if not ds:
+        return Decision("allow", "nothing to run", [], kind, target)
+    top = max(_RANK[d.verdict] for d in ds)
+    verdict: Verdict = "deny" if top == 2 else "ask" if top == 1 else "allow"
+    reasons = [d.reason for d in ds if d.verdict == verdict and d.reason]
+    parts: list[str] = []
+    for d in ds:
+        parts.extend(p for p in d.parts if p not in parts)
+    return Decision(verdict, "; ".join(dict.fromkeys(reasons)), parts, kind, target)
+
+
+# -- rules ---------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class RuleSet:
+    """``{verdict: {kind: [pattern, …]}}``."""
+
+    rules: dict[str, dict[str, list[str]]] = field(default_factory=dict)
+    source: str = ""
+
+    @classmethod
+    def of(cls, data: Any, source: str = "") -> RuleSet:
+        out: dict[str, dict[str, list[str]]] = {}
+        if not isinstance(data, Mapping):
+            return cls({}, source)
+        for verdict in ("allow", "ask", "deny"):
+            block = data.get(verdict) or {}
+            if not isinstance(block, Mapping):
+                raise ValueError(  # noqa: TRY004 — a config error, kept as ValueError
+                    f"{source}: {verdict} must be a mapping of kind → list"
+                )
+            for kind, pats in block.items():
+                if kind not in KINDS:
+                    raise ValueError(f"{source}: unknown kind {kind!r} (one of {', '.join(KINDS)})")
+                if isinstance(pats, str):
+                    pats = [pats]
+                if not isinstance(pats, list):
+                    raise ValueError(  # noqa: TRY004 — a config error, kept as ValueError
+                        f"{source}: {verdict}.{kind} must be a list"
+                    )
+                out.setdefault(verdict, {})[str(kind)] = [str(p) for p in pats if str(p).strip()]
+        return cls(out, source)
+
+    @classmethod
+    def from_file(cls, path: Path) -> RuleSet:
+        if not path.is_file():
+            return cls({}, str(path))
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        return cls.of(data, str(path))
+
+    def patterns(self, verdict: str, kind: str) -> list[str]:
+        return (self.rules.get(verdict) or {}).get(kind) or []
+
+    def add(self, verdict: str, kind: str, pattern: str) -> None:
+        lst = self.rules.setdefault(verdict, {}).setdefault(kind, [])
+        if pattern not in lst:
+            lst.append(pattern)
+
+    def as_dict(self) -> dict[str, dict[str, list[str]]]:
+        return {v: {k: list(p) for k, p in kinds.items()} for v, kinds in self.rules.items()}
+
+
+def parse_rule(text: str) -> tuple[str, str]:
+    """``"bash:make test"`` → ``("bash", "make test")`` (the command-line form)."""
+    kind, sep, pattern = text.partition(":")
+    kind = kind.strip()
+    if not sep or kind not in KINDS or not pattern.strip():
+        raise ValueError(f"a rule is KIND:PATTERN with KIND one of {', '.join(KINDS)}: {text!r}")
+    return kind, pattern.strip()
+
+
+def command_matches(pattern: str, words: list[str]) -> bool:
+    """A command rule matches when its words are a prefix of the command's
+    words; ``*`` / ``?`` / ``[…]`` glob inside a word; a lone ``*`` matches
+    any command."""
+    try:
+        pw = shlex.split(pattern)
+    except ValueError:
+        pw = pattern.split()
+    if not pw:
+        return False
+    if pw == ["*"]:
+        return bool(words)
+    if len(words) < len(pw):
+        return False
+    return all(fnmatch.fnmatchcase(w, p) for w, p in zip(words, pw, strict=False))
+
+
+def _glob_re(pattern: str) -> re.Pattern[str]:
+    out, i = [], 0
+    while i < len(pattern):
+        c = pattern[i]
+        if pattern.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+        elif pattern.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif c == "*":
+            out.append("[^/]*")
+            i += 1
+        elif c == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(c))
+            i += 1
+    return re.compile("".join(out) + r"\Z")
+
+
+def path_matches(pattern: str, path: Path, root: Path) -> bool:
+    """A path rule: relative patterns match the project-relative path (inside
+    the project only); ``/…`` and ``~/…`` match the absolute path. A pattern
+    naming a folder (``docs/`` or ``docs``) also covers what is inside it."""
+    pat = pattern.strip()
+    if pat.startswith("~"):
+        pat = os.path.expanduser(pat)
+    if os.path.isabs(pat):
+        subject = path.as_posix()
+    else:
+        try:
+            subject = path.relative_to(root).as_posix()
+        except ValueError:
+            return False
+        pat = pat.removeprefix("./")
+    pat = pat.rstrip("/") or "/"
+    rx = _glob_re(pat)
+    if rx.match(subject):
+        return True
+    return not any(ch in pat for ch in "*?") and (subject + "/").startswith(pat.rstrip("/") + "/")
+
+
+# -- the policy ----------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class _Part:
+    """One simple command, normalised."""
+
+    words: list[str]
+    shown: str
+    hard: Decision | None  # a verdict that rules other than deny don't change
+    builtin_deny: str = ""  # a built-in deny reason
+    guarded: bool = False  # base allow rules don't hold (a guard option is used)
+
+
+class Policy:
+    """The rules for one project. Not thread-safe (the agent is one loop)."""
+
+    def __init__(
+        self,
+        root: Path,
+        *,
+        base: RuleSet | None = None,
+        user: RuleSet | None = None,
+        project: RuleSet | None = None,
+    ) -> None:
+        self.root = Path(os.path.realpath(root))
+        self.base = base or RuleSet({}, "base")
+        self.user = user or RuleSet({}, "user")
+        self.project = project or RuleSet({}, "project")
+        self.session = RuleSet({}, "session")
+
+    @classmethod
+    def load(cls, root: Path, base: Mapping[str, Any], user_file: Path) -> Policy:
+        return cls(
+            root,
+            base=RuleSet.of(base, "agent.yaml permissions"),
+            user=RuleSet.from_file(user_file),
+            project=RuleSet.from_file(Path(root) / ".llm-gate" / "permissions.yaml"),
+        )
+
+    # -- session -----------------------------------------------------------------------
+    def grant(self, kind: str, pattern: str) -> None:
+        self.session.add("allow", kind, pattern)
+
+    def forbid(self, kind: str, pattern: str) -> None:
+        self.session.add("deny", kind, pattern)
+
+    def grant_decision(self, d: Decision) -> None:
+        """Allow, for this session, exactly what ``d`` asked about."""
+        if d.kind == "bash":
+            for p in d.parts:
+                self.grant("bash", p)
+        elif d.kind in ("read", "write") and d.target:
+            self.grant(d.kind, d.target)
+
+    # -- paths -------------------------------------------------------------------------
+    def resolve(self, path: str | Path, cwd: Path | None = None) -> Path:
+        p = Path(os.path.expanduser(str(path)))
+        if not p.is_absolute():
+            p = (cwd or self.root) / p
+        return Path(os.path.realpath(p))
+
+    def inside(self, path: Path) -> bool:
+        return path == self.root or self.root in path.parents
+
+    def _layers(self, verdict: str, kind: str) -> dict[str, list[str]]:
+        return {
+            "session": self.session.patterns(verdict, kind),
+            "user": self.user.patterns(verdict, kind),
+            "project": self.project.patterns(verdict, kind),
+            "base": self.base.patterns(verdict, kind),
+        }
+
+    def _decide(
+        self,
+        kind: str,
+        match: Any,
+        *,
+        builtin: Verdict,
+        reason: str,
+        builtin_deny: str = "",
+        hard: Decision | None = None,
+        base_allow_ok: bool = True,
+        shown: str = "",
+    ) -> Decision:
+        def hit(verdict: str, layers: Iterable[str]) -> str:
+            lay = self._layers(verdict, kind)
+            for name in layers:
+                for pat in lay[name]:
+                    if match(pat):
+                        return f"{name} {verdict} rule {pat!r}"
+            return ""
+
+        parts = [shown] if shown else []
+        if why := hit("deny", ("session", "user", "project")):
+            return Decision("deny", why, parts, kind, shown)
+        lifted = ""
+        deny_why = builtin_deny or hit("deny", ("base",))
+        if deny_why:
+            lifted = hit("allow", ("session", "user"))
+            if not lifted:
+                return Decision("deny", deny_why, parts, kind, shown)
+        if hard is not None:
+            return Decision(hard.verdict, hard.reason, parts, kind, shown)
+        if lifted:
+            return Decision("allow", lifted, parts, kind, shown)
+        if why := hit("allow", ("session",)):
+            return Decision("allow", why, parts, kind, shown)
+        if why := hit("ask", ("user", "project", "base")):
+            return Decision("ask", why, parts, kind, shown)
+        if why := hit("allow", ("user", "project")):
+            return Decision("allow", why, parts, kind, shown)
+        if base_allow_ok and (why := hit("allow", ("base",))):
+            return Decision("allow", why, parts, kind, shown)
+        return Decision(builtin, reason, parts, kind, shown)
+
+    def check_read(self, path: str | Path, cwd: Path | None = None) -> Decision:
+        p = self.resolve(path, cwd)
+        if self.inside(p):
+            rel = p.relative_to(self.root)
+            if rel.parts and is_forbidden(rel):
+                builtin: Verdict = "ask"
+                reason = f"{rel} looks like a secret file"
+            else:
+                builtin, reason = "allow", "inside the project"
+        else:
+            builtin = "ask"
+            reason = f"{p} is outside the project" + (
+                " and looks like a secret file" if is_forbidden(p) else ""
+            )
+        return self._decide(
+            "read",
+            lambda pat: path_matches(pat, p, self.root),
+            builtin=builtin,
+            reason=reason,
+            shown=str(p),
+        )
+
+    def check_write(self, path: str | Path, cwd: Path | None = None) -> Decision:
+        p = self.resolve(path, cwd)
+        inside = self.inside(p)
+        return self._decide(
+            "write",
+            lambda pat: path_matches(pat, p, self.root),
+            builtin="allow" if inside else "deny",
+            reason="inside the project" if inside else f"{p} is outside the project",
+            builtin_deny="" if inside else f"{p} is outside the project",
+            shown=str(p),
+        )
+
+    # -- commands ----------------------------------------------------------------------
+    def check_bash(self, command: str, cwd: Path | None = None) -> Decision:
+        if not command.strip():
+            return Decision("deny", "empty command", [], "bash", command)
+        parts, extra = self._parts(command, cwd or self.root, depth=0)
+        decisions = [
+            self._decide(
+                "bash",
+                lambda pat, w=part.words: command_matches(pat, w),
+                builtin="ask",
+                reason="commands ask unless a rule allows them",
+                builtin_deny=part.builtin_deny,
+                hard=part.hard,
+                base_allow_ok=not part.guarded,
+                shown=part.shown,
+            )
+            for part in parts
+        ]
+        return worst([*decisions, *extra], kind="bash", target=command)
+
+    def _parts(self, line: str, cwd: Path, depth: int) -> tuple[list[_Part], list[Decision]]:
+        """The normalised parts of ``line`` and the path decisions their
+        arguments and redirections need."""
+        try:
+            cmds = shellparse.parse(line)
+        except shellparse.ParseError as exc:
+            hard = Decision("ask", f"cannot read the command with confidence ({exc})")
+            return [_Part(["<unparsed>"], line.strip(), hard)], []
+        parts: list[_Part] = []
+        extra: list[Decision] = []
+        prev: list[str] = []
+        for c in cmds:
+            got, cwd = self._part(c, cwd, depth, prev_words=prev, extra=extra, parts=parts)
+            if got is not None:
+                parts.append(got)
+                prev = got.words
+        return parts, extra
+
+    def _part(
+        self,
+        c: SimpleCommand,
+        cwd: Path,
+        depth: int,
+        *,
+        prev_words: list[str],
+        extra: list[Decision],
+        parts: list[_Part],
+    ) -> tuple[_Part | None, Path]:
+        hard: Decision | None = None
+
+        def ask(why: str) -> None:
+            nonlocal hard
+            if hard is None:
+                hard = Decision("ask", why)
+
+        for a in c.assigns:
+            if a.partition("=")[0] in DANGEROUS_VARS:
+                ask(f"sets {a.partition('=')[0]}, which changes what runs")
+        for r in c.redirects:
+            t = r.target
+            if r.op in (">&", "<&") and (t.value.isdigit() or t.value == "-"):
+                continue
+            if r.op == "<<<":
+                continue
+            if t.dynamic or t.glob:
+                ask(f"redirection target {t.value!r} is not known before the shell runs")
+                continue
+            if t.value in DEVICES:
+                continue
+            if r.writes:
+                extra.append(self.check_write(t.value, cwd))
+            if r.reads:
+                extra.append(self.check_read(t.value, cwd))
+        words = list(c.words)
+        if not words:
+            if hard is not None:
+                return _Part(["<redirect>"], c.text() or "<redirect>", hard), cwd
+            return None, cwd
+        words, why = _unwrap(words)
+        if why:
+            ask(why)
+        if not words:
+            return _Part(["<empty>"], c.text(), hard or Decision("ask", "nothing to run")), cwd
+        name = words[0]
+        if name.dynamic:
+            ask(f"the program name {name.value!r} is not known before the shell runs")
+        argv = [w.value for w in words]
+        argv[0] = self._program(argv[0], cwd)
+        prog = argv[0]
+        # sh -c "…": the string is a command line of its own.
+        if prog in SHELLS and len(argv) >= 3 and argv[1] == "-c" and not words[2].dynamic:
+            if depth >= 3:
+                ask("shell inside shell nested too deeply")
+            else:
+                sub, sub_extra = self._parts(argv[2], cwd, depth + 1)
+                parts.extend(sub)
+                extra.extend(sub_extra)
+                return None, cwd
+        if prog in ("eval", "source", "."):
+            ask(f"{prog} runs text as commands")
+        if prog == "xargs":
+            ask("xargs runs a command built from its input")
+        if prog == "git":
+            argv, why = _git_normalise(argv, words, self, cwd)
+            if why:
+                ask(why)
+        if re.fullmatch(r"python[0-9.]*", prog):
+            argv[0] = prog = "python"
+        builtin_deny = ""
+        if prog in PRIVILEGE:
+            builtin_deny = f"{prog} runs as another user"
+        if c.piped and prog in INTERPRETERS and prev_words and prev_words[0] in DOWNLOADERS:
+            builtin_deny = "a download piped into an interpreter"
+        # Arguments that are paths outside the project.
+        writer = prog in WRITERS
+        for w in words[1:]:
+            for cand in _path_candidates(w):
+                if cand.dynamic:
+                    if writer or cand.value.startswith(("~", "$HOME", "${HOME}")):
+                        ask(f"path {cand.value!r} is not known before the shell runs")
+                    continue
+                if cand.value in DEVICES:
+                    continue
+                if not _looks_like_path(cand.value, writer) and not (
+                    cand.value and os.path.lexists(cwd / cand.value)
+                ):
+                    continue
+                p = self.resolve(cand.value, cwd)
+                if writer:
+                    extra.append(self.check_write(p))
+                elif not self.inside(p) or is_forbidden(p.relative_to(self.root)):
+                    extra.append(self.check_read(p))
+        if prog == "cd":
+            target = words[1] if len(words) > 1 else None
+            if target is None or target.dynamic or target.value == "-":
+                ask("cd to a folder not known before the shell runs")
+            else:
+                new = self.resolve(target.value, cwd)
+                if not self.inside(new):
+                    extra.append(self.check_read(new))
+                cwd = new
+        guarded = _guarded(argv)
+        shown = " ".join(_quote(a) for a in argv)
+        return _Part(argv, shown, hard, builtin_deny, guarded), cwd
+
+    def _program(self, name: str, cwd: Path) -> str:
+        """A program given by path is matched by its bare name when it lives in
+        a system bin folder or the project's virtualenv / node bin folder."""
+        if "/" not in name:
+            return name
+        if name.startswith(SYSTEM_BIN):
+            return os.path.basename(name)
+        p = self.resolve(name, cwd)
+        if self.inside(p):
+            rel = p.relative_to(self.root).as_posix()
+            if any(rel.startswith(b) and "/" not in rel[len(b) :] for b in PROJECT_BIN):
+                return os.path.basename(rel)
+        return name
+
+    def describe(self) -> dict[str, Any]:
+        return {
+            "root": str(self.root),
+            "base": self.base.as_dict(),
+            "user": {"file": self.user.source, **self.user.as_dict()},
+            "project": {"file": self.project.source, **self.project.as_dict()},
+            "session": self.session.as_dict(),
+        }
+
+
+def _quote(s: str) -> str:
+    return s if s and re.fullmatch(r"[\w@%+=:,./*?\[\]{}^~-]+", s) else shlex.quote(s)
+
+
+def _unwrap(words: list[Word]) -> tuple[list[Word], str]:
+    """Strip wrappers that run the rest (``time``, ``env X=1``, ``nice -n 5``,
+    ``timeout 10``…). Returns the rest and a reason to ask, if any."""
+    for _ in range(8):
+        if not words:
+            return words, ""
+        head = words[0].value
+        if head in WRAPPERS:
+            words = words[1:]
+            if head == "command" and words and words[0].value in ("-v", "-V"):
+                return [Word("command"), *words], ""
+            continue
+        if head == "env":
+            i = 1
+            while i < len(words):
+                v = words[i].value
+                if v in ("-i", "--ignore-environment", "-0", "--null", "-"):
+                    i += 1
+                elif v in ("-u", "--unset", "-C", "--chdir", "-S", "--split-string"):
+                    if v in ("-C", "--chdir", "-S", "--split-string"):
+                        return words, f"env {v} changes what runs"
+                    i += 2
+                elif shellparse._is_assignment(v):
+                    if v.partition("=")[0] in DANGEROUS_VARS:
+                        return words, f"sets {v.partition('=')[0]}, which changes what runs"
+                    i += 1
+                else:
+                    break
+            words = words[i:]
+            if not words:
+                return [Word("env")], ""
+            continue
+        if head == "nice":
+            i = 1
+            if i < len(words) and words[i].value == "-n":
+                i += 2
+            elif i < len(words) and re.fullmatch(r"-n?-?\d+", words[i].value):
+                i += 1
+            words = words[i:]
+            continue
+        if head in ("timeout", "stdbuf"):
+            i = 1
+            while i < len(words) and words[i].value.startswith("-"):
+                i += 1 if "=" in words[i].value or head == "stdbuf" else 2
+            if head == "timeout":
+                i += 1  # the duration
+            words = words[i:]
+            continue
+        return words, ""
+    return words, "too many wrappers"
+
+
+def _git_normalise(
+    argv: list[str], words: list[Word], policy: Policy, cwd: Path
+) -> tuple[list[str], str]:
+    """``git -C dir --no-pager log`` → ``git log``; unsafe globals ask."""
+    out = ["git"]
+    i = 1
+    while i < len(argv):
+        a = argv[i]
+        if a in _GIT_FLAGS:
+            i += 1
+            continue
+        if a == "-C":
+            if i + 1 >= len(argv) or words[i + 1].dynamic:
+                return argv, "git -C with an unknown folder"
+            if not policy.inside(policy.resolve(argv[i + 1], cwd)):
+                return argv, f"git -C {argv[i + 1]} is outside the project"
+            i += 2
+            continue
+        if a.startswith(_GIT_UNSAFE) or a.startswith("--"):
+            if a.startswith(_GIT_UNSAFE):
+                return argv, f"git {a} can change what git runs"
+            i += 1
+            continue
+        break
+    return out + argv[i:], ""
+
+
+def _guarded(argv: list[str]) -> bool:
+    # `git branch NAME` creates a branch; `git remote -v add …` adds a remote.
+    if argv[:2] == ["git", "branch"]:
+        rest = argv[2:]
+        if any(not a.startswith("-") for a in rest) and not {"--list", "-l"} & set(rest):
+            return True
+    if argv[:2] == ["git", "remote"] and argv[2:] not in ([], ["-v"], ["--verbose"]):
+        return True
+    keys = [argv[0]]
+    if len(argv) > 1:
+        keys.insert(0, f"{argv[0]} {argv[1]}")
+    for key in keys:
+        guard = GUARDS.get(key)
+        if guard is None:
+            continue
+        for a in argv[1:]:
+            for g in guard:
+                if a == g or (g.startswith("--") and a.startswith(g + "=")):
+                    return True
+                # Short flags bundled or with a glued value: -o<file>, -dfx.
+                if len(g) == 2 and g[0] == "-" and a.startswith("-") and not a.startswith("--"):
+                    if key in ("find",):
+                        continue
+                    if g[1] in a[1:]:
+                        return True
+        return False
+    return False
+
+
+def _path_candidates(w: Word) -> list[Word]:
+    """The word, or the value after ``=`` of an option like ``--out=/x``."""
+    if w.value.startswith("-") and "=" in w.value:
+        return [Word(w.value.split("=", 1)[1], w.dynamic, w.glob)]
+    if w.value.startswith("-"):
+        return []
+    return [w]
+
+
+def _looks_like_path(v: str, writer: bool) -> bool:
+    """Writers' arguments are all paths; for other commands only what looks
+    like a path that could leave the project is checked."""
+    if not v or "://" in v:
+        return False
+    if writer:
+        return True
+    return v.startswith(("/", "~", "../")) or v == ".." or "/../" in v
+
+
+__all__ = [
+    "KINDS",
+    "Decision",
+    "Policy",
+    "RuleSet",
+    "Verdict",
+    "command_matches",
+    "parse_rule",
+    "path_matches",
+    "worst",
+]

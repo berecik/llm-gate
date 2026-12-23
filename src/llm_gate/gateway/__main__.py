@@ -18,6 +18,9 @@ loopback by default).
 untouched (tools, streaming) to mesh upstreams — see ``passthrough.py``.
 ``gateway.anthropic`` maps Claude model names onto them for Anthropic-protocol
 clients (``POST /v1/messages``) — see ``anthropic.py``.
+
+``llm-gate code …`` is the coding agent (:mod:`llm_gate.agent.cli`), not the
+gateway; every other invocation starts the gateway as before.
 """
 
 from __future__ import annotations
@@ -53,7 +56,12 @@ from llm_gate.routing.model_router import ModelRouter
 log = logging.getLogger("llm_gate.gateway")
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    if args[:1] == ["code"]:  # `llm-gate code …` — the coding agent, not the gateway
+        from llm_gate.agent.cli import main as code_main
+
+        return code_main(list(args[1:]))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     token = env.get_str("TOKEN", legacy="BLAZEN_GATEWAY_TOKEN").strip()
     if not token:

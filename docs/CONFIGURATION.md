@@ -2,9 +2,10 @@
 
 ## 1. Files and layering
 
-llm-gate reads four YAML files: `llm.yaml` (models, routing, gateway, budget),
-`rag.yaml` (knowledge base), `notify.yaml` (notices and questions) and
-`phrases.yaml` (the Polish and English sentences it says). The shipped
+llm-gate reads five YAML files: `llm.yaml` (models, routing, gateway, budget),
+`rag.yaml` (knowledge base), `notify.yaml` (notices and questions),
+`phrases.yaml` (the Polish and English sentences it says) and `agent.yaml`
+(the coding agent, `llm-gate code`). The shipped
 defaults live in the package (`src/llm_gate/defaults/`); each later layer is
 deep-merged on top, so an override lists only the keys it changes:
 
@@ -41,9 +42,11 @@ spelling (see [MIGRATING.md](MIGRATING.md)).
 
 | Variable | Meaning |
 |---|---|
-| `LLM_GATE_TOKEN` | bearer token for the gateway; required to start it |
+| `LLM_GATE_TOKEN` | bearer token for the gateway; required to start it, and by `llm-gate code` to call it |
+| `LLM_GATE_URL` | where `llm-gate code` finds the gate (default `agent.gate_url`, else `http://127.0.0.1:<gateway.port>`) |
+| `LLM_GATE_PERMISSIONS` | the per-user permission rules of `llm-gate code` (default `$XDG_CONFIG_HOME/llm-gate/permissions.yaml`) |
 | `LLM_GATE_CONFIG_ROOT` | config directories (above) |
-| `LLM_GATE_STATE_DIR` | state root (default `~/.local/share/llm-gate`): `rag/`, `proxy/`, `cloud-spend.jsonl`, `corpus/`, `models/` |
+| `LLM_GATE_STATE_DIR` | state root (default `~/.local/share/llm-gate`): `rag/`, `proxy/`, `cloud-spend.jsonl`, `corpus/`, `models/`, `agent/` (coding-agent sessions and worktrees) |
 | `LLM_GATE_RUNTIME_DIR` | runtime dir (default `$XDG_RUNTIME_DIR/llm-gate`): the notice spool, the language file |
 | `LLM_GATE_MESH`, `LLM_GATE_NODE` | the mesh file; which of its nodes this machine is (default: the mesh file's `self:` key) |
 | `LLM_GATE_HOST` | this machine's name in a project manifest (default: the hostname) |
@@ -114,3 +117,17 @@ See [OWNER-NOTICES.md](OWNER-NOTICES.md). Off by default.
 The sentences llm-gate says or writes, in Polish (`pl`) and English (`en`):
 notices (`proxy.*`) and the header put above knowledge passages in prompts
 (`prompts.knowledge_context`). Override any key in a site `phrases.yaml`.
+
+## 7. `agent.yaml`
+
+The coding agent, `llm-gate code` — see [CODING-AGENT.md](CODING-AGENT.md) §8
+for every key. In short: `gate_url`, `model` (`gate-code-fast`) and
+`fallback_models` (`[gate-code]`); `limits` (`max_steps`, `max_wall_s`,
+`context_tokens`, `compact_at`, `keep_tool_results`, `max_output_tokens`,
+`stream_retries`); `timeouts`; `instructions` (`AGENTS.md` / `CLAUDE.md`
+from the project root, capped); per-tool limits under `tools`; `knowledge`
+(`search_knowledge`, private passages allowed for the local coding models);
+`worktree.link`; and `permissions`, the base allow / ask / deny rules
+(CODING-AGENT.md §3). Per-user rules live in a separate
+`~/.config/llm-gate/permissions.yaml`, per-project rules in the project's
+`.llm-gate/permissions.yaml`.

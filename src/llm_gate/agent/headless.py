@@ -1,0 +1,337 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Building an agent for a project, and running one task without a person.
+
+``llm-gate code -p "task"`` runs the task to its end and prints either the
+final text (``--output text``) or one JSON object (``--output json``, the
+schema is :data:`RESULT_SCHEMA_VERSION` and documented in
+``docs/CODING-AGENT.md``). Nothing can be asked: an action that would need
+the owner's word is refused and listed under ``refused``.
+
+The exit code says how it ended (:data:`EXIT_CODES`). Another program — the
+cascade, an MCP tool, Claude Code through its shell — can use it as a local
+worker; with ``--worktree`` the work happens in a fresh git worktree and the
+result is a diff, the owner's working tree untouched.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, TextIO
+
+from llm_gate.agent.client import ChatClient, Completion
+from llm_gate.agent.loop import Agent, Events, RunResult
+from llm_gate.agent.permissions import Decision, Policy, parse_rule
+from llm_gate.agent.prompt import system_prompt
+from llm_gate.agent.session import Session, list_sessions
+from llm_gate.agent.settings import Settings, user_permissions_file
+from llm_gate.agent.tools import ToolContext, ToolResult
+from llm_gate.agent.workspace import Tracker, WorkspaceError, Worktree
+
+RESULT_SCHEMA_VERSION = 1
+
+# stop reason → exit code. "done" with refused actions exits 3.
+EXIT_CODES: dict[str, int] = {
+    "done": 0,
+    "upstream_error": 1,
+    "usage": 2,
+    "done_with_refusals": 3,
+    "max_steps": 4,
+    "time_limit": 5,
+    "context_full": 6,
+    "empty_reply": 6,
+    "interrupted": 130,
+}
+
+
+def exit_code(stop_reason: str, refused: int) -> int:
+    if stop_reason == "done" and refused:
+        return EXIT_CODES["done_with_refusals"]
+    return EXIT_CODES.get(stop_reason, 1)
+
+
+class SetupError(Exception):
+    """Bad options or configuration (exit 2)."""
+
+
+@dataclass
+class Options:
+    """What the command line says about one agent."""
+
+    cwd: Path
+    model: str = ""
+    max_steps: int = 0
+    max_time: float = 0.0
+    allow: tuple[str, ...] = ()
+    deny: tuple[str, ...] = ()
+    resume: str | None = None  # a session id, "" = the last one here
+    worktree: bool = False
+    keep_worktree: bool = False
+
+
+@dataclass
+class Built:
+    agent: Agent
+    settings: Settings
+    policy: Policy
+    ctx: ToolContext
+    session: Session
+    resumed: bool
+
+
+def build(
+    opts: Options,
+    root: Path,
+    *,
+    interactive: bool,
+    events: Events | None = None,
+    settings: Settings | None = None,
+    client: ChatClient | None = None,
+    session_dir: Path | None = None,
+) -> Built:
+    s = settings or Settings.from_config()
+    if opts.model:
+        s.model = opts.model
+    if opts.max_steps:
+        s.limits.max_steps = opts.max_steps
+    if opts.max_time:
+        s.limits.max_wall_s = opts.max_time
+    if client is None:
+        if not s.token:
+            raise SetupError(
+                "LLM_GATE_TOKEN is not set: the gate needs its token (export it, or put it "
+                "in an environment file only you can read)"
+            )
+        client = ChatClient(
+            s.url, s.token, connect_s=s.connect_s, first_byte_s=s.first_byte_s, idle_s=s.idle_s
+        )
+    try:
+        policy = Policy.load(root, s.permissions, user_permissions_file())
+    except ValueError as exc:
+        raise SetupError(f"permissions: {exc}") from exc
+    for verdict, rules in (("allow", opts.allow), ("deny", opts.deny)):
+        for text in rules:
+            try:
+                kind, pattern = parse_rule(text)
+            except ValueError as exc:
+                raise SetupError(str(exc)) from exc
+            (policy.grant if verdict == "allow" else policy.forbid)(kind, pattern)
+    ctx = ToolContext(root, policy, s, client)
+    session, resumed = _session(opts, root, s.model, session_dir)
+    agent = Agent(
+        s,
+        client,
+        ctx,
+        system=system_prompt(
+            root,
+            instruction_files=s.instruction_files,
+            max_chars=s.instructions_max_chars,
+            knowledge=bool(s.knowledge.get("enabled", True)),
+        ),
+        session=session,
+        events=events,
+        interactive=interactive,
+    )
+    if resumed:
+        agent.load_history(session.messages())
+    return Built(agent, s, policy, ctx, session, resumed)
+
+
+def _session(opts: Options, root: Path, model: str, directory: Path | None) -> tuple[Session, bool]:
+    if opts.resume is None:
+        return Session.create(root, model, directory=directory), False
+    if opts.resume == "":
+        found = Session.latest_for(root, directory=directory)
+        if found is None:
+            raise SetupError(f"no earlier session in {root}")
+        return found, True
+    try:
+        return Session.open(opts.resume, directory=directory), True
+    except FileNotFoundError as exc:
+        raise SetupError(str(exc)) from exc
+
+
+class StderrEvents(Events):
+    """``--verbose`` in headless mode: progress on standard error."""
+
+    def __init__(self, out: TextIO | None = None) -> None:
+        self.out = out or sys.stderr
+
+    def text(self, piece: str) -> None:
+        self.out.write(piece)
+        self.out.flush()
+
+    def turn_end(self, completion: Completion) -> None:
+        if completion.content and not completion.content.endswith("\n"):
+            self.out.write("\n")
+
+    def tool_start(self, name: str, args: dict[str, Any]) -> None:
+        target = args.get("command") or args.get("path") or args.get("pattern") or ""
+        self.out.write(f"\n> {name} {str(target)[:200]}\n")
+
+    def tool_end(
+        self, name: str, args: dict[str, Any], result: ToolResult, decision: Decision
+    ) -> None:
+        if not result.ok:
+            self.out.write(f"  {result.text.splitlines()[0][:200] if result.text else 'error'}\n")
+
+    def notice(self, message: str) -> None:
+        self.out.write(f"\n[{message}]\n")
+
+
+def run_headless(
+    opts: Options,
+    task: str,
+    *,
+    output: str = "text",
+    verbose: bool = False,
+    out: TextIO | None = None,
+    settings: Settings | None = None,
+    client: ChatClient | None = None,
+    session_dir: Path | None = None,
+) -> int:
+    """Run ``task`` to its end; print the result; return the exit code."""
+    from llm_gate.agent.workspace import find_root
+
+    out = out or sys.stdout
+    started = time.monotonic()
+    project = find_root(opts.cwd)
+    wt: Worktree | None = None
+    try:
+        events = StderrEvents() if verbose else Events()
+        s = settings or Settings.from_config()
+        if opts.worktree:
+            from llm_gate.agent.session import new_id
+
+            wt = Worktree.create(project, f"wt-{new_id()}", s.worktree_link)
+            root = wt.path
+        else:
+            root = project
+        built = build(
+            opts,
+            root,
+            interactive=False,
+            events=events,
+            settings=s,
+            client=client,
+            session_dir=session_dir,
+        )
+        tracker = Tracker(root)
+        if wt is None:
+            tracker.start()
+    except (SetupError, WorkspaceError) as exc:
+        if wt is not None:
+            wt.remove()
+        return _usage_error(str(exc), output, out)
+    try:
+        result = built.agent.run(task)
+        diff, files = wt.diff() if wt is not None else tracker.result(built.ctx.originals)
+    finally:
+        keep = opts.keep_worktree
+        if wt is not None and not keep:
+            wt.remove()
+    code = exit_code(result.stop_reason, len(built.agent.refused))
+    report = result_json(
+        built, result, diff, files, code, time.monotonic() - started, wt, opts.keep_worktree
+    )
+    if output == "json":
+        out.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+    else:
+        if result.final:
+            out.write(result.final.rstrip() + "\n")
+        _text_summary(report, sys.stderr)
+    out.flush()
+    return code
+
+
+def result_json(
+    built: Built,
+    result: RunResult,
+    diff: str,
+    files: list[dict[str, str]],
+    code: int,
+    wall: float,
+    wt: Worktree | None,
+    kept: bool,
+) -> dict[str, Any]:
+    agent = built.agent
+    return {
+        "version": RESULT_SCHEMA_VERSION,
+        "session": built.session.id,
+        "status": "ok" if code == 0 else "incomplete" if code in (3, 4, 5, 6) else "error",
+        "stop_reason": result.stop_reason,
+        "exit_code": code,
+        "error": result.error,
+        "final": result.final,
+        "model": agent.model,
+        "project": str(built.ctx.root if wt is None else wt.project),
+        "worktree": None if wt is None else {"path": str(wt.path), "kept": kept},
+        "files_changed": files,
+        "diff": diff,
+        "commands": list(built.ctx.commands),
+        "refused": list(agent.refused),
+        "todos": list(built.ctx.todos),
+        "steps": result.steps,
+        "tokens": agent.totals.as_dict(),
+        "tool_calls": dict(agent.totals.tool_calls),
+        "tool_errors": dict(agent.totals.tool_errors),
+        "wall_s": round(wall, 2),
+    }
+
+
+def _usage_error(message: str, output: str, out: TextIO) -> int:
+    code = EXIT_CODES["usage"]
+    if output == "json":
+        out.write(
+            json.dumps(
+                {
+                    "version": RESULT_SCHEMA_VERSION,
+                    "status": "error",
+                    "stop_reason": "usage",
+                    "exit_code": code,
+                    "error": message,
+                }
+            )
+            + "\n"
+        )
+    else:
+        print(f"llm-gate code: {message}", file=sys.stderr)
+    return code
+
+
+def _text_summary(report: dict[str, Any], err: TextIO) -> None:
+    files = ", ".join(f["path"] for f in report["files_changed"]) or "none"
+    err.write(
+        f"[{report['stop_reason']}] steps {report['steps']}, "
+        f"{report['tokens']['total']} tokens, {report['wall_s']} s; files changed: {files}\n"
+    )
+    err.writelines(
+        f"  refused {r['tool']}: {r['target']} ({r['reason']})\n" for r in report["refused"]
+    )
+    if report["error"]:
+        err.write(f"  error: {report['error']}\n")
+
+
+def sessions_table(root: Path | None = None, *, limit: int = 20) -> list[dict[str, Any]]:
+    items = list_sessions()
+    if root is not None:
+        items = [i for i in items if i.get("root") == str(root)]
+    return items[:limit]
+
+
+__all__ = [
+    "EXIT_CODES",
+    "RESULT_SCHEMA_VERSION",
+    "Built",
+    "Options",
+    "SetupError",
+    "StderrEvents",
+    "build",
+    "exit_code",
+    "result_json",
+    "run_headless",
+    "sessions_table",
+]

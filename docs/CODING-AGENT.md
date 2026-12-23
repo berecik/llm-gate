@@ -1,0 +1,401 @@
+# The coding agent: `llm-gate code`
+
+A terminal coding agent that runs on your own models through the gate. It
+reads, searches and edits the files of the project you start it in, runs
+commands with your permission, searches your knowledge base, keeps every
+session on disk, and has a headless mode that other programs can use as a
+local worker.
+
+It talks to the gate's OpenAI door (`POST /v1/chat/completions`, streaming,
+with tools) on the coding models of `llm.yaml gateway.code_models` — see
+[KNOWLEDGE.md](KNOWLEDGE.md) §4.2. Standard library only; no extra packages.
+
+`llm-gate code --claude …` starts Claude Code on the gate instead (the
+launcher, a separate module); everything below is about llm-gate's own agent.
+
+## 1. Use
+
+```sh
+export LLM_GATE_TOKEN=…                    # the gate's token
+export LLM_GATE_URL=http://gpu-box:18100   # if the gate is not on this machine
+cd my-project
+llm-gate code                              # interactive
+llm-gate code -p "fix the failing test"    # one task, headless
+python -m llm_gate.agent …                 # the same command
+```
+
+The **project root** is the top of the git repository you are in (or the
+current folder outside a repository). Every command runs there; edits inside
+it are free; nothing outside it is written without your word.
+
+Interactive mode is a plain prompt (readline history). Answers stream as they
+come; every tool call is one line (`● edit src/calc.py`), edits show a
+coloured diff, and an action that needs your permission asks:
+
+```
+● bash curl -s https://example.org/api
+  bash needs your permission: commands ask unless a rule allows them
+  curl -s https://example.org/api
+  Allow? [y]es once / [a]lways this session / [N]o:
+```
+
+`a` allows exactly that command (every part of it) for the rest of the
+session. **Ctrl-C** stops the current step — a running command is killed, the
+conversation stays valid — and returns to the prompt; **Ctrl-D** or `/quit`
+leaves.
+
+| Command | |
+|---|---|
+| `/help` | the list |
+| `/model [NAME]` | show or change the served model |
+| `/permissions` | the rules of every layer |
+| `/permissions allow KIND PATTERN` | allow for this session (`KIND`: `bash`, `read`, `write`) |
+| `/permissions deny KIND PATTERN` | deny for this session |
+| `/cost` | tokens in/out/cached, requests, model time, tool calls and failures |
+| `/compact` | shorten old tool results now |
+| `/todo` | the agent's task list |
+| `/resume [ID]` | list this project's sessions, or continue one |
+| `/quit` | leave |
+
+Options:
+
+| Option | |
+|---|---|
+| `-p, --print TASK` | run one task headless (`-` reads it from standard input) |
+| `--output text\|json` | headless output (below) |
+| `-m, --model NAME` | the served model (default `agent.model`) |
+| `-C, --cwd DIR` | the project folder |
+| `-c, --continue` | continue the last session of this project |
+| `-r, --resume [ID]` | continue a session (an unambiguous prefix of the id is enough; no id = the last one here) |
+| `--worktree` | headless: work in a fresh git worktree, return a diff |
+| `--keep-worktree` | do not remove that worktree afterwards |
+| `--max-steps N`, `--max-time S` | override the limits for this run |
+| `--allow KIND:PATTERN`, `--deny KIND:PATTERN` | session rules from the command line (repeatable) |
+| `-v, --verbose` | headless: progress on standard error |
+| `--show-reasoning` | show the model's reasoning text |
+
+## 2. Tools
+
+| Tool | Arguments | What it does |
+|---|---|---|
+| `read` | `path`, `offset`, `limit` | numbered lines; long files in pages |
+| `glob` | `pattern`, `path` | file names; `*.py` matches at any depth, `src/**/*.ts` matches paths; honours `.gitignore` |
+| `grep` | `pattern`, `path`, `glob`, `ignore_case` | `path:line: text`; an invalid regular expression is searched as literal text |
+| `edit` | `path`, `old_string`, `new_string`, `replace_all` | exact replacement; must occur once unless `replace_all` |
+| `write` | `path`, `content` | creates or replaces a whole file |
+| `bash` | `command`, `timeout` | runs in the project root, output and exit code |
+| `search_knowledge` | `query`, `project`, `top_k` | passages from the knowledge base |
+| `todo` | `items` (`text`, `status`: `pending`/`in_progress`/`done`) | the task list |
+
+Errors come back as text starting with `Error:` that says what to do next —
+for example a non-unique `edit` lists every match with its line number and
+suggests more context or `replace_all`; an `old_string` that is not found
+shows the closest lines and says whether only the whitespace differs.
+Common misspellings of tool and argument names (`read_file`, `file_path`,
+`old_str`, `str_replace`, `cmd`…) are accepted; arguments sent as a string
+inside a string are unpacked; tool calls that a model writes as
+`<tool_call>{…}</tool_call>` text are read too.
+
+`bash` never keeps state between calls (each starts in the root), never
+outlives the task's time limit, kills the whole process group on a timeout or
+Ctrl-C, keeps the head and tail of long output, and does not pass the gate
+token or Claude/OpenAI API keys to the command. `PAGER` and `GIT_PAGER` are
+`cat`; git never prompts.
+
+`search_knowledge` asks the gate (`POST /v1/rag/search`); when the gate does
+not answer it reads the local knowledge store directly (if `rag.yaml` enables
+one on this machine). Private passages are included by default because the
+coding models are local by construction (the gate refuses a cloud upstream
+for them); set `agent.knowledge.include_private: false` if you point the
+agent at anything else.
+
+## 3. Permissions
+
+Every tool call gets a verdict before it runs: **allow**, **ask** (you say yes
+or no; headless mode cannot ask and refuses) or **deny**.
+
+Built in:
+
+* reads inside the project are free; reads outside it ask; secret-shaped
+  paths (`.env`, `.ssh/`, `*.pem`, …, the knowledge base's list) ask;
+* edits and new files inside the project are free; writes outside it are
+  **denied**; writing `.llm-gate/**` (the agent's own permissions) is denied;
+  writing `.git/**` asks;
+* commands ask, unless a rule allows them;
+* `sudo`, `su`, `doas`, `pkexec` are denied; a download piped into an
+  interpreter (`curl … | sh`) is denied;
+* a command that changes files (`rm`, `mv`, `cp`, `touch`, `tee`, `ln`,
+  `chmod`, …) with an argument outside the project is a write there (denied);
+  a redirection (`>`, `>>`, `&>`) to a file outside the project likewise;
+  `/dev/null` and friends are fine.
+
+**Command lines are read, not guessed.** A line is split into the simple
+commands it would run — across `|`, `&&`, `||`, `;`, `&`, newlines,
+subshells `( … )`, groups `{ …; }`, command substitutions `$( … )` and
+backticks, process substitutions `<( … )`, and `sh -c '…'` — and **every part
+must be allowed**; the worst verdict wins. Wrappers are looked through
+(`time`, `env A=1`, `nice`, `timeout 60`, `command`, `exec`); git's global
+options are normalised (`git -C . --no-pager push` is `git push`); a program
+given by path in a system bin folder or in the project's `.venv/bin` /
+`node_modules/.bin` is matched by its name. Anything it cannot read with
+confidence **asks** — here-documents, `if`/`for`/`case`, arithmetic, an
+unbalanced quote, `eval`, `source`, `xargs`, a program name or a path that
+is only known when the shell runs (`$CMD`, `~/x`, `$HOME`), assignments that
+change what runs (`PATH=…`, `LD_PRELOAD=…`), and git options that run other
+programs (`-c`, `--exec-path`). Allow rules of the shipped list do not hold
+when an option turns a read-only command into a writer (`find -delete/-exec`,
+`sort -o`, `git branch -D`, `git diff --output`, `rg --pre`, …).
+
+### Rules and files
+
+Rules are grouped by verdict and kind:
+
+* `bash` — command prefixes, word by word: `git status` matches
+  `git status -s` but not `git statusx`; `*`, `?` and `[…]` glob inside a
+  word (`npm run *`); a lone `*` matches any command;
+* `read`, `write` — path globs: relative patterns are inside the project
+  (`docs/**`, `**/*.py`, `src` = the folder and everything in it), absolute
+  or `~/` patterns match absolute paths.
+
+```yaml
+# .llm-gate/permissions.yaml (in the project) or ~/.config/llm-gate/permissions.yaml
+allow:
+  bash:
+    - make build
+    - npm run *
+    - ./scripts/check.sh
+  read:
+    - ~/notes/**
+ask:
+  write:
+    - migrations/**
+deny:
+  bash:
+    - git commit
+  write:
+    - vendor/**
+```
+
+The layers, and who may lift a deny:
+
+| Layer | Where | |
+|---|---|---|
+| base | `agent.yaml permissions` (shipped defaults, then `/etc/llm-gate/agent.yaml`, then `~/.config/llm-gate/agent.yaml`) | the default lists below |
+| user | `~/.config/llm-gate/permissions.yaml` (or `LLM_GATE_PERMISSIONS`) | trusted: may allow what the base denies |
+| project | `<root>/.llm-gate/permissions.yaml` | comes with the repository, so it is **not** trusted to lift a base or built-in deny; it may allow anything else, and ask or deny more |
+| session | `/permissions`, the `a` answer, `--allow` / `--deny` | this run only; may lift a deny |
+
+Order for one action: a deny rule of the session, user or project → deny; a
+base or built-in deny → deny unless the session or the user file allows it;
+something unreadable → ask; a session allow → allow; an ask rule → ask; an
+allow rule → allow; else the built-in verdict. Review the
+`.llm-gate/permissions.yaml` of a repository you did not write before you
+run the agent in it: an allowed test runner runs the repository's code.
+
+### The shipped lists
+
+**Allowed** without asking (`src/llm_gate/defaults/agent.yaml`):
+
+* inspection: `ls`, `pwd`, `cat`, `head`, `tail`, `wc`, `file`, `stat`, `du`,
+  `tree`, `echo`, `which`, `grep`/`egrep`/`fgrep`, `rg`, `diff`, `cmp`,
+  `sort`, `uniq`, `cut`, `tr`, `basename`, `dirname`, `realpath`, `date`,
+  `true`, `false`, `find`, `jq`;
+* git, read-only: `git status`, `diff`, `log`, `show`, `blame`, `ls-files`,
+  `rev-parse`, `grep`, `branch` (listing), `stash list`, `remote -v`;
+* tests: `pytest`, `python -m pytest`, `uv run pytest`, `tox`, `make test`,
+  `make check`, `make lint`, `npm test`, `npm run test`, `npm run lint`,
+  `pnpm test`, `yarn test`, `cargo test`, `cargo check`, `cargo clippy`,
+  `cargo fmt --check`, `go test`, `go vet`, `go build`;
+* linters and type checkers: `ruff check`, `ruff format --check`,
+  `uv run ruff check`, `uv run mypy`, `mypy`, `python -m mypy`, `pyright`,
+  `flake8`, `black --check`, `eslint`, `tsc --noEmit`, `shellcheck`.
+
+**Denied**: `git push`, `git send-email`; package installs —
+`pip install`, `pip3 install`, `python -m pip install`, `uv pip install`,
+`uv add`, `uv tool install`, `pipx install`, `npm install`/`i`/`ci`/`add`,
+`pnpm add`/`install`/`i`, `yarn add`/`install`, `bun add`/`install`,
+`cargo install`, `go install`, `go get`, `gem install`, `conda install`,
+`mamba install`, `apt`, `apt-get`, `pacman`, `dnf`, `yum`, `brew install`,
+`snap install`, `flatpak install`; and `dd`, `mkfs`, `shutdown`, `reboot`.
+
+**Ask** (besides every command not listed): writes to `.git/**`.
+
+Note that a list in a site `agent.yaml` *replaces* the shipped list (lists are
+not merged); add to the allow list in the per-user file instead.
+
+## 4. Project instructions
+
+`AGENTS.md` and `CLAUDE.md` from the project root (`agent.instructions.files`)
+are put into the system prompt under their own headings, together cut at
+`agent.instructions.max_chars` (12 000). The prompt also carries the branch
+and `git status --short` (first 20 lines).
+
+## 5. Limits and context
+
+| Key (`agent.limits`) | Default | |
+|---|---|---|
+| `max_steps` | 60 | model turns per task (a turn may call several tools) |
+| `max_wall_s` | 1800 | wall time per task; no command outlives it |
+| `context_tokens` | 32768 | the model's window as the agent budgets it |
+| `compact_at` | 0.75 | compact above this share of the window |
+| `keep_tool_results` | 6 | the newest tool results are never compacted |
+| `max_output_tokens` | 8192 | `max_tokens` of each request |
+| `stream_retries` | 1 | a stream cut mid-way is asked again this often |
+
+The size is estimated from the messages (≈ 3.5 characters a token). Above
+`compact_at`, old tool results are replaced by one line (`[compacted: an
+earlier result of N characters; began: …]`); above 95 % old long replies are
+shortened too; if it still does not fit, the task stops with
+`context_full`. A server answer of 400 that says the context is exceeded
+compacts and retries once.
+
+**Models.** `agent.model` (`gate-code-fast`) first; when the gate does not
+know it or none of its upstreams answers before the first byte (404, 408,
+429, 5xx, refused connection), the `fallback_models` (`gate-code`) in turn;
+the one that answered is kept for the session. A stream that breaks after it
+started is asked again (`stream_retries`); nothing of that turn has run.
+
+## 6. Sessions
+
+One JSONL file per session, `<state>/agent/sessions/<id>.jsonl` (mode 600;
+`<state>` is `LLM_GATE_STATE_DIR` or `~/.local/share/llm-gate`). Records:
+`meta` (id, created, root, model, version), `message` (every message as sent),
+`tool` (name, arguments, verdict and reason, ok, size, seconds), `usage`
+(model, tokens, finish reason, seconds), `compact`, `end` (stop reason, steps,
+seconds, token totals, tool calls and failures per tool). **Every string is
+redacted** with the knowledge base's secret patterns before it is written.
+The model itself saw the real text (it is local).
+
+```sh
+llm-gate code sessions            # this project's sessions, newest first
+llm-gate code sessions --all      # every project (--json for a program)
+llm-gate code --continue          # the last one here
+llm-gate code --resume 20261223-1012   # by id or prefix
+```
+
+A resumed session gets a fresh system prompt and the stored conversation
+(redacted); tool calls left without a result (a crash, Ctrl-C) are closed
+with an "interrupted" result.
+
+## 7. Headless
+
+```sh
+llm-gate code -p "add a --verbose flag to the CLI and test it" --output json
+llm-gate code -p - --worktree --output json < task.txt
+```
+
+Nothing can be asked: an action that would ask is **refused** and listed;
+the model is told not to try it another way.
+
+**Exit codes**
+
+| Code | Stop |
+|---|---|
+| 0 | done |
+| 1 | the gate or the model failed (`upstream_error`) |
+| 2 | bad options or configuration (no token, unknown session, `--worktree` outside git) |
+| 3 | done, but one or more actions were refused (the result may be incomplete) |
+| 4 | step limit (`max_steps`) |
+| 5 | time limit (`time_limit`) |
+| 6 | the model could not go on (`context_full`, `empty_reply`) |
+| 130 | interrupted (Ctrl-C) |
+
+**`--output json`** — one object (schema version 1):
+
+```json
+{
+  "version": 1,
+  "session": "20261223-101204-3fa2c1",
+  "status": "ok",                    // ok | incomplete (exit 3-6) | error
+  "stop_reason": "done",             // done | max_steps | time_limit | context_full |
+                                     // upstream_error | empty_reply | interrupted | usage
+  "exit_code": 0,
+  "error": "",
+  "final": "Added divide() …",       // the model's last answer
+  "model": "gate-code-fast",         // the served model that answered last
+  "project": "/path/to/project",
+  "worktree": null,                  // or {"path": "…", "kept": false}
+  "files_changed": [{"path": "calc.py", "change": "modified"}],  // added | modified | deleted
+  "diff": "diff --git a/calc.py b/calc.py\n…",   // unified, `git apply`-able
+  "commands": [{"command": "python -m pytest -q", "exit_code": 0, "seconds": 0.8}],
+  "refused": [{"tool": "bash", "target": "git push", "verdict": "refused",
+               "reason": "base deny rule 'git push'"}],
+  "todos": [{"text": "…", "status": "done"}],
+  "steps": 6,
+  "tokens": {"prompt": 18234, "completion": 912, "total": 19146, "cached": 15000,
+             "requests": 6, "model_seconds": 41.2, "estimated": false},
+  "tool_calls": {"read": 2, "edit": 2, "bash": 1},
+  "tool_errors": {"edit": 1},
+  "wall_s": 44.7
+}
+```
+
+A usage error (exit 2) prints `{"version": 1, "status": "error",
+"stop_reason": "usage", "exit_code": 2, "error": "…"}`. With `--output text`
+the final answer goes to standard output and a one-line summary (stop reason,
+steps, tokens, time, files, refusals) to standard error.
+
+**The diff.** In a git repository the whole working tree (tracked and
+untracked files, minus `.gitignore` and Python caches) is written into a
+*temporary* index and stored as a tree before and after the task; the result
+is the diff between the two, so changes made by commands count too, and your
+own index and working tree are never touched (only objects are added to
+`.git`). Outside git it is the diff of the files the agent's tools changed.
+
+**`--worktree`** snapshots the working tree as it is (uncommitted changes
+included) into an unreferenced commit, adds a detached worktree of it under
+`<state>/agent/worktrees/`, runs the task there, returns the diff (apply it
+with `git apply`), and removes the worktree (`--keep-worktree` keeps it).
+Git-ignored folders are not in a worktree; `agent.worktree.link` lists ones to
+symlink in (e.g. `node_modules`). Careful with a virtualenv: a project
+installed in editable mode imports the *original* sources, so tests in the
+worktree would test the wrong code.
+
+## 8. Configuration — `agent.yaml`
+
+The shipped `src/llm_gate/defaults/agent.yaml` documents every key; a site
+file in `/etc/llm-gate/` or `~/.config/llm-gate/` overrides what it lists.
+
+| Key | Default | |
+|---|---|---|
+| `gate_url` | `""` | `""` = `LLM_GATE_URL`, else `http://127.0.0.1:<llm.yaml gateway.port>` |
+| `model`, `fallback_models` | `gate-code-fast`, `[gate-code]` | served model names |
+| `temperature` | `null` | the server's default |
+| `limits.*` | see §5 | |
+| `timeouts.connect_s`, `first_byte_s`, `idle_s` | 5, 600, 300 | a model loading on a sleeping GPU takes a while |
+| `instructions.files`, `max_chars` | `[AGENTS.md, CLAUDE.md]`, 12000 | §4 |
+| `tools.bash.timeout_s`, `max_timeout_s`, `output_chars` | 120, 900, 30000 | |
+| `tools.read.max_lines`, `max_chars` | 2000, 120000 | |
+| `tools.grep.max_matches`, `tools.glob.max_files` | 200, 300 | |
+| `knowledge.enabled`, `top_k`, `max_chars`, `include_private` | true, 6, 8000, true | §2 |
+| `worktree.link` | `[]` | §7 |
+| `permissions` | see §3 | the base layer |
+
+Environment: `LLM_GATE_URL`, `LLM_GATE_TOKEN` (legacy `BLAZEN_GATEWAY_TOKEN`;
+the token is never read from a YAML file), `LLM_GATE_PERMISSIONS` (the
+per-user rules file), `LLM_GATE_STATE_DIR`, `NO_COLOR`.
+
+## 9. Using it from another program
+
+Run `llm-gate code -p TASK --output json --worktree` in the project and read
+the JSON: `exit_code`/`stop_reason` say how it ended, `diff` is the change
+(`git apply` it after your own checks), `commands` and their exit codes show
+what was run, `refused` what it was not allowed to do (pass
+`--allow KIND:PATTERN` for what the worker may do), `tokens`/`wall_s` the cost.
+The same in Python: `llm_gate.agent.headless.run_headless(Options(...), task,
+output="json", out=buffer)` returns the exit code. A session id from the result
+continues the same conversation with `--resume ID` (e.g. "the tests still
+fail: …").
+
+## 10. Limits of this version
+
+* No images, no web fetch, no sub-agents; one model at a time.
+* The context size is an estimate; set `limits.context_tokens` to what your
+  model server is started with.
+* Outside a git repository, files changed by commands (not by the tools) are
+  not in the diff.
+* The command reader is conservative by design: perfectly good shell that it
+  cannot read (loops, here-documents) asks. Put such work into a script and
+  allow the script.
+* Permission rules hold for what the agent asks to run; an allowed test runner
+  or build tool runs the project's own code with your rights.

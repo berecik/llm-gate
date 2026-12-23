@@ -1,0 +1,202 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# agent.yaml — `llm-gate code`, the terminal coding agent. See docs/CODING-AGENT.md.
+#
+# The agent talks to the gate's OpenAI door (POST /v1/chat/completions) with
+# tools and streaming, on the gate's coding models (llm.yaml
+# gateway.code_models). It runs on your machine, in your project folder.
+version: 1
+
+# Where the gate is: '' = $LLM_GATE_URL, else http://127.0.0.1:<llm.yaml gateway.port>.
+# The token comes from $LLM_GATE_TOKEN only (never from this file).
+gate_url: ""
+
+# The served model to use, then the ones to fall back to when it is unknown to
+# the gate or none of its upstreams answers (before the first byte).
+model: gate-code-fast
+fallback_models: [gate-code]
+temperature: null             # null = the model server's default
+
+limits:
+  max_steps: 60               # model turns per task (each may call several tools)
+  max_wall_s: 1800            # wall time per task
+  context_tokens: 32768       # the model's window as the agent budgets it
+  compact_at: 0.75            # compact old tool results above this share of it
+  keep_tool_results: 6        # the most recent tool results are never compacted
+  max_output_tokens: 8192     # max_tokens of each request
+  stream_retries: 1           # a stream cut mid-way is asked again this often
+
+timeouts:
+  connect_s: 5
+  first_byte_s: 600           # a model loading on a sleeping GPU takes a while
+  idle_s: 300
+
+# Project instructions put into the system prompt, from the project root.
+instructions:
+  files: [AGENTS.md, CLAUDE.md]
+  max_chars: 12000
+
+tools:
+  bash:
+    timeout_s: 120            # default per command
+    max_timeout_s: 900        # the most a model may ask for
+    output_chars: 30000       # head and tail are kept, the middle is cut
+  read:
+    max_lines: 2000
+    max_chars: 120000
+  grep:
+    max_matches: 200
+  glob:
+    max_files: 300
+
+# search_knowledge: through the gate's /v1/rag/search; when the gate does not
+# answer, straight from the local knowledge store (rag.yaml) if there is one.
+knowledge:
+  enabled: true
+  top_k: 6
+  max_chars: 8000
+  # The coding models are local by construction (the gate refuses a cloud
+  # upstream for them), so private passages may be shown to them. Set false
+  # when `model` points at anything else.
+  include_private: true
+
+# --headless --worktree: runs in a fresh git worktree under the state
+# directory. `link` lists git-ignored folders to symlink into it from the
+# project (e.g. .venv, node_modules). Careful: a virtualenv with the project
+# installed in editable mode imports the ORIGINAL sources, not the worktree's.
+worktree:
+  link: []
+
+# The base permission policy. Rules: allow / ask / deny, each by kind:
+#   bash:  command prefixes, word by word, `*` and `?` as globs inside a word
+#   read:  path globs (relative = inside the project; `**` crosses folders)
+#   write: path globs (edits and new files)
+# Built in on top of these rules (in code): reads inside the project and edits
+# inside it are free; writes outside the project are denied; reads outside it
+# ask; secret-shaped paths ask; a command that cannot be read with confidence
+# asks; sudo/su/doas are denied; a download piped into a shell is denied.
+# The per-user file (~/.config/llm-gate/permissions.yaml) can lift what is
+# denied here; a project's .llm-gate/permissions.yaml cannot.
+permissions:
+  allow:
+    bash:
+      # read-only inspection
+      - ls
+      - pwd
+      - cat
+      - head
+      - tail
+      - wc
+      - file
+      - stat
+      - du
+      - tree
+      - echo
+      - which
+      - grep
+      - egrep
+      - fgrep
+      - rg
+      - diff
+      - cmp
+      - sort
+      - uniq
+      - cut
+      - tr
+      - basename
+      - dirname
+      - realpath
+      - date
+      - "true"
+      - "false"
+      - find
+      - jq
+      # read-only git
+      - git status
+      - git diff
+      - git log
+      - git show
+      - git blame
+      - git ls-files
+      - git rev-parse
+      - git grep
+      - git branch
+      - git stash list
+      - git remote -v
+      # tests
+      - pytest
+      - python -m pytest
+      - uv run pytest
+      - tox
+      - make test
+      - make check
+      - make lint
+      - npm test
+      - npm run test
+      - npm run lint
+      - pnpm test
+      - yarn test
+      - cargo test
+      - cargo check
+      - cargo clippy
+      - cargo fmt --check
+      - go test
+      - go vet
+      - go build
+      # linters and type checkers
+      - ruff check
+      - ruff format --check
+      - uv run ruff check
+      - uv run mypy
+      - mypy
+      - python -m mypy
+      - pyright
+      - flake8
+      - black --check
+      - eslint
+      - tsc --noEmit
+      - shellcheck
+  ask:
+    write:
+      - ".git/**"
+  deny:
+    bash:
+      - git push
+      - git send-email
+      - pip install
+      - pip3 install
+      - python -m pip install
+      - uv pip install
+      - uv add
+      - uv tool install
+      - pipx install
+      - npm install
+      - npm i
+      - npm ci
+      - npm add
+      - pnpm add
+      - pnpm install
+      - pnpm i
+      - yarn add
+      - yarn install
+      - bun add
+      - bun install
+      - cargo install
+      - go install
+      - go get
+      - gem install
+      - conda install
+      - mamba install
+      - apt
+      - apt-get
+      - pacman
+      - dnf
+      - yum
+      - brew install
+      - snap install
+      - flatpak install
+      - dd
+      - mkfs
+      - shutdown
+      - reboot
+    write:
+      - ".llm-gate/**"         # the agent never edits its own permissions

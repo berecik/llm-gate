@@ -34,6 +34,12 @@ product: one maintainer, no stability promises yet.
   (`/v1/messages`) for Anthropic-protocol agents.
 * **Budget.** Optional monthly and daily allowance for Claude, with a separate
   cap for IDE use; when it is spent, the next (local) backend answers.
+* **A coding agent.** `llm-gate code` is a terminal coding agent on your own
+  models through the gate: read, search, edit, run commands with your
+  permission (allow / ask / deny rules, every part of a command line
+  checked), your knowledge base as a tool, sessions on disk, and a headless
+  mode with a JSON result and a diff, optionally in a fresh git worktree. See
+  [docs/CODING-AGENT.md](docs/CODING-AGENT.md).
 * **Notices and questions.** Agents and scripts can `notify_owner` and
   `ask_owner` (MCP or HTTP). llm-gate writes them to a spool directory that a
   voice assistant or any other program can speak; answers come back by voice
@@ -51,6 +57,7 @@ Polish is the first language of the built-in sentences; English is included.
 | Claude budget | built, in daily use |
 | Notices and questions | built, in daily use |
 | Anthropic Messages endpoint (`/v1/messages`) onto the local coding models | built; checked with Claude Code 2.1.357 (see below) |
+| Coding agent `llm-gate code` (interactive, sessions, headless, worktree) | built; unit-tested against a fake model server, not yet measured on live models |
 | Evaluation harness, training dataset, fine-tune experiment | planned |
 | Continuous nightly loop, cascade of local and paid agents | planned |
 
@@ -112,6 +119,7 @@ read.
 
 * [docs/CONFIGURATION.md](docs/CONFIGURATION.md) — files, layering, environment, every section
 * [docs/KNOWLEDGE.md](docs/KNOWLEDGE.md) — the knowledge base, compute pool, IDE doors, coding models
+* [docs/CODING-AGENT.md](docs/CODING-AGENT.md) — `llm-gate code`: use, tools, permissions, sessions, headless output
 * [docs/PRIVACY.md](docs/PRIVACY.md) — what may go where
 * [docs/OWNER-NOTICES.md](docs/OWNER-NOTICES.md) — notices, questions and the spool interface
 * [docs/MIGRATING.md](docs/MIGRATING.md) — compatibility with the earlier embedded version

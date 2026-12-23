@@ -1,0 +1,544 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""The agent loop: ask the model, run the tools it calls, repeat.
+
+One :meth:`Agent.run` is one task (a prompt). It stops when the model answers
+without calling a tool (``done``), or at a limit: ``max_steps`` model turns,
+``max_wall_s`` seconds, a context that compaction can no longer bring under
+the budget (``context_full``), an upstream that keeps failing
+(``upstream_error``), a model that keeps answering nothing (``empty_reply``),
+or Ctrl-C (``interrupted``).
+
+* **Models.** ``agent.model`` first; when the gate does not know it or none of
+  its upstreams answers before the first byte, the ``fallback_models`` in turn
+  (the one that answered is kept for the rest of the session). A stream cut
+  mid-way is asked again (``stream_retries``) — nothing of that turn has run yet.
+* **Tool calls.** Several in one turn run one after another, in order. A call
+  with arguments that are not JSON, an unknown tool or a missing argument gets
+  an error result that says how to fix it. Tool calls written as
+  ``<tool_call>{…}</tool_call>`` text (some local models do that when their
+  server does not parse them) are read too.
+* **Permissions.** Every call is checked (:mod:`.permissions`); ``ask`` goes
+  to :meth:`Events.ask` when interactive and is refused when headless; every
+  refusal is kept in :attr:`Agent.refused`.
+* **Context.** Before each request the size is estimated; above
+  ``compact_at`` of ``context_tokens`` the oldest tool results (all but the
+  last ``keep_tool_results``) are shortened to one line.
+"""
+
+from __future__ import annotations
+
+import itertools
+import json
+import re
+import time
+from collections import Counter
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+from llm_gate.agent.client import ChatClient, Completion, GateError, StreamBroken, ToolCall
+from llm_gate.agent.permissions import Decision
+from llm_gate.agent.session import Session, close_open_calls
+from llm_gate.agent.settings import Settings
+from llm_gate.agent.tools import (
+    Tool,
+    ToolContext,
+    ToolError,
+    ToolResult,
+    all_tools,
+    missing_required,
+    normalise_args,
+    resolve_tool,
+)
+
+CHARS_PER_TOKEN = 3.5
+STOP_REASONS = (
+    "done",
+    "max_steps",
+    "time_limit",
+    "context_full",
+    "upstream_error",
+    "empty_reply",
+    "interrupted",
+)
+_TEXT_CALL = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
+_CONTEXT_ERR = re.compile(r"context|too long|too many tokens|exceed", re.IGNORECASE)
+_TEXT_IDS = itertools.count(1)
+NUDGE = (
+    "Your last reply was empty. Either call a tool to continue the task, or reply "
+    "with a short summary of what you did."
+)
+
+
+class Events:
+    """What the agent tells its front end. The defaults print nothing and
+    refuse every permission question."""
+
+    def text(self, piece: str) -> None:
+        return None
+
+    def reasoning(self, piece: str) -> None:
+        return None
+
+    def turn_start(self, step: int, model: str) -> None:
+        return None
+
+    def turn_end(self, completion: Completion) -> None:
+        return None
+
+    def tool_start(self, name: str, args: dict[str, Any]) -> None:
+        return None
+
+    def tool_end(
+        self, name: str, args: dict[str, Any], result: ToolResult, decision: Decision
+    ) -> None:
+        return None
+
+    def notice(self, message: str) -> None:
+        return None
+
+    def ask(self, decision: Decision, tool: str, args: dict[str, Any]) -> str:
+        """``"yes"`` (this once), ``"always"`` (this session) or ``"no"``."""
+        return "no"
+
+
+@dataclass(slots=True)
+class RunResult:
+    stop_reason: str
+    final: str = ""
+    steps: int = 0
+    seconds: float = 0.0
+    error: str = ""
+
+
+@dataclass
+class Totals:
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cached_tokens: int = 0
+    requests: int = 0
+    seconds: float = 0.0
+    estimated: bool = False
+    tool_calls: Counter[str] = field(default_factory=Counter)
+    tool_errors: Counter[str] = field(default_factory=Counter)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "prompt": self.prompt_tokens,
+            "completion": self.completion_tokens,
+            "total": self.prompt_tokens + self.completion_tokens,
+            "cached": self.cached_tokens,
+            "requests": self.requests,
+            "model_seconds": round(self.seconds, 2),
+            "estimated": self.estimated,
+        }
+
+
+class _Stop(Exception):
+    def __init__(self, reason: str, error: str = "") -> None:
+        super().__init__(error or reason)
+        self.reason = reason
+        self.error = error
+
+
+class Agent:
+    def __init__(
+        self,
+        settings: Settings,
+        client: ChatClient,
+        ctx: ToolContext,
+        *,
+        system: str,
+        session: Session | None = None,
+        events: Events | None = None,
+        interactive: bool = False,
+        tools: dict[str, Tool] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.settings = settings
+        self.client = client
+        self.ctx = ctx
+        self.session = session
+        self.events = events or Events()
+        self.interactive = interactive
+        self.tools = (
+            tools
+            if tools is not None
+            else all_tools(knowledge=bool(settings.knowledge.get("enabled", True)))
+        )
+        self.clock = clock
+        self.models = settings.models()
+        self.model_index = 0
+        self.messages: list[dict[str, Any]] = [{"role": "system", "content": system}]
+        self.totals = Totals()
+        self.refused: list[dict[str, Any]] = []
+        self._logged = 0  # messages already written to the session
+        self._log_new()
+
+    # -- state -------------------------------------------------------------------------
+    @property
+    def model(self) -> str:
+        return self.models[self.model_index]
+
+    def set_model(self, name: str) -> None:
+        self.models = [name, *[m for m in self.settings.models() if m != name]]
+        self.model_index = 0
+
+    def load_history(self, messages: list[dict[str, Any]]) -> None:
+        """Continue an earlier conversation (system prompt kept from now)."""
+        self.messages = [self.messages[0], *close_open_calls(messages)]
+        self._logged = len(self.messages)
+
+    def _log(self, record: dict[str, Any]) -> None:
+        if self.session is not None:
+            self.session.append(record)
+
+    def _log_new(self) -> None:
+        for m in self.messages[self._logged :]:
+            self._log({"type": "message", "message": m})
+        self._logged = len(self.messages)
+
+    def _add(self, message: dict[str, Any]) -> None:
+        self.messages.append(message)
+        self._log_new()
+
+    # -- context -----------------------------------------------------------------------
+    def estimate_tokens(self) -> int:
+        size = sum(len(json.dumps(m, ensure_ascii=False)) for m in self.messages)
+        size += sum(len(json.dumps(t.schema())) for t in self.tools.values())
+        return int(size / CHARS_PER_TOKEN)
+
+    def compact(self, *, force: bool = False) -> tuple[int, int]:
+        """Shorten old tool results (and, forced, old long replies). Returns
+        (messages shortened, characters saved)."""
+        keep = 2 if force else max(0, self.settings.limits.keep_tool_results)
+        tool_idx = [i for i, m in enumerate(self.messages) if m.get("role") == "tool"]
+        old = tool_idx[: max(0, len(tool_idx) - keep)]
+        n, saved = 0, 0
+        for i in old:
+            content = str(self.messages[i].get("content") or "")
+            if len(content) <= 240 or content.startswith("[compacted"):
+                continue
+            first = content.strip().splitlines()[0][:120] if content.strip() else ""
+            stub = f"[compacted: an earlier result of {len(content)} characters; began: {first}]"
+            self.messages[i] = {**self.messages[i], "content": stub}
+            n += 1
+            saved += len(content) - len(stub)
+        if force:
+            last_user = max(
+                (i for i, m in enumerate(self.messages) if m.get("role") == "user"), default=0
+            )
+            for i, m in enumerate(self.messages[:last_user]):
+                c = m.get("content")
+                if m.get("role") == "assistant" and isinstance(c, str) and len(c) > 2000:
+                    self.messages[i] = {**m, "content": c[:1500] + "\n[… compacted]"}
+                    n += 1
+                    saved += len(c) - 1514
+        if n:
+            self._log({"type": "compact", "messages": n, "chars_saved": saved, "forced": force})
+        return n, saved
+
+    def _fit(self) -> None:
+        budget = self.settings.limits.context_tokens
+        if self.estimate_tokens() <= budget * self.settings.limits.compact_at:
+            return
+        n, _ = self.compact()
+        if n:
+            self.events.notice(f"compacted {n} old tool result(s) to fit the context")
+        if self.estimate_tokens() > budget * 0.95:
+            n, _ = self.compact(force=True)
+            if n:
+                self.events.notice(f"compacted {n} more message(s)")
+        if self.estimate_tokens() > budget:
+            raise _Stop(
+                "context_full",
+                f"the conversation (~{self.estimate_tokens()} tokens) no longer fits "
+                f"the context budget of {budget}",
+            )
+
+    # -- one model turn ----------------------------------------------------------------
+    def _body(self) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "model": self.model,
+            "messages": self.messages,
+            "tools": [t.schema() for t in self.tools.values()],
+            "max_tokens": self.settings.limits.max_output_tokens,
+        }
+        if self.settings.temperature is not None:
+            body["temperature"] = self.settings.temperature
+        return body
+
+    def _request(self) -> Completion:
+        retried_context = False
+        broken = 0
+        while True:
+            try:
+                return self.client.chat(
+                    self._body(), on_text=self.events.text, on_reasoning=self.events.reasoning
+                )
+            except StreamBroken as exc:
+                broken += 1
+                if broken > self.settings.limits.stream_retries:
+                    raise _Stop("upstream_error", f"{self.model}: {exc}") from exc
+                self.events.notice(f"the answer broke off ({exc}); asking again")
+            except GateError as exc:
+                if exc.failover and self.model_index + 1 < len(self.models):
+                    self.model_index += 1
+                    self.events.notice(f"{exc}; trying {self.model}")
+                    continue
+                if exc.status == 400 and _CONTEXT_ERR.search(str(exc)) and not retried_context:
+                    retried_context = True
+                    n, _ = self.compact(force=True)
+                    if n:
+                        self.events.notice("the model's context is full; compacted and retrying")
+                        continue
+                raise _Stop("upstream_error", str(exc)) from exc
+
+    # -- tools -------------------------------------------------------------------------
+    def _decide(self, tool: Tool, args: dict[str, Any]) -> Decision:
+        if tool.check is None:
+            return Decision("allow", "", kind=tool.name)
+        try:
+            d = tool.check(args, self.ctx)
+        except ToolError:
+            return Decision("allow", "")  # the tool reports the bad argument itself
+        if d.verdict == "ask":
+            if not self.interactive:
+                return Decision(
+                    "deny",
+                    f"needs permission, and headless mode cannot ask: {d.reason}",
+                    d.parts,
+                    d.kind,
+                    d.target,
+                )
+            answer = self.events.ask(d, tool.name, args)
+            if answer == "always":
+                self.ctx.policy.grant_decision(d)
+                return Decision(
+                    "allow", "allowed for this session by the owner", d.parts, d.kind, d.target
+                )
+            if answer == "yes":
+                return Decision("allow", "allowed once by the owner", d.parts, d.kind, d.target)
+            return Decision("deny", "the owner said no", d.parts, d.kind, d.target)
+        return d
+
+    def _call(self, call: ToolCall) -> str:
+        started = time.monotonic()
+        tool = resolve_tool(self.tools, call.name)
+        args: dict[str, Any] = {}
+        decision = Decision("allow", "")
+        if tool is None:
+            result = ToolResult(
+                f"Error: there is no tool named {call.name!r}. "
+                f"The tools are: {', '.join(self.tools)}.",
+                ok=False,
+            )
+            name = call.name or "?"
+        else:
+            name = tool.name
+            parsed, err = _parse_args(call.arguments)
+            if err:
+                result = ToolResult(
+                    f"Error: the arguments of {name} are not a JSON object ({err}). "
+                    f"Call it again with arguments like {_example(tool)}.",
+                    ok=False,
+                )
+            else:
+                args = normalise_args(parsed)
+                missing = missing_required(tool, args)
+                if missing:
+                    result = ToolResult(
+                        f"Error: {name} needs {', '.join(missing)}. "
+                        f"Call it again with arguments like {_example(tool)}.",
+                        ok=False,
+                    )
+                else:
+                    self.events.tool_start(name, args)
+                    decision = self._decide(tool, args)
+                    if decision.verdict != "allow":
+                        self.refused.append(
+                            {
+                                "tool": name,
+                                "target": decision.target or _target(args),
+                                "verdict": "refused",
+                                "reason": decision.reason,
+                            }
+                        )
+                        result = ToolResult(
+                            f"Error: not permitted — {decision.reason}. Do not try the same "
+                            "thing another way; continue without it, or say in your final "
+                            "reply what you could not do.",
+                            ok=False,
+                        )
+                    else:
+                        result = self._run_tool(tool, args)
+        self.totals.tool_calls[name] += 1
+        if not result.ok:
+            self.totals.tool_errors[name] += 1
+        self.events.tool_end(name, args, result, decision)
+        self._log(
+            {
+                "type": "tool",
+                "id": call.id,
+                "name": name,
+                "args": args or call.arguments,
+                "verdict": decision.verdict,
+                "reason": decision.reason,
+                "ok": result.ok,
+                "chars": len(result.text),
+                "seconds": round(time.monotonic() - started, 3),
+            }
+        )
+        return result.text
+
+    def _run_tool(self, tool: Tool, args: dict[str, Any]) -> ToolResult:
+        try:
+            return tool.run(args, self.ctx)
+        except ToolError as exc:
+            return ToolResult(f"Error: {exc}", ok=False)
+        except KeyboardInterrupt:
+            raise
+        except Exception as exc:  # noqa: BLE001 — the model reads the failure
+            return ToolResult(f"Error: {tool.name} failed: {type(exc).__name__}: {exc}", ok=False)
+
+    # -- the task ----------------------------------------------------------------------
+    def run(self, task: str) -> RunResult:
+        started = self.clock()
+        self.ctx.deadline = time.monotonic() + self.settings.limits.max_wall_s
+        self._add({"role": "user", "content": task})
+        steps = 0
+        nudged = False
+        final = ""
+        try:
+            while True:
+                if steps >= self.settings.limits.max_steps:
+                    raise _Stop("max_steps")
+                if self.clock() - started > self.settings.limits.max_wall_s:
+                    raise _Stop("time_limit")
+                self._fit()
+                steps += 1
+                self.events.turn_start(steps, self.model)
+                comp = self._request()
+                self._account(comp)
+                self.events.turn_end(comp)
+                calls = comp.tool_calls
+                content = comp.content
+                if not calls:
+                    calls, content = text_tool_calls(content)
+                msg = Completion(content=content, tool_calls=calls).message()
+                self._add(msg)
+                if not calls:
+                    if not content.strip():
+                        if nudged:
+                            raise _Stop("empty_reply")
+                        nudged = True
+                        self._add({"role": "user", "content": NUDGE})
+                        continue
+                    final = content
+                    raise _Stop("done")
+                for call in calls:
+                    out = self._call(call)
+                    self._add({"role": "tool", "tool_call_id": call.id, "content": out})
+        except _Stop as stop:
+            result = RunResult(stop.reason, final, steps, self.clock() - started, stop.error)
+        except KeyboardInterrupt:
+            fixed = close_open_calls(self.messages)
+            if len(fixed) != len(self.messages):
+                self.messages = fixed
+                self._log_new()
+            result = RunResult("interrupted", final, steps, self.clock() - started)
+        self._log(
+            {
+                "type": "end",
+                "stop_reason": result.stop_reason,
+                "error": result.error,
+                "steps": result.steps,
+                "seconds": round(result.seconds, 2),
+                "tokens": self.totals.as_dict(),
+                "tool_calls": dict(self.totals.tool_calls),
+                "tool_errors": dict(self.totals.tool_errors),
+            }
+        )
+        return result
+
+    def _account(self, comp: Completion) -> None:
+        t = self.totals
+        t.requests += 1
+        t.seconds += comp.seconds
+        if "prompt_tokens" in comp.usage:
+            t.prompt_tokens += comp.usage.get("prompt_tokens", 0)
+            t.completion_tokens += comp.usage.get("completion_tokens", 0)
+            t.cached_tokens += comp.usage.get("cached_tokens", 0)
+        else:
+            t.estimated = True
+            t.prompt_tokens += self.estimate_tokens()
+            size = len(comp.content) + sum(len(c.arguments) for c in comp.tool_calls)
+            t.completion_tokens += int(size / CHARS_PER_TOKEN)
+        self._log(
+            {
+                "type": "usage",
+                "model": self.model,
+                "served_by": comp.model,
+                "usage": comp.usage,
+                "finish_reason": comp.finish_reason,
+                "seconds": round(comp.seconds, 3),
+            }
+        )
+
+
+def _parse_args(raw: str) -> tuple[dict[str, Any], str]:
+    text = (raw or "").strip()
+    if not text:
+        return {}, ""
+    if text.startswith("```"):
+        text = text.strip("`").removeprefix("json").strip()
+    try:
+        val = json.loads(text)
+    except ValueError as exc:
+        return {}, str(exc)
+    if isinstance(val, str):  # arguments encoded twice
+        try:
+            val = json.loads(val)
+        except ValueError as exc:
+            return {}, str(exc)
+    if not isinstance(val, dict):
+        return {}, f"got {type(val).__name__}"
+    return val, ""
+
+
+def _example(tool: Tool) -> str:
+    ex = {k: ("…" if tool.params.get(k, {}).get("type") == "string" else 1) for k in tool.required}
+    return json.dumps(ex, ensure_ascii=False)
+
+
+def _target(args: dict[str, Any]) -> str:
+    for k in ("command", "path", "pattern", "query"):
+        if isinstance(args.get(k), str):
+            return str(args[k])
+    return ""
+
+
+def text_tool_calls(content: str) -> tuple[list[ToolCall], str]:
+    """``<tool_call>{"name": …, "arguments": {…}}</tool_call>`` written as text."""
+    calls: list[ToolCall] = []
+    for m in _TEXT_CALL.finditer(content or ""):
+        try:
+            obj = json.loads(m.group(1))
+        except ValueError:
+            continue
+        if not isinstance(obj, dict) or not isinstance(obj.get("name"), str):
+            continue
+        args = obj.get("arguments", obj.get("parameters", {}))
+        calls.append(
+            ToolCall(
+                f"text_call_{next(_TEXT_IDS)}",
+                obj["name"],
+                args if isinstance(args, str) else json.dumps(args),
+            )
+        )
+    if not calls:
+        return [], content
+    return calls, _TEXT_CALL.sub("", content).strip()
+
+
+__all__ = ["STOP_REASONS", "Agent", "Events", "RunResult", "Totals", "text_tool_calls"]

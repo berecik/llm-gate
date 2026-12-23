@@ -4,7 +4,9 @@ What exists today is described in the [README](../README.md). This page lists
 the work that is planned, in rough order. Nothing here is promised by a date.
 
 The Anthropic Messages endpoint, once planned here, is built (see
-[KNOWLEDGE.md](KNOWLEDGE.md) §4.3).
+[KNOWLEDGE.md](KNOWLEDGE.md) §4.3), and so is a coding agent of llm-gate's
+own, `llm-gate code` ([CODING-AGENT.md](CODING-AGENT.md)), whose headless mode
+is meant to be the local worker of the cascade below.
 
 ## 1. Evaluation harness
 
