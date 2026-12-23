@@ -277,7 +277,9 @@ blocks, or as the full event sequence when streamed (`message_start`,
 `signature_delta`, `input_json_delta`, `message_delta` with `stop_reason` and
 usage, `message_stop`). Errors use Anthropic's shape
 (`{"type":"error","error":{...},"request_id":...}`); a break after the first
-byte becomes an in-stream `error` event.
+byte becomes an in-stream `error` event. A request with an empty list
+(`"messages": []`), as Claude Code's probes send, gets the usual 400 but is
+logged at debug level only.
 
 - **Local only.** `gateway.anthropic.models` maps a requested name (exact, or
   a glob such as `"claude-opus-*"`) to a served code model; a code model's own

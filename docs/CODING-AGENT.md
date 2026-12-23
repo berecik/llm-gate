@@ -57,8 +57,18 @@ leaves.
 | `/cost` | tokens in/out/cached, requests, model time, tool calls and failures |
 | `/compact` | shorten old tool results now |
 | `/todo` | the agent's task list |
+| `/cascade [--plan] [--local-only] TASK` | run a task through the cascade (below) |
 | `/resume [ID]` | list this project's sessions, or continue one |
 | `/quit` | leave |
+
+`/cascade TASK` runs the [cascade](CASCADE.md) on the session's project, in a
+separate git worktree, with the session's settings and its `/permissions`
+rules (an allowed write outside the project is not passed on). It prints the
+diff and the short summary, and when the checks pass asks before applying the
+diff to your working tree; without a yes, or when standard input is not a
+terminal, nothing is applied. **Ctrl-C** stops the whole cascade. The
+conversation then continues: the agent gets a one-line note of the result with
+your next prompt. `/cost` does not count the cascade; `llm-gate code cost` does.
 
 Options:
 

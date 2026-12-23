@@ -37,6 +37,7 @@ import logging
 import re
 import threading
 import time
+import traceback
 from collections import OrderedDict
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -632,6 +633,18 @@ class _Base(BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args: Any) -> None:
         return  # our own log line carries what matters, no text
+
+    def handle(self) -> None:
+        """A client that drops its connection is no error; the same exception
+        from any other socket (an upstream) still gets its traceback."""
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as exc:
+            *_, (frame, _) = traceback.walk_tb(exc.__traceback__)
+            # the innermost frame is the socket file object that failed
+            if getattr(frame.f_locals.get("self"), "_sock", None) is not self.connection:
+                raise
+            log.debug("gateway: %s dropped the connection (%s)", self.client_address[0], exc)
 
     def _send(self, status: int, payload: Any, ctype: str = "application/json") -> None:
         data = (

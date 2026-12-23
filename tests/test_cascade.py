@@ -647,3 +647,26 @@ def test_a_worker_that_changes_nothing_is_not_a_success(tmp_path: Path) -> None:
     with FakeModel(by_model(gate_code_fast=[text("Nothing to do.")])) as fake:
         res = cascade(fake, repo, tmp_path).run("x").data
     assert res["status"] == "no_change" and res["exit_code"] == 4 and not res["diff"]
+
+
+@pytest.mark.parametrize("what", ["check", "claude"])
+def test_ctrl_c_kills_the_child(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, what: str) -> None:
+    from llm_gate.agent import supervisor
+    from llm_gate.agent.checks import Check, run_check
+    from llm_gate.agent.permissions import Policy
+
+    procs: list[subprocess.Popen[Any]] = []
+
+    def interrupted(self: subprocess.Popen[Any], *a: Any, **kw: Any) -> Any:
+        procs.append(self)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", interrupted)
+    policy = Policy(tmp_path)
+    policy.grant("bash", "sleep")
+    with pytest.raises(KeyboardInterrupt):
+        if what == "check":
+            run_check(Check("slow", "sleep 30"), tmp_path, policy)
+        else:
+            supervisor.run_child(["sleep", "30"], "", tmp_path, {"PATH": "/usr/bin:/bin"}, 30.0)
+    assert procs[0].poll() is not None

@@ -5,6 +5,8 @@ streaming, MCP and the tokenless Ollama protocol — and their privacy rules."""
 from __future__ import annotations
 
 import json
+import socket
+import struct
 import threading
 import urllib.error
 import urllib.request
@@ -341,3 +343,70 @@ def test_private_from_takes_networks():
         assert json.loads(raw)["message"]["content"] == "lokalnie"  # private → stays local
     finally:
         srv.shutdown()
+
+
+def _reset(sock: socket.socket) -> None:
+    """Close with a TCP reset instead of a normal end."""
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    sock.close()
+
+
+def _start(srv: GatewayServer) -> threading.Event:
+    """Serve; the event is set when the server is through with a connection."""
+    done = threading.Event()
+    shutdown_request = srv.shutdown_request
+
+    def through(request: Any) -> None:
+        shutdown_request(request)
+        done.set()
+
+    srv.shutdown_request = through  # type: ignore[method-assign]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return done
+
+
+def _drop(srv: GatewayServer, sent: bytes) -> threading.Event:
+    """Send ``sent``, then reset the connection."""
+    done = _start(srv)
+    s = socket.create_connection(srv.server_address[:2], timeout=5)
+    s.sendall(sent)
+    if sent.endswith(b"\r\n\r\n"):
+        s.recv(65536)  # answered; the connection is idle now
+    _reset(s)
+    return done
+
+
+@pytest.mark.parametrize("sent", [b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", b"GET / HT"])
+def test_a_client_that_drops_its_connection_is_one_debug_line(caplog, capfd, sent):
+    caplog.set_level("DEBUG", logger="llm_gate.gateway")
+    srv = GatewayServer(("127.0.0.1", 0), make_ollama_handler(_gw({})))
+    try:
+        assert _drop(srv, sent).wait(5)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    lines = [r for r in caplog.records if "dropped the connection" in r.getMessage()]
+    assert [r.levelname for r in lines] == ["DEBUG"] and lines[0].exc_info is None
+    assert "Traceback" not in capfd.readouterr().err
+
+
+@pytest.mark.parametrize("exc", [ValueError("a bug"), ConnectionResetError("an upstream")])
+def test_real_handler_errors_keep_their_traceback(caplog, capfd, exc):
+    caplog.set_level("DEBUG", logger="llm_gate.gateway")
+
+    class Broken(make_ollama_handler(_gw({}))):  # type: ignore[misc]
+        def do_GET(self) -> None:
+            raise exc
+
+    srv = GatewayServer(("127.0.0.1", 0), Broken)
+    done = _start(srv)
+    try:
+        with socket.create_connection(srv.server_address[:2], timeout=5) as s:
+            s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            assert done.wait(5)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    err = capfd.readouterr().err
+    assert "Traceback" in err and str(exc) in err
+    assert not [r for r in caplog.records if "dropped the connection" in r.getMessage()]

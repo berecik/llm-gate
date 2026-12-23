@@ -15,13 +15,15 @@ llm-gate code --cascade -p "…" --apply            # apply the diff when the ch
 llm-gate code --cascade -p "…" --plan             # have level 3 plan first
 llm-gate code --cascade -p "…" --local-only       # never call Claude
 llm-gate code --cascade -p "…" -m FAST --deep-model DEEP   # the names your gate serves
+/cascade TASK                                     # the same from the interactive prompt
 llm-gate code cost                                # what the cascade used, per level
 llm-gate code trace                               # the last cascade, hop by hop
 ```
 
 The work happens in a fresh git worktree of the project (uncommitted changes
 included, as `--worktree` does, [CODING-AGENT.md](CODING-AGENT.md) §7). Your
-working tree is untouched unless you pass `--apply`.
+working tree is untouched unless you pass `--apply` (or answer yes when
+`/cascade` asks).
 
 ## 1. Levels
 
@@ -284,7 +286,9 @@ route; `llm-gate code trace [ID] [--json] [--list]` shows one cascade.
   private project stays local).
 * "Large" is measured by the task text's length or `--plan`, not by what the
   task turns out to need.
-* The cascade runs headless; the interactive prompt has no `/cascade` command
-  yet.
+* In the interactive prompt, `/cascade [--plan] [--local-only] TASK`
+  ([CODING-AGENT.md](CODING-AGENT.md) §1) takes its models from
+  `cascade.models`, not from the session's `/model`, and shows no progress
+  while it runs.
 * Claude Code sessions that come in through the gateway's Anthropic door are
   not under this policy (they are Claude Code's own loop on the local models).

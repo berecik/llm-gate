@@ -439,6 +439,13 @@ def run_child(
                 pass
         proc.communicate()
         raise
+    except KeyboardInterrupt:  # its own process group: the terminal's Ctrl-C misses it
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        proc.wait()
+        raise
     return proc.returncode, out or "", err or ""
 
 

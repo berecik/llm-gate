@@ -94,6 +94,14 @@ class AnthropicError(Exception):
         self.status = status
 
 
+class EmptyMessages(AnthropicError):
+    """``messages: []`` in an otherwise valid request: what Claude Code's probes
+    send. Still a 400, as the protocol says, but not worth an entry in the log."""
+
+    def __init__(self) -> None:
+        super().__init__(400, "messages: must be a non-empty list")
+
+
 def error_body(status: int, message: str, request_id: str = "") -> dict[str, Any]:
     out: dict[str, Any] = {
         "type": "error",
@@ -243,7 +251,9 @@ def _messages(body: Mapping[str, Any]) -> list[dict[str, Any]]:
     if system:
         out.append({"role": "system", "content": _text_of_blocks(system, "system")})
     msgs = body.get("messages")
-    if not isinstance(msgs, list) or not msgs:
+    if msgs == []:
+        raise EmptyMessages
+    if not isinstance(msgs, list):
         raise AnthropicError(400, "messages: must be a non-empty list")
     for i, m in enumerate(msgs):
         if not isinstance(m, dict):
@@ -739,7 +749,10 @@ def serve(
         show = _obj(body.get("thinking")).get("display") != "omitted"
         oai = to_openai(body, model=model.name, max_tokens_cap=cfg.max_tokens_cap)
     except AnthropicError as exc:
-        log.info("gateway %s anthropic %s → %d (%s)", client, route, exc.status, exc)
+        if isinstance(exc, EmptyMessages):
+            log.debug("gateway %s anthropic %s → 400 (probe: empty messages)", client, route)
+        else:
+            log.info("gateway %s anthropic %s → %d (%s)", client, route, exc.status, exc)
         send_error(h, exc.status, str(exc), rid)
         return
     stream = bool(oai.get("stream"))

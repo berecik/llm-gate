@@ -225,6 +225,9 @@ def run_check(
             round(time.monotonic() - started, 2),
             f"{text}\n[stopped after {timeout:.0f} s]",
         )
+    except KeyboardInterrupt:  # its own process group: the terminal's Ctrl-C misses it
+        _kill(proc)
+        raise
     text = _cap(out.decode("utf-8", errors="replace"), output_chars)
     return CheckResult(
         check.name,

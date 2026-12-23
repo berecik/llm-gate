@@ -16,6 +16,9 @@ from llm_gate.agent.checks import ChecksError
 from llm_gate.agent.headless import SetupError, load_settings
 from llm_gate.agent.workspace import WorkspaceError, find_root
 
+#: What the headless summary says about a diff it did not apply.
+NOT_APPLIED = "not applied (--apply applies it when the checks pass)"
+
 
 def run_cascade(
     cwd: Path,
@@ -70,7 +73,7 @@ def run_cascade(
             out.write(result["final"].rstrip() + "\n")
         if result["diff"] and not result["applied"]:
             out.write("\n" + result["diff"])
-        _summary(result, sys.stderr, applied)
+        print_summary(result, sys.stderr, applied or NOT_APPLIED)
     out.flush()
     return int(result["exit_code"])
 
@@ -96,7 +99,8 @@ def _usage(message: str, output: str, out: TextIO) -> int:
     return code
 
 
-def _summary(r: dict[str, Any], err: TextIO, applied: str) -> None:
+def print_summary(r: dict[str, Any], err: TextIO, diff_note: str = "") -> None:
+    """The short summary for a person; ``diff_note`` says what became of the diff."""
     ce = r["chain_end"]
     cut = ce.get("cut")
     err.write(
@@ -110,10 +114,8 @@ def _summary(r: dict[str, Any], err: TextIO, applied: str) -> None:
         err.write(f"  chain cut ({cut['kind']}): {cut['why']}\n")
     err.writelines(f"  check {c['name']}: {c['status']}\n" for c in r["checks"])
     err.writelines(f"  notice: {n}\n" for n in r["notices"])
-    if applied:
-        err.write(f"  {applied}\n")
-    elif r["diff"]:
-        err.write("  not applied (--apply applies it when the checks pass)\n")
+    if r["diff"] and diff_note:
+        err.write(f"  {diff_note}\n")
 
 
 def cost_main(argv: list[str]) -> int:
@@ -151,4 +153,4 @@ def trace_main(argv: list[str]) -> int:
     return 0
 
 
-__all__ = ["cost_main", "run_cascade", "trace_main"]
+__all__ = ["cost_main", "print_summary", "run_cascade", "trace_main"]

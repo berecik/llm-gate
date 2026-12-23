@@ -712,6 +712,43 @@ def test_bad_json_is_an_anthropic_400(ups):
     assert e.value.code == 400 and _err(e.value.read())["type"] == "invalid_request_error"
 
 
+@pytest.mark.parametrize("path", ["/v1/messages", "/v1/messages/count_tokens"])
+def test_an_empty_message_probe_is_a_quiet_400(ups, caplog, path):
+    caplog.set_level("DEBUG", logger="llm_gate.gateway")
+    srv, url = _serve({"gate-code": [_dead_url()]})
+    try:
+        status, _, raw = _post(url, _body(messages=[]), path=path)
+    finally:
+        srv.shutdown()
+    err = _err(raw)
+    assert status == 400 and err["type"] == "invalid_request_error"
+    assert err["message"] == "messages: must be a non-empty list"
+    lines = [r for r in caplog.records if "→ 400" in r.getMessage()]
+    assert [r.levelname for r in lines] == ["DEBUG"] and "probe" in lines[0].getMessage()
+
+
+@pytest.mark.parametrize(
+    ("change", "status"),
+    [
+        ({"messages": None}, 400),
+        ({"messages": {}}, 400),
+        ({"messages": ""}, 400),
+        ({"messages": [{"role": "robot", "content": ""}]}, 400),
+        ({"messages": [], "max_tokens": 0}, 400),
+        ({"messages": [], "model": "nobody"}, 404),
+    ],
+)
+def test_other_malformed_requests_are_still_logged(ups, caplog, change, status):
+    caplog.set_level("DEBUG", logger="llm_gate.gateway")
+    srv, url = _serve({"gate-code": [_dead_url()]})
+    try:
+        got, _, _ = _post(url, _body(**change))
+    finally:
+        srv.shutdown()
+    lines = [r for r in caplog.records if f"→ {status}" in r.getMessage()]
+    assert got == status and [r.levelname for r in lines] == ["INFO"]
+
+
 # -- auth ------------------------------------------------------------------------------------------
 
 

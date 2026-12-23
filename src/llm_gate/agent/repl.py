@@ -9,19 +9,25 @@ the prompt; Ctrl-D or ``/quit`` leaves.
 
 from __future__ import annotations
 
+import copy
 import os
 import shlex
+import subprocess
 import sys
 from collections.abc import Callable
 from datetime import datetime
+from pathlib import Path
 from typing import Any, TextIO
 
 from llm_gate import paths
-from llm_gate.agent.headless import Built
+from llm_gate.agent.cascade import Cascade, LocalWorker, WorkerRun, apply_diff, config_from
+from llm_gate.agent.cascade_cli import print_summary
+from llm_gate.agent.headless import Built, SetupError
 from llm_gate.agent.loop import Events, RunResult
-from llm_gate.agent.permissions import KINDS, Decision
+from llm_gate.agent.permissions import KINDS, Decision, Policy
 from llm_gate.agent.session import Session, list_sessions
 from llm_gate.agent.tools import ToolResult, render_todos
+from llm_gate.agent.workspace import WorkspaceError
 
 HELP = """\
 /help                         this list
@@ -32,11 +38,15 @@ HELP = """\
 /cost                         tokens, requests and time so far
 /compact                      shorten old tool results now
 /todo                         the agent's task list
+/cascade [--plan] [--local-only] TASK
+                              run TASK through the cascade in a worktree (checks,
+                              local models, Claude when needed); asks before applying
 /resume [ID]                  list this project's sessions, or continue one
 /quit                         leave (also Ctrl-D)
 Ctrl-C stops the current step."""
 
 DIFF_LINES = 80
+CASCADE_USAGE = "usage: /cascade [--plan] [--local-only] TASK"
 
 
 class Style:
@@ -166,6 +176,41 @@ class TermEvents(Events):
                 return "no"
 
 
+class _CascadeWorker(LocalWorker):
+    """The agent turns Ctrl-C into a result; here it must end the whole cascade,
+    not only the round."""
+
+    def run(self, *args: Any, **kw: Any) -> WorkerRun:
+        r = super().run(*args, **kw)
+        if r.stop_reason == "interrupted":
+            raise KeyboardInterrupt
+        return r
+
+
+def session_rules(policy: Policy) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """The session's allow and deny rules (``KIND:PATTERN``) for a worktree of
+    the project. Absolute paths inside the project become relative, so they hold
+    in the worktree; an allowed write to any other absolute path is left out:
+    the cascade changes nothing outside its worktree."""
+
+    def rules(verdict: str) -> tuple[str, ...]:
+        out = []
+        for kind in KINDS:
+            for pat in policy.session.patterns(verdict, kind):
+                if kind != "bash":
+                    full = Path(os.path.expanduser(pat))
+                    if full == policy.root:
+                        pat = "**"
+                    elif policy.root in full.parents:
+                        pat = full.relative_to(policy.root).as_posix()
+                    elif full.is_absolute() and kind == "write" and verdict == "allow":
+                        continue
+                out.append(f"{kind}:{pat}")
+        return tuple(out)
+
+    return rules("allow"), rules("deny")
+
+
 class Repl:
     def __init__(
         self,
@@ -173,7 +218,12 @@ class Repl:
         events: TermEvents,
         *,
         reader: Callable[[str], str] = input,
+        interactive: bool | None = None,  # None = is standard input a terminal?
     ) -> None:
+        if interactive is None:
+            interactive = sys.stdin is not None and sys.stdin.isatty()
+        self.interactive = interactive
+        self._notes: list[str] = []  # for the model, sent with the next prompt
         self.b = built
         self.ev = events
         self.reader = reader
@@ -213,7 +263,7 @@ class Repl:
                 if self.command(line) == "quit":
                     return 0
                 continue
-            result = self.b.agent.run(line)
+            result = self.b.agent.run(self._with_notes(line))
             self.after(result)
 
     def after(self, r: RunResult) -> None:
@@ -263,11 +313,89 @@ class Repl:
             self._w(f"compacted {n} message(s), {saved} characters; ~{a.estimate_tokens()} tokens")
         elif cmd == "/todo":
             self._w(render_todos(self.b.ctx.todos) or "(no task list)")
+        elif cmd == "/cascade":
+            self._cascade(line[len(cmd) :].strip())  # the raw text: quotes are the task's
         elif cmd in ("/resume", "/sessions"):
             self._resume(args)
         else:
             self._w(f"unknown command {cmd}; /help lists them")
         return ""
+
+    # -- the cascade -------------------------------------------------------------------
+    def _with_notes(self, line: str) -> str:
+        """The prompt with what happened since the last one. Part of the user's
+        message, not one of its own: some chat templates refuse two in a row."""
+        out = "\n\n".join([line, *self._notes])
+        self._notes.clear()
+        return out
+
+    def _cascade(self, text: str) -> None:
+        flags = {"--plan": False, "--local-only": False}
+        while text.startswith("--"):
+            flag, _, rest = text.partition(" ")
+            if flag not in flags:
+                self._w(f"unknown option {flag}; {CASCADE_USAGE}")
+                return
+            flags[flag] = True
+            text = rest.strip()
+        if not text:
+            self._w(CASCADE_USAGE)
+            return
+        try:
+            outcome = self._run_cascade(text, flags["--plan"], flags["--local-only"])
+        except KeyboardInterrupt:
+            self._w(self.st.yellow("\n[cascade stopped; nothing applied]"))
+            outcome = "stopped by the user; nothing applied"
+        except (SetupError, WorkspaceError, ValueError, OSError, subprocess.SubprocessError) as exc:
+            self._w(self.st.red(f"/cascade: {exc}"))
+            outcome = f"could not run ({exc}); nothing applied"
+        note = f"Note: the user ran the cascade on the task {text[:200]!r}: {outcome}"
+        self._notes.append(f"[{' '.join(note.split())}]")
+
+    def _run_cascade(self, task: str, plan: bool, local_only: bool) -> str:
+        """Run it, show it, ask about the diff; returns the outcome in one line."""
+        s = self.b.settings
+        allow, deny = session_rules(self.b.policy)
+        self._w(self.st.dim("cascade running in a separate worktree; Ctrl-C stops it"))
+        r = (
+            Cascade(
+                self.b.ctx.root,
+                config_from(s),
+                # a copy per round: a run sets its own model and limits
+                worker=_CascadeWorker(lambda: copy.deepcopy(s), allow=allow, deny=deny),
+                settings=s,
+                local_only=local_only,
+                plan=plan or None,
+            )
+            .run(task)
+            .data
+        )
+        if r["final"]:
+            self._w(r["final"].rstrip())
+        if r["diff"]:
+            self._w("\n" + colour_diff(r["diff"], self.st, max_lines=sys.maxsize))
+        print_summary(r, self.out)
+        if not r["diff"]:
+            return f"{r['status']}, no changes"
+        applied = self._apply(r)
+        self._w(f"  {applied}")
+        files = ", ".join(f["path"] for f in r["files_changed"])
+        return f"{r['status']}, changes to {files}: {applied}"
+
+    def _apply(self, r: dict[str, Any]) -> str:
+        if r["status"] not in ("ok", "unreviewed"):
+            return "not applied (the cascade did not succeed)"
+        if not self.interactive:
+            return "not applied (nobody to ask: standard input is not a terminal)"
+        what = "this diff" if r["status"] == "ok" else "this UNREVIEWED diff"
+        try:
+            ans = self.reader(f"  Apply {what} to the working tree? [y]es / [N]o: ")
+        except (EOFError, KeyboardInterrupt):
+            ans = ""
+        if ans.strip().lower() not in ("y", "yes", "t", "tak"):
+            return "not applied (the user said no)"
+        err = apply_diff(self.b.ctx.root, r["diff"])
+        return f"not applied: {err}" if err else "applied to the working tree"
 
     def _permissions(self, args: list[str]) -> None:
         pol = self.b.policy
