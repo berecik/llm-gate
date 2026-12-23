@@ -43,7 +43,7 @@ llm-gate-dataset = "llm_gate.dataset.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-llm_gate = ["defaults/*.yaml", "py.typed"]
+llm_gate = ["defaults/*.yaml", "eval/generate_cases/*.yaml", "py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

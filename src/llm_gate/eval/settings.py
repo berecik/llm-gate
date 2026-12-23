@@ -94,6 +94,24 @@ def smoke_per_kind(cfg: Mapping[str, Any] | None = None) -> dict[str, int]:
     return {str(k): int(v) for k, v in raw.items()}
 
 
+def generate_config(cfg: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """``eval.generate``: the generation benchmark's cases and time limits."""
+    cfg = eval_config() if cfg is None else cfg
+    raw = cfg.get("generate")
+    c = raw if isinstance(raw, Mapping) else {}
+    return {
+        "cases_dir": str(c.get("cases_dir") or ""),
+        **{
+            k: float(c.get(k) or v)
+            for k, v in (
+                ("start_timeout_s", 120),
+                ("check_timeout_s", 20),
+                ("own_timeout_s", 900),
+            )
+        },
+    }
+
+
 def rag_scratch(cfg: Mapping[str, Any] | None = None) -> tuple[str, ...]:
     cfg = eval_config() if cfg is None else cfg
     raw = cfg.get("rag_exclude_paths")
@@ -131,6 +149,7 @@ __all__ = [
     "eval_dir",
     "gate_token",
     "gate_url",
+    "generate_config",
     "pause_on_gamemode",
     "rag_scratch",
     "smoke_per_kind",

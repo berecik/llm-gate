@@ -322,6 +322,13 @@ eval:
   # search_knowledge (the +rag arm) never shows passages whose path contains
   # one of these (scratch copies of repositories, which hold the answer).
   rag_exclude_paths: ["/_test_projects/", "/.claude/worktrees/"]
+  # llm-gate-eval generate: projects built by `llm-gate new` from synthetic
+  # specifications, judged by hidden checks (docs/EVAL.md §8).
+  generate:
+    cases_dir: ""             # a folder with cases of your own; '' = the shipped five
+    start_timeout_s: 120      # until a service answers (`go run` compiles first)
+    check_timeout_s: 20       # each request or command of a hidden check
+    own_timeout_s: 900        # each of the project's own make targets
 
 # llm-gate-dataset: training datasets from your own projects (docs/DATASET.md).
 # It reads the manifest and the held-out lock of `eval` unless told otherwise.

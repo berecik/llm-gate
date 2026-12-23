@@ -242,7 +242,8 @@ bounds the `ladder:` keys.
   development containers, mobile stacks, several tasks at once, approving new
   dependencies during the build.
 
-**Planned measurement.** A fixed set of synthetic specifications with *hidden*
-black-box acceptance tests, three repeats each, local models alone and with
-Claude: how many hidden tests pass, how far that is from what the project's own
-checks say, the time, and the highest level that was needed.
+**Measuring it.** `llm-gate-eval generate` ([EVAL.md](EVAL.md) §8) builds projects
+from five synthetic specifications and judges them by *hidden* black-box checks:
+how many pass, how far that is from what the project's own checks say, whether
+those notice a broken program, the time, and the highest level that was needed.
+It is built and has not been run on live models yet.

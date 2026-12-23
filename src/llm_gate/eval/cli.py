@@ -7,6 +7,8 @@
   llm-gate-eval run --taskset v1 --model gate-code-fast [--rag] [--repeats 3] [--subset smoke|full]
   llm-gate-eval report RUN.json ...                     # markdown over runs (spread per arm)
   llm-gate-eval estimate-cloud RUN.json ... [--price-model claude-opus-5-5]
+  llm-gate-eval generate --allow-setup [--cases ID ...] [--arms local claude]
+                                                        # llm-gate new, judged by hidden checks
 
 Data: ``LLM_GATE_EVAL_DIR`` (default ``<state>/eval``): ``heldout.lock.json``,
 ``tasks/<name>.json``, ``runs/<run>.json|.md``, ``reports/``. Scratch (repo mirrors,
@@ -22,14 +24,17 @@ import argparse
 import hashlib
 import json
 import logging
+import os
 import shutil
 import subprocess
 import sys
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from llm_gate.eval import agent, cloud, lock, mine, run, sandbox, settings
+from llm_gate.eval import agent, cloud, generate, lock, mine, run, sandbox, settings
+from llm_gate.eval.cases import CASES_DIR, CaseError, load_cases
 from llm_gate.eval.repos import RepoSpec, by_name, git_text, mirror
 
 log = logging.getLogger("llm_gate.eval")
@@ -358,9 +363,120 @@ def _cloud_arm(
     return cloud.CloudArm(cap, usd, shareable), ""
 
 
+def cmd_generate(a: argparse.Namespace) -> int:
+    """The generation benchmark (docs/EVAL.md §8)."""
+    from llm_gate.agent.cascade import cloud_allowed, config_from, served_models
+    from llm_gate.agent.generate import NewConfig
+    from llm_gate.agent.headless import SetupError, load_settings
+    from llm_gate.agent.settings import Settings
+    from llm_gate.agent.setup_run import missing_programs
+    from llm_gate.agent.spec import SetupStep
+
+    conf = settings.generate_config()
+    folder = Path(conf.pop("cases_dir") or CASES_DIR).expanduser()
+    try:
+        cases = load_cases(folder, a.cases)
+    except CaseError as e:
+        _say(str(e))
+        return 2
+    if a.list:
+        for c in cases:
+            _say(f"{c.id}: {c.title}; {len(c.checks)} hidden checks, {len(c.spec.setup)} commands")
+        return 0
+    if missing := _need_tools():
+        _say(missing)
+        return 2
+    try:
+        s = load_settings()
+    except SetupError as e:
+        _say(str(e))
+        return 2
+    cascade, new = config_from(s), NewConfig.from_config(s.raw.get("new"))
+    opts = generate.Options(
+        model=a.model or cascade.fast_model,
+        deep_model=cascade.deep_model if a.deep_model is None else a.deep_model,
+        privacy=a.privacy,
+        allow_setup=a.allow_setup,
+        knowledge=a.knowledge,
+        probes=not a.no_probes,
+        keep=a.keep,
+        setup=new.setup,
+        permissions=s.permissions,
+        **conf,
+    )
+    work = settings.work_dir() / "generate"
+    models = [m for m in (opts.model, opts.deep_model) if m]
+    allowed = settings.allowed_models()
+    steps = [x for c in cases for x in (*c.spec.setup, *c.rebuild)]
+    steps += [SetupStep(x) for c in cases for x in (c.command, *(t.command for t in c.start)) if x]
+    why = generate.refusal(cases, a.arms, opts, cloud_ok=cloud_allowed(a.privacy, cascade))
+    if not why and (other := sorted(set(models) - allowed)):
+        why = f"{', '.join(other)}: only the models in agent.yaml eval.models are run"
+    if not why and (gone := [n for n in ("make", "python3") if not shutil.which(n)]):
+        why = f"not installed: {', '.join(gone)}"
+    if not why and (gone := missing_programs(steps, new.setup)):
+        why = f"the cases need {', '.join(gone)} on {new.setup.path()} (new.setup.tool_dirs)"
+    if not why and any((p / ".git").exists() for p in (work, *work.resolve().parents)):
+        why = f"{work} is inside a git repository; set LLM_GATE_EVAL_WORK to another place"
+    if not why and "claude" in a.arms and not cascade.api_backup:
+        command = str((s.raw.get("claude") or {}).get("command") or "claude")
+        if shutil.which(os.path.expanduser(command)) is None:
+            why = f"the arm `claude` needs `{command}`, or cascade.api_backup"
+    if not why:
+        served = served_models(s)
+        if served is None:
+            why = f"the gate at {s.url} does not answer"
+        elif gone := [m for m in models if m not in served]:
+            why = f"the gate does not serve {', '.join(gone)}"
+    if why:
+        _say(why)
+        return 2
+
+    def for_agents() -> Settings:
+        x = load_settings()
+        x.knowledge = {**x.knowledge, "enabled": a.knowledge}
+        return x
+
+    pause = settings.pause_on_gamemode()
+
+    def stop() -> str:
+        return gamemode_active() if any(m.startswith(p) for m in models for p in pause) else ""
+
+    limits = {k: v for k, v in vars(new).items() if k != "setup"}
+    paths: list[Path] = []
+    try:
+        for rep in range(a.start_repeat, a.start_repeat + a.repeats):
+            for arm in a.arms:
+                if stop():
+                    _say(f"not starting: {stop()}")
+                    return 3
+                paths.append(
+                    generate.run_cases(
+                        cases,
+                        replace(opts, arm=arm, repeat=rep),
+                        lambda argv: generate.run_new(argv, for_agents),
+                        work=work,
+                        out_dir=eval_dir() / "runs",
+                        limits=limits,
+                        progress=_say,
+                        should_stop=stop,
+                    )
+                )
+                _say(f"run → {paths[-1]}")
+    except KeyboardInterrupt:
+        _say("interrupted; the finished cases are in the run file")
+        return 130
+    docs = [json.loads(p.read_text("utf-8")) for p in paths]
+    sys.stdout.write(generate.report_md(docs))
+    return 0 if all(d["complete"] for d in docs) else 3
+
+
 def cmd_report(a: argparse.Namespace) -> int:
     runs = [json.loads(Path(p).read_text("utf-8")) for p in a.runs]
-    md = run.summary_md(runs)
+    made = [r for r in runs if r.get("set") == generate.SET]
+    mined = [r for r in runs if r.get("set") != generate.SET]
+    parts = [run.summary_md(mined)] if mined else []
+    md = "\n".join([*parts, *([generate.report_md(made)] if made else [])])
     if a.out:
         Path(a.out).parent.mkdir(parents=True, exist_ok=True)
         Path(a.out).write_text(md, "utf-8")
@@ -444,6 +560,39 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("runs", nargs="+")
     s.add_argument("--price-model", default="claude-opus-5-5")
     s.set_defaults(fn=cmd_estimate)
+    s = sub.add_parser("generate", help="projects built by `llm-gate new`, judged by hidden checks")
+    s.add_argument("--cases", nargs="+", default=[], metavar="ID", help="default: all")
+    s.add_argument("--list", action="store_true", help="show the cases and run nothing")
+    s.add_argument(
+        "--arms",
+        nargs="+",
+        choices=generate.ARMS,
+        default=["local"],
+        help="local models only, or with Claude allowed (default: local)",
+    )
+    s.add_argument("--repeats", type=int, default=3)
+    s.add_argument("--start-repeat", type=int, default=1, help="number of the first repeat")
+    s.add_argument(
+        "--allow-setup",
+        action="store_true",
+        help="approve the cases' setup commands (they run code from the network)",
+    )
+    s.add_argument(
+        "--privacy",
+        choices=("private", "shareable"),
+        default="private",
+        help="the projects' class; the arm `claude` needs shareable",
+    )
+    s.add_argument("-m", "--model", default="", help="the fast local model")
+    s.add_argument("--deep-model", default=None, help="the deep local model ('' = none)")
+    s.add_argument(
+        "--knowledge",
+        action="store_true",
+        help="let the agents search the knowledge base (it may hold these cases)",
+    )
+    s.add_argument("--no-probes", action="store_true")
+    s.add_argument("--keep", action="store_true", help="keep the generated projects")
+    s.set_defaults(fn=cmd_generate)
     a = p.parse_args(argv)
     return int(a.fn(a))
 

@@ -14,6 +14,9 @@ and writes one comparable JSON result per run plus a short markdown summary.
 * :mod:`.agent` — one fixed, simple tool loop (view, search, edit, run tests,
   optional ``search_knowledge``) identical for every model.
 * :mod:`.score`, :mod:`.run` — scoring, runs, repeats, summaries.
+* :mod:`.cases`, :mod:`.generate`, :mod:`.blackbox` — the generation benchmark:
+  ``llm-gate new`` on synthetic specifications, judged by hidden checks. It uses
+  neither the lock nor the mined tasks.
 * :mod:`.settings`, :mod:`.cli` — directories, ``agent.yaml eval``, the
   ``llm-gate-eval`` command.
 

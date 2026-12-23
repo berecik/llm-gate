@@ -1,0 +1,101 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+version: 1
+id: todo-web
+title: A to-do API with a web client (Python and Node)
+language: python
+spec:
+  name: todo-web
+  summary: A to-do list with an HTTP API and a small web page.
+  services:
+    - id: api
+      path: api
+      stack: Python 3, FastAPI, uvicorn, pytest, ruff
+      role: keeps the to-dos in memory and serves them over HTTP
+    - id: web
+      path: web
+      stack: Node.js standard library (no packages), plain HTML and JavaScript, node --test
+      role: serves the page and passes the page's requests on to the API
+      depends_on: [api]
+  contracts:
+    - {path: contracts/todo.yaml, provider: api, consumers: [web]}
+  features:
+    - id: f1
+      text: The API adds and lists to-dos.
+      acceptance:
+        - 'api: POST /todos with {"title": "milk"} answers 201 with {"id": number, "title": "milk"}; without a title it answers 422'
+        - "api: GET /todos answers 200 with a JSON list of all to-dos"
+    - id: f2
+      text: The page.
+      acceptance:
+        - 'web: GET / answers 200 with the header Content-Type text/html; the page holds a form with id="new-todo", a list with id="todos", and loads /app.js'
+        - "web: GET /app.js answers 200 with the script, which uses /api/todos"
+        - "web: GET /missing answers 404"
+    - id: f3
+      text: The page's requests reach the API.
+      acceptance:
+        - "web: GET /api/todos and POST /api/todos are passed on to /todos of the API; the API's status and JSON body come back unchanged"
+  constraints:
+    - "api is started in the folder api with `.venv/bin/python -m todo_api`, web in the folder web with `node server.mjs`"
+    - Both listen on 127.0.0.1 and the port in the environment variable PORT; web finds the API at the address in API_URL (for example http://127.0.0.1:9000)
+    - "Both: GET /health answers 200"
+  setup:
+    - {command: uv init --bare --name todo-api, cwd: api, why: the project file of the API}
+    - {command: uv add fastapi uvicorn, cwd: api, why: run-time dependencies}
+    - {command: uv add --dev pytest httpx ruff, cwd: api, why: tests and linter}
+start:
+  - service: api
+    command: .venv/bin/python -m todo_api
+    port_env: PORT
+    ready: {path: /health, status: 200}
+  - service: web
+    command: node server.mjs
+    port_env: PORT
+    env: {API_URL: "${api.url}"}
+    ready: {path: /health, status: 200}
+rebuild:
+  - {command: uv sync --locked, cwd: api}
+checks:
+  - id: api-add-and-list
+    feature: f1
+    steps:
+      - request: {to: api, method: POST, path: /todos, json: {title: direct}}
+        expect: {status: 201, json: {title: direct}, save: {id: id}}
+      - request: {to: api, method: GET, path: /todos}
+        expect: {status: 200, json_contains: {id: "${id}", title: direct}}
+  - id: api-no-title
+    feature: f1
+    steps:
+      - request: {to: api, method: POST, path: /todos, json: {}}
+        expect: {status: 422}
+  - id: page
+    feature: f2
+    steps:
+      - request: {to: web, method: GET, path: /}
+        expect:
+          status: 200
+          headers: {Content-Type: text/html}
+          body_contains: ['id="new-todo"', 'id="todos"', /app.js]
+  - id: script
+    feature: f2
+    steps:
+      - request: {to: web, method: GET, path: /app.js}
+        expect: {status: 200, body_contains: [/api/todos]}
+  - id: unknown-page
+    feature: f2
+    steps:
+      - request: {to: web, method: GET, path: /missing}
+        expect: {status: 404}
+  - id: through-the-web-service
+    feature: f3
+    steps:
+      - request: {to: web, method: POST, path: /api/todos, json: {title: passed on}}
+        expect: {status: 201, json: {title: passed on}, save: {id: id}}
+      - request: {to: api, method: GET, path: /todos}
+        expect: {status: 200, json_contains: {id: "${id}", title: passed on}}
+      - request: {to: web, method: GET, path: /api/todos}
+        expect: {status: 200, json_contains: {id: "${id}", title: passed on}}
+  - id: errors-come-back
+    feature: f3
+    steps:
+      - request: {to: web, method: POST, path: /api/todos, json: {}}
+        expect: {status: 422}

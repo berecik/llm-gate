@@ -1,0 +1,111 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+version: 1
+id: shop-services
+title: Two services that share a contract (Python, FastAPI)
+language: python
+spec:
+  name: shop-services
+  summary: A product catalogue and an order service that asks it for prices.
+  services:
+    - id: catalog
+      path: catalog
+      stack: Python 3, FastAPI, uvicorn, pytest, ruff
+      role: keeps products and prices in memory
+    - id: orders
+      path: orders
+      stack: Python 3, FastAPI, uvicorn, httpx, pytest, ruff
+      role: takes orders and works out their total from the catalogue's prices
+      depends_on: [catalog]
+  contracts:
+    - {path: contracts/catalog.yaml, provider: catalog, consumers: [orders]}
+  features:
+    - id: f1
+      text: The catalogue keeps products.
+      acceptance:
+        - 'catalog: PUT /products/{sku} with {"name": "nut", "price_cents": 25} answers 200 with {"sku", "name", "price_cents"}; the same sku again replaces the product'
+        - "catalog: GET /products/{sku} answers 200 with the product, or 404 when there is none"
+        - "catalog: a negative price_cents answers 422"
+    - id: f2
+      text: Orders are priced from the catalogue.
+      acceptance:
+        - 'orders: POST /orders with {"sku": "nut", "quantity": 4} answers 201 with {"id", "sku", "quantity", "total_cents"}; total_cents is quantity times the price the catalogue has at that moment'
+        - "orders: GET /orders/{id} answers 200 with the order as it was made, also after the price has changed, or 404 when there is none"
+    - id: f3
+      text: Orders that cannot be made.
+      acceptance:
+        - "orders: POST /orders with a sku the catalogue does not know answers 422"
+        - "orders: POST /orders with a quantity below 1 answers 422"
+  constraints:
+    - "catalog is started in the folder catalog with `.venv/bin/python -m catalog`, orders in the folder orders with `.venv/bin/python -m orders`"
+    - Both listen on 127.0.0.1 and the port in the environment variable PORT; orders finds the catalogue at the address in CATALOG_URL (for example http://127.0.0.1:9000)
+    - "Both: GET /health answers 200"
+  setup:
+    - {command: uv init --bare --name catalog, cwd: catalog, why: the project file of the catalogue}
+    - {command: uv add fastapi uvicorn, cwd: catalog, why: run-time dependencies}
+    - {command: uv add --dev pytest httpx ruff, cwd: catalog, why: tests and linter}
+    - {command: uv init --bare --name orders, cwd: orders, why: the project file of the orders}
+    - {command: uv add fastapi uvicorn httpx, cwd: orders, why: run-time dependencies}
+    - {command: uv add --dev pytest ruff, cwd: orders, why: tests and linter}
+start:
+  - service: catalog
+    command: .venv/bin/python -m catalog
+    port_env: PORT
+    ready: {path: /health, status: 200}
+  - service: orders
+    command: .venv/bin/python -m orders
+    port_env: PORT
+    env: {CATALOG_URL: "${catalog.url}"}
+    ready: {path: /health, status: 200}
+rebuild:
+  - {command: uv sync --locked, cwd: catalog}
+  - {command: uv sync --locked, cwd: orders}
+checks:
+  - id: product
+    feature: f1
+    steps:
+      - request: {to: catalog, method: PUT, path: /products/washer, json: {name: washer, price_cents: 5}}
+        expect: {status: 200, json: {sku: washer, name: washer, price_cents: 5}}
+      - request: {to: catalog, method: PUT, path: /products/washer, json: {name: washer, price_cents: 7}}
+        expect: {status: 200}
+      - request: {to: catalog, method: GET, path: /products/washer}
+        expect: {status: 200, json: {price_cents: 7}}
+  - id: unknown-product
+    feature: f1
+    steps:
+      - request: {to: catalog, method: GET, path: /products/none}
+        expect: {status: 404}
+  - id: negative-price
+    feature: f1
+    steps:
+      - request: {to: catalog, method: PUT, path: /products/bad, json: {name: bad, price_cents: -1}}
+        expect: {status: 422}
+  - id: order
+    feature: f2
+    steps:
+      - request: {to: catalog, method: PUT, path: /products/bolt, json: {name: bolt, price_cents: 30}}
+        expect: {status: 200}
+      - request: {to: orders, method: POST, path: /orders, json: {sku: bolt, quantity: 4}}
+        expect: {status: 201, json: {sku: bolt, quantity: 4, total_cents: 120}, save: {id: id}}
+      - request: {to: catalog, method: PUT, path: /products/bolt, json: {name: bolt, price_cents: 50}}
+        expect: {status: 200}
+      - request: {to: orders, method: GET, path: "/orders/${id}"}
+        expect: {status: 200, json: {id: "${id}", total_cents: 120}}
+      - request: {to: orders, method: POST, path: /orders, json: {sku: bolt, quantity: 1}}
+        expect: {status: 201, json: {total_cents: 50}}
+  - id: unknown-order
+    feature: f2
+    steps:
+      - request: {to: orders, method: GET, path: /orders/999999}
+        expect: {status: 404}
+  - id: unknown-sku
+    feature: f3
+    steps:
+      - request: {to: orders, method: POST, path: /orders, json: {sku: none, quantity: 1}}
+        expect: {status: 422}
+  - id: zero-quantity
+    feature: f3
+    steps:
+      - request: {to: catalog, method: PUT, path: /products/pin, json: {name: pin, price_cents: 1}}
+        expect: {status: 200}
+      - request: {to: orders, method: POST, path: /orders, json: {sku: pin, quantity: 0}}
+        expect: {status: 422}

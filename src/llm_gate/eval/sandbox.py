@@ -109,20 +109,23 @@ def run(
     env: Mapping[str, str] | None = None,
     cwd: Path | None = None,
     output_limit: int = OUTPUT_LIMIT,
+    stdin: bytes | None = None,
 ) -> Result:
-    """Run ``cmd`` sandboxed; output is truncated to its last ``output_limit`` chars."""
+    """Run ``cmd`` sandboxed; output is truncated to its last ``output_limit`` chars.
+    ``stdin`` is what the command reads (default: the caller's own input)."""
     import time
 
     full = argv(workdir, cmd, ro=ro, env=env, cwd=cwd)
     t0 = time.monotonic()
     proc = subprocess.Popen(
         full,
+        stdin=None if stdin is None else subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         start_new_session=True,
     )
     try:
-        raw, _ = proc.communicate(timeout=timeout_s)
+        raw, _ = proc.communicate(stdin, timeout=timeout_s)
         timed_out = False
     except subprocess.TimeoutExpired:
         try:

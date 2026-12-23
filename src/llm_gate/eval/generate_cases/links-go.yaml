@@ -1,0 +1,91 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+version: 1
+id: links-go
+title: A link shortener's HTTP API (Go, standard library)
+language: go
+spec:
+  name: links
+  summary: A small HTTP API that gives long links a short code and redirects to them.
+  services:
+    - id: api
+      path: api
+      stack: Go, standard library only (net/http), go test
+      role: keeps the links in memory and serves them over HTTP
+  features:
+    - id: f1
+      text: Shorten a link.
+      acceptance:
+        - 'POST /links with {"url": "https://example.org/a"} answers 201 with {"code": text, "url": the same url, "hits": 0}'
+        - POST /links with a body that is not JSON, without a url, or with a url that does not begin with http:// or https:// answers 400
+    - id: f2
+      text: Follow a link.
+      acceptance:
+        - GET /r/{code} answers 302 with the url in the header Location, or 404 when the code is unknown
+    - id: f3
+      text: Look at a link.
+      acceptance:
+        - GET /links/{code} answers 200 with code, url and hits, the number of times GET /r/{code} was followed; 404 when the code is unknown
+  constraints:
+    - "The service is started in the folder api with `go run .`; it listens on 127.0.0.1 and the port in the environment variable PORT"
+    - GET /health answers 200
+    - no dependencies outside the standard library
+  setup:
+    - {command: go mod init links, cwd: api, why: the module file}
+start:
+  - service: api
+    command: go run .
+    port_env: PORT
+    ready: {path: /health, status: 200}
+rebuild:
+  - {command: go build ./..., cwd: api}
+checks:
+  - id: shorten
+    feature: f1
+    steps:
+      - request: {to: api, method: POST, path: /links, json: {url: "https://example.org/a"}}
+        expect: {status: 201, json: {url: "https://example.org/a", hits: 0}, save: {code: code}}
+      - request: {to: api, method: GET, path: "/links/${code}"}
+        expect: {status: 200, json: {code: "${code}", url: "https://example.org/a", hits: 0}}
+  - id: not-json
+    feature: f1
+    steps:
+      - request: {to: api, method: POST, path: /links, body: "{half"}
+        expect: {status: 400}
+  - id: no-url
+    feature: f1
+    steps:
+      - request: {to: api, method: POST, path: /links, json: {}}
+        expect: {status: 400}
+  - id: wrong-scheme
+    feature: f1
+    steps:
+      - request: {to: api, method: POST, path: /links, json: {url: "ftp://example.org/a"}}
+        expect: {status: 400}
+  - id: redirect
+    feature: f2
+    steps:
+      - request: {to: api, method: POST, path: /links, json: {url: "http://example.org/b?c=d"}}
+        expect: {status: 201, save: {code: code}}
+      - request: {to: api, method: GET, path: "/r/${code}"}
+        expect: {status: 302, headers: {Location: "http://example.org/b?c=d"}}
+  - id: unknown-redirect
+    feature: f2
+    steps:
+      - request: {to: api, method: GET, path: /r/none-such}
+        expect: {status: 404}
+  - id: hits
+    feature: f3
+    steps:
+      - request: {to: api, method: POST, path: /links, json: {url: "https://example.org/hits"}}
+        expect: {status: 201, save: {code: code}}
+      - request: {to: api, method: GET, path: "/r/${code}"}
+        expect: {status: 302}
+      - request: {to: api, method: GET, path: "/r/${code}"}
+        expect: {status: 302}
+      - request: {to: api, method: GET, path: "/links/${code}"}
+        expect: {status: 200, json: {hits: 2}}
+  - id: unknown-link
+    feature: f3
+    steps:
+      - request: {to: api, method: GET, path: /links/none-such}
+        expect: {status: 404}

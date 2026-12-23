@@ -27,6 +27,10 @@ test. What it does not do yet:
   Claude with tools, booked in the spend ledger, on tasks from shareable
   repositories only, with a cap per run ([EVAL.md](EVAL.md) §5). It is off by
   default and unit-tested with a fake API; no paid run has been made.
+* **Generated projects are not yet measured.** `llm-gate-eval generate` ([EVAL.md](EVAL.md)
+  §8) judges what `llm-gate new` builds from five synthetic specifications by
+  hidden checks. It is built and unit-tested with fakes; no live run has been
+  made. Five cases are a start, and a Rust case is missing.
 * **No schedule.** Runs are started by hand; the continuous loop (§4) is
   where it would run nightly as a gate.
 
@@ -65,9 +69,9 @@ when needed, on the subscription first; one policy for `llm-gate code
 ([LADDER.md](LADDER.md)) is built: `llm-gate code --ladder` has a planner split
 a job into tasks, runs each as a cascade, and checks and reviews the whole.
 On top of both, `llm-gate new` ([NEW-PROJECT.md](NEW-PROJECT.md)) is built: a
-new project after a conversation. To come there: a benchmark of synthetic
-specifications with hidden acceptance tests, a command to add a service, and
-approving new dependencies during the build.
+new project after a conversation. To come there: a first live run of its
+benchmark (§1), a command to add a service, and approving new dependencies
+during the build.
 Still to come: measuring how well jobs are split, by Claude and by a local
 model; measuring it live against
 Claude alone on the same tasks, tuning the thresholds from those

@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+version: 1
+id: csv-sum
+title: A command-line tool (Python, standard library)
+language: python
+command: python3 csvsum.py
+spec:
+  name: csvsum
+  summary: A command that adds up one column of a CSV file.
+  services:
+    - id: cli
+      path: .
+      stack: Python 3 standard library, unittest
+      role: "the command `python3 csvsum.py FILE COLUMN [--by COLUMN]`, run in the project's root"
+  features:
+    - id: f1
+      text: Add up a column that is chosen by its name in the header line.
+      acceptance:
+        - "`python3 csvsum.py FILE COLUMN` prints the sum with exactly two decimals, nothing else, and exits 0"
+        - Quoted fields that hold a comma are read as one field
+        - Empty cells count as 0
+    - id: f2
+      text: Sums per group.
+      acceptance:
+        - "with `--by COLUMN` it prints one line `VALUE,SUM` for every value of that column, sorted by the value, sums with two decimals, and exits 0"
+    - id: f3
+      text: Clear errors.
+      acceptance:
+        - "a file that does not exist: prints `no such file` on standard error, nothing on standard output, and exits 2"
+        - "a column that is not in the header: prints `no such column` on standard error and exits 2"
+        - "a cell that is not a number: prints `not a number` on standard error and exits 3"
+  constraints:
+    - no dependencies
+checks:
+  - id: sum
+    feature: f1
+    steps:
+      - run: {args: "${tmp}/a.csv price", files: {a.csv: "name,price\nnut,1.5\nbolt,2.25\n"}}
+        expect: {exit: 0, stdout: "3.75"}
+  - id: sum-second-file
+    feature: f1
+    steps:
+      - run: {args: "${tmp}/b.csv n", files: {b.csv: "n,m\n-4,1\n10,1\n"}}
+        expect: {exit: 0, stdout: "6.00"}
+  - id: quoted-comma
+    feature: f1
+    steps:
+      - run: {args: "${tmp}/a.csv price", files: {a.csv: "name,price\n\"nut, small\",2\nbolt,3\n"}}
+        expect: {exit: 0, stdout: "5.00"}
+  - id: empty-cells
+    feature: f1
+    steps:
+      - run: {args: "${tmp}/a.csv price", files: {a.csv: "name,price\nnut,\nbolt,3\n"}}
+        expect: {exit: 0, stdout: "3.00"}
+  - id: groups
+    feature: f2
+    steps:
+      - run: {args: "${tmp}/a.csv price --by kind", files: {a.csv: "kind,price\nsteel,1\nbrass,2\nsteel,3.5\n"}}
+        expect: {exit: 0, stdout: "brass,2.00\nsteel,4.50"}
+  - id: missing-file
+    feature: f3
+    steps:
+      - run: {args: "${tmp}/none.csv price"}
+        expect: {exit: 2, stdout: "", stderr_contains: [no such file]}
+  - id: missing-column
+    feature: f3
+    steps:
+      - run: {args: "${tmp}/a.csv weight", files: {a.csv: "name,price\nnut,1\n"}}
+        expect: {exit: 2, stderr_contains: [no such column]}
+  - id: not-a-number
+    feature: f3
+    steps:
+      - run: {args: "${tmp}/a.csv price", files: {a.csv: "name,price\nnut,cheap\n"}}
+        expect: {exit: 3, stderr_contains: [not a number]}

@@ -1,0 +1,115 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+version: 1
+id: todo-api
+title: A to-do HTTP API (Python, FastAPI)
+language: python
+spec:
+  name: todo-api
+  summary: A small HTTP API that keeps a to-do list in memory.
+  services:
+    - id: api
+      path: api
+      stack: Python 3, FastAPI, uvicorn, pytest, ruff
+      role: serves the to-do list over HTTP
+  features:
+    - id: f1
+      text: Add a to-do.
+      acceptance:
+        - 'POST /todos with {"title": "milk"} answers 201 with {"id": number, "title": "milk", "done": false}'
+        - POST /todos without a title, or with a title that is empty or only spaces, answers 422
+    - id: f2
+      text: Read to-dos.
+      acceptance:
+        - GET /todos answers 200 with a JSON list of all to-dos, the oldest first
+        - GET /todos/{id} answers 200 with the to-do, or 404 when there is none with that id
+    - id: f3
+      text: Finish and delete to-dos.
+      acceptance:
+        - 'PATCH /todos/{id} with {"done": true} answers 200 with the changed to-do, or 404 when there is none'
+        - DELETE /todos/{id} answers 204, and 404 when there is none; afterwards GET /todos/{id} answers 404
+    - id: f4
+      text: Filter the list.
+      acceptance:
+        - GET /todos?done=true answers only the finished to-dos, GET /todos?done=false only the others
+  constraints:
+    - "The service is started in the folder api with `.venv/bin/python -m todo_api`; it listens on 127.0.0.1 and the port in the environment variable PORT"
+    - GET /health answers 200
+  setup:
+    - {command: uv init --bare --name todo-api, cwd: api, why: the project file}
+    - {command: uv add fastapi uvicorn, cwd: api, why: run-time dependencies}
+    - {command: uv add --dev pytest httpx ruff, cwd: api, why: tests and linter}
+start:
+  - service: api
+    command: .venv/bin/python -m todo_api
+    port_env: PORT
+    ready: {path: /health, status: 200}
+rebuild:
+  - {command: uv sync --locked, cwd: api}
+checks:
+  - id: add
+    feature: f1
+    steps:
+      - request: {to: api, method: POST, path: /todos, json: {title: write tests}}
+        expect: {status: 201, json: {title: write tests, done: false}, save: {id: id}}
+      - request: {to: api, method: GET, path: "/todos/${id}"}
+        expect: {status: 200, json: {id: "${id}", title: write tests, done: false}}
+  - id: no-title
+    feature: f1
+    steps:
+      - request: {to: api, method: POST, path: /todos, json: {}}
+        expect: {status: 422}
+  - id: blank-title
+    feature: f1
+    steps:
+      - request: {to: api, method: POST, path: /todos, json: {title: "   "}}
+        expect: {status: 422}
+  - id: listed
+    feature: f2
+    steps:
+      - request: {to: api, method: POST, path: /todos, json: {title: listed}}
+        expect: {status: 201, save: {id: id}}
+      - request: {to: api, method: GET, path: /todos}
+        expect: {status: 200, json_contains: {id: "${id}", title: listed}}
+  - id: unknown-id
+    feature: f2
+    steps:
+      - request: {to: api, method: GET, path: /todos/999999}
+        expect: {status: 404}
+  - id: finish
+    feature: f3
+    steps:
+      - request: {to: api, method: POST, path: /todos, json: {title: finish me}}
+        expect: {status: 201, save: {id: id}}
+      - request: {to: api, method: PATCH, path: "/todos/${id}", json: {done: true}}
+        expect: {status: 200, json: {id: "${id}", title: finish me, done: true}}
+      - request: {to: api, method: GET, path: "/todos/${id}"}
+        expect: {status: 200, json: {done: true}}
+  - id: finish-unknown
+    feature: f3
+    steps:
+      - request: {to: api, method: PATCH, path: /todos/999999, json: {done: true}}
+        expect: {status: 404}
+  - id: delete
+    feature: f3
+    steps:
+      - request: {to: api, method: POST, path: /todos, json: {title: delete me}}
+        expect: {status: 201, save: {id: id}}
+      - request: {to: api, method: DELETE, path: "/todos/${id}"}
+        expect: {status: 204}
+      - request: {to: api, method: GET, path: "/todos/${id}"}
+        expect: {status: 404}
+      - request: {to: api, method: DELETE, path: "/todos/${id}"}
+        expect: {status: 404}
+  - id: filter
+    feature: f4
+    steps:
+      - request: {to: api, method: POST, path: /todos, json: {title: open one}}
+        expect: {status: 201, save: {open: id}}
+      - request: {to: api, method: POST, path: /todos, json: {title: finished one}}
+        expect: {status: 201, save: {id: id}}
+      - request: {to: api, method: PATCH, path: "/todos/${id}", json: {done: true}}
+        expect: {status: 200}
+      - request: {to: api, method: GET, path: "/todos?done=true"}
+        expect: {status: 200, json_contains: {id: "${id}", done: true}, json_lacks: {done: false}}
+      - request: {to: api, method: GET, path: "/todos?done=false"}
+        expect: {status: 200, json_contains: {id: "${open}", done: false}, json_lacks: {done: true}}

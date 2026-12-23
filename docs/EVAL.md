@@ -8,7 +8,12 @@ models passes through: a new model, a fine-tuned adapter, a retrieval change.
 It talks to the gate over HTTP only (`POST /v1/chat/completions`, and
 `POST /v1/rag/search` in the `+rag` arm), so it measures what an agent would
 see, whatever upstream serves the name. Code: `src/llm_gate/eval/`; tests:
-`tests/test_eval.py`, `tests/test_eval_languages.py`, `tests/test_eval_cloud.py`.
+`tests/test_eval.py`, `tests/test_eval_languages.py`, `tests/test_eval_cloud.py`,
+`tests/test_eval_generate.py`.
+
+A second set type, `llm-gate-eval generate` (§8), measures `llm-gate new`: whole
+projects built from synthetic specifications and judged by hidden checks. It
+uses neither the held-out lock nor the mined tasks.
 
 **What it is not (yet).** Commit tasks exist for Python, Rust, Go, JavaScript
 and TypeScript (§3); other languages are counted and dropped, and function and
@@ -281,6 +286,8 @@ Claude rejects sampling fields, so temperature, top_p and seed do not apply
 | `smoke` | `{commit: 6, function: 8, question: 8}` | tasks per kind in the smoke subset |
 | `manifest` | `''` = `<state>/corpus/manifest.jsonl` | the project manifest |
 | `rag_exclude_paths` | `["/_test_projects/", "/.claude/worktrees/"]` | path segments of scratch copies `search_knowledge` never shows |
+| `generate.cases_dir` | `''` = the shipped cases | a folder with generation cases of your own (§8) |
+| `generate.start_timeout_s`, `check_timeout_s`, `own_timeout_s` | 120, 20, 900 | seconds until a service answers; per step of a hidden check; per make target of the project |
 
 The gate is found as for `llm-gate code`: `--gateway`, else `LLM_GATE_URL`,
 else the first of `gate_urls`, else `http://127.0.0.1:<gateway.port>` (not
@@ -306,3 +313,133 @@ tasks are within noise — look at the [min–max] over repeats. The similarity
 metric rewards looking like the original, not being correct. Questions are
 only asked about repositories your knowledge base indexes, so they say little
 about the rest.
+
+## 8. Generated projects: `llm-gate-eval generate`
+
+[`llm-gate new`](NEW-PROJECT.md) builds a project whose tests are written by the
+same models as its code. This benchmark judges such projects by checks the
+generator never sees.
+
+```sh
+llm-gate-eval generate --list                                 # the cases; runs nothing
+llm-gate-eval generate --cases csv-sum --repeats 1 --keep     # the smallest run
+llm-gate-eval generate --allow-setup                          # all five, local models, 3 repeats
+llm-gate-eval generate --allow-setup --privacy shareable --arms local claude
+llm-gate-eval report <eval dir>/runs/*_new-*.json             # the table over runs
+```
+
+| Option | |
+|---|---|
+| `--cases ID …` | default: all |
+| `--arms local claude` | `local` (default) passes `--local-only` to the generator; `claude` leaves it out. The benchmark itself calls no model |
+| `--repeats N`, `--start-repeat N` | default 3, from 1 |
+| `--allow-setup` | your approval of the cases' setup and rebuild commands, which run code from the network. Without it the run refuses and lists them |
+| `--privacy` | `private` (default) or `shareable`; the arm `claude` is refused for `private` |
+| `-m`, `--deep-model` | the local models (default: `cascade.models`); they must be in `eval.models` |
+| `--knowledge` | let the local agents search the knowledge base; off by default, see the limits |
+| `--no-probes`, `--keep` | leave the probes out; keep the generated projects (`kept` in the result) |
+
+It needs bubblewrap, `git`, `make`, `python3` in `/usr/bin`, what the chosen
+cases use (`uv`, `node`, `go`) and a gate that serves the models. Paid API calls
+are possible in the arm `claude` only when you enabled `cascade.api_backup`.
+
+**What happens to a case.** The specification alone is written to a fresh folder
+under `<eval work>/generate`, which must not be inside a git repository, and
+`llm-gate new --spec` builds the project there. The rest runs in the sandbox of §4
+without a network, each step on a restored copy of the finished project:
+
+1. **Own checks**: `make check`, `make smoke`, `make acceptance`. `own_rate` is
+   the share of passed tests in `check` and `acceptance`, counted from the
+   runners' summaries; a red target that names no failed test counts as one.
+2. **Hidden checks**: the services are started with the specification's commands;
+   `hidden_rate` is the share of checks that pass. A check that could not run did
+   not pass. A project whose generation failed is judged as it was left.
+3. **The gap** = `own_rate` − `hidden_rate`. Above zero, the project believes
+   itself better than it is. This is the number the benchmark exists for.
+4. **Rebuild**: a clone of what is committed, the case's `rebuild` commands (with
+   the network, in the setup's sandbox and package cache), the hidden checks
+   again. `ok` when every check that passed before passes again; `null` when the
+   setup stage was not finished. `lockfile` says whether there was one.
+5. **Probes**: the program that the specification's start command names is
+   replaced by a wrapper that is broken for that command only, and the targets
+   that were green run again. Services: `stopped` (ends at once), `http-500`
+   (answers its health path, everything else with 500). Tools: `fails` (exit 1),
+   `silent` (exit 0, no output). `noticed` = a green target turns red; `missed` =
+   all stay green although the broken program ran; `not_reached` = they never
+   start the program that way, so the probe says nothing; `no_baseline` = nothing
+   was green.
+
+**Result files** are those of §6, one per arm and repeat, with `set: generate`
+and without a `lock_id`. `taskset_sha` is a hash of the cases; `report` warns when
+runs differ in it, in the privacy class or in the limits. Each result adds
+`hidden`, `own`, `gap`, `rebuild`, `probes` and `generation` (status, stages and
+their seconds, `stage_reached`, `highest_level`, `supervisor_calls`, `refusals`,
+`wall_s`). A generation that never started, or a failure of the harness, is an
+`error` and is left out of the means.
+
+### A case
+
+One YAML file, with the specification in the format of
+[NEW-PROJECT.md](NEW-PROJECT.md) §3 (without `privacy`):
+
+```yaml
+version: 1
+id: echo
+title: A tiny service
+language: python
+spec: {…}
+start:                       # services; a tool has `command: python3 tool.py` instead
+- {service: api, command: python3 server.py, port_env: PORT, ready: {path: /health, status: 200}}
+rebuild:                     # after a clean clone
+- {command: uv sync --locked, cwd: api}
+checks:
+- id: greet
+  feature: f1
+  steps:
+  - request: {to: api, method: POST, path: /names, json: {name: ann}}
+    expect: {status: 201, json: {name: ann}, save: {id: id}}
+  - request: {to: api, method: GET, path: "/names/${id}"}
+    expect: {status: 200}
+```
+
+* `start`: the command runs in the service's folder; `env` may use
+  `${service.url}` of another service.
+* `request`: `to`, `method`, `path`, `headers`, `json` or `body`. `expect`:
+  `status`, `headers` (contained in), `body_contains`, `json` (an object may have
+  more keys), `json_contains` / `json_lacks` (an item of a list), `save` (a field
+  under a name for later steps). Redirects are not followed.
+* `run` (tools): `args`, `stdin`, `files` (made in `${tmp}`). `expect`: `exit`,
+  `stdout`, `stdout_contains`, `stderr_contains`.
+
+Loading refuses a case whose specification does not name the start command, a
+variable, a route, a status, a field, an option or an exit code that the checks
+use, and one with a feature that no check covers. Services of one case share a
+running state, so a check must make the data it looks at.
+
+### What it can and cannot tell
+
+* **Not yet run on live models.** The hidden checks are proved passable by
+  hand-written reference programs; the setup commands that need packages from the
+  network have not been run.
+* **Five tiny cases prove little.** They can show that something is broken, not
+  that generated projects are good. With three repeats, look at the [min–max].
+* Hidden checks cover only what the specification fixes: behaviour from outside.
+  Code quality, security, the look of the page and what its script does in a
+  browser are not judged. Loading compares words, so whether the text really says
+  what a check asks for stays the author's job.
+* The probes are coarse. They show that the project's tests talk to the program
+  and look at its answers, not that they would catch a subtle error. A test that
+  starts the program in another way, or loads it as a module, is `not_reached`.
+* The checks are hidden from the prompt, not secret. They are in this public
+  repository, so a model may have been trained on them, Claude or a command of an
+  agent could read the installed package, and a knowledge base that indexes this
+  repository holds them; that is why `--knowledge` is off. For a stronger test
+  keep cases of your own outside the index (`generate.cases_dir`).
+* The Go case has no dependencies and so no lock file; the rebuild uses llm-gate's
+  package cache, so it proves the lock file, not the download.
+* `refusals` holds the installs that agents wanted and refused setup commands; the
+  generator does not report other refused tool calls.
+* A toolchain that needs a writable home of its own (`cargo` with dependencies) is
+  not prepared for the sandbox; there is no Rust case.
+* Each run adds the temporary folders to `<state>/agent/privacy.jsonl`, as every
+  `llm-gate new` does.
