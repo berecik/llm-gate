@@ -1,0 +1,137 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# llm.yaml — models, routing, the gateway and the Claude budget.
+#
+# Shipped defaults. Override any key in /etc/llm-gate/llm.yaml or
+# ~/.config/llm-gate/llm.yaml (a deep merge: list only what you change).
+# Reference: docs/CONFIGURATION.md.
+
+version: 1
+
+# The in-process llama.cpp model (backend names bielik-1.5b / bielik-4.5b,
+# the `local` extra). Model files live under <state>/models/llm/<name>/ or
+# LLM_GATE_MODELS_DIR. Unused unless a routing chain names a local backend.
+active_model: bielik-1.5b-v3-instruct-q4_k_m
+system_prompt: |
+  You are a helpful assistant. Answer briefly and plainly, in the language of
+  the question. If you don't know, say so.
+
+# Sampling (llama.cpp backend).
+temperature: 0.4
+top_p: 0.9
+top_k: 40
+repeat_penalty: 1.1
+seed: 0
+max_tokens_per_reply: 256
+n_ctx: 4096
+
+cpu:
+  threads: 4
+  n_batch: 256
+  use_mmap: true
+  use_mlock: false
+
+# GGUF catalogue for the llama.cpp backend (file names under
+# <models>/llm/<name>/). Add your own entries the same way.
+models:
+  bielik-1.5b-v3-instruct-q4_k_m:
+    cpu:
+      file: Bielik-1.5B-v3.0-Instruct-Q4_K_M.gguf
+      download_url: https://huggingface.co/second-state/Bielik-1.5B-v3.0-Instruct-GGUF/resolve/main/Bielik-1.5B-v3.0-Instruct-Q4_K_M.gguf
+  bielik-4.5b-v3-instruct-q6_k:
+    cpu:
+      file: Bielik-4.5B-v3.0-Instruct-Q6_K.gguf
+      download_url: https://huggingface.co/second-state/Bielik-4.5B-v3.0-Instruct-GGUF/resolve/main/Bielik-4.5B-v3.0-Instruct-Q6_K.gguf
+
+# Task-based routing. Each task lists backends to try IN ORDER; the first
+# available one answers. Built-in backend names:
+#   bielik-1.5b, bielik-4.5b  in-process llama.cpp (model from `backends`)
+#   ollama-11b                an Ollama server (URL from mesh.yaml, else
+#                             LLM_GATE_OLLAMA_URL)
+#   gpt-5.5                   OpenAI (needs OPENAI_API_KEY)
+#   claude                    Anthropic (needs ANTHROPIC_API_KEY, `cloud` extra)
+#   <anything else>           a mesh.yaml `llm` resource of kind: openai
+# A `backends` entry with `kind: claude` is another Claude configuration, e.g.
+#   claude-ide: { kind: claude, max_tokens: 8192, effort: medium, purpose: ide }
+# A backend marked `cloud: true` is treated as a cloud service for privacy.
+#
+# Example for a site with a GPU box and a laptop in its mesh:
+#   open_qa: [claude, gpt-5.5, laptop-big-model, ollama-11b]
+#   code:    [claude-ide, gpt-5.5, laptop-big-model]
+routing:
+  single_local_model: true      # evict one in-process model before loading another
+  ollama_probe_ttl_s: 30
+  tasks:
+    command:   [ollama-11b, bielik-1.5b]
+    recommend: [ollama-11b, bielik-1.5b]
+    open_qa:   [ollama-11b, bielik-1.5b]
+    code:      [ollama-11b, bielik-1.5b]
+  # Where a plain conversation reply comes from. Empty: the command chain's own
+  # answer. `open_qa`: a chat-only answer is re-asked on the open_qa chain.
+  chat_task: ""
+  backends:
+    bielik-1.5b:  { model: bielik-1.5b-v3-instruct-q4_k_m, max_tokens: 192 }
+    bielik-4.5b:  { model: bielik-4.5b-v3-instruct-q6_k, max_tokens: 320 }
+    ollama-11b:   { max_tokens: 512 }
+    gpt-5.5:      { max_tokens: 512 }
+    claude:       { max_tokens: 512 }
+
+# Claude spend ledger and allowance. Without a `budget` block nothing is
+# metered. Every Claude call is checked and recorded in
+# <state>/cloud-spend.jsonl (or `ledger`). Month-to-date spend may not pass
+# daily_avg_usd × day + headroom_usd (nor monthly_usd); daytime calls keep
+# night_reserve_usd aside for a nightly batch; purpose `ide` also has its own
+# daily cap. Example values (about $200 a month):
+# budget:
+#   monthly_usd: 200
+#   daily_avg_usd: 2.0
+#   headroom_usd: 2.0
+#   night_reserve_usd: 0.6
+#   ide_daily_usd: 1.0
+#   ledger: ""
+#   prices: {}            # USD per million tokens, per model, to override
+
+# The gateway (`llm-gate`). Needs LLM_GATE_TOKEN — it refuses to start without.
+gateway:
+  # Served conversation models: name → task chain. Rename freely; the RAG
+  # passages go to the open_qa and code chains.
+  models:
+    gate-command: command
+    gate-chat: open_qa
+    gate-rag: code
+  language: pl                  # language of the passage header in prompts
+  listen: [127.0.0.1]           # an address that can't be bound is skipped
+  port: 18100
+  # Who may connect at all (addresses or networks), on every port; empty =
+  # anyone who reaches a listen address. E.g. [127.0.0.0/8, 192.168.1.0/24]
+  allow_from: []
+  # Callers whose coding-model requests may carry private passages (when the
+  # model allows it with rag_private: true).
+  private_from: [127.0.0.1, "::1"]
+  # Coding models, forwarded untouched (tools, streaming) to mesh `llm`
+  # resources of kind: openai, in order; failover only before the first byte.
+  # rag: off | first. Example:
+  #   gate-code:      { upstreams: [laptop-coder, gpu-box-coder] }
+  #   gate-code-fast: { upstreams: [gpu-box-coder, laptop-coder], rag: first }
+  code_models: {}
+  passthrough:
+    connect_timeout_s: 3
+    first_byte_timeout_s: 600
+    idle_timeout_s: 300
+    down_ttl_s: 30
+  # The Anthropic Messages door: POST /v1/messages (+ /count_tokens, an
+  # estimate) for Claude Code and other Anthropic clients, translated onto the
+  # code_models above. Auth: the gateway token as `x-api-key` or Bearer.
+  # `models` maps a requested name (exact, or a glob like "claude-opus-*") to a
+  # served code model; a code model's own name always works; anything else is a
+  # 404 naming what is served. Only code models are targets, so this door never
+  # reaches Anthropic's cloud. `max_tokens_cap` clamps the client's max_tokens.
+  # Example: models: { "claude-haiku-*": gate-code-fast, "claude-*": gate-code }
+  anthropic:
+    models: {}
+    max_tokens_cap: 32768
+  # The same conversation models over the Ollama protocol, tokenless: private
+  # passages only for callers in its private_from.
+  ollama:
+    enabled: false
+    port: 11500
+    private_from: [127.0.0.1, "::1"]

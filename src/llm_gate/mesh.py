@@ -1,0 +1,108 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""The mesh registry (``mesh.yaml``): your machines and what each one serves.
+
+A :class:`Resource` is one advertised capability (an LLM or embedding endpoint)
+on a node, carrying that node's name and host so a caller can reach it.
+:class:`Mesh` is the whole registry with lookup helpers. Pure data, no network;
+probing reachability is the caller's job. See ``defaults/mesh.example.yaml``.
+
+Location: ``LLM_GATE_MESH`` (or the legacy ``BLAZEN_MESH``), else
+``/etc/llm-gate/mesh.yaml``, else ``$XDG_CONFIG_HOME/llm-gate/mesh.yaml``.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from llm_gate import env
+
+SYSTEM_PATH = Path("/etc/llm-gate/mesh.yaml")
+
+
+def user_path() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(xdg) / "llm-gate" / "mesh.yaml"
+
+
+def deployed_path() -> Path | None:
+    """The registry file in use, or None when there is none."""
+    if p := env.get("MESH"):
+        return Path(p).expanduser()
+    for p2 in (SYSTEM_PATH, user_path()):
+        if p2.is_file():
+            return p2
+    return None
+
+
+@dataclass
+class Resource:
+    node: str  # which node advertises it
+    host: str  # that node's address
+    kind: str  # "openai" / "ollama" / ...
+    name: str  # resource id, e.g. "ollama-11b"
+    category: str  # "llm" | "embed" | ...
+    url: str | None = None  # network endpoint (None for local-only)
+    local: bool = False
+    attrs: dict[str, Any] = field(default_factory=dict)  # model/language/speaker/...
+
+    @property
+    def reachable_url(self) -> str | None:
+        return self.url
+
+
+class Mesh:
+    def __init__(self, data: dict[str, Any], *, self_node: str | None = None) -> None:
+        self._nodes: dict[str, Any] = data.get("nodes", {}) or {}
+        self.self_node = env.get("NODE") or self_node or data.get("self")
+
+    @classmethod
+    def load(cls, path: str | None = None) -> Mesh:
+        p = Path(path) if path else deployed_path()
+        if p is None:
+            return cls({})
+        try:
+            data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+        except (OSError, yaml.YAMLError):
+            data = {}
+        return cls(data)
+
+    @property
+    def nodes(self) -> list[str]:
+        return list(self._nodes)
+
+    def host(self, node: str) -> str | None:
+        n = self._nodes.get(node)
+        return n.get("host") if n else None
+
+    def _iter(self, category: str) -> Iterator[Resource]:
+        for node, ndata in self._nodes.items():
+            host = ndata.get("host", "")
+            for name, attrs in (ndata.get("resources", {}).get(category, {}) or {}).items():
+                attrs = attrs or {}
+                yield Resource(
+                    node=node,
+                    host=host,
+                    name=name,
+                    category=category,
+                    kind=attrs.get("kind", name),
+                    url=attrs.get("url"),
+                    local=bool(attrs.get("local", False)),
+                    attrs=attrs,
+                )
+
+    def resources(self, category: str) -> list[Resource]:
+        """Every resource of a category (``llm`` / ``embed``) across nodes."""
+        return list(self._iter(category))
+
+    def resource(self, category: str, name: str) -> Resource | None:
+        """A specific resource by category + name (e.g. ``llm``/``ollama-11b``)."""
+        return next((r for r in self._iter(category) if r.name == name), None)
+
+
+__all__ = ["Mesh", "Resource"]

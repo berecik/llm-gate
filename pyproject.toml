@@ -1,0 +1,64 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "llm-gate"
+version = "0.1.0"
+description = "One self-hosted gate in front of local and paid language models: OpenAI- and Ollama-compatible endpoints, MCP, a knowledge base with privacy classes, a spend ledger, owner notices."
+readme = "README.md"
+license = "AGPL-3.0-or-later"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+dependencies = [
+  "pyyaml>=6.0",
+  "numpy>=1.26",
+]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: MacOS",
+]
+
+[project.optional-dependencies]
+# Claude through the official SDK (the `claude` backend). Not needed otherwise.
+cloud = ["anthropic>=2.0"]
+# In-process GGUF models through llama.cpp (the bielik-* backends).
+local = ["llama-cpp-python>=0.3"]
+dev = [
+  "pytest>=8.0",
+  "ruff>=0.15,<0.18",       # `ruff format --check` verified clean with 0.15.19 and 0.17.8
+  "mypy>=1.10",
+  "types-PyYAML>=6.0",
+]
+
+[project.scripts]
+llm-gate = "llm_gate.gateway.__main__:main"
+llm-gate-rag = "llm_gate.knowledge.cli:main"
+llm-gate-owner = "llm_gate.owner.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+llm_gate = ["defaults/*.yaml", "py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+extend-select = ["I", "B", "UP"]
+
+[tool.mypy]
+strict = true
+files = ["src/llm_gate"]
+python_version = "3.12"
+
+[[tool.mypy.overrides]]
+module = ["anthropic.*", "llama_cpp.*"]
+ignore_missing_imports = true

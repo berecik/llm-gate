@@ -1,0 +1,624 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Coding models through the gateway, untouched.
+
+The conversation path (:class:`~.server.Gateway`) rebuilds a request as plain
+text for the chat backends; a coding agent needs the opposite: its ``tools``,
+``tool_choice``, tool-call and tool-result messages, sampling fields and the
+upstream's ``reasoning_content`` / ``usage`` must cross the gateway as they are,
+and a stream must reach the client chunk by chunk.
+
+* A **code model** (``llm.yaml gateway.code_models``, e.g. ``gate-code``) names
+  an ordered list of upstreams: mesh ``llm`` resources of ``kind: openai`` (an
+  OpenAI-compatible llama-server), each with its ``url`` and ``fallback_urls``
+  (e.g. a laptop: a direct cable first, the VPN address next). The request body is forwarded
+  byte-for-byte apart from ``model`` (the upstream's alias) and the gateway's
+  own ``x_rag`` field.
+* **Failover only before the first byte**: a refused or timed-out connection, or
+  a 404/408/429/5xx answer, moves on to the next URL / upstream. Once the first
+  line of the answer has reached the client, a break is reported in-stream as an
+  SSE ``error`` event — never re-asked elsewhere. A URL whose connection failed is
+  skipped for ``down_ttl_s`` so a sleeping laptop costs one timeout, not one per
+  turn. There is no separate probe: a socket-activated model server
+  accepts the connection and answers once its model is loaded.
+* **RAG is opt-in** (model ``rag: first``, the ``<model>+rag`` name, or the
+  request field ``x_rag``): passages for the *first* user message are appended
+  to that message, and remembered, so every later turn of the session sends the
+  same bytes in the same place and the upstream's prompt cache keeps its prefix.
+  Agents should prefer the MCP tool ``search_knowledge``.
+* **Privacy**: upstreams are local machines (a mesh resource marked ``cloud:
+  true`` is refused). Private passages are added only when the model allows it
+  (``rag_private: true``) *and* the caller is in ``gateway.private_from``.
+* Never takes the conversation path's locks: a long coding stream doesn't
+  wait for a conversation turn and a conversation doesn't wait for it.
+* Logs metadata only: model, upstream, status, tokens, cached tokens, timings.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import http.client
+import json
+import logging
+import os
+import socket
+import threading
+import time
+from collections import OrderedDict
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler
+from typing import Any
+from urllib.parse import urlsplit
+
+log = logging.getLogger("llm_gate.gateway")
+
+RAG_SUFFIX = "+rag"
+RAG_MODES = ("off", "first")
+# 404 = a model alias missing mid-switch, 408/429 = busy, 5xx = loading / broken.
+FAILOVER_STATUS = frozenset({404, 408, 429, 500, 502, 503, 504})
+CHAT_PATH = "/v1/chat/completions"
+
+
+class NoUpstream(Exception):
+    """No upstream of a code model answered (→ HTTP 503)."""
+
+
+@dataclass(frozen=True)
+class Upstream:
+    """One OpenAI-compatible model server, reachable at the first of ``urls``."""
+
+    name: str
+    urls: tuple[str, ...]
+    model: str = ""
+    token: str = field(default="", repr=False)
+
+
+@dataclass(frozen=True)
+class CodeModel:
+    """A served coding model: upstreams in order, and its RAG policy."""
+
+    name: str
+    upstreams: tuple[Upstream, ...]
+    rag: str = "off"  # off | first
+    rag_private: bool = False  # private passages for private_from callers
+
+
+@dataclass(frozen=True)
+class Timeouts:
+    connect_s: float = 3.0  # a sleeping laptop costs this, once per down_ttl_s
+    first_byte_s: float = 600.0  # cold model load + a long prompt
+    idle_s: float = 300.0  # silence between two chunks of an answer
+    down_ttl_s: float = 30.0  # a URL that refused is skipped this long
+
+    @classmethod
+    def from_config(cls, cfg: Mapping[str, Any] | None) -> Timeouts:
+        c = dict(cfg or {})
+        d = cls()
+        return cls(
+            connect_s=float(c.get("connect_timeout_s", d.connect_s)),
+            first_byte_s=float(c.get("first_byte_timeout_s", d.first_byte_s)),
+            idle_s=float(c.get("idle_timeout_s", d.idle_s)),
+            down_ttl_s=float(c.get("down_ttl_s", d.down_ttl_s)),
+        )
+
+
+def code_models_from_config(
+    models_cfg: Mapping[str, Any] | None,
+    mesh: Any,
+    *,
+    reserved: Sequence[str] = (),
+    env: Mapping[str, str] | None = None,
+) -> dict[str, CodeModel]:
+    """``gateway.code_models`` + the mesh registry → served code models.
+
+    An upstream must be a mesh ``llm`` resource with ``kind: openai`` and a URL;
+    one marked ``cloud: true`` is refused (this path never leaves the owner's
+    machines). A model whose upstreams all fail to resolve is left out."""
+    environ = os.environ if env is None else env
+    out: dict[str, CodeModel] = {}
+    for name, spec in (models_cfg or {}).items():
+        name = str(name)
+        if name in reserved or name.endswith(RAG_SUFFIX) or not isinstance(spec, Mapping):
+            log.warning("gateway: code model %r skipped (reserved name or bad entry)", name)
+            continue
+        ups: list[Upstream] = []
+        for uname in spec.get("upstreams") or ():
+            res = None
+            try:
+                res = mesh.resource("llm", str(uname)) if mesh is not None else None
+            except Exception:  # noqa: BLE001 — a bad mesh = no upstream
+                res = None
+            attrs: dict[str, Any] = dict(getattr(res, "attrs", {}) or {}) if res else {}
+            if res is None or getattr(res, "kind", "") != "openai" or not getattr(res, "url", ""):
+                log.warning(
+                    "gateway: %s: upstream %s is not a mesh llm/openai resource", name, uname
+                )
+                continue
+            if attrs.get("cloud"):
+                log.warning("gateway: %s: upstream %s is a cloud service — refused", name, uname)
+                continue
+            urls = (str(res.url), *(str(u) for u in attrs.get("fallback_urls") or ()))
+            token_env = str(attrs.get("token_env", "") or "")
+            ups.append(
+                Upstream(
+                    str(uname),
+                    tuple(u.rstrip("/") for u in urls),
+                    model=str(attrs.get("model", "") or ""),
+                    token=environ.get(token_env, "") if token_env else "",
+                )
+            )
+        if not ups:
+            log.warning("gateway: code model %s has no usable upstream — not served", name)
+            continue
+        rag = str(spec.get("rag", "off") or "off")
+        if rag not in RAG_MODES:
+            log.warning("gateway: %s: rag %r unknown — off", name, rag)
+            rag = "off"
+        out[name] = CodeModel(
+            name, tuple(ups), rag=rag, rag_private=bool(spec.get("rag_private", False))
+        )
+    return out
+
+
+# -- messages ---------------------------------------------------------------------------
+
+
+def first_user_index(messages: Sequence[Any]) -> int | None:
+    for i, m in enumerate(messages):
+        if isinstance(m, dict) and m.get("role") == "user":
+            return i
+    return None
+
+
+def with_block(message: dict[str, Any], block: str) -> dict[str, Any]:
+    """``message`` with ``block`` appended to its content (string or parts)."""
+    content = message.get("content")
+    if isinstance(content, list):
+        return {**message, "content": [*content, {"type": "text", "text": block}]}
+    return {**message, "content": f"{content or ''}{block}"}
+
+
+class BlockCache:
+    """Remembers the passages chosen for a session's first message (sliding TTL),
+    so a session gets the same block on every turn even when the index changed
+    or the search ran out of time once. An empty block is remembered too."""
+
+    def __init__(
+        self,
+        size: int = 512,
+        ttl_s: float = 12 * 3600.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._d: OrderedDict[str, tuple[float, str, int]] = OrderedDict()
+        self._size, self._ttl, self._clock = size, ttl_s, clock
+        self._lock = threading.Lock()
+
+    def get(self, key: str) -> tuple[str, int] | None:
+        now = self._clock()
+        with self._lock:
+            hit = self._d.get(key)
+            if hit is None or now - hit[0] > self._ttl:
+                self._d.pop(key, None)
+                return None
+            self._d[key] = (now, hit[1], hit[2])
+            self._d.move_to_end(key)
+            return hit[1], hit[2]
+
+    def put(self, key: str, block: str, n: int) -> None:
+        with self._lock:
+            self._d[key] = (self._clock(), block, n)
+            self._d.move_to_end(key)
+            while len(self._d) > self._size:
+                self._d.popitem(last=False)
+
+
+# -- upstream connection ----------------------------------------------------------------
+
+
+@dataclass
+class Reply:
+    """An upstream answer that has been accepted (2xx, or a 4xx to pass on)."""
+
+    upstream: Upstream
+    url: str
+    conn: http.client.HTTPConnection
+    resp: http.client.HTTPResponse
+    first: bytes = b""  # streaming: the first line, read before committing
+    body: bytes = b""  # non-streaming: the whole answer
+    tried: list[str] = field(default_factory=list)
+
+    @property
+    def status(self) -> int:
+        return int(self.resp.status)
+
+    @property
+    def content_type(self) -> str:
+        return str(self.resp.getheader("Content-Type") or "application/json")
+
+    def lines(self) -> Iterator[bytes]:
+        """The streamed answer, line by line, starting with ``first``."""
+        if self.first:
+            yield self.first
+        while True:
+            line = self.resp.readline()
+            if not line:
+                return
+            yield line
+
+    def close(self) -> None:
+        """Drop the upstream connection — a server that streams stops generating."""
+        try:
+            self.conn.close()
+        except OSError:
+            pass
+
+
+class _Failed(Exception):
+    def __init__(self, why: str, *, mark_down: bool) -> None:
+        super().__init__(why)
+        self.mark_down = mark_down
+
+
+def _connect(url: str, timeout: float) -> tuple[http.client.HTTPConnection, str]:
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+    conn = cls(host, parts.port, timeout=timeout)
+    conn.connect()
+    return conn, parts.path.rstrip("/")
+
+
+class Passthrough:
+    """Serve :class:`CodeModel` s: resolve, add passages when asked, forward."""
+
+    def __init__(
+        self,
+        models: Mapping[str, CodeModel],
+        *,
+        timeouts: Timeouts | None = None,
+        context: Callable[[str, bool], tuple[str, int]] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.models = dict(models)
+        self.timeouts = timeouts or Timeouts()
+        # (query, include_private) → (prompt block, passages); the gateway wires
+        # its knowledge-base call in; None = no RAG on this host.
+        self._context = context
+        self._clock = clock
+        self._down: dict[str, float] = {}
+        self._down_lock = threading.Lock()
+        self.blocks = BlockCache(clock=clock)
+
+    # -- names ---------------------------------------------------------------------------
+    def names(self) -> list[str]:
+        out = list(self.models)
+        if self._context is not None:
+            out += [n + RAG_SUFFIX for n in self.models]
+        return out
+
+    def resolve(self, served: str) -> tuple[CodeModel, bool] | None:
+        """``gate-code`` → (model, False); ``gate-code+rag`` → (model, True)."""
+        if served in self.models:
+            return self.models[served], False
+        if served.endswith(RAG_SUFFIX) and served[: -len(RAG_SUFFIX)] in self.models:
+            return self.models[served[: -len(RAG_SUFFIX)]], True
+        return None
+
+    # -- request -------------------------------------------------------------------------
+    def wants_rag(self, model: CodeModel, suffix: bool, body: Mapping[str, Any]) -> bool:
+        asked = body.get("x_rag")
+        if asked is not None:
+            return asked is True or asked == "first"
+        return suffix or model.rag == "first"
+
+    def prepare(
+        self,
+        body: dict[str, Any],
+        model: CodeModel,
+        *,
+        rag: bool,
+        trusted: bool,
+        query_of: Callable[[Any], str],
+    ) -> tuple[dict[str, Any], int]:
+        """The body to forward (``x_rag`` dropped) and how many passages it got.
+        ``query_of`` turns the first user message's content into retrieval text."""
+        out = {k: v for k, v in body.items() if k != "x_rag"}
+        if not rag or self._context is None:
+            return out, 0
+        messages = body.get("messages")
+        idx = first_user_index(messages) if isinstance(messages, list) else None
+        if idx is None or not isinstance(messages, list):
+            return out, 0
+        include_private = bool(model.rag_private and trusted)
+        query = query_of(messages[idx].get("content"))
+        if not query.strip():
+            return out, 0
+        key = hashlib.sha256(f"{int(include_private)}\0{query}".encode()).hexdigest()
+        cached = self.blocks.get(key)
+        if cached is None:
+            cached = self._context(query, include_private)
+            self.blocks.put(key, *cached)
+        block, n = cached
+        if block:
+            msgs = list(messages)
+            msgs[idx] = with_block(messages[idx], block)
+            out["messages"] = msgs
+        return out, n
+
+    # -- forwarding ----------------------------------------------------------------------
+    def _is_down(self, url: str) -> bool:
+        with self._down_lock:
+            until = self._down.get(url, 0.0)
+        return self._clock() < until
+
+    def _mark_down(self, url: str) -> None:
+        with self._down_lock:
+            self._down[url] = self._clock() + self.timeouts.down_ttl_s
+
+    def _try(self, up: Upstream, url: str, payload: bytes, stream: bool) -> Reply:
+        t = self.timeouts
+        try:
+            conn, prefix = _connect(url, t.connect_s)
+        except (OSError, http.client.HTTPException) as exc:
+            raise _Failed(f"connect: {exc}", mark_down=True) from exc
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream" if stream else "application/json",
+        }
+        if up.token:
+            headers["Authorization"] = f"Bearer {up.token}"
+        try:
+            if conn.sock is not None:
+                conn.sock.settimeout(t.first_byte_s)
+            conn.request("POST", prefix + CHAT_PATH, body=payload, headers=headers)
+            resp = conn.getresponse()
+            reply = Reply(up, url, conn, resp)
+            if resp.status in FAILOVER_STATUS:
+                resp.read()
+                raise _Failed(f"HTTP {resp.status}", mark_down=False)
+            if 200 <= resp.status < 300 and stream:
+                reply.first = resp.readline()
+                if not reply.first:
+                    raise _Failed("empty stream", mark_down=False)
+            else:
+                reply.body = resp.read()
+            if conn.sock is not None:
+                conn.sock.settimeout(t.idle_s)
+            return reply
+        except _Failed:
+            conn.close()
+            raise
+        except (OSError, http.client.HTTPException) as exc:
+            conn.close()
+            # A refused/reset connection marks the URL down; a slow first byte
+            # (a long prompt) does not — the next request may well be fine.
+            raise _Failed(
+                f"{type(exc).__name__}: {exc}",
+                mark_down=not isinstance(exc, (TimeoutError, socket.timeout)),
+            ) from exc
+
+    def open(self, model: CodeModel, body: Mapping[str, Any], *, stream: bool) -> Reply:
+        """The first upstream URL that accepts the request (failover happens
+        only here, before anything reached the client)."""
+        tried: list[str] = []
+        for up in model.upstreams:
+            fwd = dict(body)
+            if up.model:
+                fwd["model"] = up.model
+            payload = json.dumps(fwd, ensure_ascii=False).encode("utf-8")
+            for url in up.urls:
+                if self._is_down(url):
+                    tried.append(f"{up.name}@{_host(url)}: down")
+                    continue
+                try:
+                    reply = self._try(up, url, payload, stream)
+                except _Failed as exc:
+                    if exc.mark_down:
+                        self._mark_down(url)
+                    tried.append(f"{up.name}@{_host(url)}: {exc}")
+                    log.info(
+                        "gateway: %s via %s failed before the first byte (%s) — next",
+                        model.name,
+                        _host(url),
+                        exc,
+                    )
+                    continue
+                reply.tried = tried
+                return reply
+        raise NoUpstream(f"no upstream answered for {model.name} ({'; '.join(tried)})")
+
+
+def _host(url: str) -> str:
+    return urlsplit(url).netloc or url
+
+
+def usage_of(data: Any) -> dict[str, Any]:
+    """Token counts from an OpenAI response or chunk, plus llama-server's
+    ``timings.cache_n`` (prompt tokens served from the cache) when present."""
+    out: dict[str, Any] = {}
+    if not isinstance(data, dict):
+        return out
+    u = data.get("usage")
+    if isinstance(u, dict):
+        for k in ("prompt_tokens", "completion_tokens"):
+            if isinstance(u.get(k), int):
+                out[k] = u[k]
+        details = u.get("prompt_tokens_details")
+        if isinstance(details, dict) and isinstance(details.get("cached_tokens"), int):
+            out["cached"] = details["cached_tokens"]
+    t = data.get("timings")
+    if isinstance(t, dict) and isinstance(t.get("cache_n"), int):
+        out["cached"] = t["cache_n"]
+    return out
+
+
+def sse_usage(line: bytes) -> dict[str, Any]:
+    """:func:`usage_of` for one SSE ``data:`` line (cheap check first)."""
+    if not line.startswith(b"data: {") or (b'"usage"' not in line and b'"timings"' not in line):
+        return {}
+    try:
+        return usage_of(json.loads(line[len(b"data: ") :]))
+    except (ValueError, UnicodeDecodeError):
+        return {}
+
+
+def knowledge_context(
+    knowledge: Any, *, header: str, budget_ms: float, top_k: int, max_chars: int
+) -> Callable[[str, bool], tuple[str, int]]:
+    """The knowledge base as a :class:`Passthrough` context: (block, passages).
+    A failure or a search over budget gives no block (and the session keeps
+    that, so its prompt stays the same on every turn)."""
+
+    def context(query: str, include_private: bool) -> tuple[str, int]:
+        try:
+            k = knowledge.context_for(
+                query,
+                header=header,
+                budget_ms=budget_ms,
+                include_private=include_private,
+                top_k=top_k,
+                max_chars=max_chars,
+            )
+        except Exception as exc:  # noqa: BLE001 — answer without it
+            log.warning("gateway: knowledge failed for a code model (%s)", exc)
+            return "", 0
+        if k is None or not k.hits:
+            return "", 0
+        return str(k.local), len(k.hits)
+
+    return context
+
+
+# -- HTTP relay ---------------------------------------------------------------------------
+
+
+def _chunk(wfile: Any, data: bytes) -> None:
+    wfile.write(f"{len(data):X}\r\n".encode() + data + b"\r\n")
+    wfile.flush()
+
+
+def relay(
+    h: BaseHTTPRequestHandler,
+    pt: Passthrough,
+    body: dict[str, Any],
+    *,
+    client: str,
+    trusted: bool,
+    query_of: Callable[[Any], str],
+) -> None:
+    """Answer one chat-completions request for a code model on handler ``h``.
+    Errors in the request itself propagate (the caller turns them into 4xx)."""
+    started = time.monotonic()
+    found = pt.resolve(str(body.get("model") or "").removesuffix(":latest"))
+    if found is None:
+        raise KeyError(body.get("model"))
+    model, suffix = found
+    stream = bool(body.get("stream"))
+    fwd, passages = pt.prepare(
+        body, model, rag=pt.wants_rag(model, suffix, body), trusted=trusted, query_of=query_of
+    )
+    try:
+        reply = pt.open(model, fwd, stream=stream)
+    except NoUpstream as exc:
+        log.info("gateway %s %s → 503 (%s)", client, model.name, exc)
+        data = json.dumps({"error": {"message": str(exc), "code": 503}}).encode()
+        h.close_connection = True
+        h.send_response(503)
+        h.send_header("Content-Type", "application/json")
+        h.send_header("Content-Length", str(len(data)))
+        h.end_headers()
+        h.wfile.write(data)
+        return
+    ttfb = time.monotonic() - started
+    usage: dict[str, Any] = {}
+    outcome = "ok"
+    try:
+        h.send_response(reply.status)
+        h.send_header("Content-Type", reply.content_type)
+        h.send_header("X-LLM-Gate-Upstream", reply.upstream.name)
+        h.send_header("X-LLM-Gate-Passages", str(passages))
+        if not (stream and 200 <= reply.status < 300):
+            h.send_header("Content-Length", str(len(reply.body)))
+            h.end_headers()
+            h.wfile.write(reply.body)
+            try:
+                usage = usage_of(json.loads(reply.body))
+            except (ValueError, UnicodeDecodeError):
+                pass
+        else:
+            h.send_header("Cache-Control", "no-cache")
+            h.send_header("Transfer-Encoding", "chunked")
+            h.end_headers()
+            lines, done, broke = reply.lines(), False, ""
+            while True:
+                try:
+                    line = next(lines)
+                except StopIteration:
+                    # An OpenAI stream ends with [DONE]; a connection that just
+                    # closed (http.client reads it as a clean end) broke off.
+                    broke = "" if done else "closed before [DONE]"
+                    break
+                except (OSError, http.client.HTTPException) as exc:
+                    broke = type(exc).__name__
+                    break
+                done = done or line.strip() == b"data: [DONE]"
+                usage.update(sse_usage(line))
+                _chunk(h.wfile, line)
+            if broke:
+                # After the first byte: no failover, say so in the stream.
+                outcome = f"upstream broke off ({broke})"
+                _chunk(
+                    h.wfile,
+                    (
+                        "data: "
+                        + json.dumps(
+                            {
+                                "error": {
+                                    "message": f"{model.name}: upstream {reply.upstream.name} broke off",
+                                    "code": 502,
+                                }
+                            }
+                        )
+                        + "\n\n"
+                    ).encode(),
+                )
+            h.wfile.write(b"0\r\n\r\n")
+            h.wfile.flush()
+    except (BrokenPipeError, ConnectionResetError):
+        outcome = "client went away — upstream cancelled"
+        h.close_connection = True
+    finally:
+        reply.close()  # a streaming server stops generating when its socket closes
+    log.info(
+        "gateway %s %s → %s@%s %d%s ttfb %.1f s, %.1f s, passages %d, tokens %s%s, %s",
+        client,
+        model.name,
+        reply.upstream.name,
+        _host(reply.url),
+        reply.status,
+        " (stream)" if stream else "",
+        ttfb,
+        time.monotonic() - started,
+        passages,
+        {k: usage[k] for k in sorted(usage)} or "-",
+        f", failovers {len(reply.tried)}" if reply.tried else "",
+        outcome,
+    )
+
+
+__all__ = [
+    "RAG_SUFFIX",
+    "CodeModel",
+    "NoUpstream",
+    "Passthrough",
+    "Reply",
+    "Timeouts",
+    "Upstream",
+    "code_models_from_config",
+    "first_user_index",
+    "knowledge_context",
+    "relay",
+    "sse_usage",
+    "usage_of",
+    "with_block",
+]

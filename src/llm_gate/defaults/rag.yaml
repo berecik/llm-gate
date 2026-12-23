@@ -1,0 +1,111 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# rag.yaml — the knowledge base.
+#
+# Files are cut into chunks, indexed twice (SQLite FTS5 + bge-m3 vectors through
+# the compute pool, see mesh.yaml `embed`) and searched hybrid by the gateway
+# (chat and RAG models, POST /v1/rag/search, MCP search_knowledge) and the
+# `llm-gate-rag` CLI. See docs/KNOWLEDGE.md.
+#
+# PRIVACY: a source marked `private: true` is answered from by LOCAL models
+# only — its passages never reach a cloud model, and a question whose best
+# passage is private skips the cloud backends altogether. Secret files (.ssh,
+# .gnupg, *.env, *.pem, *.key, kubeconfigs, ~/.config, …) are never read,
+# whatever is listed here, and token-shaped strings are redacted before
+# anything is stored.
+version: 1
+
+enabled: false
+store: ""                    # '' = <state>/rag
+
+embed:
+  category: embed            # mesh.yaml resource category of the embedding workers
+  batch: 32
+  night: "23-07"             # window for `when: night` workers
+
+search:
+  top_k: 6
+  max_chars: 2400            # prompt budget for the passages (~600 tokens)
+  min_cos: 0.45              # bge-m3 cosine floor (re-tuned by `llm-gate-rag tune`)
+  w_vec: 1.0                 # reciprocal-rank-fusion weights (re-tuned too)
+  w_fts: 1.0
+  k_rrf: 60
+  pool_n: 50                 # candidates each ranker contributes
+  budget_ms: 400             # how long a chat turn waits for the RAG
+  # Metadata-only search log <store>/usage/<day>.jsonl: caller, salted hash and
+  # length of the question, filters, chunk ids/ranks/scores, latency. Never the
+  # question or passage text.
+  log_usage: false
+
+index:
+  chunk_chars: 2400
+  max_chunks_per_run: 200000 # a huge first index finishes over several runs
+
+# Each source: paths, private, refresh (hourly | nightly), include (name globs),
+# exclude (added to the built-in list), max_kb, max_age_days, collect (system),
+# format (transcripts), code, project_from (children | root | manifest),
+# git_history, git_authors, manifest / select / host_roots.
+# Every source is off until you enable it.
+sources:
+  dev:                       # your code: one project per top-level folder
+    enabled: false
+    paths: [~/src]
+    private: false
+    refresh: nightly
+    exclude: ["*.svg", "*.csv", "*.log", "fixtures"]
+    code: true
+    project_from: children
+    git_history: true
+    git_authors: []          # [] = git config --global user.email
+  notes:                     # personal notes: local models only
+    enabled: false
+    paths: [~/notes]
+    private: true
+    refresh: hourly
+    include: ["*.md", "*.txt"]
+  documents:
+    enabled: false
+    paths: [~/Documents]
+    private: true
+    refresh: nightly
+    max_kb: 2048
+    include: ["*.pdf", "*.docx", "*.odt", "*.ods", "*.odp", "*.pptx", "*.xlsx",
+              "*.md", "*.txt"]
+  transcripts:               # e.g. a voice assistant's transcripts, see docs/KNOWLEDGE.md
+    enabled: false
+    paths: []
+    private: true
+    refresh: nightly
+    include: ["transcripts.jsonl"]
+    max_age_days: 30
+    max_kb: 16384
+    format: transcripts
+    owner_sim: 0.45
+  archive:                   # projects marked rag: yes in a project manifest
+    enabled: false
+    manifest: ""             # e.g. <state>/corpus/manifest.jsonl
+    select: "yes"
+    private: false
+    refresh: nightly
+    code: true
+    git_history: true
+    git_authors: []
+    host_roots: {}
+  archive_private:           # projects marked rag: private
+    enabled: false
+    manifest: ""
+    select: private
+    private: true
+    refresh: nightly
+    code: true
+    git_history: true
+    git_authors: []
+    host_roots: {}
+  system:                    # an hourly, redacted snapshot of this machine
+    enabled: false
+    paths: [~/.local/share/llm-gate/rag/system]
+    private: false
+    refresh: hourly
+    collect: system
+    units: []                # systemctl --user unit patterns, e.g. ["myapp*"]
+    report_dirs: []          # newest report of each: a path or {path, pattern}
+    private_dirs: []         # report dirs below these are never included

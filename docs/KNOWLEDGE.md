@@ -1,0 +1,304 @@
+# Knowledge base (RAG) and compute pool
+
+The knowledge base turns files on your machines into one searchable index that
+the gateway uses for its chat and RAG models, that coding agents query over
+MCP, and that any program can query over HTTP or the `llm-gate-rag` CLI.
+Configuration: `rag.yaml` (shipped defaults in `src/llm_gate/defaults/rag.yaml`,
+everything off) and the `embed` resources of `mesh.yaml`.
+
+## 1. Sources and privacy classes
+
+A **source** is a set of directories walked for indexable files. Every source
+has a privacy flag:
+
+| Flag | Who may read its passages |
+|---|---|
+| `private: false` (shareable) | any model, including cloud models (Claude, ChatGPT), MCP clients, `/v1/rag/search` |
+| `private: true` | local models only (backends not marked as cloud), and HTTP callers that ask with `include_private: true` |
+
+**Private = local models only.** When the best passage for a question is
+private, the turn skips every cloud backend of its chain and is answered by the
+local ones. See [PRIVACY.md](PRIVACY.md) for every door and its rule.
+
+**Secrets are never indexed.** `.ssh`, `.gnupg`, `*.env`, `secrets.env`,
+`*.pem`, `*.key`, kubeconfigs, `~/.config`, browser profiles, credential stores
+and similar are hard-excluded (`knowledge/secrets.py`, not configurable), and
+token-shaped strings in indexed text (API keys, GitHub and cloud tokens,
+`KEY=value` lines) are replaced by `[REDACTED]` *before* storage.
+
+The shipped `rag.yaml` lists example sources, all disabled: `dev` (your code,
+shareable), `notes` and `documents` (private), `transcripts` (private, see §2.2),
+`archive` / `archive_private` (a project manifest, §2.3) and `system` (a
+redacted snapshot of the machine, §2.4).
+
+## 2. How it works
+
+```
+files ─▶ read (text/PDF/office) ─▶ redact ─▶ chunk (~600 tokens, heading-aware;
+      code: one chunk per definition) ─▶ SQLite rag.db (chunks + FTS5)
+      ─▶ bge-m3 vectors via the compute pool ─▶ vectors/<source>.npy (memory-mapped)
+
+question ─▶ BM25 (FTS5) + cosine ─▶ reciprocal-rank fusion ─▶ cosine floor ─▶ top-k
+         ─▶ prompt block for local models (all) / for cloud models (shareable only)
+```
+
+* Store: `<state>/rag/` (`rag.db`, `vectors/`, `system/`, `eval/`,
+  `tuning.json`, `last-index.json`); `<state>` is `~/.local/share/llm-gate`
+  unless `LLM_GATE_STATE_DIR` says otherwise, or `store:` in `rag.yaml`.
+* Indexing is incremental (mtime and size); an unchanged chunk keeps its vector;
+  a huge first index spreads over several runs (`index.max_chunks_per_run`).
+* A chat turn waits at most `search.budget_ms` (400 ms) for the knowledge
+  base, then answers without it. Unembedded chunks still answer when they are
+  among the best keyword hits.
+* Files over a source's `max_kb` are skipped with one warning per run (count
+  and largest file); `llm-gate-rag plan` prints the same.
+
+### 2.1 Code-aware chunks, filters, git history
+
+* **Code files** of a source with `code: true` are cut on their
+  **definitions** — functions, methods, classes, impls — found by per-language
+  heuristics (Python by indentation; Rust, Go, Dart, TypeScript/JavaScript,
+  Java, Kotlin, Swift, C/C++, shell by a definition pattern and brace
+  counting). Small neighbours are merged up to `chunk_chars`, a big class is
+  split into its members (`Class.method`), comments and decorators stay with
+  their definition. Each chunk starts with `project/path:12-40 symbol` and
+  carries `project`, `relpath`, `lang`, `symbol`, `kind` and the file's
+  last-commit date. Measured against tree-sitter on two mid-sized code bases,
+  98–100 % of definitions land whole in one chunk (tree-sitter 99–100 %, a
+  plain prose splitter 87–95 %), so tree-sitter is not a dependency.
+* **Projects**: `project_from: children` (every top-level folder of a root is a
+  project), `root` (the root is one project, `project:` names it) or
+  `manifest` (§2.3).
+* **Search filters**: `project`, `language`, `path` (a glob or prefix of the
+  project-relative path) and `kind` (`code`, `text`, `commit`, `transcript`) —
+  in the CLI, `POST /v1/rag/search` and the MCP tool. Applied inside SQL and as
+  an id mask on the vectors, so a narrow filter still gets a full candidate
+  pool.
+* **Git history** (`git_history: true`): every commit of yours (`git_authors`,
+  else `git config --global user.email`) in every repository of the source is
+  one `commit` chunk — subject, body, date, short hash, touched files.
+* A changed way of cutting a source (`CHUNKER_VERSION`, `code`,
+  `project_from`, `git_history`, `chunk_chars`) re-cuts each of its files once;
+  chunks whose text did not change keep their vectors.
+
+### 2.2 Transcripts (`format: transcripts`)
+
+A source with `format: transcripts` reads `<day>/transcripts.jsonl` files, one
+JSON object per transcribed segment:
+
+```json
+{"ts": "2026-01-15T08:15:02.123+01:00", "text": "…", "speaker_sim": 0.62, "playing": false}
+```
+
+Consecutive segments become one passage, one line each as
+`HH:MM:SS [owner|other|media] text` (`owner` when `speaker_sim` ≥ `owner_sim`,
+`media` while something was playing); a 10-minute pause starts a new passage.
+This is the interface for a voice assistant (or a meeting recorder) that wants
+its transcripts searchable. Such a source should always be `private: true`
+and usually has `max_age_days` (e.g. 30).
+
+### 2.3 Project manifest sources
+
+A manifest is a JSON-lines file you produce with your own inventory of your
+machines, one line per project:
+
+```json
+{"id": "my-app", "host": "laptop", "path": "/home/me/src/my-app", "origin": "own",
+ "canonical": true, "rag": "yes", "secrets": []}
+```
+
+`origin` is one of `own`, `own-fork`, `client`, `learning`, `upstream`, `data`,
+`unknown`; `rag` is `yes`, `private` or `no`. Field names are read tolerantly
+(`use.rag` or `rag`; `class` or `origin`; `secrets` or `secret_findings`). A
+`rag.yaml` source with `manifest:` takes its roots from that file:
+
+* `select: "yes"` takes projects marked `rag: yes` (a shareable source);
+  `select: private` takes `rag: private` (make the source `private: true`);
+* only canonical copies; duplicates are skipped;
+* files with a secret finding are never read;
+* `own-fork`: only the files you changed are indexed (asked from git);
+* a project on another host is read from a **local read-only copy** mapped by
+  `host_roots` (`{laptop: [{from: /path/there, to: /local/mirror}]}`), never
+  from a network mount; unmapped projects are skipped and counted.
+  `llm-gate-rag archive-plan --host laptop` prints what such a copy would
+  hold; making the copy is up to you.
+
+### 2.4 System snapshot (`collect: system`)
+
+`llm-gate-rag collect` (and every `index` run of such a source) writes short,
+redacted Markdown files into the source's first path: failed systemd units,
+the user units you list in `units:`, a counted summary of the last day's journal
+errors, k3s pods, disks, memory, NVIDIA GPUs, and the newest report of each
+`report_dirs` entry (a path, or `{path, pattern}`). Report directories below a
+`private_dirs` entry are never included. Every command is best-effort; a
+missing tool leaves its section out. The headings are Polish.
+
+### 2.5 Learning from use and tuning
+
+* `search.log_usage: true` writes one metadata-only line per search to
+  `<rag>/usage/<day>.jsonl`: time, caller, a salted hash and the length of the
+  question, filters, and the offered chunk ids with rank and scores. Never the
+  question or passage text.
+* `llm-gate-rag tune` measures MRR@10 and hit@5 over the test questions in
+  `<rag>/eval/questions.jsonl` for a small grid of fusion weights; the best is
+  kept in `<rag>/tuning.json` only if it beats the current setting, with a
+  cosine floor that passes 90 % of correct hits (within fixed bounds).
+  Questions come from `llm_gate.knowledge.tuning.sample_test_chunks` +
+  `save_questions` (a model writes a question per sampled shareable chunk) or
+  from `llm-gate-rag code-eval --rebuild` (built locally from doc comments).
+
+## 3. Compute pool
+
+Embedding workers are `embed` resources in `mesh.yaml` (any `kind: ollama`
+server with `bge-m3`), each with a `when` policy:
+
+| `when` | Meaning |
+|---|---|
+| `always` | usable any time (e.g. a GPU or iGPU reserved for this work) |
+| `idle` | any time the GPU is not busy with something else: a game (GameMode), a foreign process holding ≥ 12 GiB, or ≥ 20 % load with no Ollama on it. Our own embedding load never counts as busy |
+| `night` | inside the `embed.night` window (default 23–07) **and** idle |
+| `reachable` | whenever a 1.5 s health probe answers (a laptop that sleeps and travels); cached 60 s |
+
+A worker's `fallback_urls` are tried in order when `url` doesn't answer (a
+direct cable first, then a VPN address); the choice is re-checked every minute
+(`llm-gate-rag status` shows the URL in use). A question's embedding prefers an
+`always` worker; bulk embedding is spread over **all** allowed workers at once
+(work-stealing threads; a failed batch moves to another worker). A machine
+joins with one mesh entry:
+
+```yaml
+  newnode:
+    host: 192.0.2.30
+    resources:
+      embed:
+        newnode-bge-m3: { kind: ollama, url: "http://192.0.2.30:11434", model: bge-m3, when: reachable }
+```
+
+## 4. Using it
+
+```sh
+llm-gate-rag plan                          # files/chunks per source (dry run)
+llm-gate-rag index [--source dev] [--refresh hourly] [--until 07:00]
+llm-gate-rag search "jak działa bramka" [--no-private] [--json] \
+           [--project my-app] [--lang python] [--path 'src/*'] [--kind commit]
+llm-gate-rag status                        # sizes + which workers are allowed now
+llm-gate-rag collect                       # system snapshot only
+llm-gate-rag code-eval [--rebuild]         # local code retrieval test (recall@5, MRR@10)
+llm-gate-rag tune                          # re-weigh the search on the test questions
+llm-gate-rag archive-plan --host laptop    # what a read-only copy of a host's projects holds
+```
+
+Run `index --refresh hourly` and a nightly `index` from cron or systemd
+timers; the `--until HH:MM` flag stops a night run cleanly.
+
+Over HTTP (Bearer `LLM_GATE_TOKEN`):
+
+```sh
+curl -s http://127.0.0.1:18100/v1/rag/search -H "Authorization: Bearer $T" \
+  -d '{"query": "certificate rotation", "top_k": 5, "project": "my-app"}'
+```
+
+Private sources are returned only with `"include_private": true`.
+
+### 4.1 In an IDE or agent
+
+| Door | For | Auth | Private sources |
+|------|-----|------|-----------------|
+| MCP `http://<gate>:18100/mcp` | Claude Code, JetBrains agents, any MCP client | Bearer token | **never** (results go into a cloud agent's context) |
+| OpenAI `http://<gate>:18100/v1`, model `gate-rag` | any OpenAI-compatible client | API key = token | local-only rule (§1) |
+| Ollama `http://<gate>:11500`, model `gate-rag` | any Ollama client | none | only for `gateway.ollama.private_from` callers |
+
+MCP tools: `search_knowledge(query, top_k?, sources?, project?, language?, path?,
+kind?)` and `knowledge_status()`. Claude Code:
+`claude mcp add --transport http knowledge http://<gate>:18100/mcp --header "Authorization: Bearer <T>"`.
+
+The RAG model answers on the `code` chain with up to 8 passages (8000
+characters) retrieved for the **last 1500 characters** of the message (IDEs
+put files first and the question last).
+
+### 4.2 Coding models (`gateway.code_models`)
+
+A coding agent (tool calls, long sessions) needs its request to reach the model
+as it was sent, so code models are served on a second path
+(`gateway/passthrough.py`):
+
+- **Untouched**: `tools`, `tool_choice`, tool-call and tool-result messages,
+  sampling fields, `stream_options`; the answer's `tool_calls`,
+  `reasoning_content`, `usage` and every SSE line come back byte for byte. Only
+  `model` becomes the upstream's alias, and `x_rag` is dropped. A stream is
+  relayed line by line; a client that disconnects closes the upstream
+  connection, which stops generation.
+- **Upstreams**: mesh `llm` resources of `kind: openai`, in the model's order,
+  each with `url` and `fallback_urls`. A `cloud: true` resource is refused.
+- **Failover only before the first byte**: a refused or timed-out connection
+  (`connect_timeout_s` 3), an HTTP 404/408/429/5xx, or a stream that ends
+  before its first line moves on. A URL whose connection failed is skipped for
+  `down_ttl_s` (30 s). Once the client has a byte, a break becomes an SSE
+  `error` event; it is never re-asked elsewhere. There is no separate probe: a
+  socket-activated model server accepts the connection and answers once it has
+  loaded (`first_byte_timeout_s` 600).
+- **RAG is opt-in**: the model name `<model>+rag`, the request field
+  `x_rag: true`, or `rag: first` in the model's config. Passages are appended
+  to the **first** user message and remembered for the session (12 h, sliding),
+  so every turn sends the same bytes and the model server's prompt cache keeps
+  its prefix. Measured on one llama-server, 3 turns, 12 passages (≈ 515 tokens):
+
+  | Injection | turn 1 computed | turn 2 computed | turn 3 computed |
+  |-----------|-----------------|-----------------|-----------------|
+  | none | 749 | 25 | 22 |
+  | first message (this design) | 1264 | 25 | 22 |
+  | latest message each turn (naive) | 1263 | 549 | 547 |
+
+- **Privacy**: private passages are added only when the model has
+  `rag_private: true` **and** the caller is in `gateway.private_from`.
+- **No shared locks** with the conversation path. Response headers
+  `X-LLM-Gate-Upstream` and `X-LLM-Gate-Passages` say who answered.
+- Logged per request: client, model, upstream, status, prompt / completion /
+  cached tokens, time to first byte, duration, passages, failovers. Never text.
+
+### 4.3 Anthropic protocol (`gateway.anthropic`)
+
+`POST /v1/messages` and `POST /v1/messages/count_tokens` put the same coding
+models behind the Anthropic Messages API, for Claude Code and other
+Anthropic-protocol clients (`gateway/anthropic.py`). A request is translated to
+OpenAI chat-completions and sent down the path of §4.2 (same upstreams,
+failover, RAG opt-in, cancellation); the answer comes back as Anthropic content
+blocks, or as the full event sequence when streamed (`message_start`,
+`content_block_start/delta/stop` with `text_delta`, `thinking_delta` +
+`signature_delta`, `input_json_delta`, `message_delta` with `stop_reason` and
+usage, `message_stop`). Errors use Anthropic's shape
+(`{"type":"error","error":{...},"request_id":...}`); a break after the first
+byte becomes an in-stream `error` event.
+
+- **Local only.** `gateway.anthropic.models` maps a requested name (exact, or
+  a glob such as `"claude-opus-*"`) to a served code model; a code model's own
+  name always works; anything else is a 404 that lists the valid names. Targets
+  can only be code models, whose upstreams can't be cloud services, so this
+  door has no route to Anthropic's cloud. The shipped default maps nothing.
+- **Auth**: the gateway token, as `x-api-key` or `Authorization: Bearer`. The
+  `?beta=true` query that some clients add is ignored.
+- **Translated**: `system` (string or blocks), `system` messages in the middle
+  of a conversation (sent as wrapped user text, because some chat templates
+  allow a system turn only first), `tool_use` / `tool_result` (with
+  `is_error`), `tool_choice` (`auto` / `any` / `tool` / `none`,
+  `disable_parallel_tool_use`), `stop_sequences`, `temperature` / `top_p` /
+  `top_k`, `output_config.format` (JSON schema), `thinking.type: disabled`.
+- **Dropped**: `cache_control`, `metadata`, `context_management`, effort,
+  server tools and `defer_loading` tools. Images and binary documents become a
+  one-line note (the local models read text only). `max_tokens` is clamped to
+  `max_tokens_cap` (32768).
+- **Thinking**: the upstream's `reasoning_content` becomes a `thinking` block.
+  With `display: omitted` the text is hidden but carried in the block's opaque
+  `signature` (`llm-gate:` + base64), so the next turn gives the model its own
+  reasoning back. A custom stop sequence is reported as `end_turn`
+  (llama-server does not say which stop matched).
+- **Usage**: `input_tokens` = prompt − cached, `cache_read_input_tokens` = the
+  server's cached tokens, `output_tokens` = completion tokens.
+  `count_tokens` is an estimate (characters / 4) and calls no upstream.
+
+**Claude Code caveat.** Claude Code's own documentation does not support
+pointing it at non-Claude models through a gateway. It works in practice, but
+treat it as a convenience that a Claude Code update may break. The door was
+checked with Claude Code 2.1.357 on a three-file task. To use it:
+`ANTHROPIC_BASE_URL=http://<gate>:18100` and
+`ANTHROPIC_API_KEY=<gateway token>`.

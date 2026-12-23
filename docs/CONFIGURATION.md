@@ -1,0 +1,104 @@
+# Configuration
+
+## 1. Files and layering
+
+llm-gate reads four YAML files: `llm.yaml` (models, routing, gateway, budget),
+`rag.yaml` (knowledge base), `notify.yaml` (notices and questions) and
+`phrases.yaml` (the Polish and English sentences it says). The shipped
+defaults live in the package (`src/llm_gate/defaults/`); each later layer is
+deep-merged on top, so an override lists only the keys it changes:
+
+1. the package defaults,
+2. `/etc/llm-gate/`,
+3. `$XDG_CONFIG_HOME/llm-gate/` (usually `~/.config/llm-gate/`).
+
+`LLM_GATE_CONFIG_ROOT` (a `:`-separated list of directories, lowest first)
+replaces that list entirely; tests use it to stay hermetic. Lists are replaced,
+not merged.
+
+`mesh.yaml` — the machines and the model servers they run — is a separate
+file, looked up at `LLM_GATE_MESH`, then `/etc/llm-gate/mesh.yaml`, then
+`~/.config/llm-gate/mesh.yaml`. Without one the mesh is empty and only
+environment-configured backends exist. See
+`src/llm_gate/defaults/mesh.example.yaml`.
+
+## 2. Environment
+
+Every `LLM_GATE_<NAME>` variable is also read under its older `BLAZEN_<NAME>`
+spelling (see [MIGRATING.md](MIGRATING.md)).
+
+| Variable | Meaning |
+|---|---|
+| `LLM_GATE_TOKEN` | bearer token for the gateway; required to start it |
+| `LLM_GATE_CONFIG_ROOT` | config directories (above) |
+| `LLM_GATE_STATE_DIR` | state root (default `~/.local/share/llm-gate`): `rag/`, `proxy/`, `cloud-spend.jsonl`, `corpus/`, `models/` |
+| `LLM_GATE_RUNTIME_DIR` | runtime dir (default `$XDG_RUNTIME_DIR/llm-gate`): the notice spool, the language file |
+| `LLM_GATE_MESH`, `LLM_GATE_NODE` | the mesh file; which of its nodes this machine is (default: the mesh file's `self:` key) |
+| `LLM_GATE_HOST` | this machine's name in a project manifest (default: the hostname) |
+| `LLM_GATE_OLLAMA_URL`, `LLM_GATE_OLLAMA_MODEL`, `LLM_GATE_OLLAMA_KEEP_ALIVE` | the `ollama-11b` backend when the mesh doesn't name it |
+| `LLM_GATE_MODELS_DIR` | GGUF files for the in-process backend |
+| `LLM_GATE_LLM_MODEL` | overrides `active_model` |
+| `LLM_GATE_CLAUDE_MODEL`, `LLM_GATE_CLAUDE_EFFORT` | the Claude backend's model and effort |
+| `ANTHROPIC_API_KEY` | Claude (with the `cloud` extra) |
+| `OPENAI_API_KEY` (or `CHAT_GPT_KEY`), `OPENAI_MODEL` | ChatGPT |
+
+Keep keys and the token in a file readable only by you (e.g. a systemd
+`EnvironmentFile=` with mode 600), never in the YAML.
+
+## 3. `llm.yaml`
+
+The commented shipped file is the reference; the important parts:
+
+* **`routing.tasks`** — for each task (`command`, `recommend`, `open_qa`,
+  `code`) an ordered list of backends; the first available one answers, and
+  a failure moves to the next. Built-in backend names: `bielik-1.5b`,
+  `bielik-4.5b` (in-process llama.cpp, `local` extra), `ollama-11b` (an Ollama
+  server), `gpt-5.5` (OpenAI), `claude` (Anthropic). Any other name is a mesh
+  `llm` resource of `kind: openai`. A `routing.backends` entry with
+  `kind: claude` is another Claude configuration (e.g. `claude-ide` with
+  `purpose: ide`); `cloud: true` marks any backend as a cloud service for the
+  privacy rules.
+* **`routing.chat_task`** — `open_qa` re-asks a chat-only answer of the command
+  chain on the `open_qa` chain.
+* **`budget`** — absent by default (nothing metered). With it, every Claude
+  call is checked against a month-to-date allowance and recorded in
+  `<state>/cloud-spend.jsonl`; `ide_daily_usd` caps calls with purpose `ide`;
+  `night_reserve_usd` is kept aside during the day for a nightly batch job.
+  When the allowance is spent, the chain skips Claude and the next backend
+  answers.
+* **`gateway.models`** — the served conversation model names and the task
+  chain each runs. The defaults are `gate-command`, `gate-chat`, `gate-rag`;
+  rename them freely (clients see only these names). The command model is not
+  offered on the Ollama port.
+* **`gateway.listen`, `port`, `allow_from`, `private_from`** — where it
+  listens, who may connect at all, and which callers may receive private
+  passages on coding models.
+* **`gateway.code_models`** — coding models forwarded untouched to OpenAI-
+  compatible upstreams from the mesh, with failover before the first byte and
+  opt-in RAG (see [KNOWLEDGE.md](KNOWLEDGE.md) §4.2). Each entry:
+  `upstreams` (mesh resource names, in order), `rag: off | first` and
+  `rag_private`.
+* **`gateway.anthropic`** — the Anthropic Messages door (`POST /v1/messages`)
+  onto the coding models: `models` maps requested names or globs to served code
+  models (default: nothing mapped), `max_tokens_cap` clamps `max_tokens`. See
+  [KNOWLEDGE.md](KNOWLEDGE.md) §4.3.
+* **`gateway.ollama`** — the same conversation models over the Ollama protocol
+  on another port, without a token. Off by default.
+
+## 4. `rag.yaml`
+
+See [KNOWLEDGE.md](KNOWLEDGE.md). Every source has `enabled`, `private`,
+`paths`, `include`/`exclude` globs, `max_kb`, `max_age_days`, `refresh`
+(`hourly` / `nightly`) and optionally `code`, `project_from`, `git_history`,
+`git_authors`, `format: transcripts`, `manifest` + `select` + `host_roots`,
+or `collect: system` + `units` + `report_dirs` + `private_dirs`.
+
+## 5. `notify.yaml`
+
+See [OWNER-NOTICES.md](OWNER-NOTICES.md). Off by default.
+
+## 6. `phrases.yaml`
+
+The sentences llm-gate says or writes, in Polish (`pl`) and English (`en`):
+notices (`proxy.*`) and the header put above knowledge passages in prompts
+(`prompts.knowledge_context`). Override any key in a site `phrases.yaml`.

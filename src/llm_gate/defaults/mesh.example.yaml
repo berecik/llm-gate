@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# mesh.yaml — your machines and what each one serves. Copy this file to
+# /etc/llm-gate/mesh.yaml or ~/.config/llm-gate/mesh.yaml (or point
+# LLM_GATE_MESH at it) and edit. It is NOT read from the package.
+#
+# Categories:
+#   llm    chat models. kind: openai (an OpenAI-compatible server: llama-server,
+#          vLLM, mlx_lm.server, another llm-gate) or ollama. Usable as a routing
+#          backend by name, and as a coding-model upstream (kind: openai only).
+#   embed  embedding workers of the compute pool (kind: ollama, model bge-m3).
+#
+# Attributes: url, fallback_urls (tried in order), model (the served alias),
+# token_env (the environment variable holding a bearer token), cloud: true
+# (refused as a coding upstream), when (embed: always | idle | night |
+# reachable).
+nodes:
+  gpu-box:
+    host: 192.0.2.10
+    resources:
+      llm:
+        ollama-11b:
+          kind: ollama
+          url: "http://192.0.2.10:11434"
+        gpu-box-coder:
+          kind: openai
+          url: "http://192.0.2.10:12000"
+          model: coder
+      embed:
+        gpu-box-bge-m3:
+          kind: ollama
+          url: "http://192.0.2.10:11434"
+          model: bge-m3
+          when: idle            # off it while a game or another big job runs
+  laptop:
+    host: 192.0.2.20
+    resources:
+      llm:
+        laptop-coder:
+          kind: openai
+          url: "http://198.51.100.2:12000"          # a direct cable first
+          fallback_urls: ["http://192.0.2.20:12000"] # then the LAN / VPN address
+          model: coder-big
+      embed:
+        laptop-bge-m3:
+          kind: ollama
+          url: "http://192.0.2.20:11434"
+          model: bge-m3
+          when: reachable       # whenever it is awake

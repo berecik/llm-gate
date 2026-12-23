@@ -1,0 +1,137 @@
+# llm-gate
+
+A small, self-hosted LLM gateway for one person and their machines. It puts
+local models (Ollama, llama.cpp, any OpenAI-compatible server) and, if you
+want, Claude and ChatGPT behind one OpenAI-compatible endpoint; it adds a
+private knowledge base (RAG) over your code and documents; and it lets coding
+agents send you short notices and yes/no questions.
+
+It was written for a household with a GPU box, a laptop and a voice
+assistant, and split out of that project. It is a working tool, not a
+product: one maintainer, no stability promises yet.
+
+## What it does
+
+* **One endpoint, many backends.** `POST /v1/chat/completions` and
+  `GET /v1/models`. Each served model name maps to a task chain — an ordered
+  list of backends (local first or cloud first, your choice); the first one
+  that answers wins, a failure moves to the next.
+* **Coding models, forwarded untouched.** For agents with tools and long
+  sessions, requests go byte for byte to your own model servers, with true SSE
+  streaming, failover before the first byte, and optional RAG that keeps the
+  server's prompt cache intact.
+* **Knowledge base.** SQLite FTS5 + bge-m3 vectors, hybrid search, code-aware
+  chunks (one chunk per function or class, with project, path, language and
+  symbol), your git history, transcripts, and a redacted snapshot of the
+  machine. Embedding work is spread over a pool of machines with policies
+  (`always`, `idle`, `night`, `reachable`).
+* **Privacy classes.** Private sources never reach a cloud model; if the best
+  passage is private, the turn is answered locally. Secrets are never indexed.
+  See [docs/PRIVACY.md](docs/PRIVACY.md).
+* **IDE doors.** An MCP endpoint (`search_knowledge`), the RAG model over the
+  OpenAI protocol, the same models over the Ollama protocol for clients that
+  only speak that, and the coding models over the Anthropic Messages protocol
+  (`/v1/messages`) for Anthropic-protocol agents.
+* **Budget.** Optional monthly and daily allowance for Claude, with a separate
+  cap for IDE use; when it is spent, the next (local) backend answers.
+* **Notices and questions.** Agents and scripts can `notify_owner` and
+  `ask_owner` (MCP or HTTP). llm-gate writes them to a spool directory that a
+  voice assistant or any other program can speak; answers come back by voice
+  or by `llm-gate-owner answer`.
+
+Polish is the first language of the built-in sentences; English is included.
+
+## Status
+
+| Part | State |
+|---|---|
+| OpenAI-compatible gateway, task chains, failover | built, in daily use |
+| Coding-model pass-through with opt-in RAG | built, in daily use |
+| Knowledge base, compute pool, MCP, Ollama door | built, in daily use |
+| Claude budget | built, in daily use |
+| Notices and questions | built, in daily use |
+| Anthropic Messages endpoint (`/v1/messages`) onto the local coding models | built; checked with Claude Code 2.1.357 (see below) |
+| Evaluation harness, training dataset, fine-tune experiment | planned |
+| Continuous nightly loop, cascade of local and paid agents | planned |
+
+See [docs/ROADMAP.md](docs/ROADMAP.md).
+
+**About Claude Code.** The Anthropic endpoint lets Claude Code
+(`ANTHROPIC_BASE_URL` = the gateway, `ANTHROPIC_API_KEY` = the gateway token)
+run on your local coding models. Claude Code's own documentation does not
+support pointing it at non-Claude models; this works in practice but is
+unsupported, and a Claude Code update may break it. It was checked with Claude
+Code 2.1.357.
+
+## Quick start
+
+Python 3.12 or newer, Linux or macOS.
+
+```sh
+git clone <this repository> llm-gate && cd llm-gate
+python -m venv .venv && . .venv/bin/activate
+pip install -e '.[cloud]'          # add 'local' for in-process llama.cpp
+```
+
+A minimal site config, `~/.config/llm-gate/llm.yaml`, for one Ollama server:
+
+```yaml
+routing:
+  tasks:
+    open_qa: [ollama-11b]
+    code:    [ollama-11b]
+```
+
+```sh
+export LLM_GATE_OLLAMA_URL=http://127.0.0.1:11434
+export LLM_GATE_OLLAMA_MODEL=qwen3:8b          # any model your Ollama has
+export LLM_GATE_TOKEN=$(openssl rand -hex 24)
+llm-gate                                        # listens on 127.0.0.1:18100
+
+curl -s http://127.0.0.1:18100/v1/chat/completions \
+  -H "Authorization: Bearer $LLM_GATE_TOKEN" \
+  -d '{"model": "gate-chat", "messages": [{"role": "user", "content": "Cześć!"}]}'
+```
+
+Add Claude: `export ANTHROPIC_API_KEY=…` and put `claude` first in a chain,
+e.g. `open_qa: [claude, ollama-11b]`.
+
+Knowledge base: enable it and a source in `~/.config/llm-gate/rag.yaml`, then
+
+```sh
+llm-gate-rag plan          # what would be indexed
+llm-gate-rag index         # build it (needs an embed worker in mesh.yaml)
+llm-gate-rag search "how is the token checked"
+```
+
+Run `llm-gate` and timed `llm-gate-rag index` runs under systemd or another
+supervisor; the token and API keys belong in an environment file only you can
+read.
+
+## Documentation
+
+* [docs/CONFIGURATION.md](docs/CONFIGURATION.md) — files, layering, environment, every section
+* [docs/KNOWLEDGE.md](docs/KNOWLEDGE.md) — the knowledge base, compute pool, IDE doors, coding models
+* [docs/PRIVACY.md](docs/PRIVACY.md) — what may go where
+* [docs/OWNER-NOTICES.md](docs/OWNER-NOTICES.md) — notices, questions and the spool interface
+* [docs/MIGRATING.md](docs/MIGRATING.md) — compatibility with the earlier embedded version
+* [docs/ROADMAP.md](docs/ROADMAP.md) — what is planned
+
+## Development
+
+```sh
+python -m venv .venv && .venv/bin/pip install -e '.[dev]'
+.venv/bin/ruff check src tests
+.venv/bin/ruff format --check src tests
+.venv/bin/mypy
+.venv/bin/pytest -q
+```
+
+Tests are hermetic: they use temporary directories, fake backends and local
+HTTP servers, and never touch the network or your config.
+
+## Licence
+
+GNU Affero General Public License v3.0 or later — see [LICENSE](LICENSE) and
+[NOTICE](NOTICE). If you run a modified llm-gate as a service for others, the
+AGPL asks you to offer them your source.

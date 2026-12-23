@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# phrases.yaml — the sentences llm-gate says aloud or puts in prompts.
+#
+# Every key carries both `pl` and `en` (Polish first), with the same
+# {placeholders}. A site overrides single messages in its own phrases.yaml,
+# e.g. to name its voice assistant's wake word in the answer hints.
+version: 2
+
+messages:
+  # -- notices and questions for the owner ----------------------------------
+  proxy.question_lead:
+    pl: "Pytanie od asystenta kodowania."
+    en: "A question from the coding assistant."
+  proxy.option:
+    pl: "Opcja {n}: {text}."
+    en: "Option {n}: {text}."
+  proxy.how_yes_no:
+    pl: "Odpowiedz: tak, albo: nie."
+    en: "Answer: yes, or: no."
+  proxy.how_options:
+    pl: "Odpowiedz: opcja i numer."
+    en: "Answer: option and the number."
+  proxy.how_cli_only:
+    pl: "Na to pytanie odpowiesz tylko przy komputerze."
+    en: "This one can only be answered at the computer."
+  proxy.answer_yes:
+    pl: "tak"
+    en: "yes"
+  proxy.answer_no:
+    pl: "nie"
+    en: "no"
+  proxy.answer_saved:
+    pl: "Przekazuję odpowiedź: {answer}."
+    en: "Passing on your answer: {answer}."
+  proxy.answer_later:
+    pl: "Dobrze, pytanie poczeka."
+    en: "All right, the question will wait."
+  proxy.answer_cli_only:
+    pl: "Na to pytanie odpowiesz tylko przy komputerze."
+    en: "That question can only be answered at the computer."
+  proxy.held_summary:
+    pl: "Wiadomości z nocy od asystenta kodowania: {count}."
+    en: "Overnight messages from the coding assistant: {count}."
+  proxy.budget_reached:
+    pl: "Dzienny limit wydatków na Claude dla {purpose} został osiągnięty. Dalej odpowiadają modele lokalne."
+    en: "The daily Claude spending limit for {purpose} has been reached. Local models answer from now on."
+  proxy.node_down:
+    pl: "Węzeł {node} przestał odpowiadać. Pracuję bez niego."
+    en: "Node {node} stopped responding. I am working without it."
+  proxy.node_up:
+    pl: "Węzeł {node} znowu odpowiada."
+    en: "Node {node} is responding again."
+
+prompts:
+  # Appended to the system prompt before the knowledge-base passages
+  # (the gateway's chat model).
+  knowledge_context.header:
+    pl: " Fragmenty z bazy wiedzy (użyj ich, jeśli pasują do pytania; mów krótko i nie czytaj ścieżek, chyba że ktoś zapyta o źródło):"
+    en: " Passages from the knowledge base (use them if they fit the question; keep it short and don't read paths aloud unless asked for the source):"

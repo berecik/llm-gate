@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# notify.yaml — notices and closed questions for the owner.
+#
+# The gateway (POST /v1/notify, /v1/ask, MCP notify_owner / ask_owner), scripts
+# and the `llm-gate-owner` CLI write short notices into a spool directory; a
+# voice assistant (or any program) that watches the spool speaks them.
+# See docs/OWNER-NOTICES.md.
+
+version: 1
+enabled: false            # nothing is queued or listed until you turn it on
+max_chars: 300            # one notice; longer text is cut at a word
+dedupe_s: 600             # the same sentence again within this time is dropped
+rate:
+  max_per_hour: 12        # low / normal notices; questions and failures always go
+quiet_hours:              # low / normal notices are held and summarised afterwards
+  start: "22:00"
+  end: "08:00"
+questions:
+  timeout_s: 900          # the asker gets "expired" after this
+  voice_answers: true
+  max_options: 4
+  # Wake word(s) to ignore in a spoken answer (regular expressions matched
+  # inside each word), e.g. ["assist"] for "Assistant, yes".
+  wake_words: []
+speak:
+  spool_dir: ""           # '' = <runtime>/announce
+  language_file: ""       # '' = <runtime>/language (pl | en)

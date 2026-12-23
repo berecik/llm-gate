@@ -1,0 +1,393 @@
+{
+ "source": "synthetic (tests/fixtures/anthropic/make_fixtures.py)",
+ "path": "/v1/messages?beta=true",
+ "headers": {
+  "x-api-key": "<gateway token>",
+  "anthropic-version": "2023-06-01",
+  "content-type": "application/json"
+ },
+ "body": {
+  "model": "claude-sonnet-5-6",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "<system-reminder>\nThis is a synthetic reminder block of the kind a coding agent puts before the user's words: project notes, the date, the state of a task list. It is long enough to make the request realistic for token estimates and carries no real data. 1\n</system-reminder>"
+     },
+     {
+      "type": "text",
+      "text": "<system-reminder>\nThis is a synthetic reminder block of the kind a coding agent puts before the user's words: project notes, the date, the state of a task list. It is long enough to make the request realistic for token estimates and carries no real data. 2\n</system-reminder>"
+     },
+     {
+      "type": "text",
+      "text": "<system-reminder>\nThis is a synthetic reminder block of the kind a coding agent puts before the user's words: project notes, the date, the state of a task list. It is long enough to make the request realistic for token estimates and carries no real data. 3\n</system-reminder>"
+     },
+     {
+      "type": "text",
+      "text": "Read README.md and tell me what this project is.",
+      "cache_control": {
+       "type": "ephemeral"
+      }
+     }
+    ]
+   },
+   {
+    "role": "system",
+    "content": "# Environment\nWorking directory: /home/user/project\nPlatform: linux\nShell: bash\nIs a git repository: true\nToday's date: 2026-01-15"
+   },
+   {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "tool_use",
+      "id": "toolu_stub1",
+      "name": "Read",
+      "input": {
+       "file_path": "/home/user/project/README.md"
+      }
+     }
+    ]
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "tool_use_id": "toolu_stub1",
+      "type": "tool_result",
+      "content": "1\t# demo\n2\tA tiny demo project.\n3\t",
+      "cache_control": {
+       "type": "ephemeral"
+      }
+     }
+    ]
+   }
+  ],
+  "system": [
+   {
+    "type": "text",
+    "text": "x-client-header: synthetic-coding-agent/1.0 (fixture)"
+   },
+   {
+    "type": "text",
+    "text": "You are a coding agent working in the user's repository.",
+    "cache_control": {
+     "type": "ephemeral"
+    }
+   },
+   {
+    "type": "text",
+    "cache_control": {
+     "type": "ephemeral"
+    },
+    "text": "Follow the project's conventions. Read before you edit. Keep changes small. Run the tests after a change and report what you ran and what happened. Follow the project's conventions. Read before you edit. Keep changes small. Run the tests after a change and report what you ran and what happened. Follow the project's conventions. Read before you edit. Keep changes small. Run the tests after a change and report what you ran and what happened."
+   }
+  ],
+  "tools": [
+   {
+    "name": "Agent",
+    "description": "Start a helper agent for a self-contained sub-task and return its final report. Use it for wide searches that would fill the main context.",
+    "input_schema": {
+     "type": "object",
+     "properties": {
+      "description": {
+       "type": "string"
+      },
+      "prompt": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "description",
+      "prompt"
+     ],
+     "additionalProperties": false,
+     "$schema": "https://json-schema.org/draft/2020-12/schema"
+    }
+   },
+   {
+    "name": "Bash",
+    "description": "Run a shell command in the project directory and return its output. Prefer the dedicated file tools for reading and editing files.",
+    "input_schema": {
+     "type": "object",
+     "properties": {
+      "command": {
+       "type": "string"
+      },
+      "timeout": {
+       "type": "number"
+      },
+      "description": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "command"
+     ],
+     "additionalProperties": false,
+     "$schema": "https://json-schema.org/draft/2020-12/schema"
+    }
+   },
+   {
+    "name": "Edit",
+    "description": "Replace an exact string in a file with another string. The old string must occur exactly once unless replace_all is set.",
+    "input_schema": {
+     "type": "object",
+     "properties": {
+      "file_path": {
+       "type": "string"
+      },
+      "old_string": {
+       "type": "string"
+      },
+      "new_string": {
+       "type": "string"
+      },
+      "replace_all": {
+       "type": "boolean",
+       "default": false
+      }
+     },
+     "required": [
+      "file_path",
+      "old_string",
+      "new_string"
+     ],
+     "additionalProperties": false,
+     "$schema": "https://json-schema.org/draft/2020-12/schema"
+    }
+   },
+   {
+    "name": "Glob",
+    "description": "List files whose paths match a glob pattern, newest first.",
+    "input_schema": {
+     "type": "object",
+     "properties": {
+      "pattern": {
+       "type": "string"
+      },
+      "path": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "pattern"
+     ],
+     "additionalProperties": false,
+     "$schema": "https://json-schema.org/draft/2020-12/schema"
+    }
+   },
+   {
+    "name": "Grep",
+    "description": "Search file contents with a regular expression and return matching lines or file names.",
+    "input_schema": {
+     "type": "object",
+     "properties": {
+      "pattern": {
+       "type": "string"
+      },
+      "path": {
+       "type": "string"
+      },
+      "glob": {
+       "type": "string"
+      },
+      "output_mode": {
+       "type": "string",
+       "enum": [
+        "content",
+        "files_with_matches",
+        "count"
+       ]
+      }
+     },
+     "required": [
+      "pattern"
+     ],
+     "additionalProperties": false,
+     "$schema": "https://json-schema.org/draft/2020-12/schema"
+    }
+   },
+   {
+    "name": "Read",
+    "description": "Read a text file and return it with line numbers. Use offset and limit for long files.",
+    "input_schema": {
+     "type": "object",
+     "properties": {
+      "file_path": {
+       "type": "string"
+      },
+      "offset": {
+       "type": "integer"
+      },
+      "limit": {
+       "type": "integer"
+      }
+     },
+     "required": [
+      "file_path"
+     ],
+     "additionalProperties": false,
+     "$schema": "https://json-schema.org/draft/2020-12/schema"
+    }
+   },
+   {
+    "name": "Write",
+    "description": "Create or overwrite a file with the given content.",
+    "input_schema": {
+     "type": "object",
+     "properties": {
+      "file_path": {
+       "type": "string"
+      },
+      "content": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "file_path",
+      "content"
+     ],
+     "additionalProperties": false,
+     "$schema": "https://json-schema.org/draft/2020-12/schema"
+    }
+   },
+   {
+    "name": "WebFetch",
+    "description": "Fetch a public web page and answer a question about it.",
+    "input_schema": {
+     "type": "object",
+     "properties": {
+      "url": {
+       "type": "string"
+      },
+      "prompt": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "url",
+      "prompt"
+     ],
+     "additionalProperties": false,
+     "$schema": "https://json-schema.org/draft/2020-12/schema"
+    }
+   },
+   {
+    "name": "TodoWrite",
+    "description": "Keep a short task list for the current session up to date.",
+    "input_schema": {
+     "type": "object",
+     "properties": {
+      "todos": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "content": {
+          "type": "string"
+         },
+         "status": {
+          "type": "string",
+          "enum": [
+           "pending",
+           "in_progress",
+           "completed"
+          ]
+         }
+        },
+        "required": [
+         "content",
+         "status"
+        ]
+       }
+      }
+     },
+     "required": [
+      "todos"
+     ],
+     "additionalProperties": false,
+     "$schema": "https://json-schema.org/draft/2020-12/schema"
+    }
+   },
+   {
+    "name": "NotebookEdit",
+    "description": "Replace, insert or delete one cell of a Jupyter notebook.",
+    "input_schema": {
+     "type": "object",
+     "properties": {
+      "notebook_path": {
+       "type": "string"
+      },
+      "cell_id": {
+       "type": "string"
+      },
+      "new_source": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "notebook_path",
+      "new_source"
+     ],
+     "additionalProperties": false,
+     "$schema": "https://json-schema.org/draft/2020-12/schema"
+    }
+   },
+   {
+    "name": "AskUser",
+    "description": "Ask the user a short multiple-choice question and wait for the answer.",
+    "input_schema": {
+     "type": "object",
+     "properties": {
+      "question": {
+       "type": "string"
+      },
+      "options": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     },
+     "required": [
+      "question",
+      "options"
+     ],
+     "additionalProperties": false,
+     "$schema": "https://json-schema.org/draft/2020-12/schema"
+    }
+   },
+   {
+    "name": "DeferredToolPlaceholder",
+    "description": "Loaded on demand by the client.",
+    "input_schema": {
+     "type": "object",
+     "properties": {}
+    },
+    "defer_loading": true
+   }
+  ],
+  "metadata": {
+   "user_id": "synthetic"
+  },
+  "max_tokens": 128000,
+  "thinking": {
+   "type": "adaptive",
+   "display": "omitted"
+  },
+  "context_management": {
+   "edits": [
+    {
+     "type": "clear_thinking_20251015",
+     "keep": "all"
+    }
+   ]
+  },
+  "output_config": {
+   "effort": "medium"
+  },
+  "stream": true
+ }
+}
