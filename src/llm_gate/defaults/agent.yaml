@@ -352,10 +352,13 @@ dataset:
   # from deny_classes when you add it here.
   include_classes: []
   # No example may contain a name of a project of these classes, or a term.
+  # Terms: NAME (start of a word), word:NAME (whole word), path:FOLDER/NAME.
   deny_classes: [client, unknown]
   deny_terms: []
   deny_terms_file: ""         # one term per line
-  generic_names: []           # project names too common to forbid
+  # Project names too common to search for as they are, besides the built-in
+  # list and names under 5 characters: a build stops until each is in deny_terms.
+  generic_names: []
   skip_projects: []           # manifest ids
   # A second secret scanner, as an argument list with {path} and {report}
   # (gitleaks' JSON report format). [] = the built-in patterns only.

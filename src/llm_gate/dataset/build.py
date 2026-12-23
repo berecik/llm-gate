@@ -30,22 +30,32 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from llm_gate.dataset import card, clean, dedup
+from llm_gate.dataset import card, clean, dedup, private
 from llm_gate.dataset.commits import mine_commits, owner_commits
 from llm_gate.dataset.complete import mine_completions, owned_ranges, state_files
 from llm_gate.dataset.example import KINDS, Example, Tally, from_json
 from llm_gate.dataset.heldout import HeldOutIndex, build_index
 from llm_gate.dataset.localmodel import LocalModel
 from llm_gate.dataset.qa import Passage, passages, write_questions
-from llm_gate.dataset.settings import DatasetConfig
-from llm_gate.dataset.sources import Commit, Project, Repo, project_name, select, utc, walk_plain
+from llm_gate.dataset.settings import DatasetConfig, UsageError
+from llm_gate.dataset.sources import (
+    Commit,
+    Project,
+    Repo,
+    load_rows,
+    project_name,
+    select,
+    utc,
+    walk_plain,
+)
 from llm_gate.dataset.transcripts import mine_transcripts, session_files
-from llm_gate.eval.lock import HeldOutLock, load_lock, load_manifest
+from llm_gate.eval.lock import HeldOutLock, load_lock
 from llm_gate.eval.mine import stable_fraction
 
 FORMAT_VERSION = 1
 SPLITS = ("train", "validation")
-#: Last path parts too common to identify a project of a denied class.
+#: Last path parts too common to identify a project of a denied class: such a
+#: name needs an explicit form in ``deny_terms``.
 GENERIC_NAMES = frozenset(
     [
         "android",
@@ -114,19 +124,47 @@ def code_digest() -> str:
     return _sha(*(p.read_text("utf-8") for p in sorted(here.glob("*.py"))))[:16]
 
 
+def _covers(term: tuple[str, str], row: Mapping[str, Any], name: str) -> bool:
+    """Whether a configured term finds the name of the project ``row``."""
+    form, value = term
+    if form != "path":
+        return value.lstrip("._") == name
+    want = [p.lstrip("._") for p in value.split("/") if p]
+    for place in (row.get("rel"), row.get("path")):
+        have = [p.lstrip("._") for p in str(place or "").lower().split("/") if p]
+        if have[-len(want) :] == want:
+            return True
+    return False
+
+
 def deny_terms(rows: Sequence[Mapping[str, Any]], cfg: DatasetConfig) -> tuple[str, ...]:
-    """Names of projects of the denied classes, plus the configured terms."""
-    ours = {
-        part.lower()
-        for r in rows
-        if r.get("train") in ("yes", True)
-        for part in str(r.get("rel") or "").split("/")
-    }
+    """Names of projects of the denied classes, plus the configured terms. A name
+    that is too short or too common to be searched for as it is must be among the
+    configured terms, else :class:`UsageError`: no name goes unenforced silently."""
+
+    def trained(r: Mapping[str, Any]) -> bool:  # the manifest's word for this very project
+        return r.get("train") in ("yes", True) and "manifest_class" not in r
+
+    ours = {part.lower() for r in rows if trained(r) for part in str(r.get("rel") or "").split("/")}
     skip = GENERIC_NAMES | ours | {g.lower() for g in cfg.generic_names}
-    names = {
-        project_name(r).lower().lstrip("._") for r in rows if r.get("class") in cfg.deny_classes
-    }
-    return tuple(sorted({n for n in names if len(n) >= 5 and n not in skip} | set(cfg.deny_terms)))
+    given = [clean.split_term(t) for t in cfg.deny_terms]
+    names: set[str] = set()
+    missing: set[str] = set()
+    for r in rows:
+        name = project_name(r).lower().lstrip("._")
+        if not name or r.get("class") not in cfg.deny_classes or trained(r):
+            continue
+        if len(name) >= 5 and name not in skip:
+            names.add(name)
+        elif not any(_covers(t, r, name) for t in given):
+            missing.add(f"{name} ({r.get('id')})")
+    if missing:
+        raise UsageError(
+            "these names of projects that must not appear are too short or too common to search "
+            f"for as they are: {', '.join(sorted(missing))}. Add each to dataset.deny_terms as "
+            "'word:NAME' (a whole word) or 'path:FOLDER/NAME' (whole parts of its path)"
+        )
+    return tuple(sorted(names | set(cfg.deny_terms)))
 
 
 def is_validation_project(project_id: str, cfg: DatasetConfig) -> bool:
@@ -230,8 +268,8 @@ def mine_project(
             for ex in new:
                 ex.split = "validation"
             examples += new
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with gzip.open(path, "wt", encoding="utf-8") as f:
+        private.make_dir(path.parent)
+        with private.open_file(path) as raw, gzip.open(raw, "wt", encoding="utf-8") as f:
             json.dump({"examples": [_dump(e) for e in examples], "tally": tally.to_json()}, f)
     if repo is not None:
         repo.close()
@@ -256,6 +294,18 @@ class Checks:
     held_out: HeldOutIndex
     lock: HeldOutLock
 
+    def text_reason(self, text: str) -> str:
+        """Why a text may not even be shown to the local model (``""`` = it may)."""
+        if hits := clean.secret_hits(text):
+            return f"secret-shaped string ({hits[0]})"
+        if hits := clean.personal_hits(text):
+            return f"personal data ({hits[0]})"
+        if self.deny and self.deny.search(text):
+            return "names a project that is not trained on"
+        if hits := self.held_out.hits([text]):
+            return f"held-out material ({hits[0]})"
+        return ""
+
     def reason(self, ex: Example) -> str:
         """Why an example may not be in a dataset (``""`` = it may)."""
         text = ex.text()
@@ -279,23 +329,30 @@ def scan(command: Sequence[str], examples: Iterable[Example]) -> set[str]:
     """Ids of examples the external scanner reports. The command gets ``{path}``
     (a directory with one file per example) and ``{report}`` (a JSON list of
     findings with a ``File`` each, the gitleaks format)."""
-    if not command:
+    texts = {}
+    if command:
+        for ex in examples:
+            raw = json.dumps(ex.messages, ensure_ascii=False)
+            texts[ex.id] = ex.text() + "\n" + raw
+    return scan_texts(command, texts)
+
+
+def scan_texts(command: Sequence[str], texts: Mapping[str, str]) -> set[str]:
+    """:func:`scan` for texts by key (a file name each)."""
+    if not command or not texts:
         return set()
     with tempfile.TemporaryDirectory(prefix="llm-gate-scan-") as tmp:
         root = Path(tmp) / "examples"
-        root.mkdir()
+        private.make_dir(root)
         report = Path(tmp) / "report.json"
-        ids = set()
-        for ex in examples:
-            ids.add(ex.id)
-            raw = json.dumps(ex.messages, ensure_ascii=False)
-            (root / f"{ex.id}.txt").write_text(ex.text() + "\n" + raw, "utf-8")
+        for key, text in texts.items():
+            private.write_text(root / f"{key}.txt", text)
         argv = [a.format(path=root, report=report) for a in command]
         proc = subprocess.run(argv, capture_output=True, check=False)
         if not report.exists():
             raise GateError(f"the secret scanner wrote no report (exit code {proc.returncode})")
         found = json.loads(report.read_text("utf-8") or "[]") or []
-        return {Path(str(f.get("File"))).stem for f in found} & ids
+        return {Path(str(f.get("File"))).stem for f in found} & texts.keys()
 
 
 def deduplicate(examples: list[Example], cfg: DatasetConfig, tally: Tally) -> list[Example]:
@@ -319,7 +376,7 @@ def deduplicate(examples: list[Example], cfg: DatasetConfig, tally: Tally) -> li
 # -- versions --------------------------------------------------------------------------
 def _write_split(path: Path, examples: Sequence[Example], cfg: DatasetConfig) -> str:
     digest = hashlib.sha256()
-    with path.open("wb") as f:
+    with private.open_file(path) as f:
         for ex in examples:
             d = ex.to_json(cfg.limits.chars_per_token)
             line = json.dumps(d, ensure_ascii=False).encode() + b"\n"
@@ -406,13 +463,18 @@ def build(
         raise FileExistsError(f"{final} exists; versions are never overwritten")
     if since and not (cfg.datasets / since / "version.json").exists():
         raise FileNotFoundError(f"no version {since!r} to compare with")
-    rows = load_manifest(cfg.manifest)
+    rows = load_rows(cfg)
+    names = deny_terms(rows, cfg)
+    if n := private.tighten_known(cfg.datasets, cfg.cache):
+        say(f"{n} files and directories of earlier builds were open to other users; now not")
+    private.make_dir(cfg.datasets)
+    private.make_dir(cfg.cache)
     lock = load_lock(cfg.lock)
     sel = select(rows, lock, cfg)
     say(f"{len(sel.projects)} projects; lock {lock.lock_id}")
     held = build_index(lock, sel.projects, cfg.heldout_sources)
     say(f"held out: {len(held.commits)} commits, {len(held.content)} content windows")
-    checks = Checks(clean.deny_regex(deny_terms(rows, cfg)), held, lock)
+    checks = Checks(clean.deny_regex(names), held, lock)
     tally = Tally()
     examples: list[Example] = []
     mined = [mine_project(p, lock, cfg, say) for p in sel.projects]
@@ -424,14 +486,22 @@ def build(
     logs = session_files(cfg.sessions)
     if logs:
         strict = clean.deny_regex(
-            tuple(deny_terms(rows, cfg))
-            + tuple(project_name(r) for r in rows if lock.repo_held_out(str(r.get("id"))))
+            names + tuple(project_name(r) for r in rows if lock.repo_held_out(str(r.get("id"))))
         )
         repos = [(m.project, Repo(m.project.root), m.commits) for m in mined if m.commits]
         judge = ask(cfg.session_judge) if cfg.session_judge else None
+
+        def refuse(text: str) -> str:
+            if why := checks.text_reason(text):
+                return why
+            hit = scan_texts(cfg.secret_scanner, {"request": text})
+            return "secret (external scanner)" if hit else ""
+
         found = mine_transcripts(
-            logs, repos, lock, cfg, tally, deny=strict, judge=judge, progress=say
+            logs, repos, lock, cfg, tally, deny=strict, judge=judge, refuse=refuse, progress=say
         )
+        for why, n in tally.dropped.get("session", Counter()).most_common():
+            say(f"session records dropped: {n} — {why}")
         splits = {m.project.id: time_split(m.commits, cfg) for m in mined}
         for ex in found:
             at = splits[ex.project]
@@ -449,6 +519,8 @@ def build(
             tally,
             checks.reason,
             say,
+            refuse_text=checks.text_reason,
+            scan=lambda texts: scan_texts(cfg.secret_scanner, texts),
         )
 
     good: list[Example] = []
@@ -470,7 +542,7 @@ def build(
 
     staging = cfg.datasets / f".{name}.building"
     shutil.rmtree(staging, ignore_errors=True)
-    staging.mkdir(parents=True, mode=0o700)
+    private.make_dir(staging)
     try:
         digests = {
             s: _write_split(staging / f"{s}.jsonl", [e for e in good if e.split == s], cfg)
@@ -479,8 +551,8 @@ def build(
         gates = verify(staging, checks, cfg.secret_scanner)
         if not gates["passed"]:
             raise GateError(f"the built dataset failed its checks: {gates['failures']}")
-        private = {"datasets", "cache", "manifest", "lock"}
-        settings = {k: v for k, v in asdict(cfg).items() if k not in private}
+        places = {"datasets", "cache", "manifest", "lock"}
+        settings = {k: v for k, v in asdict(cfg).items() if k not in places}
         version = {
             "format": FORMAT_VERSION,
             "name": name,
@@ -498,14 +570,14 @@ def build(
             "models": sorted({m for m in (cfg.qa.model, cfg.session_judge) if m}),
             "stats": card.stats(good, cfg.limits.chars_per_token),
         }
-        (staging / "version.json").write_text(
-            json.dumps(version, indent=1, ensure_ascii=False) + "\n", "utf-8"
+        private.write_text(
+            staging / "version.json", json.dumps(version, indent=1, ensure_ascii=False) + "\n"
         )
-        (staging / "DATA-CARD.md").write_text(card.render(version, cfg), "utf-8")
+        private.write_text(staging / "DATA-CARD.md", card.render(version, cfg))
         if since:
             diff = changes(cfg.datasets / since, staging)
-            (staging / f"changes-since-{since}.json").write_text(
-                json.dumps(diff, indent=1) + "\n", "utf-8"
+            private.write_text(
+                staging / f"changes-since-{since}.json", json.dumps(diff, indent=1) + "\n"
             )
         staging.rename(final)
     finally:
@@ -515,11 +587,12 @@ def build(
 
 def checks_for(cfg: DatasetConfig) -> Checks:
     """The gates' inputs, to check an existing version again."""
-    rows = load_manifest(cfg.manifest)
+    rows = load_rows(cfg)
     lock = load_lock(cfg.lock)
+    names = deny_terms(rows, cfg)
     sel = select(rows, lock, cfg)
     held = build_index(lock, sel.projects, cfg.heldout_sources)
-    return Checks(clean.deny_regex(deny_terms(rows, cfg)), held, lock)
+    return Checks(clean.deny_regex(names), held, lock)
 
 
 __all__ = [
@@ -532,5 +605,6 @@ __all__ = [
     "deny_terms",
     "read_split",
     "scan",
+    "scan_texts",
     "verify",
 ]

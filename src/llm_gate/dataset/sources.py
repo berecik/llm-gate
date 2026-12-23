@@ -6,6 +6,11 @@ canonical copy, no copy of it belongs to a class in ``deny_classes`` (a client's
 copy of your code is the client's question, not yours), and the held-out lock
 allows it. Every commit and file then passes
 :meth:`~llm_gate.eval.lock.HeldOutLock.allows_training` on its own.
+
+The manifest's class is not the only word: :func:`load_rows` holds it against the
+cascade's classification (the project's own ``.llm-gate/project.yaml``, the
+choice made in ``llm-gate new``, ``cascade.privacy.projects``), and the more
+local of the two counts.
 """
 
 from __future__ import annotations
@@ -15,14 +20,17 @@ import re
 import subprocess
 from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from llm_gate.dataset.settings import DatasetConfig
-from llm_gate.eval.lock import HeldOutLock, secret_files
+from llm_gate.eval.lock import HeldOutLock, load_manifest, secret_files
 from llm_gate.knowledge.manifest import local_host, map_path, parse_entry
+
+if TYPE_CHECKING:
+    from llm_gate.agent.cascade import CascadeConfig
 
 #: From this share of commits on, a repository counts as the owner's throughout.
 SOLE_AUTHOR_SHARE = 0.97
@@ -232,15 +240,97 @@ def _vendored(row: Mapping[str, Any]) -> list[str]:
     return out
 
 
+# -- the class of a project ----------------------------------------------------------
+def _cascade_config() -> CascadeConfig:
+    """The cascade's privacy rules, without the two parts that are not about what
+    a project is: ``allow_cloud`` (which local classes may reach Claude) and the
+    manifest, whose word :func:`_declared` reads from the row itself."""
+    from llm_gate.agent.cascade import CascadeConfig
+    from llm_gate.agent.settings import agent_config
+
+    cc = CascadeConfig.from_config(agent_config().get("cascade"))
+    local = sorted({*cc.privacy_local_only, "private", "client"})
+    return replace(
+        cc, privacy_manifest=os.devnull, privacy_allow_cloud=[], privacy_local_only=local
+    )
+
+
+def _rank(cls: str, cc: CascadeConfig) -> int:
+    """How local a class is: ``client`` before every other class kept local."""
+    if cls == "client":
+        return 2
+    return int(cls in cc.privacy_local_only and cls not in ("unmarked", "unknown"))
+
+
+def _declared(row: Mapping[str, Any], root: Path | None, cc: CascadeConfig) -> str:
+    """The class of a project when the cascade's classification is more local than
+    what the manifest's ``class`` and ``rag`` say (``""`` = it is not)."""
+    from llm_gate.agent.cascade import classify_project, configured_class, file_class
+
+    entry = parse_entry(dict(row))
+    said = str(row.get("class") or "")
+    if entry is not None and entry.rag == "private" and _rank(said, cc) == 0:
+        said = "private"
+    found = [entry.origin] if entry is not None else []
+    if root is not None:
+        found.append(classify_project(root, cc)[0])
+        # Asked again: the registry may have answered `private` before the file,
+        # which says `client`, was read. The configuration's word is final.
+        if configured_class(root, cc) is None and (own := file_class(root, cc)):
+            found.append(own[0])
+    worst = max(found, key=lambda c: _rank(c, cc), default="")
+    return worst if _rank(worst, cc) > _rank(said, cc) else ""
+
+
+def load_rows(cfg: DatasetConfig) -> list[dict[str, Any]]:
+    """The manifest, each project with the more local of its two classes. Where
+    that is not the manifest's, ``manifest_class`` keeps what the manifest said:
+    its ``train: yes`` was given for that class and does not carry over."""
+    rows = load_manifest(cfg.manifest)
+    here, cc = local_host(), _cascade_config()
+    out = []
+    for row in rows:
+        cls = _declared(row, locate(rows, row, cfg, here), cc)
+        out.append({**row, "class": cls, "manifest_class": row.get("class")} if cls else row)
+    return out
+
+
+def _local_inside(root: Path) -> list[str]:
+    """Folders in a project with a local class of their own, by their own file or by
+    ``cascade.privacy.projects``: projects that the manifest may not list."""
+    from llm_gate.agent.cascade import file_class
+    from llm_gate.agent.spec import SPEC_FILE
+
+    cc = _cascade_config()
+    out = []
+    real = Path(os.path.realpath(root))
+    for path, cls in cc.privacy_projects.items():
+        p = Path(os.path.realpath(os.path.expanduser(os.path.expandvars(path))))
+        if p != real and p.is_relative_to(real) and _rank(cls, cc):
+            out.append(p.relative_to(real).as_posix())
+    for dirpath, dirs, _ in os.walk(root):
+        here = Path(dirpath)
+        spec = here / SPEC_FILE
+        if here != root and (spec.is_symlink() or spec.exists()) and file_class(here, cc):
+            out.append(here.relative_to(root).as_posix())
+            dirs[:] = []
+            continue
+        dirs[:] = [d for d in dirs if d not in (".git", "node_modules", ".venv", "venv", "target")]
+    return out
+
+
 def select(rows: Sequence[Mapping[str, Any]], lock: HeldOutLock, cfg: DatasetConfig) -> Selection:
     """The projects a dataset may read, and why each other one is not read."""
     here = local_host()
     sel = Selection()
     for row in rows:
         pid = str(row.get("id"))
-        included = row.get("class") in cfg.include_classes
-        if row.get("train") not in ("yes", True) and not included:
-            sel.skipped[f"train: no ({row.get('class')})"] += 1
+        listed = row.get("manifest_class", row.get("class"))
+        if row.get("train") not in ("yes", True) and listed not in cfg.include_classes:
+            sel.skipped[f"train: no ({listed})"] += 1
+            continue
+        if "manifest_class" in row and row.get("class") not in cfg.include_classes:
+            sel.skipped[f"declared {row.get('class')} outside the manifest"] += 1
             continue
         if row.get("canonical") is False or row.get("dup_of"):
             sel.skipped["a copy of another project"] += 1
@@ -259,13 +349,12 @@ def select(rows: Sequence[Mapping[str, Any]], lock: HeldOutLock, cfg: DatasetCon
             sel.skipped["not readable on this machine"] += 1
             continue
         base = str(row.get("path")).rstrip("/") + "/"
-        nested = tuple(
-            sorted(
-                str(r.get("path"))[len(base) :]
-                for r in rows
-                if r.get("host") == row.get("host") and str(r.get("path")).startswith(base)
-            )
-        )
+        inside = {
+            str(r.get("path"))[len(base) :]
+            for r in rows
+            if r.get("host") == row.get("host") and str(r.get("path")).startswith(base)
+        }
+        nested = tuple(sorted(inside | set(_local_inside(root))))
         git = row.get("git") or {}
         owners = {str(e).lower() for e in git.get("owner_emails") or ()} | set(cfg.owner_emails)
         sel.projects.append(
@@ -337,6 +426,7 @@ __all__ = [
     "Selection",
     "ai_coauthored",
     "clean_message",
+    "load_rows",
     "project_name",
     "select",
     "utc",

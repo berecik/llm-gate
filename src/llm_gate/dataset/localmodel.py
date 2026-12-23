@@ -6,6 +6,10 @@ gives the stored answer, not a new one. Only names in ``agent.yaml eval.models``
 may be asked. The gate can let Claude answer for a coding model when its local
 servers are down (``cloud_fallback``), so every request says
 ``X-LLM-Gate-Cloud: never``: prompts hold private code and must stay local.
+
+Every request also says ``x_rag: false``. A ``+rag`` name or ``rag: first`` in the
+gate's configuration would otherwise add passages of other projects to the
+prompt. Conversation models (``gate-rag`` …) know neither switch and are refused.
 """
 
 from __future__ import annotations
@@ -18,6 +22,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from llm_gate.dataset import private
 from llm_gate.eval.agent import Gateway, ModelError
 
 _REFUSED = re.compile(r"HTTP 4(?:00|13|22)\b")  # about this prompt; the rest is about the gate
@@ -47,6 +52,10 @@ class LocalModel:
     ) -> None:
         if model not in allowed:
             raise ValueError(f"{model!r} is not one of the local models {sorted(allowed)}")
+        from llm_gate.gateway.server import MODELS
+
+        if model.removesuffix(":latest") in MODELS:
+            raise ValueError(f"{model!r} is a conversation model; the dataset needs a coding model")
         self.gateway = gateway
         self.model = model
         self.cache = cache
@@ -61,6 +70,7 @@ class LocalModel:
         assert self.gateway is not None
         if getattr(self.gateway, "cloud_header", "never") != "never":
             raise ValueError("the dataset's gate client must not allow a cloud model")
+        body = {**body, "x_rag": False}
         for pause in self.retry_s:
             try:
                 return self.gateway.chat(body)
@@ -74,7 +84,11 @@ class LocalModel:
         """The model's answer (temperature 0, no thinking); ``""`` when it has
         none for this prompt. Raises :class:`NotNow` when it cannot be reached:
         an outage must not pass for a thousand unanswered questions."""
-        key = hashlib.sha256(f"{self.model}\0{self.max_tokens}\0{prompt}".encode()).hexdigest()
+        # "x_rag" is in the key: an answer from before it was sent may rest on
+        # passages of another project and is not used again.
+        key = hashlib.sha256(
+            f"x_rag=false\0{self.model}\0{self.max_tokens}\0{prompt}".encode()
+        ).hexdigest()
         path = self.cache / key[:2] / f"{key}.json"
         if path.exists():
             self.cached += 1
@@ -97,13 +111,17 @@ class LocalModel:
             if _REFUSED.match(str(e)):
                 return ""  # this prompt, not the gate
             raise NotNow(f"{self.model}: {e}") from e
+        if "x_engine" in resp or headers.get("x-llm-gate-passages", "0") != "0":
+            raise ValueError(f"the gate added, or may have added, passages for {self.model!r}")
         self.asked += 1
         choice = (resp.get("choices") or [{}])[0]
         answer = str((choice.get("message") or {}).get("content") or "")
         if not answer or choice.get("finish_reason") == "length":
             return ""
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
+        private.make_dir(self.cache)
+        private.make_dir(path.parent)
+        private.write_text(
+            path,
             json.dumps(
                 {
                     "model": self.model,
@@ -112,7 +130,6 @@ class LocalModel:
                 },
                 ensure_ascii=False,
             ),
-            "utf-8",
         )
         return answer
 

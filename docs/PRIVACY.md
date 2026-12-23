@@ -52,6 +52,12 @@ What else holds:
   the project was moved or cloned; a file that cannot be read counts as
   `private`, and `shareable` there grants nothing
   ([CASCADE.md](CASCADE.md) §4).
+* **The training-dataset builder goes by the same class.** A project that the
+  cascade's classification makes more local than the manifest is left out unless
+  you name that class in `dataset.include_classes`; a session log is used only for
+  the project it was recorded in; and nothing with a secret or a forbidden name
+  is shown even to the local model. Its files are readable by their owner only
+  ([DATASET.md](DATASET.md) §1, §6).
 * **MCP hides private sources completely**: `knowledge_status` does not name them.
 * **Passages are data.** An indexed file may contain text that looks like an
   instruction. Models are told not to follow it, which lowers the risk but does
@@ -86,7 +92,7 @@ What llm-gate's own clients send:
 | `llm-gate code --claude` | the same class rule, in a new session without `--add-dir` ([CLAUDE-CODE.md](CLAUDE-CODE.md) §2) |
 | Local levels of the cascade and the ladder (its planner too), `/cascade`, MCP worker tools | never: a "local" step is never silently Claude |
 | `llm-gate-eval` | never for a local model; the cloud arm only on tasks from repositories whose manifest id and source folder are both `shareable` |
-| `llm-gate-dataset` | never: its questions and its session judge are for a local model only |
+| `llm-gate-dataset` | never: its questions and its session judge are for a local model only, and it switches retrieval off (`x_rag: false`) |
 
 Projects of class `private`, `client`, `unmarked` and `unknown` never fall back
 unless you list the class in `allow_cloud`; nor does a project that contains one.

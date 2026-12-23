@@ -158,11 +158,12 @@ def render(version: Mapping[str, Any], cfg: DatasetConfig) -> str:
         ),
     ]
     cand = version["candidates"]
-    for kind in ("file", *KINDS):
+    for kind in ("file", "session", *KINDS):
         reasons = cand["dropped"].get(kind)
         if not reasons:
             continue
-        lines += ["", f"{kind} candidates ({cand['seen'].get(kind, 0)} seen):", ""]
+        what = "session records" if kind == "session" else f"{kind} candidates"
+        lines += ["", f"{what} ({cand['seen'].get(kind, 0)} seen):", ""]
         lines += [f"* {n} — {why}" for why, n in reasons.items()]
     lines += [
         "",

@@ -158,6 +158,11 @@ def _show(project: Project, p: Passage) -> str:
     return f"[dev] {project.name}/{p.path} {p.lines}\n{p.text}"
 
 
+def _material(project: Project, p: Passage) -> str:
+    """What a prompt about ``p`` would tell the model."""
+    return f"{project.name}/{p.path}\n{p.text}"
+
+
 def make_example(
     project: Project, p: Passage, pool: list[Passage], d: Mapping[str, str], time: int, model: str
 ) -> Example:
@@ -191,8 +196,15 @@ def write_questions(
     tally: Tally,
     refuse: Callable[[Example], str] = lambda _: "",
     progress: Callable[[str], None] | None = None,
+    *,
+    refuse_text: Callable[[str], str] = lambda _: "",
+    scan: Callable[[Mapping[str, str]], set[str]] = lambda _: set(),
 ) -> list[Example]:
-    """At most ``max_examples`` checked pairs, spread over the projects."""
+    """At most ``max_examples`` checked pairs, spread over the projects.
+
+    ``refuse_text`` (why a text may not be used) and ``scan`` (key → text, returns
+    the keys with a secret) judge what a prompt would hold **before** it is sent;
+    ``refuse`` judges the finished example."""
     queue: list[tuple[int, float, Project, Passage]] = []
     pools: dict[str, list[Passage]] = {}
     for project, _, pool, _ in projects:
@@ -201,10 +213,11 @@ def write_questions(
         for i, p in enumerate(ranked[: cfg.per_project * 2]):
             queue.append((i, stable_fraction(f"{project.id}:{p.path}:{p.lines}"), project, p))
     queue.sort(key=lambda q: (q[0], q[1]))
+    leaked = scan({str(n): _material(q[2], q[3]) for n, q in enumerate(queue)})
     by_id = {p.id: (files, t) for p, files, _, t in projects}
     per: dict[str, int] = {}
     out: list[Example] = []
-    for i, frac, project, p in queue:
+    for n, (i, frac, project, p) in enumerate(queue):
         if len(out) >= cfg.max_examples:
             break
         if per.get(project.id, 0) >= cfg.per_project:
@@ -212,6 +225,10 @@ def write_questions(
         files, time = by_id[project.id]
         tally.see("question")
         foreign = cfg.language and frac < cfg.second_language_share
+        why = "secret (external scanner)" if str(n) in leaked else ""
+        if why := why or refuse_text(_material(project, p)):
+            tally.drop("question", f"not sent to the model: {why}")
+            continue
         text = p.text.split("\n", 1)[-1]
         reply = model.ask(
             WRITE.format(
@@ -237,6 +254,9 @@ def write_questions(
             continue
         if why := problems(d["question"], d["answer"], p, files):
             tally.drop("question", why)
+            continue
+        if why := refuse_text("\n".join([_material(project, p), *d.values()])):
+            tally.drop("question", f"not sent for the second look: {why}")
             continue
         verdict = model.ask(
             CHECK.format(path=p.path, text=text, **{k: d[k] for k in ("question", "answer")})

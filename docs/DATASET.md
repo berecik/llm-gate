@@ -23,10 +23,17 @@ In this order; every exclusion is counted in the data card.
    in `deny_classes` (your code inside a client's repository is the client's
    question). Projects of another machine are read from a copy the manifest
    records as identical (`dup_kind`), or from a mirror named in `host_roots`; a
-   directory that only has the same path is never taken for a copy. Only the
-   manifest's class counts here: the class in a project's own
-   `.llm-gate/project.yaml` and the choice made in `llm-gate new` are **not**
-   read.
+   directory that only has the same path is never taken for a copy.
+
+   **A project's own word counts too.** The manifest is held against the
+   cascade's classification ([PRIVACY.md](PRIVACY.md) §2): the project's
+   `.llm-gate/project.yaml`, the choice made in `llm-gate new`,
+   `cascade.privacy.projects`. The more local answer holds (`client` before
+   `private` before the rest). When that is not the manifest's (its `class`, or
+   `rag: private`), the manifest's `train: yes` does not carry over: the project
+   is read only if the declared class is in `include_classes`, and `client` puts
+   its name and its copies under `deny_classes`. A declaration never lets a
+   project in. A folder inside a project with a local class of its own is not read.
 2. **The held-out lock**: `HeldOutLock.allows_training` is asked for every
    project, commit and file (files without git: by modification time).
 3. **What you wrote**: commits by the manifest's `git.owner_emails`; in shared
@@ -44,7 +51,29 @@ In this order; every exclusion is counted in the data card.
    example. These are patterns: **names and postal addresses are not detected**.
    Read a sample.
 6. **Names** of projects in `deny_classes`, and `deny_terms`, drop the example.
+   See [Names](#names-that-may-not-appear).
 7. **Near-duplicates** (MinHash over the target, `limits.near_duplicate`).
+
+### Names that may not appear
+
+The name of every project in `deny_classes` is searched for by itself, at the
+start of a word, in any case. A name shorter than five characters, on the
+built-in list of common words (`GENERIC_NAMES` in `dataset/build.py`), in
+`generic_names`, or the same as a folder of a project you train on would hit
+ordinary text. It is not skipped: `plan`, `build` and `verify` stop with exit
+code 2 and list such names until `deny_terms` has each in one of these forms:
+
+| entry | finds | does not find |
+|---|---|---|
+| `word:web` | `web`, `Web.`, `web_api` | `website`, `WebApi` |
+| `path:web` | `src/web/x`, `web/`, `host/web.git` | "the web", `website/`, `web.py` |
+| `path:acme/web` | `~/acme/web/x`, "see acme/web" | `src/web/x` |
+| `web` | every word that starts so, `website` too | `cobweb` |
+
+A `path:` entry with folders counts only for the project at that place (the end
+of its `rel` or `path`); a second project called `web` needs its own. The longer
+the path, the fewer good examples are lost, and the more mentions without the
+path are missed.
 
 ## 2. Example types
 
@@ -68,10 +97,25 @@ answer names the file, every path exists, every identifier and number is in the
 passage. A second call asks whether the passage supports the answer.
 Every request to the gate, here and for `session_judge`, carries
 `X-LLM-Gate-Cloud: never`: when no local server answers, the build stops, and
-the gate's cloud fallback ([PRIVACY.md](PRIVACY.md) §2) is not used.
+the gate's cloud fallback ([PRIVACY.md](PRIVACY.md) §2) is not used. It also
+carries `x_rag: false`, so that neither a `+rag` name nor `rag: first` in the
+gate's configuration adds passages of other projects; an answer that reports
+passages stops the build. Conversation models (`gate-rag`, `gate-chat`, ...) know
+neither switch and are refused.
 
-**Transcripts** come from Claude Code session logs (`sessions`). Your turns are
-paired with the commits made in that session (the last three before each). The target is always the code in
+Secrets, personal data, names that may not appear and held-out content are looked
+for **before** a prompt is sent, for questions and for `session_judge`
+(`secret_scanner` too, if set), and again in the finished example. What fails
+is not sent and is counted as `not sent ...`.
+
+**Transcripts** come from Claude Code session logs (`sessions`). A record (your
+turn, or a `git commit` call) belongs to a project only if the working directory
+the log recorded for it is inside that project's root, links followed, and not in
+another project or repository inside it. A record without a working directory is
+not used. Your turns are then paired with that project's commits made within four
+minutes after a commit call (the last three turns before each). The
+build prints, and `version.json` and the data card list, how many session records
+were dropped and why. The target is always the code in
 git. What an assistant wrote in the log is never a target; its last words before
 a short reply of yours are kept as context.
 
@@ -159,4 +203,30 @@ with the same keys over it. `limits` (defaults in
 | `chars_per_token` | 3.5 | for the estimates |
 
 **Datasets are private data.** They hold your code and your words to agents.
-Keep them, the cache and the site file out of git.
+Keep them, the cache and the site file out of git. Directories are made `0700`
+and files `0600`, whatever the umask, `sample --out` included; what an earlier
+version left wider in the datasets directory and the cache is narrowed by the
+next `build`, which says so. An existing folder you name in `--out` keeps its
+own mode.
+
+## 6. Limits
+
+* **Versions built before these rules** (sessions matched by folder, declared
+  classes, retrieval off, short names) are not repaired, and `verify` cannot
+  tell where a request was typed, whether the gate added passages or whether
+  a project may still be read: build a new version. Model answers cached
+  before are not used again; delete the old cache if you do not want to keep it.
+* A session is placed by its folder, not its subject: a request typed inside a
+  project about something else counts as that project's. Links are followed as
+  they are today. A log copied from another machine is matched by the path in it,
+  which may be another project here.
+* A declared class is read where the project is read. A project that is not on
+  this machine, or a folder with a class only in the registry of `llm-gate new`
+  and no file of its own, is judged by the manifest and by the project around it.
+* A project the manifest itself marks both `rag: private` and `train: yes` is used.
+* Names are found as written: not abbreviated, translated or misspelt, nor in
+  the forms the table above leaves out.
+* The patterns for secrets and personal data miss what has no such shape, and
+  names of people are not detected at all (§1).
+* File modes do not protect from the administrator, from backups or on file
+  systems without them.

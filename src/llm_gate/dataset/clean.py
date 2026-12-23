@@ -333,10 +333,40 @@ def personal_hits(text: str) -> list[str]:
     return hits
 
 
+def split_term(term: str) -> tuple[str, str]:
+    """``word:web`` → ``("word", "web")``, ``path:acme/web`` → ``("path", "acme/web")``;
+    a term without a form → ``("", term)``. Lower case."""
+    term = term.strip().lower()
+    form, colon, name = term.partition(":")
+    if not colon or form not in ("word", "path"):
+        return "", term
+    name = name.strip().strip("/")
+    if not re.search(r"\w", name):
+        raise ValueError(f"no name in the deny term {term!r}")
+    return form, name
+
+
+def _term_pattern(form: str, name: str) -> str:
+    if form == "word":  # an underscore separates words: `web_api` names `web`
+        return rf"(?<![^\W_]){re.escape(name)}(?![^\W_])"
+    parts = [re.escape(p.lstrip("._") or p) for p in name.split("/") if p]
+    body = r"[/\\][._]*".join(parts)
+    end = r"(?![\w-]|\.(?!git\b)\w)"
+    if len(parts) > 1:
+        return rf"(?<![\w-])[._]*{body}{end}"
+    # one part alone is a path only next to a separator
+    return rf"(?:(?<![\w-])[._]*{body}(?=[/\\])|(?<=[/\\])[._]*{body}{end})"
+
+
 def deny_regex(terms: tuple[str, ...]) -> re.Pattern[str] | None:
-    """One pattern for all names that may not appear (word-ish boundaries, any case)."""
-    alts = sorted({re.escape(t.strip().lower()) for t in terms if t.strip()}, key=len, reverse=True)
-    return re.compile(r"(?i)(?<![a-z0-9])(?:" + "|".join(alts) + r")") if alts else None
+    """One pattern for all names that may not appear, any case. A plain term
+    matches at the start of a word (``acme`` also finds ``acmeapi``),
+    ``word:NAME`` a whole word, ``path:NAME`` whole components of a path."""
+    split = {split_term(t) for t in terms if t.strip()}
+    plain = sorted((re.escape(n) for form, n in split if not form), key=len, reverse=True)
+    alts = [r"(?<![a-z0-9])(?:" + "|".join(plain) + r")"] if plain else []
+    alts += [_term_pattern(form, n) for form, n in sorted(split) if form]
+    return re.compile("(?i)" + "|".join(alts)) if alts else None
 
 
 __all__ = [
@@ -350,4 +380,5 @@ __all__ = [
     "secret_hits",
     "skip_file",
     "skip_text",
+    "split_term",
 ]

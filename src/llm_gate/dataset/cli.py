@@ -20,12 +20,13 @@ import sys
 from pathlib import Path
 
 from llm_gate.dataset import build as builder
+from llm_gate.dataset import private
 from llm_gate.dataset.example import KINDS, Example
 from llm_gate.dataset.localmodel import LocalGateway, LocalModel, NotNow
-from llm_gate.dataset.settings import DatasetConfig, load_config
-from llm_gate.dataset.sources import select
+from llm_gate.dataset.settings import DatasetConfig, UsageError, load_config
+from llm_gate.dataset.sources import load_rows, select
 from llm_gate.eval import settings as eval_settings
-from llm_gate.eval.lock import load_lock, load_manifest
+from llm_gate.eval.lock import load_lock
 
 
 def _say(msg: str) -> None:
@@ -38,13 +39,15 @@ def _config(a: argparse.Namespace) -> DatasetConfig:
 
 def cmd_plan(a: argparse.Namespace) -> int:
     cfg = _config(a)
-    sel = select(load_manifest(cfg.manifest), load_lock(cfg.lock), cfg)
+    rows = load_rows(cfg)
+    sel = select(rows, load_lock(cfg.lock), cfg)
     for p in sel.projects:
         how = "git" if p.is_git else "files"
         side = " validation" if builder.is_validation_project(p.id, cfg) else ""
         print(f"{p.id}\t{how}\t{p.root}{side}")
     for why, n in sel.skipped.most_common():
         _say(f"skipped {n}: {why}")
+    builder.deny_terms(rows, cfg)  # what a build would refuse
     return 0
 
 
@@ -82,7 +85,15 @@ def cmd_build(a: argparse.Namespace) -> int:
     except NotNow as e:
         _say(f"stopped: {e}; what was done is cached, run the same command again later")
         return 3
-    except (builder.GateError, FileExistsError, FileNotFoundError, ValueError) as e:
+    except UsageError:
+        raise
+    except (
+        builder.GateError,
+        FileExistsError,
+        FileNotFoundError,
+        PermissionError,
+        ValueError,
+    ) as e:
         _say(str(e))
         return 1
     print(path)
@@ -123,7 +134,7 @@ def cmd_sample(a: argparse.Namespace) -> int:
     for kind in KINDS:
         items = [e for e in examples if e.kind == kind]
         text += [show(e) for e in rng.sample(items, min(a.per_kind, len(items)))]
-    Path(a.out).write_text("\n".join(text), "utf-8")
+    private.write_text(Path(a.out), "\n".join(text))
     _say(f"{len(text)} examples → {a.out}")
     return 0
 
@@ -163,7 +174,11 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--seed", type=int, default=1)
     s.add_argument("--out", required=True)
     a = p.parse_args(argv)
-    return int(a.fn(a))
+    try:
+        return int(a.fn(a))
+    except UsageError as e:
+        _say(str(e))
+        return 2
 
 
 if __name__ == "__main__":

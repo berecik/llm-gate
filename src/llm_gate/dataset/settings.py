@@ -19,8 +19,13 @@ from typing import Any
 import yaml
 
 from llm_gate import env
+from llm_gate.dataset import clean
 from llm_gate.eval import settings as eval_settings
 from llm_gate.paths import state_root
+
+
+class UsageError(ValueError):
+    """The configuration must be completed before anything can be built."""
 
 
 def _merge(dst: dict[str, Any], src: Mapping[str, Any]) -> dict[str, Any]:
@@ -120,6 +125,11 @@ def config_from(raw: Mapping[str, Any]) -> DatasetConfig:
     if f := str(raw.get("deny_terms_file") or ""):
         text = Path(f).expanduser().read_text(encoding="utf-8")
         deny += [ln.strip() for ln in text.splitlines() if ln.strip() and ln[0] != "#"]
+    for term in deny:
+        try:
+            clean.split_term(term)
+        except ValueError as e:
+            raise UsageError(f"dataset.deny_terms: {e}") from e
     both = set(_strings(raw.get("include_classes"))) & set(
         _strings(raw.get("deny_classes", ("client", "unknown")))
     )
@@ -169,4 +179,12 @@ def load_config(extra: Path | None = None) -> DatasetConfig:
     return config_from(raw)
 
 
-__all__ = ["DatasetConfig", "Limits", "QaSettings", "config_from", "datasets_dir", "load_config"]
+__all__ = [
+    "DatasetConfig",
+    "Limits",
+    "QaSettings",
+    "UsageError",
+    "config_from",
+    "datasets_dir",
+    "load_config",
+]

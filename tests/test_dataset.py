@@ -664,6 +664,7 @@ def test_every_request_forbids_the_cloud(world: World, monkeypatch: pytest.Monke
         logs / "a.jsonl",
         ("user", "2025-06-03T11:00:00Z", "please make add refuse negative totals from now on"),
         ("assistant", "2025-06-03T11:59:30Z", COMMIT_CALL),
+        cwd=world.app,
     )
     site = world.tmp / "site.yaml"
     raw = {
@@ -696,11 +697,13 @@ def test_a_client_that_allows_the_cloud_is_refused(tmp_path: Path) -> None:
 
 
 # -- session logs ----------------------------------------------------------------------
-def session(path: Path, *events: tuple[str, str, Any]) -> None:
+def session(path: Path, *events: tuple[str, str, Any], cwd: Path | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w") as f:
         for role, when, content in events:
             d = {"type": role, "timestamp": when, "message": {"role": role, "content": content}}
+            if cwd is not None:
+                d["cwd"] = str(cwd)
             f.write(json.dumps(d) + "\n")
 
 
@@ -717,6 +720,7 @@ def test_a_request_is_paired_with_the_commit_it_led_to(world: World) -> None:
         ("assistant", "2025-06-03T11:59:30Z", COMMIT_CALL),
         ("user", "2025-06-20T11:00:00Z", "group the rows by late key as we discussed today"),
         ("assistant", "2025-06-20T11:59:30Z", COMMIT_CALL),
+        cwd=world.app,
     )
     path = build.build(world.config(sessions=[str(logs)]), "v1")
     examples = all_examples(path)
@@ -739,6 +743,7 @@ def test_requests_that_name_other_projects_are_dropped(world: World, request_tex
         logs / "a.jsonl",
         ("user", "2025-06-03T11:00:00Z", request_text),
         ("assistant", "2025-06-03T11:59:30Z", COMMIT_CALL),
+        cwd=world.app,
     )
     path = build.build(world.config(sessions=[str(logs)]), "v1")
     assert not [e for e in all_examples(path) if e.kind == "transcript"]
