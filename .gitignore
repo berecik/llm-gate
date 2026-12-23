@@ -21,3 +21,7 @@ mesh.yaml
 models/
 build/
 dist/
+
+# Agent tooling, local
+.claude/worktrees/
+.claude/settings.local.json
