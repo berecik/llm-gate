@@ -216,7 +216,9 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   (the served names a run may measure, `[gate-code-fast, gate-code]`),
   `cloud` (`{models: [], max_usd_per_run: 0}`, the cloud reference arm: off),
   `pause_on_gamemode` (`[]`), `smoke` (tasks per kind in the smoke subset),
-  `manifest` (`''` = `<state>/corpus/manifest.jsonl`), `rag_exclude_paths` and
+  `manifest` (`''` = `<state>/corpus/manifest.jsonl`), `repos` (`''` = `<eval dir>/repos.json`),
+  `verify_runs` (2: how often a task's solved state is tested when it is mined or
+  verified), `rag_exclude_paths` and
   `generate` (the benchmark of `llm-gate new`: `cases_dir` `''` = the shipped
   cases, `start_timeout_s` 120, `check_timeout_s` 20, `own_timeout_s` 900). See
   [EVAL.md](EVAL.md) §5 and §8. Test environments and

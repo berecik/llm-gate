@@ -8,7 +8,8 @@ models passes through: a new model, a fine-tuned adapter, a retrieval change.
 It talks to the gate over HTTP only (`POST /v1/chat/completions`, and
 `POST /v1/rag/search` in the `+rag` arm), so it measures what an agent would
 see, whatever upstream serves the name. Code: `src/llm_gate/eval/`; tests:
-`tests/test_eval.py`, `tests/test_eval_languages.py`, `tests/test_eval_cloud.py`,
+`tests/test_eval.py`, `tests/test_eval_tasksets.py`, `tests/test_eval_languages.py`,
+`tests/test_eval_cloud.py`,
 `tests/test_eval_generate.py`.
 
 A second set type, `llm-gate-eval generate` (§8), measures `llm-gate new`: whole
@@ -25,7 +26,7 @@ start every run.
 
 * `git`, to mirror the repositories and read their history.
 * [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`) — every
-  test runs inside it. `build` and `run` refuse to start without it.
+  test runs inside it. `build`, `verify` and `run` refuse to start without it.
 * `ruff`, for the style check of `run` (`pip install ruff`; the `dev` extra
   has it). `--no-style` runs without it and records style as `null`.
 * A running gate and its token (`LLM_GATE_TOKEN`, or `token_file` in
@@ -77,6 +78,19 @@ the file the knowledge base's manifest sources read). The harness uses:
 | `commit` | your commits that changed code and tests in a language with a runner, where the changed tests fail on the parent and pass on the commit | the commit message; the repository at the parent **without** the new tests, no `.git` | the commit's changed tests (fail→pass, pass→pass) after the model's edit | test-based |
 | `function` | Python functions (4–40 body lines) new since the cut-off or in a held-out repository, body masked | the file with the body masked | the tests that fail when the body is masked (`metric: tests`); else compiles in place and ≥ 0.6 token similarity to the original (`metric: similarity`) | test-based / **weaker proxy** |
 | `question` | symbols new since the cut-off, in repositories your knowledge base indexes | "in which file is X defined", "which functions call X" | exact facts from the AST (the path in the answer; recall of caller names) | exact facts |
+
+**A task must prove something.** A commit task is kept only if its fail-to-pass
+tests really fail on the parent with the commit's tests laid over it, and pass on
+the commit. The solved state is tested `eval.verify_runs` times (default 2,
+`--verify-runs`), each on a fresh copy; when the same code gives different outcomes
+the task is dropped ("tests are not stable …"), a function task too. This finds a
+test that flips between two runs in a row, not one that starts to fail next month:
+`verify` (§5) finds that one later.
+
+**A function task masks one definition**, known by its line. A property's getter
+and setter are two tasks, with `@L<line>` in their ids, and the prompt says which
+one is meant. Definitions with the same name *and* the same decorators are dropped
+("another definition has the same name and decorators").
 
 Style is measured on every Python code-writing task: the files the model
 changed may not have more ruff findings (under the repository's own config)
@@ -153,7 +167,9 @@ mod vendor`) need nothing. A commit whose dependencies are not there is dropped
 
 ### `repos.json`
 
-The list `build --repos` reads, one object per repository:
+Where every repository and its test environment are, one object per repository.
+`build`, `repoint`, `verify` and `run` read it from `--repos`, else `agent.yaml
+eval.repos`, else `<eval dir>/repos.json`:
 
 ```json
 [
@@ -189,6 +205,15 @@ JavaScript project:
 `extra.env` is added to the environment of every test command of that
 repository. Both are stored in the task set: put no secret there.
 
+**When a checkout moves**, change `source` (and the environment's paths) here and
+run `llm-gate-eval repoint --taskset NAME`. The copy of these entries in a task set
+only records what was mined: `run` takes the places from `repos.json`, by `id`, and
+the name in the tasks stays the one they were mined under. Neither the task set nor
+its hash nor the lock changes. The mirror of the repository is moved along. Before
+any model call `run` checks that the repository, the interpreter, the `ro_paths` and
+`extra.node_modules` exist and that the repository still has the commits its tasks
+need, and names what is missing.
+
 ## 4. The fixed loop
 
 One tool loop for every model, so runs compare models, not agents:
@@ -202,7 +227,7 @@ configuration runs three times by default; the summary reports mean and
 **RAG leakage guard.** The live index holds your repositories' *current*
 state, which is the answer to a commit or function task. In those tasks
 `search_knowledge` drops every passage from the task's own repository (any
-path with `/<name>/`) and from scratch copies (`eval.rag_exclude_paths`). The
+path with `/<name>/`, and the checkout at its `source`) and from scratch copies (`eval.rag_exclude_paths`). The
 `+rag` arm therefore measures help from your *other* projects. Question tasks
 keep the repository's own passages, since retrieval is what they measure.
 
@@ -218,6 +243,8 @@ llm-gate-eval lock --cutoff 2026-01-31T00:00:00+00:00 \
     --held-out laptop-dev:myproject="never trained on" --note "first lock"
 llm-gate-eval build --repos repos.json --name v1          # or --only NAME …, then merge
 llm-gate-eval merge part-a part-b --name v1                # join sets mined separately
+llm-gate-eval repoint --taskset v1                         # its commits, in the repositories of repos.json
+llm-gate-eval verify --taskset v1                          # do its tasks hold? No model
 llm-gate-eval run --taskset v1 --model gate-code-fast [--rag] --repeats 3 --subset full
 llm-gate-eval report <eval dir>/runs/*.json --out <eval dir>/reports/x.md
 llm-gate-eval estimate-cloud <eval dir>/runs/<run>.json [--price-model claude-opus-5-5]
@@ -228,6 +255,37 @@ from the token counts of a local run of the same tasks, with the spend
 ledger's price table (`llm_gate.routing.cloud_budget.DEFAULT_PRICES`), without
 caching. **It is an estimate, not an upper bound**: Claude's thinking tokens,
 cache writes, its different tokenizer and any extra steps it takes are not in it.
+
+### Checking an existing task set
+
+`repoint` reports per repository whether every task's commits are there. It exits
+with 1 when something is missing.
+
+`verify` runs the tests of every commit and function task, without a model: the
+reference solution must pass, the same each time, and the unsolved state must not.
+It writes `<eval dir>/verify/<name>.json` (`--out`) with the `defective` tasks and
+their reasons, and separately those this machine could not check (`not_checked`: no
+toolchain, no test ran). It exits with 1 when either list has an entry. If nearly
+every task of a repository is defective, suspect its test environment first.
+
+**A task set mined before this check existed can hold tasks that pass with no
+change made**, which raises every score: Python tests that were new in the commit
+were taken to fail on the parent and never run there. It can also hold unstable
+tasks. Such a set stays as it is, since it is data that older runs refer to. Find
+the tasks with `verify` and leave them out of every run you compare:
+
+```sh
+llm-gate-eval verify --taskset v1
+llm-gate-eval run --taskset v1 --model gate-code-fast --skip-tasks <eval dir>/verify/v1.json
+```
+
+`--skip-tasks` takes task ids, a file with one id per line, or the file `verify`
+wrote for this task set. The ids left out are in the result (`skipped_tasks`), and
+`report` warns when its runs did not skip the same ones. For older runs, whose
+results name every task, do the comparison without those tasks by hand, or repeat
+them. In such older sets a getter and a setter also share one task id, so skipping
+it skips both; and runs from before masked the last of them for either task, so
+their results on these tasks are not comparable.
 
 ### The cloud reference arm
 
@@ -273,7 +331,7 @@ Claude rejects sampling fields, so temperature, top_p and seed do not apply
 
 | | where |
 |---|---|
-| data: `heldout.lock.json`, `tasks/<name>.json`, `runs/<run>.json` and `.md`, `reports/` | `LLM_GATE_EVAL_DIR`, else `<state>/eval` (`llm_gate.paths.state_root()`, so the legacy `BLAZEN_DATA_DIR` rule applies; legacy `BLAZEN_EVAL_DIR`) |
+| data: `heldout.lock.json`, `repos.json`, `tasks/<name>.json`, `verify/<name>.json`, `runs/<run>.json` and `.md`, `reports/` | `LLM_GATE_EVAL_DIR`, else `<state>/eval` (`llm_gate.paths.state_root()`, so the legacy `BLAZEN_DATA_DIR` rule applies; legacy `BLAZEN_EVAL_DIR`) |
 | scratch: repository mirrors, task copies | `LLM_GATE_EVAL_WORK`, else `<eval dir>/work` (legacy `BLAZEN_EVAL_WORK`) |
 
 ### `agent.yaml eval`
@@ -285,6 +343,8 @@ Claude rejects sampling fields, so temperature, top_p and seed do not apply
 | `pause_on_gamemode` | `[]` | model-name prefixes whose runs do not start, and stop between tasks, while Feral GameMode is active (a GPU shared with games); `LLM_GATE_EVAL_PAUSE_ON_GAMEMODE` wins |
 | `smoke` | `{commit: 6, function: 8, question: 8}` | tasks per kind in the smoke subset |
 | `manifest` | `''` = `<state>/corpus/manifest.jsonl` | the project manifest |
+| `repos` | `''` = `<eval dir>/repos.json` | where the repositories and their test environments are (§3) |
+| `verify_runs` | `2` | how often `build` and `verify` test the solved state of a task; 1 = no check for unstable tests |
 | `rag_exclude_paths` | `["/_test_projects/", "/.claude/worktrees/"]` | path segments of scratch copies `search_knowledge` never shows |
 | `generate.cases_dir` | `''` = the shipped cases | a folder with generation cases of your own (§8) |
 | `generate.start_timeout_s`, `check_timeout_s`, `own_timeout_s` | 120, 20, 900 | seconds until a service answers; per step of a hidden check; per make target of the project |
@@ -296,7 +356,7 @@ probed: the run fails per task if it does not answer).
 ## 6. Result files
 
 A run file holds `run_id`, `model`, `rag`, `arm`, `repeat`, `sampling`,
-`max_steps`, `subset`, `kinds`, `taskset`, `taskset_sha`, `lock_id`,
+`max_steps`, `subset`, `kinds`, `skipped_tasks`, `taskset`, `taskset_sha`, `lock_id`,
 `started`, `wall_s`, `complete`, `summary` (per group: `n`, `passed`,
 `pass_rate`, `mean_score`, `style_ok_rate`, `errors`, `seconds`, token counts)
 and `results` (one object per task). It is rewritten after every task, so an

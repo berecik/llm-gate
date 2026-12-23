@@ -73,6 +73,7 @@ class RunConfig:
     rag_scratch: tuple[str, ...] = agent.RAG_SCRATCH_SEGMENTS
     style: bool = True  # ruff style check (False: style_ok is null)
     cloud: cloud.CloudArm | None = None  # the cloud reference arm (cloud.py)
+    skip: frozenset[str] = frozenset()  # task ids left out, recorded in the result
 
     @property
     def arm(self) -> str:
@@ -85,6 +86,11 @@ def ruff_exe() -> str | None:
 
 
 def select(tasks: Iterable[Mapping[str, Any]], cfg: RunConfig) -> list[Mapping[str, Any]]:
+    """The tasks of a run. ``cfg.skip`` comes last, so nothing takes a skipped place."""
+    return [t for t in _chosen(tasks, cfg) if t["id"] not in cfg.skip]
+
+
+def _chosen(tasks: Iterable[Mapping[str, Any]], cfg: RunConfig) -> list[Mapping[str, Any]]:
     out = [
         t for t in tasks if t.get("kind") in cfg.kinds and (cfg.subset == "full" or t.get("smoke"))
     ]
@@ -205,22 +211,28 @@ def run_function(
 ) -> dict[str, Any]:
     rel = str(task["path"])
     text = (show(mirror_dir, str(task["rev"]), rel) or b"").decode("utf-8", "replace")
-    funcs = {f.qualname: f for f in mine.py_functions(rel, text)}
-    f = funcs.get(str(task["qualname"]))
+    f = mine.find_function(rel, text, task)
     if f is None:
         return {
             "passed": False,
             "score": 0.0,
             "metric": task["metric"],
-            "error": "function not found at rev",
+            "error": "function not found at rev, or not uniquely",
         }
     masked = mine.mask_function(text, f)
+    note = KNOWLEDGE_NOTE if cfg.rag else ""
+    if sum(x.qualname == f.qualname for x in mine.py_functions(rel, text)) > 1:
+        which = "decorated " + ", ".join(f"`@{d}`" for d in f.decorators)
+        note = (
+            f"The file defines `{f.qualname}` more than once; write only the masked one "
+            f"({which if f.decorators else 'without a decorator'}).\n{note}"
+        )
     tools = agent.RepoTools(work, spec, gateway=gw, rag=cfg.rag, rag_scratch=cfg.rag_scratch)
     prompt = FUNCTION_PROMPT.format(
         path=rel,
         repo=spec.name,
         qualname=f.qualname,
-        knowledge=KNOWLEDGE_NOTE if cfg.rag else "",
+        knowledge=note,
         text=_window(masked, f.body_start, FUNCTION_CONTEXT_CHARS),
     )
     msgs: list[dict[str, Any]] = [{"role": "user", "content": prompt}]
@@ -478,6 +490,7 @@ def _doc(
         "max_steps": cfg.max_steps,
         "subset": cfg.subset,
         "kinds": list(cfg.kinds),
+        "skipped_tasks": sorted({str(t["id"]) for t in _chosen(taskset["tasks"], cfg)} & cfg.skip),
         "taskset": taskset.get("name"),
         "taskset_sha": taskset.get("sha256"),
         "lock_id": lock_id,
@@ -571,6 +584,12 @@ def summary_md(runs: Sequence[Mapping[str, Any]]) -> str:
             else f"| {arm} | {len(rs)} | {statistics.fmean(walls):.0f} | – | "
             f"{statistics.fmean(tok):.0f} |"
         )
+    skips = {str(r["run_id"]): tuple(r.get("skipped_tasks") or ()) for r in runs}
+    if any(skips.values()):
+        counts = ", ".join(f"{k} {len(v)}" for k, v in skips.items() if v)
+        lines += ["", f"Tasks skipped by choice (listed in the run files): {counts}"]
+        if len(set(skips.values())) > 1:
+            lines += ["", "**The runs did not skip the same tasks: do not compare their rates.**"]
     paid = [r for r in runs if r.get("cloud")]
     if paid:
         lines += [

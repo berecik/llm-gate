@@ -143,15 +143,22 @@ class Gateway:
 
 
 def rag_filter(
-    hits: Sequence[Mapping[str, Any]], repo_name: str, scratch: Sequence[str] = RAG_SCRATCH_SEGMENTS
+    hits: Sequence[Mapping[str, Any]],
+    repo_name: str,
+    scratch: Sequence[str] = RAG_SCRATCH_SEGMENTS,
+    source: str = "",
 ) -> list[Mapping[str, Any]]:
     """Drop passages from scratch trees (paths containing a ``scratch`` segment)
-    and, if ``repo_name``, the task's own repo (any copy of it)."""
+    and, if ``repo_name``, the task's own repo (any copy of it, and the checkout at
+    ``source``, whose folder may have another name since it moved)."""
+    own = source.rstrip("/") + "/" if repo_name and source.startswith("/") else ""
     seg = f"/{repo_name}/" if repo_name else ""
     out = []
     for h in hits:
         p = str(h.get("path", "")) + "/"
         t = str(h.get("title", ""))
+        if own and p.startswith(own):
+            continue
         if (seg and (seg in p or seg in f"/{t}/")) or any(s in p for s in scratch):
             continue
         out.append(h)
@@ -329,6 +336,7 @@ class RepoTools:
                 self.gateway.rag_search(str(a["query"]), int(a.get("top_k") or 8)),
                 self.spec.name if self.rag_exclude_own else "",
                 self.rag_scratch,
+                self.spec.source,
             )
             return (
                 "\n\n".join(

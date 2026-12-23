@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Repos the harness reads: where they come from, how their tests run.
 
-A :class:`RepoSpec` is stored in the task set, so a run needs nothing but the
-task file and the local mirrors. The mirror is a ``git clone --mirror`` under
+A :class:`RepoSpec` comes from ``repos.json`` and the manifest. The copy in a task
+set records what was mined; a run resolves its own (:mod:`llm_gate.eval.tasksets`),
+since checkouts move. The mirror is a ``git clone --mirror`` under
 the work directory; task copies are made with ``git archive`` — plain files, no
 ``.git``, so a model can never read the answer commit from the history.
 """
@@ -20,6 +21,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+#: The key in a mirror's git config that says which repository (id) it belongs to.
+ID_KEY = "llm-gate.repository"
 PY_CONFIGS = ("pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg")
 
 
@@ -91,19 +94,51 @@ def _same_source(a: str, b: str) -> bool:
     return a == b or os.path.realpath(a) == os.path.realpath(b)
 
 
-def mirror(spec: RepoSpec, mirrors: Path) -> Path:
+def is_local(source: str) -> bool:
+    """A path, by git's own rule: no scheme, and no colon before the first slash."""
+    return "://" not in source and ":" not in source.partition("/")[0]
+
+
+def _mirror_of(dest: Path) -> str:
+    """The repository id a mirror was made for ("" = an older mirror, not recorded)."""
+    try:
+        return git_text(dest, "config", "--get", ID_KEY).strip()
+    except subprocess.CalledProcessError:
+        return ""
+
+
+def _move_mirror(dest: Path, source: str) -> None:
+    """Point a mirror at the place its repository is in now. The fetch comes first:
+    when it fails, the mirror is as it was."""
+    git(dest, "fetch", "--quiet", "--prune", source, "+refs/*:refs/*")
+    git(dest, "config", "remote.origin.url", source)
+    for line in git_text(dest, "ls-remote", "--symref", source, "HEAD").splitlines():
+        if line.startswith("ref: "):
+            git(dest, "symbolic-ref", "HEAD", line[5:].split("\t")[0])
+
+
+def mirror(
+    spec: RepoSpec, mirrors: Path, *, moved_from: Sequence[str] = (), strict: bool = False
+) -> Path:
     """A local mirror of ``spec.source`` (cloned once, fetched on later calls).
-    One that was cloned from somewhere else is an error."""
+
+    A mirror of another source is moved along when it is known to be the same
+    repository: by the id in it, or, without one, because its source is among
+    ``moved_from``. Otherwise it is an error. ``strict``: so is a failed fetch."""
     dest = mirrors / f"{spec.name}.git"
     if dest.exists():
         origin = git_text(dest, "config", "--get", "remote.origin.url").strip()
-        if not _same_source(origin, spec.source):
-            raise ValueError(f"{dest} is a mirror of {origin}, not of {spec.source}: remove it")
-        subprocess.run(
-            ["git", "-C", str(dest), "fetch", "--quiet", "--prune"],
-            check=False,
-            capture_output=True,
-        )
+        if _same_source(origin, spec.source):
+            subprocess.run(
+                ["git", "-C", str(dest), "fetch", "--quiet", "--prune"],
+                check=strict,
+                capture_output=True,
+            )
+        else:
+            of = _mirror_of(dest)
+            if of != spec.id and (of or not any(_same_source(origin, m) for m in moved_from)):
+                raise ValueError(f"{dest} is a mirror of {origin}, not of {spec.source}: remove it")
+            _move_mirror(dest, spec.source)
     else:
         mirrors.mkdir(parents=True, exist_ok=True)
         tmp = Path(tempfile.mkdtemp(prefix=f".{spec.name}-", dir=mirrors))
@@ -127,6 +162,10 @@ def mirror(spec: RepoSpec, mirrors: Path) -> Path:
                     raise
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+    if not _mirror_of(dest):
+        subprocess.run(
+            ["git", "-C", str(dest), "config", ID_KEY, spec.id], check=False, capture_output=True
+        )
     return dest
 
 

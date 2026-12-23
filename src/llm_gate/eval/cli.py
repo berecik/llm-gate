@@ -4,6 +4,8 @@
   llm-gate-eval lock --cutoff 2026-01-31T00:00:00+00:00 --held-out ID=REASON ...
   llm-gate-eval build --repos repos.json --name v1      # mine tasks (held-out material only)
   llm-gate-eval merge part-a part-b --name v1           # join task sets mined separately
+  llm-gate-eval repoint --taskset v1                    # are its commits where repos.json points?
+  llm-gate-eval verify --taskset v1                     # re-check its tasks without a model
   llm-gate-eval run --taskset v1 --model gate-code-fast [--rag] [--repeats 3] [--subset smoke|full]
   llm-gate-eval report RUN.json ...                     # markdown over runs (spread per arm)
   llm-gate-eval estimate-cloud RUN.json ... [--price-model claude-opus-5-5]
@@ -11,10 +13,11 @@
                                                         # llm-gate new, judged by hidden checks
 
 Data: ``LLM_GATE_EVAL_DIR`` (default ``<state>/eval``): ``heldout.lock.json``,
-``tasks/<name>.json``, ``runs/<run>.json|.md``, ``reports/``. Scratch (repo mirrors,
+``repos.json``, ``tasks/<name>.json``, ``verify/<name>.json``, ``runs/<run>.json|.md``,
+``reports/``. Scratch (repo mirrors,
 task copies): ``LLM_GATE_EVAL_WORK`` (default ``<eval dir>/work``). The gate's
 token: ``LLM_GATE_TOKEN`` (or ``agent.yaml token_file``). Needs ``git`` and
-bubblewrap (``bwrap``) for ``build`` and ``run``, and ``ruff`` for the style
+bubblewrap (``bwrap``) for ``build``, ``verify`` and ``run``, and ``ruff`` for the style
 check of ``run``. See docs/EVAL.md.
 """
 
@@ -28,14 +31,16 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from llm_gate.eval import agent, cloud, generate, lock, mine, run, sandbox, settings
+from llm_gate.eval import agent, cloud, generate, lock, mine, run, sandbox, settings, tasksets
 from llm_gate.eval.cases import CASES_DIR, CaseError, load_cases
 from llm_gate.eval.repos import RepoSpec, by_name, git_text, mirror
+from llm_gate.eval.tasksets import TaskSetError
 
 log = logging.getLogger("llm_gate.eval")
 
@@ -108,9 +113,14 @@ def cmd_build(a: argparse.Namespace) -> int:
     lk = lock.load_lock(eval_dir() / "heldout.lock.json")
     mpath = Path(a.manifest) if a.manifest else settings.default_manifest()
     rows = {str(r["id"]): r for r in lock.load_manifest(mpath)}
-    cfg = json.loads(Path(a.repos).read_text("utf-8"))
+    try:
+        cfg = tasksets.read_repos(_repos_file(a))
+    except TaskSetError as e:
+        _say(str(e))
+        return 2
+    runs = settings.verify_runs() if a.verify_runs is None else a.verify_runs
     specs: list[RepoSpec] = []
-    for r in cfg:
+    for r in cfg.values():
         if a.only and r["name"] not in a.only:
             continue
         row = rows.get(str(r["id"]))
@@ -122,14 +132,10 @@ def cmd_build(a: argparse.Namespace) -> int:
             RepoSpec(
                 id=str(r["id"]),
                 name=str(r["name"]),
-                source=str(r.get("source") or row["path"]),
-                python=str(r.get("python", "")),
-                ro_paths=tuple(r.get("ro_paths", [])),
-                pythonpath=tuple(r.get("pythonpath", [])),
                 blocked=tuple(lock.secret_files(row)),
                 held_out=lk.repo_held_out(str(r["id"])),
                 owner_emails=tuple(g.get("owner_emails") or []),
-                extra=dict(r.get("extra") or {}),
+                **tasksets.places(r, row),
             )
         )
     by_name(specs)  # no two under one name
@@ -153,6 +159,7 @@ def cmd_build(a: argparse.Namespace) -> int:
                 dc,
                 limit=a.commit_limit,
                 verify_timeout_s=a.verify_timeout,
+                verify_runs=runs,
                 progress=_say,
             )
         if "function" in a.kinds:
@@ -165,6 +172,7 @@ def cmd_build(a: argparse.Namespace) -> int:
                 df,
                 limit=a.function_limit,
                 verify_timeout_s=a.verify_timeout,
+                verify_runs=runs,
                 progress=_say,
             )
         if "question" in a.kinds and spec.extra.get("rag_indexed", True):
@@ -236,9 +244,131 @@ def cmd_merge(a: argparse.Namespace) -> int:
     return 0
 
 
+def _repos_file(a: argparse.Namespace) -> Path:
+    return Path(a.repos) if a.repos else settings.repos_file()
+
+
+def _taskset(name: str) -> dict[str, Any]:
+    path = eval_dir() / "tasks" / f"{name}.json"
+    try:
+        doc: dict[str, Any] = json.loads(path.read_text("utf-8"))
+    except FileNotFoundError:
+        raise TaskSetError(f"there is no task set {path}") from None
+    return doc
+
+
+def cmd_repoint(a: argparse.Namespace) -> int:
+    """Are the commits of a task set in the repositories repos.json names now?"""
+    if shutil.which("git") is None:
+        _say("git is not installed")
+        return 2
+    try:
+        ts = _taskset(a.taskset)
+        specs, problems = tasksets.resolve(ts, _repos_file(a), settings.default_manifest())
+    except TaskSetError as e:
+        _say(str(e))
+        return 2
+    bad = False
+    for name in sorted({str(t["repo"]) for t in ts["tasks"]}):
+        tasks = [t for t in ts["tasks"] if t["repo"] == name]
+        why = [problems[name]] if name in problems else tasksets.missing_paths(specs[name])
+        lost: dict[str, str] = {}
+        if not why:
+            try:
+                lost = tasksets.lost_commits(
+                    specs[name], tasks, ts, work_dir() / "mirrors", strict=True
+                )
+            except TaskSetError as e:
+                why = [str(e)]
+        why += [f"{tid}: commit {sha} is not there" for tid, sha in lost.items()]
+        bad = bad or bool(why)
+        where = f" in {specs[name].source}" if name in specs else ""
+        _say(f"{name}: {len(tasks)} tasks{where}: {'NOT usable' if why else 'all commits found'}")
+        for w in why:
+            _say(f"  {w}")
+    return 1 if bad else 0
+
+
+def cmd_verify(a: argparse.Namespace) -> int:
+    """Re-check a task set without a model; writes the list ``run --skip-tasks`` reads."""
+    if missing := _need_tools():
+        _say(missing)
+        return 2
+    runs = settings.verify_runs() if a.verify_runs is None else a.verify_runs
+    try:
+        ts = _taskset(a.taskset)
+        tasks = [t for t in ts["tasks"] if t["kind"] in ("commit", "function")]
+        specs = _usable_specs(a, ts, tasks)
+        lost: dict[str, str] = {}
+        for name, spec in specs.items():
+            own = [t for t in tasks if t["repo"] == name]
+            lost |= tasksets.lost_commits(spec, own, ts, work_dir() / "mirrors")
+    except TaskSetError as e:
+        _say(str(e))
+        return 2
+    out = Path(a.out) if a.out else eval_dir() / "verify" / f"{a.taskset}.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    defective: dict[str, str] = {}
+    unchecked: dict[str, str] = {}
+
+    def write(complete: bool) -> None:
+        doc = {
+            "taskset": ts.get("name"),
+            "taskset_sha": ts.get("sha256"),
+            "created": datetime.now(UTC).isoformat(timespec="seconds"),
+            "complete": complete,
+            "tasks": len(tasks),
+            "verify_runs": runs,
+            "defective": defective,
+            "not_checked": unchecked,
+        }
+        out.write_text(json.dumps(doc, indent=1, ensure_ascii=False) + "\n", "utf-8")
+
+    write(False)
+    for i, t in enumerate(tasks, 1):
+        tid, name = str(t["id"]), str(t["repo"])
+        if tid in lost:
+            status, why = tasksets.DEFECTIVE, f"commit {lost[tid]} is not in the repository"
+        else:
+            status, why = tasksets.verify_task(
+                t,
+                specs[name],
+                work_dir() / "mirrors" / f"{name}.git",
+                work_dir() / "verify" / str(os.getpid()),
+                runs=runs,
+                timeout_s=a.verify_timeout,
+            )
+        if status != tasksets.OK:
+            (defective if status == tasksets.DEFECTIVE else unchecked)[tid] = why
+            write(False)
+        _say(f"{i}/{len(tasks)} {tid} {status}{f': {why}' if why else ''}")
+    write(True)
+    _say(
+        f"{len(tasks)} tasks: {len(defective)} defective, {len(unchecked)} could not be checked "
+        f"→ {out} (leave the defective ones out with: run --skip-tasks {out})"
+    )
+    return 1 if defective or unchecked else 0
+
+
+def _usable_specs(
+    a: argparse.Namespace, ts: dict[str, Any], tasks: Sequence[Mapping[str, Any]]
+) -> dict[str, RepoSpec]:
+    """The repositories of ``tasks`` as repos.json has them now, all paths there."""
+    names = {str(t["repo"]) for t in tasks}
+    specs, problems = tasksets.resolve(ts, _repos_file(a), settings.default_manifest(), names)
+    why = [*problems.values(), *(w for s in specs.values() for w in tasksets.missing_paths(s))]
+    if why:
+        raise TaskSetError("; ".join(why))
+    return specs
+
+
 def cmd_run(a: argparse.Namespace) -> int:
     lk = lock.load_lock(eval_dir() / "heldout.lock.json")
-    ts = json.loads((eval_dir() / "tasks" / f"{a.taskset}.json").read_text("utf-8"))
+    try:
+        ts = _taskset(a.taskset)
+    except TaskSetError as e:
+        _say(str(e))
+        return 2
     if ts.get("lock_id") != lk.lock_id:
         _say(
             f"task set was built under lock {ts.get('lock_id')}, current lock is "
@@ -265,13 +395,44 @@ def cmd_run(a: argparse.Namespace) -> int:
     except GateConfigError as e:
         _say(str(e))
         return 2
+    try:
+        skip = tasksets.read_skips(a.skip_tasks, ts)
+        cfg = run.RunConfig(
+            a.model,
+            a.rag,
+            1,
+            agent.Sampling(),
+            subset=a.subset,
+            kinds=tuple(a.kinds),
+            limit=a.limit,
+            skip=skip,
+        )
+        tasks = run.select(ts["tasks"], cfg)
+        names = {str(t["repo"]) for t in tasks}
+        specs, problems = tasksets.resolve(ts, _repos_file(a), settings.default_manifest(), names)
+        if problems:
+            raise TaskSetError("; ".join(problems.values()))
+    except TaskSetError as e:
+        _say(f"not starting: {e}")
+        return 2
+    recorded = ts
+    ts = {**ts, "repos": [s.to_json() for s in specs.values()]}  # in memory only
     arm = None
     if a.model in routes:
-        arm, why = _cloud_arm(a, ts, cap)
+        arm, why = _cloud_arm(a, ts, cap, skip)
         if arm is None:
             _say(f"not starting the cloud run: {why}")
             return 2
         _say(f"cloud run: ≈ ${arm.estimate_usd:.2f} each, at most about ${cap:.2f}")
+    try:
+        for name, spec in specs.items():
+            if arm is not None and spec.id not in arm.shareable:
+                continue
+            own = [t for t in tasks if t["repo"] == name]
+            tasksets.require(spec, own, recorded, work_dir() / "mirrors")
+    except TaskSetError as e:
+        _say(f"not starting: {e}")
+        return 2
     pause = settings.pause_on_gamemode()
     scratch = settings.rag_scratch()
 
@@ -293,6 +454,7 @@ def cmd_run(a: argparse.Namespace) -> int:
             rag_scratch=scratch,
             style=not a.no_style,
             cloud=arm,
+            skip=skip,
         )
         gw = (
             agent.Gateway(url, token=token)
@@ -322,7 +484,7 @@ def cmd_run(a: argparse.Namespace) -> int:
 
 
 def _cloud_arm(
-    a: argparse.Namespace, ts: dict[str, Any], cap: float
+    a: argparse.Namespace, ts: dict[str, Any], cap: float, skip: frozenset[str] = frozenset()
 ) -> tuple[cloud.CloudArm | None, str]:
     """The cloud arm, or the reason it may not start."""
     from llm_gate.config import load
@@ -338,7 +500,14 @@ def _cloud_arm(
         return None, str(e)
     shareable = cloud.shareable_repos(specs, settings.default_manifest())
     cfg = run.RunConfig(
-        a.model, a.rag, 1, agent.Sampling(), subset=a.subset, kinds=tuple(a.kinds), limit=a.limit
+        a.model,
+        a.rag,
+        1,
+        agent.Sampling(),
+        subset=a.subset,
+        kinds=tuple(a.kinds),
+        limit=a.limit,
+        skip=skip,
     )
     ids = [str(t["id"]) for t in run.select(ts["tasks"], cfg) if names[t["repo"]].id in shareable]
     if not ids:
@@ -505,6 +674,8 @@ def main(argv: list[str] | None = None) -> int:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     sub = p.add_subparsers(dest="cmd", required=True)
+    repos_help = "default: agent.yaml eval.repos, else <eval dir>/repos.json"
+    runs_help = "tests of the solved state per task (default: agent.yaml eval.verify_runs)"
     s = sub.add_parser("lock", help="write the held-out lock")
     s.add_argument("--manifest", default=None, help="default: agent.yaml eval.manifest")
     s.add_argument("--cutoff", required=True)
@@ -514,13 +685,14 @@ def main(argv: list[str] | None = None) -> int:
     s.set_defaults(fn=cmd_lock)
     s = sub.add_parser("build", help="mine the task set")
     s.add_argument("--manifest", default=None, help="default: agent.yaml eval.manifest")
-    s.add_argument("--repos", required=True)
+    s.add_argument("--repos", default="", help=repos_help)
     s.add_argument("--name", required=True)
     s.add_argument("--kinds", nargs="+", default=["commit", "function", "question"])
     s.add_argument("--commit-limit", type=int, default=0)
     s.add_argument("--function-limit", type=int, default=25)
     s.add_argument("--question-limit", type=int, default=30)
     s.add_argument("--verify-timeout", type=float, default=mine.VERIFY_TIMEOUT_S)
+    s.add_argument("--verify-runs", type=int, default=None, help=runs_help)
     s.add_argument("--only", nargs="*", default=[], help="repo names to mine (default all)")
     s.add_argument("--overwrite", action="store_true")
     s.set_defaults(fn=cmd_build)
@@ -529,6 +701,17 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--name", required=True)
     s.add_argument("--overwrite", action="store_true")
     s.set_defaults(fn=cmd_merge)
+    s = sub.add_parser("repoint", help="check a task set's commits against repos.json")
+    s.add_argument("--taskset", required=True)
+    s.add_argument("--repos", default="", help=repos_help)
+    s.set_defaults(fn=cmd_repoint)
+    s = sub.add_parser("verify", help="re-check a task set without a model; list defective tasks")
+    s.add_argument("--taskset", required=True)
+    s.add_argument("--repos", default="", help=repos_help)
+    s.add_argument("--verify-timeout", type=float, default=mine.VERIFY_TIMEOUT_S)
+    s.add_argument("--verify-runs", type=int, default=None, help=runs_help)
+    s.add_argument("--out", default="", help="default: <eval dir>/verify/<taskset>.json")
+    s.set_defaults(fn=cmd_verify)
     s = sub.add_parser("run", help="run a model on a task set")
     s.add_argument("--taskset", required=True)
     s.add_argument("--model", required=True)
@@ -545,6 +728,14 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--kinds", nargs="+", default=["commit", "function", "question"])
     s.add_argument("--limit", type=int, default=0)
     s.add_argument("--max-steps", type=int, default=30)
+    s.add_argument("--repos", default="", help=repos_help)
+    s.add_argument(
+        "--skip-tasks",
+        nargs="+",
+        default=[],
+        metavar="ID|FILE",
+        help="leave tasks out: ids, a file with one id per line, or the file `verify` wrote",
+    )
     s.add_argument(
         "--gateway", default="", help="the gate's URL (default: LLM_GATE_URL, agent.yaml gate_urls)"
     )

@@ -332,6 +332,12 @@ eval:
   # The project manifest the lock and the task builder read; '' =
   # <state>/corpus/manifest.jsonl.
   manifest: ""
+  # Where each repository and its test environment are now; '' =
+  # <eval dir>/repos.json. A run reads it, not the copy in the task set.
+  repos: ""
+  # How often `build` and `verify` test the solved state of a task; one whose
+  # outcomes differ is not stable and is rejected. 1 = no such check.
+  verify_runs: 2
   # search_knowledge (the +rag arm) never shows passages whose path contains
   # one of these (scratch copies of repositories, which hold the answer).
   rag_exclude_paths: ["/_test_projects/", "/.claude/worktrees/"]

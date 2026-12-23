@@ -27,7 +27,7 @@ import shutil
 import textwrap
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -46,6 +46,8 @@ log = logging.getLogger("llm_gate.eval")
 
 MAX_CODE_LINES = 600  # changed lines in non-test code; bigger = not one task
 VERIFY_TIMEOUT_S = 150.0
+VERIFY_RUNS = 2  # times the solved state is tested; it must give the same each time
+UNSTABLE = "tests are not stable (same code, different outcomes)"
 LANG_BY_SUFFIX = {
     ".py": "python",
     ".rs": "rust",
@@ -182,6 +184,65 @@ def inline_test_changes(
     return changed_tests_in, only_tests
 
 
+def solved_state(
+    mirror_dir: Path,
+    rev: str,
+    spec: RepoSpec,
+    tests: Sequence[str],
+    root: Path,
+    *,
+    runs: int = VERIFY_RUNS,
+    timeout_s: float = VERIFY_TIMEOUT_S,
+) -> tuple[score.TestRun, str]:
+    """``tests`` on ``runs`` fresh copies of ``rev`` (in ``root``, removed again):
+    the first outcome, and why it cannot be relied on ("" = it can)."""
+
+    def once() -> score.TestRun:
+        shutil.rmtree(root, ignore_errors=True)
+        try:
+            export(mirror_dir, rev, root)
+            return score.run_tests(root, spec, tests, timeout_s=timeout_s)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    first = once()
+    if first.timed_out:
+        return first, "tests too slow"
+    passed = score.pass_to_pass(first.outcomes, first.outcomes)
+    if passed:
+        for _ in range(runs - 1):
+            again = once()
+            if again.timed_out:
+                return first, "tests too slow"
+            if score.pass_to_pass(again.outcomes, again.outcomes) != passed:
+                return first, UNSTABLE
+    return first, ""
+
+
+def _unsolved_outcomes(
+    root: Path, spec: RepoSpec, tests: Sequence[str], wanted: Sequence[str], timeout_s: float
+) -> score.TestRun:
+    """``tests`` on the parent. pytest runs nothing at all when one file cannot be
+    imported, so then each file runs alone: the others' tests may well pass."""
+    whole = score.run_tests(root, spec, tests, timeout_s=timeout_s)
+    files: dict[str, list[str]] = {}
+    for sel in tests:
+        files.setdefault(sel.partition("::")[0], []).append(sel)
+    if (
+        whole.timed_out
+        or len(files) < 2
+        or all(t in whole.outcomes for t in wanted)
+        or any(languages.for_path(rel) is not languages.PYTHON for rel in files)
+    ):
+        return whole
+    runs = [score.run_tests(root, spec, sels, timeout_s=timeout_s) for sels in files.values()]
+    return replace(
+        whole,
+        outcomes={k: v for r in runs for k, v in r.outcomes.items()},
+        timed_out=any(r.timed_out for r in runs),
+    )
+
+
 def verify_commit(
     mirror_dir: Path,
     spec: RepoSpec,
@@ -189,24 +250,27 @@ def verify_commit(
     test_files: Sequence[str],
     scratch: Path,
     *,
+    overlay: Sequence[str],
     timeout_s: float = VERIFY_TIMEOUT_S,
-    overlay: Sequence[str] | None = None,
+    runs: int = VERIFY_RUNS,
 ) -> tuple[list[str], list[str], str]:
-    """(fail-to-pass, pass-to-pass, drop reason or "")."""
-    after_dir = scratch / "after"
+    """(fail-to-pass, pass-to-pass, drop reason or "") of the selections
+    ``test_files``; the files ``overlay`` are laid over the parent first."""
     before_dir = scratch / "before"
     shutil.rmtree(scratch, ignore_errors=True)
     try:
-        export(mirror_dir, c.sha, after_dir)
-        after = score.run_tests(after_dir, spec, test_files, timeout_s=timeout_s)
-        if after.timed_out:
-            return [], [], "tests too slow"
+        after, unusable = solved_state(
+            mirror_dir, c.sha, spec, test_files, scratch / "after", runs=runs, timeout_s=timeout_s
+        )
+        if unusable:
+            return [], [], unusable
         if not any(o == score.PASSED for o in after.outcomes.values()):
             why = "tests fail after the commit" if after.outcomes else ""
             return [], [], after.problem or why or "tests do not run here (deps/services)"
         export(mirror_dir, c.parent, before_dir)
-        overlay_tests(mirror_dir, c.sha, before_dir, test_files if overlay is None else overlay)
-        before = score.run_tests(before_dir, spec, test_files, timeout_s=timeout_s)
+        overlay_tests(mirror_dir, c.sha, before_dir, overlay)
+        wanted = score.pass_to_pass(after.outcomes, after.outcomes)
+        before = _unsolved_outcomes(before_dir, spec, test_files, wanted, timeout_s)
         if before.timed_out:
             return [], [], "tests too slow"
         f2p = score.fail_to_pass(before.outcomes, after.outcomes)
@@ -262,6 +326,7 @@ def mine_commits(
     *,
     limit: int = 0,
     verify_timeout_s: float = VERIFY_TIMEOUT_S,
+    verify_runs: int = VERIFY_RUNS,
     progress: Callable[[str], None] | None = None,
 ) -> list[dict[str, Any]]:
     tasks: list[dict[str, Any]] = []
@@ -313,16 +378,15 @@ def mine_commits(
                 f"verify {spec.name} {c.sha[:8]} ({len(runnable)} test files, "
                 f"{len(selected)} selections)"
             )
-        # Python keeps the overlay by selection it has always had, so its task sets stay
-        # comparable: a new test counts as failing before because it is absent there.
         f2p, p2p, why = verify_commit(
             mirror_dir,
             spec,
             c,
             selected,
             scratch / c.sha[:12],
+            overlay=tests + inline,
             timeout_s=verify_timeout_s,
-            overlay=tests + inline if runner is not languages.PYTHON else None,
+            runs=verify_runs,
         )
         if why:
             drops.drop(lang, why)
@@ -362,6 +426,7 @@ class PyFunc:
     end: int
     source: str  # the whole def as written
     has_doc: bool
+    decorators: tuple[str, ...] = ()
 
 
 def py_functions(rel: str, text: str) -> list[PyFunc]:
@@ -395,6 +460,7 @@ def py_functions(rel: str, text: str) -> list[PyFunc]:
                         end,
                         "\n".join(lines[child.lineno - 1 : end]),
                         has_doc,
+                        tuple(ast.unparse(d) for d in child.decorator_list),
                     )
                 )
             elif isinstance(child, ast.ClassDef):
@@ -402,6 +468,18 @@ def py_functions(rel: str, text: str) -> list[PyFunc]:
 
     visit(tree, "")
     return out
+
+
+def find_function(rel: str, text: str, task: Mapping[str, Any]) -> PyFunc | None:
+    """The definition a function task masks. A name can be defined more than once (a
+    property's getter and setter), so its line decides; None = not exactly one."""
+    line = task.get("lineno")
+    found = [
+        f
+        for f in py_functions(rel, text)
+        if f.qualname == task["qualname"] and line in (None, f.lineno)
+    ]
+    return found[0] if len(found) == 1 else None
 
 
 def mask_function(text: str, f: PyFunc) -> str:
@@ -466,17 +544,23 @@ def mine_functions(
     limit: int = 30,
     test_backed_tries: int = 40,
     verify_timeout_s: float = VERIFY_TIMEOUT_S,
+    verify_runs: int = VERIFY_RUNS,
     progress: Callable[[str], None] | None = None,
 ) -> list[dict[str, Any]]:
     files, old = _new_symbols(mirror_dir, spec, lock, head)
     tests = [p for p in files if is_python_test(p)]
     test_text = {p: (show(mirror_dir, head, p) or b"").decode("utf-8", "replace") for p in tests}
     cands: list[tuple[PyFunc, list[str]]] = []
+    shared: set[tuple[str, str]] = set()  # (path, qualname) with more than one definition
     for p in files:
         if p in test_text or PurePosixPath(p).name in ("setup.py", "__init__.py"):
             continue
         text = (show(mirror_dir, head, p) or b"").decode("utf-8", "replace")
-        for f in py_functions(p, text):
+        funcs = py_functions(p, text)
+        names = Counter(f.qualname for f in funcs)
+        shared |= {(p, q) for q, n in names.items() if n > 1}
+        alike = Counter((f.qualname, f.decorators) for f in funcs)
+        for f in funcs:
             drops.seen["python"] += 1
             if not spec.held_out and (p, f.qualname) in old:
                 drops.drop("python", "function existed before the cut-off")
@@ -484,6 +568,9 @@ def mine_functions(
             n = f.end - f.body_start + 1
             if f.name.startswith("__") or not 4 <= n <= 40:
                 drops.drop("python", "body size out of 4-40 lines / dunder")
+                continue
+            if alike[f.qualname, f.decorators] > 1:
+                drops.drop("python", "another definition has the same name and decorators")
                 continue
             users = [t for t, s in test_text.items() if re.search(rf"\b{re.escape(f.name)}\b", s)]
             cands.append((f, users))
@@ -513,15 +600,26 @@ def mine_functions(
             tried += 1
             if progress:
                 progress(f"verify {spec.name} {f.path}:{f.qualname}")
-            f2p, p2p = _verify_function(
-                mirror_dir, spec, head, f, runnable, scratch / f"fn{tried}", verify_timeout_s
+            f2p, p2p, why = _verify_function(
+                mirror_dir,
+                spec,
+                head,
+                f,
+                runnable,
+                scratch / f"fn{tried}",
+                verify_timeout_s,
+                verify_runs,
             )
+            if why:
+                drops.drop("python", why)
+                continue
             if f2p:
                 metric = "tests"
         drops.kept["python"] += 1
+        at = f"@L{f.lineno}" if (f.path, f.qualname) in shared else ""
         tasks.append(
             {
-                "id": task_id("function", spec.name, f"{f.path}:{f.qualname}"),
+                "id": task_id("function", spec.name, f"{f.path}:{f.qualname}{at}"),
                 "kind": "function",
                 "repo": spec.name,
                 "language": "python",
@@ -562,21 +660,26 @@ def _verify_function(
     tests: Sequence[str],
     scratch: Path,
     timeout_s: float = VERIFY_TIMEOUT_S,
-) -> tuple[list[str], list[str]]:
-    shutil.rmtree(scratch, ignore_errors=True)
+    runs: int = VERIFY_RUNS,
+) -> tuple[list[str], list[str], str]:
+    """(fail-to-pass, pass-to-pass, drop reason or ""); without fail-to-pass tests the
+    task is scored by similarity."""
+    orig, unusable = solved_state(
+        mirror_dir, head, spec, tests, scratch, runs=runs, timeout_s=timeout_s
+    )
+    if unusable == UNSTABLE:
+        return [], [], unusable
+    if unusable or not orig.outcomes:
+        return [], [], ""
     try:
         export(mirror_dir, head, scratch)
-        orig = score.run_tests(scratch, spec, tests, timeout_s=timeout_s)
-        if orig.timed_out or not orig.outcomes:
-            return [], []
         target = scratch / f.path
         target.write_text(mask_function(target.read_text("utf-8"), f), "utf-8")
         masked = score.run_tests(scratch, spec, tests, timeout_s=timeout_s)
         if masked.timed_out:
-            return [], []
-        return score.fail_to_pass(masked.outcomes, orig.outcomes), score.pass_to_pass(
-            masked.outcomes, orig.outcomes
-        )
+            return [], [], ""
+        f2p = score.fail_to_pass(masked.outcomes, orig.outcomes)
+        return f2p, score.pass_to_pass(masked.outcomes, orig.outcomes), ""
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 

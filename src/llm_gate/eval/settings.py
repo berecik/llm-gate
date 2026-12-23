@@ -8,6 +8,7 @@
 * **Scratch** (repo mirrors, task copies): ``LLM_GATE_EVAL_WORK`` (legacy
   ``BLAZEN_EVAL_WORK``), else ``<eval dir>/work``.
 * **The manifest**: ``eval.manifest``, else ``<state>/corpus/manifest.jsonl``.
+* **The repositories**: ``eval.repos``, else ``<eval dir>/repos.json``.
 * **Models a run may measure**: ``LLM_GATE_EVAL_MODELS`` (comma-separated),
   else ``eval.models``. **Pause on GameMode**: ``LLM_GATE_EVAL_PAUSE_ON_GAMEMODE``,
   else ``eval.pause_on_gamemode`` (model-name prefixes).
@@ -27,6 +28,7 @@ from llm_gate import env
 from llm_gate.paths import state_root
 
 DEFAULT_SMOKE = {"commit": 6, "function": 8, "question": 8}
+DEFAULT_VERIFY_RUNS = 2
 
 
 def eval_config() -> dict[str, Any]:
@@ -62,6 +64,20 @@ def default_manifest(cfg: Mapping[str, Any] | None = None) -> Path:
     if m := str(cfg.get("manifest") or "").strip():
         return Path(m).expanduser()
     return state_root() / "corpus" / "manifest.jsonl"
+
+
+def repos_file(cfg: Mapping[str, Any] | None = None) -> Path:
+    """``repos.json``: where each repository and its test environment are now."""
+    cfg = eval_config() if cfg is None else cfg
+    if r := str(cfg.get("repos") or "").strip():
+        return Path(r).expanduser()
+    return eval_dir() / "repos.json"
+
+
+def verify_runs(cfg: Mapping[str, Any] | None = None) -> int:
+    """How often the solved state of a task is tested before it is accepted."""
+    cfg = eval_config() if cfg is None else cfg
+    return max(1, int(cfg.get("verify_runs") or DEFAULT_VERIFY_RUNS))
 
 
 def allowed_models(cfg: Mapping[str, Any] | None = None) -> frozenset[str]:
@@ -142,6 +158,7 @@ def gate_token() -> str:
 
 __all__ = [
     "DEFAULT_SMOKE",
+    "DEFAULT_VERIFY_RUNS",
     "allowed_models",
     "cloud_models",
     "default_manifest",
@@ -152,6 +169,8 @@ __all__ = [
     "generate_config",
     "pause_on_gamemode",
     "rag_scratch",
+    "repos_file",
     "smoke_per_kind",
+    "verify_runs",
     "work_dir",
 ]
