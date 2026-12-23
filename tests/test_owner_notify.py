@@ -110,11 +110,14 @@ def test_question_lifecycle_cli_answer(node: Path) -> None:
     spoken = _spooled(node)[0]
     assert spoken["priority"] == "high" and "Deploy the gateway now?" in spoken["text"]
     assert n.pending_question(now=DAY.timestamp())["id"] == q["id"]
-    assert n.answer(q["id"], "maybe", via="cli") == {"ok": False, "reason": "invalid"}
+    assert n.answer(q["id"], "maybe", via="cli", now=DAY.timestamp()) == {
+        "ok": False,
+        "reason": "invalid",
+    }
     assert n.answer(q["id"], "tak", via="cli", now=DAY.timestamp())["ok"]
     got = n.get_question(q["id"], DAY.timestamp())
     assert got["status"] == "answered" and got["answer"] == "yes" and got["via"] == "cli"
-    assert n.answer(q["id"], "no", via="cli")["reason"] == "answered"
+    assert n.answer(q["id"], "no", via="cli", now=DAY.timestamp())["reason"] == "answered"
     assert n.pending_question(now=DAY.timestamp()) is None
 
 
