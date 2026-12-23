@@ -7,6 +7,7 @@ called only when the local levels are stuck, when a large task needs a plan,
 or when a change is risky enough to deserve a second pair of eyes — and then
 on your Claude subscription first. One policy (`llm_gate.agent.cascade`) is
 used by the command line and by the gateway's MCP worker tools.
+For a job of several tasks, the ladder runs one cascade per task: [LADDER.md](LADDER.md).
 
 ```sh
 llm-gate code --cascade -p "fix the failing test in tests/test_money.py"

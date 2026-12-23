@@ -7,8 +7,9 @@ llm-gate code --continue           continue the last session of this project
 llm-gate code --resume [ID]        continue a session (no ID: the last one here)
 llm-gate code sessions             list sessions
 llm-gate code --cascade -p "task"  local models first, Claude only when needed (docs/CASCADE.md)
-llm-gate code cost [--days N]      what the cascade used, per level
-llm-gate code trace [ID]           one cascade's hops (default: the last)
+llm-gate code --ladder -p "job"    split a job into tasks, one cascade each (docs/LADDER.md)
+llm-gate code cost [--days N]      what cascades and ladders used, per level
+llm-gate code trace [ID]           one cascade's or ladder's hops (default: the last)
 llm-gate code --claude [ARGS…]     start Claude Code on the gate instead
 """
 
@@ -66,9 +67,15 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--deny", action="append", default=[], metavar="KIND:PATTERN")
     p.add_argument("-v", "--verbose", action="store_true", help="headless: progress on stderr")
     p.add_argument("--show-reasoning", action="store_true", help="show the model's reasoning")
-    c = p.add_argument_group("cascade (docs/CASCADE.md)")
-    c.add_argument(
+    c = p.add_argument_group("cascade and ladder (docs/CASCADE.md, docs/LADDER.md)")
+    how = c.add_mutually_exclusive_group()
+    how.add_argument(
         "--cascade", action="store_true", help="with -p: checks, local models, then Claude"
+    )
+    how.add_argument(
+        "--ladder",
+        action="store_true",
+        help="with -p: split the job into tasks, run each as a cascade, review the whole",
     )
     c.add_argument(
         "--apply", action="store_true", help="cascade: apply the diff when the checks pass"
@@ -109,6 +116,27 @@ def main(argv: list[str] | None = None) -> int:
     task = a.task
     if task == "-":
         task = sys.stdin.read()
+    if a.ladder:
+        from llm_gate.agent.ladder_cli import run_ladder
+
+        if task is None or not task.strip():
+            print("llm-gate code: --ladder needs a job (-p JOB)", file=sys.stderr)
+            return EXIT_CODES["usage"]
+        if a.plan is not None:
+            print("llm-gate code: --ladder always plans; drop --plan/--no-plan", file=sys.stderr)
+            return EXIT_CODES["usage"]
+        return run_ladder(
+            Path(a.cwd).resolve(),
+            task,
+            output=a.output,
+            apply=a.apply,
+            local_only=a.local_only,
+            model=a.model,
+            deep_model=a.deep_model,
+            allow=tuple(a.allow),
+            deny=tuple(a.deny),
+            keep_worktree=a.keep_worktree,
+        )
     if a.cascade:
         from llm_gate.agent.cascade_cli import run_cascade
 

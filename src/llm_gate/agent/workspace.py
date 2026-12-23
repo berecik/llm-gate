@@ -62,6 +62,16 @@ def git(
     return r
 
 
+def _git_exact(root: Path, *args: str) -> str:
+    """Git's output with its line ends as they are: text mode would turn CRLF
+    into LF, and a diff of a CRLF file would then no longer apply."""
+    r = subprocess.run(["git", *args], cwd=root, capture_output=True, timeout=120, check=False)
+    if r.returncode != 0:
+        err = r.stderr.decode("utf-8", "replace").strip()
+        raise WorkspaceError(f"git {' '.join(args)}: {err or r.returncode}")
+    return r.stdout.decode("utf-8")
+
+
 def find_root(cwd: Path) -> Path:
     """The repository's top folder, or ``cwd`` outside a repository."""
     try:
@@ -96,7 +106,7 @@ def tree_diff(root: Path, before: str, after: str) -> tuple[str, list[dict[str, 
     """The unified diff between two trees and the files it touches."""
     if before == after:
         return "", []
-    diff = git(root, "diff", "--binary", "--no-color", "--no-ext-diff", before, after).stdout
+    diff = _git_exact(root, "diff", "--binary", "--no-color", "--no-ext-diff", before, after)
     status = git(root, "diff", "--name-status", "--no-renames", before, after).stdout
     kinds = {"A": "added", "M": "modified", "D": "deleted", "T": "modified"}
     files = []
@@ -160,7 +170,9 @@ class Worktree:
     def create(cls, project: Path, name: str, link: list[str] | None = None) -> Worktree:
         if not is_repo(project):
             raise WorkspaceError(f"{project} is not a git repository; --worktree needs one")
-        tree = snapshot(project)
+        # A linked folder of a project that is itself a worktree is a symlink,
+        # which an ignore rule such as ``.venv/`` does not cover.
+        tree = snapshot(project, exclude=[e for e in link or [] if (project / e).is_symlink()])
         args = ["commit-tree", "--no-gpg-sign", tree, "-m", "llm-gate code: snapshot"]
         if git(project, "rev-parse", "--verify", "-q", "HEAD", check=False).returncode == 0:
             args += ["-p", "HEAD"]

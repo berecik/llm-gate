@@ -5,7 +5,7 @@ checks, conventions, git). When the two files disagree, the stricter one wins.
 
 - `README.md` is the overview; `docs/` has one page per part (gateway and
   configuration, knowledge base, privacy, owner notices, coding agent,
-  Claude Code launcher, cascade, evaluation harness, roadmap).
+  Claude Code launcher, cascade, ladder, evaluation harness, roadmap).
 - The package is `src/llm_gate/`: `gateway`, `knowledge`, `llm`, `routing`,
   `owner`, `agent`, `eval`, plus `config`, `env`, `paths`, `i18n`, `mesh`.
 - Plan before changing a protocol door, the privacy rules, the spend ledger

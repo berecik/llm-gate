@@ -513,6 +513,85 @@ class _End(Exception):
         self.cut = cut
 
 
+@dataclass(frozen=True)
+class Parent:
+    """The ladder (:mod:`.ladder`) a cascade is one task of. The cascade then
+    works on the ladder's integration worktree, so what depends on the real
+    project — its privacy class above all — is decided there and passed down."""
+
+    ladder: str
+    task: str
+    project: Path
+    privacy: tuple[str, str]  # class, and where it came from
+    checks: tuple[Check, ...]
+    checks_source: str
+
+
+def consult(
+    supervisors: list[Supervisor],
+    req: Request,
+    level: str,
+    *,
+    cfg: CascadeConfig,
+    trace: Trace,
+    trace_dir: Path | None,
+    notices: list[str],
+) -> tuple[Verdict, int]:
+    """The subscription first, then the API backup (when
+    enabled): the answer and how many calls were made."""
+    calls = 0
+    last = Verdict("unavailable", detail="no supervisor configured")
+    for sup in supervisors:
+        if (
+            sup.route == "subscription"
+            and cfg.subscription_daily_calls
+            and subscription_calls_today(trace_dir) >= cfg.subscription_daily_calls
+        ):
+            last = Verdict(
+                "budget",
+                route="subscription",
+                detail=f"{cfg.subscription_daily_calls} subscription calls today "
+                "(cascade.supervisor.subscription_daily_calls)",
+            )
+            trace.hop(
+                level=level,
+                role=req.mode,
+                route="subscription",
+                verdict="budget",
+                detail=last.detail,
+            )
+            continue
+        v = sup.ask(req)
+        calls += 1
+        trace.hop(
+            level=level,
+            role=req.mode,
+            model=v.model or req.model,
+            route=v.route or sup.route,
+            tokens_in=v.tokens_in,
+            tokens_out=v.tokens_out,
+            usd=v.usd,
+            usd_notional=v.usd_notional,
+            verdict=v.outcome,
+            seconds=v.seconds,
+            detail=("; ".join(x for x in (v.summary, v.detail) if x) or "; ".join(v.changes))[:400],
+        )
+        if v.outcome in ("limit", "auth"):
+            notices.append(
+                f"Claude ({v.route}) could not be used: "
+                + (
+                    "the plan's usage limit is reached"
+                    if v.outcome == "limit"
+                    else "Claude Code is not logged in"
+                )
+                + (f" ({v.detail[:200]})" if v.detail else "")
+            )
+        if v.available:
+            return v, calls
+        last = v
+    return last, calls
+
+
 @dataclass
 class Cascade:
     """One cascade run over ``project``. ``local_only`` stops at the local
@@ -532,6 +611,8 @@ class Cascade:
     worktree_link: list[str] | None = None
     keep_worktree: bool = False
     extra_checks: list[Check] = field(default_factory=list)  # run after the discovered ones
+    parent: Parent | None = None  # set by the ladder
+    start_level: str = "1"  # "1b" = start on the deep model when it is served
 
     # -- building ------------------------------------------------------------------------
     def _supervisors(self, level: str) -> list[Supervisor]:
@@ -595,20 +676,24 @@ class Cascade:
         cfg = self.cfg
         root = wt.path
         policy = self._policy(root, s)
+        parent = self.parent
         try:
-            checks, checks_source = discover(root)
+            checks, checks_source = (
+                (list(parent.checks), parent.checks_source) if parent else discover(root)
+            )
         except ChecksError as exc:
             raise SetupError(str(exc)) from exc
         known = {c.command for c in checks}
         checks = checks + [c for c in self.extra_checks if c.command not in known]
-        privacy, privacy_why = classify_project(project, cfg)
+        privacy, privacy_why = parent.privacy if parent else classify_project(project, cfg)
         cloud = not self.local_only and cloud_allowed(privacy, cfg)
         trace.write(
             {
                 "type": "start",
                 "id": trace.id,
                 "task": task[:200],
-                "project": str(project),
+                "project": str(parent.project if parent else project),
+                **({"ladder": parent.ladder, "ladder_task": parent.task} if parent else {}),
                 "privacy": privacy,
                 "checks": [c.command for c in checks],
                 "checks_source": checks_source,
@@ -643,59 +728,17 @@ class Cascade:
             }
 
         def supervise(level: str, req: Request) -> Verdict:
-            """The subscription first, then the API backup (when enabled)."""
-            last = Verdict("unavailable", detail="no supervisor configured")
-            for sup in self._supervisors(level):
-                if (
-                    sup.route == "subscription"
-                    and cfg.subscription_daily_calls
-                    and subscription_calls_today(self.trace_dir) >= cfg.subscription_daily_calls
-                ):
-                    last = Verdict(
-                        "budget",
-                        route="subscription",
-                        detail=f"{cfg.subscription_daily_calls} subscription calls today "
-                        "(cascade.supervisor.subscription_daily_calls)",
-                    )
-                    trace.hop(
-                        level=level,
-                        role=req.mode,
-                        route="subscription",
-                        verdict="budget",
-                        detail=last.detail,
-                    )
-                    continue
-                v = sup.ask(req)
-                st.supervisor_calls += 1
-                trace.hop(
-                    level=level,
-                    role=req.mode,
-                    model=v.model or req.model,
-                    route=v.route or sup.route,
-                    tokens_in=v.tokens_in,
-                    tokens_out=v.tokens_out,
-                    usd=v.usd,
-                    usd_notional=v.usd_notional,
-                    verdict=v.outcome,
-                    seconds=v.seconds,
-                    detail=(
-                        "; ".join(x for x in (v.summary, v.detail) if x) or "; ".join(v.changes)
-                    )[:400],
-                )
-                if v.outcome in ("limit", "auth"):
-                    st.notices.append(
-                        f"Claude ({v.route}) could not be used: "
-                        + (
-                            "the plan's usage limit is reached"
-                            if v.outcome == "limit"
-                            else "Claude Code is not logged in"
-                        )
-                        + (f" ({v.detail[:200]})" if v.detail else "")
-                    )
-                if v.available:
-                    return v
-                last = v
-            return last
+            v, calls = consult(
+                self._supervisors(level),
+                req,
+                level,
+                cfg=cfg,
+                trace=trace,
+                trace_dir=self.trace_dir,
+                notices=st.notices,
+            )
+            st.supervisor_calls += calls
+            return v
 
         def unavailable_cut(v: Verdict) -> dict[str, str]:
             kind = "budget" if v.outcome == "budget" else "supervisor"
@@ -762,6 +805,9 @@ class Cascade:
                     detail=f"the gate does not serve {mdl!r} (it serves: "
                     f"{', '.join(served) or 'nothing'})",
                 )
+
+        if self.start_level == "1b" and len(local_levels) > 1 and "1b" not in st.dead:
+            st.level_idx = 1
 
         # level 0 before anything: what fails already
         if checks and cfg.checks_baseline:
@@ -843,6 +889,8 @@ class Cascade:
                     if nxt:
                         st.level_idx, st.fails = nxt[0], 0
                         continue
+                    if not st.session and len(st.dead) < len(local_levels):
+                        continue  # started at 1b: level 1 has not been tried
                     if not st.session:  # no local model has worked on it at all
                         raise _End(
                             level,
@@ -1117,23 +1165,23 @@ class _State:
             self.tool_errors[k] = self.tool_errors.get(k, 0) + v
 
 
-def apply_diff(project: Path, diff: str) -> str:
-    """``git apply`` the cascade's diff to the project's working tree; returns
-    an error message, or ``""``."""
+def apply_diff(project: Path, diff: str, *, reverse: bool = False) -> str:
+    """``git apply`` the cascade's diff to the project's working tree (or take
+    it back out); returns an error message, or ``""``."""
     if not diff.strip():
         return ""
     import subprocess
 
-    r = subprocess.run(
-        ["git", "apply", "--whitespace=nowarn", "-"],
+    r = subprocess.run(  # bytes: text mode would change CRLF line ends
+        ["git", "apply", "--whitespace=nowarn", *(["-R"] if reverse else []), "-"],
         cwd=project,
-        input=diff,
+        input=diff.encode("utf-8"),
         capture_output=True,
-        text=True,
         check=False,
         timeout=120,
     )
-    return "" if r.returncode == 0 else (r.stderr.strip() or f"git apply: exit {r.returncode}")
+    err = r.stderr.decode("utf-8", "replace").strip()
+    return "" if r.returncode == 0 else (err or f"git apply: exit {r.returncode}")
 
 
 def config_from(settings: Settings) -> CascadeConfig:
@@ -1147,12 +1195,14 @@ __all__ = [
     "CascadeConfig",
     "CascadeResult",
     "LocalWorker",
+    "Parent",
     "WorkerRun",
     "apply_diff",
     "changes_prompt",
     "classify_project",
     "cloud_allowed",
     "config_from",
+    "consult",
     "first_prompt",
     "fix_prompt",
     "review_triggers",

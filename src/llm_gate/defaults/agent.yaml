@@ -271,6 +271,19 @@ cascade:
     max_steps: 30
     max_time_s: 600
 
+# The ladder: `llm-gate code --ladder -p JOB` splits a job into tasks and runs
+# each as a cascade. Models, privacy, the API backup and the review thresholds
+# are the cascade's (above). See docs/LADDER.md.
+ladder:
+  max_tasks: 8                # the most tasks a planner may return
+  parallel: 1                 # independent tasks at once (1 = one GPU)
+  max_replans: 1              # more tasks after a failed final check or a review
+  max_repairs: 1              # per task: done again when it does not fit the others
+  max_supervisor_calls: 8     # Claude calls of the whole ladder; one is kept for the review
+  max_time_s: 14400           # of the whole ladder
+  outline_files: 300          # file names shown to the planner
+  large_starts_deep: true     # a task of size "large" starts on the deep model (level 1b)
+
 # llm-gate-eval: the evaluation harness (docs/EVAL.md). It measures a served
 # coding model on tasks mined from your own held-out repositories.
 eval:

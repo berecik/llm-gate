@@ -7,7 +7,9 @@ trail of earlier rounds, and answers with a strict verdict:
 * ``{"verdict": "approve"}`` — the change is right;
 * ``{"verdict": "changes", "changes": ["…", …]}`` — concrete instructions a
   smaller model can carry out;
-* ``{"verdict": "plan", "steps": ["…", …]}`` — in ``plan`` mode, at the start.
+* ``{"verdict": "plan", "steps": ["…", …]}`` — in ``plan`` mode, at the start;
+* ``{"verdict": "split", "tasks": [{…}, …]}`` — in ``split`` mode, the ladder's
+  planner (:mod:`.ladder`).
 
 Two implementations of :class:`Supervisor`:
 
@@ -68,6 +70,35 @@ VERDICT_SCHEMA: dict[str, Any] = {
     "required": ["verdict"],
 }
 
+#: The shape in ``split`` mode (the ladder's planner).
+SPLIT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "verdict": {"type": "string", "enum": ["split"]},
+        "tasks": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "title": {"type": "string"},
+                    "instruction": {"type": "string"},
+                    "files": {"type": "array", "items": {"type": "string"}},
+                    "depends_on": {"type": "array", "items": {"type": "string"}},
+                    "size": {"type": "string", "enum": ["small", "medium", "large"]},
+                    "risk": {"type": "string", "enum": ["low", "medium", "high"]},
+                },
+                "required": ["id", "title", "instruction"],
+            },
+        },
+        "summary": {"type": "string"},
+    },
+    "required": ["verdict", "tasks"],
+}
+
+#: The most characters of a prompt; the middle of longer material is cut.
+PROMPT_CHARS = 60000
+
 #: Outcomes that are not verdicts.
 UNAVAILABLE = ("limit", "auth", "timeout", "garbage", "error", "budget", "unavailable")
 
@@ -88,7 +119,7 @@ _AUTH_RE = re.compile(
 class Request:
     """What a supervisor is asked."""
 
-    mode: str  # plan | review | fix
+    mode: str  # plan | review | fix | split
     task: str
     root: Path  # the worktree
     diff: str = ""
@@ -98,11 +129,14 @@ class Request:
     allow_edits: bool = False  # fix mode: may it edit the worktree?
     check_commands: list[str] = field(default_factory=list)  # what a fix run may run
     model: str = ""  # the configured name for this level (opus, fable, …)
+    outline: str = ""  # split mode: the project's files
+    max_tasks: int = 0  # split mode: the most tasks to return
 
 
 @dataclass
 class Verdict:
-    outcome: str  # approve | changes | plan | limit | auth | timeout | garbage | error | budget
+    # approve | changes | plan | split | limit | auth | timeout | garbage | error | budget
+    outcome: str
     changes: list[str] = field(default_factory=list)
     steps: list[str] = field(default_factory=list)
     summary: str = ""
@@ -114,6 +148,7 @@ class Verdict:
     usd_notional: float = 0.0  # what Claude Code reports a subscription call would cost
     seconds: float = 0.0
     detail: str = ""
+    tasks: list[dict[str, Any]] = field(default_factory=list)  # split mode
 
     @property
     def available(self) -> bool:
@@ -162,6 +197,24 @@ PROMPTS = {
         'pass now, or {"verdict": "changes", "changes": ["…"]} with what still has to '
         "change."
     ),
+    "split": (
+        "You split a job into tasks for smaller local coding models that will do them in "
+        "this repository (you may read files; do not change anything).\n"
+        "Rules:\n"
+        "- At most {max_tasks} tasks, and as few as make sense. A small job is ONE task.\n"
+        "- After EACH task on its own, all of the project's checks must pass: keep a change, "
+        "its callers and its tests in the same task.\n"
+        "- If checks below fail before any work, the FIRST task must make them all pass.\n"
+        "- `instruction` stands on its own: the files, what to change, and why. The model "
+        "that does the task sees neither this conversation nor the other tasks.\n"
+        "- `depends_on` lists the ids of tasks whose result this one needs; `files` the files "
+        "you expect to change; `size` is small, medium or large (hard for a small model); "
+        "`risk` is low, medium or high.\n"
+        "Answer with ONE JSON object and nothing else (no prose, no code fences).\n"
+        'Shape: {"verdict": "split", "tasks": [{"id": "t1", "title": "…", "instruction": '
+        '"…", "files": ["…"], "depends_on": [], "size": "small", "risk": "low"}], '
+        '"summary": "one line"}'
+    ),
 }
 _EDIT_RULE_YES = (
     "Fix it here with the smallest change that makes the checks pass, then run the "
@@ -170,10 +223,21 @@ _EDIT_RULE_YES = (
 _EDIT_RULE_NO = "Do not edit files; describe the fix as changes."
 
 
-def build_prompt(req: Request, *, max_chars: int = 60000) -> str:
+def build_prompt(req: Request, *, max_chars: int = PROMPT_CHARS) -> str:
     """The supervisor's prompt: the fixed instruction, then the material. Every
     piece of material is passed through the secret redactor."""
+    return redact(_cap(_prompt_text(req), max_chars))
+
+
+def prompt_is_cut(req: Request) -> bool:
+    """Is part of the material left out of :func:`build_prompt` for its length?"""
+    return len(_prompt_text(req)) > PROMPT_CHARS
+
+
+def _prompt_text(req: Request) -> str:
     head = PROMPTS[req.mode]
+    if req.mode == "split":
+        head = head.replace("{max_tasks}", str(req.max_tasks))
     if req.mode == "fix":
         rule = (
             _EDIT_RULE_YES.format(commands=", ".join(req.check_commands) or "(none)")
@@ -193,9 +257,11 @@ def build_prompt(req: Request, *, max_chars: int = 60000) -> str:
             if not c.ok and c.output:
                 lines.append(c.output)
         parts.append("# Checks\n" + "\n".join(lines))
-    if req.mode != "plan":
+    if req.outline:
+        parts.append(f"# The project's files\n{req.outline}")
+    if req.mode not in ("plan", "split"):
         parts.append("# The change (git diff)\n" + (req.diff.strip() or "(no change yet)"))
-    return redact(_cap("\n\n".join(parts), max_chars))
+    return "\n\n".join(parts)
 
 
 # -- parsing --------------------------------------------------------------------------------
@@ -238,6 +304,11 @@ def verdict_from(obj: Mapping[str, Any], mode: str) -> Verdict:
         return Verdict("changes", changes=changes, summary=summary)
     if v == "plan" and mode == "plan" and (steps or changes):
         return Verdict("plan", steps=steps or changes, summary=summary)
+    raw = obj.get("tasks")
+    if v == "split" and mode == "split" and isinstance(raw, list):
+        tasks = [dict(t) for t in raw if isinstance(t, Mapping)]
+        if tasks:
+            return Verdict("split", tasks=tasks, summary=summary)
     return Verdict("garbage", detail=f"unusable verdict: {json.dumps(obj)[:300]}")
 
 
@@ -386,7 +457,7 @@ def cli_argv(
         "--output-format",
         "json",
         "--json-schema",
-        json.dumps(VERDICT_SCHEMA, separators=(",", ":")),
+        json.dumps(SPLIT_SCHEMA if req.mode == "split" else VERDICT_SCHEMA, separators=(",", ":")),
         "--max-turns",
         str(max_turns),
         "--no-session-persistence",
@@ -580,6 +651,8 @@ class ApiSupervisor:
 __all__ = [
     "CLI_REMOVED_PREFIXES",
     "PROMPTS",
+    "PROMPT_CHARS",
+    "SPLIT_SCHEMA",
     "SUBSCRIPTION_VARS",
     "UNAVAILABLE",
     "VERDICT_SCHEMA",
@@ -594,6 +667,7 @@ __all__ = [
     "cli_env",
     "find_verdict_json",
     "parse_cli_output",
+    "prompt_is_cut",
     "run_child",
     "verdict_from",
 ]

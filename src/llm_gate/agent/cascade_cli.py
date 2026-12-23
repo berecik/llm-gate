@@ -140,8 +140,10 @@ def trace_main(argv: list[str]) -> int:
             start = next((r for r in recs if r.get("type") == "start"), {})
             end = next((r for r in recs if r.get("type") == "end"), {})
             level = (end.get("chain_end") or {}).get("level", "?")
+            kind = "ladder: " if start.get("kind") == "ladder" else ""
             print(
-                f"{f.stem}  {end.get('status', 'running?'):<11} L{level:<3} {start.get('task', '')[:70]}"
+                f"{f.stem}  {end.get('status', 'running?'):<11} L{level:<3} {kind}"
+                f"{start.get('task', '')[:70]}"
             )
         return 0
     path = tr.find(a.id)
@@ -149,7 +151,13 @@ def trace_main(argv: list[str]) -> int:
         print(f"no cascade trace {a.id!r}" if a.id else "no cascade traces yet", file=sys.stderr)
         return 1
     recs = tr.read(path)
-    print(json.dumps(recs, indent=2, ensure_ascii=False) if a.json else tr.render_trace(recs))
+    if a.json:
+        print(json.dumps(recs, indent=2, ensure_ascii=False))
+        return 0
+    print(tr.render_trace(recs))
+    for cid in [c for r in recs if r.get("type") == "task" for c in r.get("cascades") or []]:
+        if child := tr.find(cid):  # a ladder: its tasks' cascades follow
+            print("\n" + tr.render_trace(tr.read(child)))
     return 0
 
 

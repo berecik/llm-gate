@@ -13,6 +13,12 @@ Records (each with ``ts`` and ``type``):
   subscription call would have cost), ``verdict``, ``seconds``, ``detail``;
 * ``end`` — where the chain ended and why, the cut if any, totals.
 
+A ladder (:mod:`.ladder`) has a file of its own here: a ``start`` with ``kind:
+ladder``, its own hops (split, integration checks, review), a ``split`` record
+(who planned, the tasks), one ``task`` record per finished task with the ids of
+its ``cascades``, and an ``end``. The hops of a task are in its cascade's file
+only, so nothing is counted twice; that file's ``start`` names the ``ladder``.
+
 Strings are passed through the secret redactor before they are written. The
 trace stays on this machine; ``llm-gate code cost`` and ``llm-gate code trace``
 read it.
@@ -148,14 +154,17 @@ def summary(days: float = 30.0, directory: Path | None = None) -> dict[str, Any]
     )
     ends: dict[str, int] = defaultdict(int)
     cut: dict[str, int] = defaultdict(int)
-    runs = 0
+    runs = ladders = 0
     for p in traces(directory):
         if p.stat().st_mtime < since:
             break
-        recs = [r for r in read(p) if float(r.get("ts", 0)) >= since]
+        every = read(p)
+        recs = [r for r in every if float(r.get("ts", 0)) >= since]
         if not recs:
             continue
-        runs += 1
+        is_ladder = every[0].get("kind") == "ladder"
+        ladders += is_ladder
+        runs += not is_ladder
         for r in recs:
             if r.get("type") == "hop":
                 key = str(r.get("level") or "?")
@@ -167,7 +176,7 @@ def summary(days: float = 30.0, directory: Path | None = None) -> dict[str, Any]
                     row[k] += int(r.get(k) or 0)
                 for k in ("usd", "usd_notional", "seconds"):
                     row[k] = round(row[k] + float(r.get(k) or 0.0), 6)
-            elif r.get("type") == "end":
+            elif r.get("type") == "end" and not is_ladder:
                 ends[str(r.get("chain_end", {}).get("level", "?"))] += 1
                 if (r.get("chain_end") or {}).get("cut"):
                     cut[str(r["chain_end"]["cut"].get("kind", "?"))] += 1
@@ -175,6 +184,7 @@ def summary(days: float = 30.0, directory: Path | None = None) -> dict[str, Any]
     return {
         "days": days,
         "cascades": runs,
+        "ladders": ladders,
         "levels": dict(sorted(per.items())),
         "chain_ends": dict(ends),
         "cuts": dict(cut),
@@ -187,7 +197,9 @@ def summary(days: float = 30.0, directory: Path | None = None) -> dict[str, Any]
 def render_summary(s: dict[str, Any]) -> str:
     lines = [
         (
-            f"cascades in the last {s['days']:g} days: {s['cascades']}; "
+            f"cascades in the last {s['days']:g} days: {s['cascades']}"
+            + (f" (and {s['ladders']} ladders above them)" if s.get("ladders") else "")
+            + "; "
             f"API spend ${s['usd']:.4f}; "
             f"subscription calls today: {s['subscription_calls_today']}"
         ),
@@ -220,7 +232,7 @@ def render_trace(records: list[dict[str, Any]]) -> str:
         t = r.get("type")
         if t == "start":
             out.append(
-                f"cascade {r.get('id', '')}: {r.get('task', '')!r}\n"
+                f"{r.get('kind', 'cascade')} {r.get('id', '')}: {r.get('task', '')!r}\n"
                 f"  project {r.get('project', '')} (privacy: {r.get('privacy', '?')}), "
                 f"checks from {r.get('checks_source', '?')}: {', '.join(r.get('checks', []))}"
             )
@@ -233,6 +245,18 @@ def render_trace(records: list[dict[str, Any]]) -> str:
                 f"{r.get('tokens_in', 0):>8}/{r.get('tokens_out', 0):<8}"
                 f"{float(r.get('seconds', 0)):>8.1f}s{cost}{note}"
                 + (f"  {str(r.get('detail', ''))[:120]}" if r.get("detail") else "")
+            )
+        elif t == "split":
+            by = r.get("planned_by") or {}
+            out.append(
+                f"  split by level {by.get('level', '?')} {by.get('model', '')}: "
+                f"{len(r.get('tasks') or [])} task(s)" + (f"; {by['why']}" if by.get("why") else "")
+            )
+        elif t == "task":
+            out.append(
+                f"  task {r.get('id', '')} ({r.get('title', '')}): {r.get('status', '')}, "
+                f"cascades {', '.join(r.get('cascades') or []) or '-'}"
+                + (f"; {str(r['error'])[:120]}" if r.get("error") else "")
             )
         elif t == "end":
             ce = r.get("chain_end") or {}

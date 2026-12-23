@@ -55,7 +55,11 @@ with one short report per night.
 The first version is built ([CASCADE.md](CASCADE.md)): checks judge first,
 the fast and the deep local model work, Claude debugs, plans and reviews only
 when needed, on the subscription first; one policy for `llm-gate code
---cascade` and the MCP worker tools. Still to come: measuring it live against
+--cascade` and the MCP worker tools. Above it, the ladder
+([LADDER.md](LADDER.md)) is built: `llm-gate code --ladder` has a planner split
+a job into tasks, runs each as a cascade, and checks and reviews the whole.
+Still to come: measuring how well jobs are split, by Claude and by a local
+model; measuring it live against
 Claude alone on the same tasks, tuning the thresholds from those
 measurements, the cascade's cost in the nightly report, voice notices when a
 chain is cut or a plan limit is reached, and the same policy for Claude Code

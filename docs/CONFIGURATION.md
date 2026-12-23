@@ -174,6 +174,11 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   privacy classes that stay local, and `mcp.roots` for the gateway's worker
   tools (empty = not offered). Every key and default:
   [CASCADE.md](CASCADE.md) §5.
+* **The ladder** (`ladder:`): `max_tasks` (8), `parallel` (1), `max_replans`
+  (1), `max_repairs` (1), `max_supervisor_calls` (8) and `max_time_s` (14400)
+  for the whole ladder, `outline_files` (300) and `large_starts_deep` (true).
+  Models, privacy and review thresholds are the cascade's. See
+  [LADDER.md](LADDER.md) §5.
 * **The evaluation harness** (`eval:`, read by `llm-gate-eval`): `models`
   (the served names a run may measure, `[gate-code-fast, gate-code]`),
   `pause_on_gamemode` (`[]`), `smoke` (tasks per kind in the smoke subset),
