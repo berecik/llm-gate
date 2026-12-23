@@ -1,0 +1,129 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Where the harness keeps its files and what it may run (``agent.yaml eval``).
+
+* **Data** (the held-out lock, task sets, run results, reports):
+  ``LLM_GATE_EVAL_DIR`` (legacy ``BLAZEN_EVAL_DIR``), else
+  ``<state>/eval`` (:func:`llm_gate.paths.state_root`, which follows the
+  legacy ``BLAZEN_DATA_DIR`` too).
+* **Scratch** (repo mirrors, task copies): ``LLM_GATE_EVAL_WORK`` (legacy
+  ``BLAZEN_EVAL_WORK``), else ``<eval dir>/work``.
+* **The manifest**: ``eval.manifest``, else ``<state>/corpus/manifest.jsonl``.
+* **Models a run may measure**: ``LLM_GATE_EVAL_MODELS`` (comma-separated),
+  else ``eval.models``. **Pause on GameMode**: ``LLM_GATE_EVAL_PAUSE_ON_GAMEMODE``,
+  else ``eval.pause_on_gamemode`` (model-name prefixes).
+* **The gate**: ``--gateway``, else ``LLM_GATE_URL``, else the first of
+  ``agent.yaml gate_urls``, else ``http://127.0.0.1:<gateway.port>``; its token
+  as for ``llm-gate code`` (``LLM_GATE_TOKEN`` or ``token_file``).
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+from llm_gate import env
+from llm_gate.paths import state_root
+
+DEFAULT_SMOKE = {"commit": 6, "function": 8, "question": 8}
+
+
+def eval_config() -> dict[str, Any]:
+    """The ``eval`` section of ``agent.yaml`` (package defaults underneath)."""
+    from llm_gate.agent.settings import agent_config
+
+    section = agent_config().get("eval") or {}
+    return dict(section) if isinstance(section, Mapping) else {}
+
+
+def _names(raw: Any) -> list[str]:
+    if isinstance(raw, str):
+        raw = raw.split(",")
+    if not isinstance(raw, (list, tuple)):
+        return []
+    return [str(x).strip() for x in raw if str(x).strip()]
+
+
+def eval_dir() -> Path:
+    if d := env.get("EVAL_DIR"):
+        return Path(d).expanduser()
+    return state_root() / "eval"
+
+
+def work_dir() -> Path:
+    if d := env.get("EVAL_WORK"):
+        return Path(d).expanduser()
+    return eval_dir() / "work"
+
+
+def default_manifest(cfg: Mapping[str, Any] | None = None) -> Path:
+    cfg = eval_config() if cfg is None else cfg
+    if m := str(cfg.get("manifest") or "").strip():
+        return Path(m).expanduser()
+    return state_root() / "corpus" / "manifest.jsonl"
+
+
+def allowed_models(cfg: Mapping[str, Any] | None = None) -> frozenset[str]:
+    if (raw := env.get("EVAL_MODELS")) is not None:
+        return frozenset(_names(raw))
+    cfg = eval_config() if cfg is None else cfg
+    return frozenset(_names(cfg.get("models")))
+
+
+def pause_on_gamemode(cfg: Mapping[str, Any] | None = None) -> tuple[str, ...]:
+    if (raw := env.get("EVAL_PAUSE_ON_GAMEMODE")) is not None:
+        return tuple(_names(raw))
+    cfg = eval_config() if cfg is None else cfg
+    return tuple(_names(cfg.get("pause_on_gamemode")))
+
+
+def smoke_per_kind(cfg: Mapping[str, Any] | None = None) -> dict[str, int]:
+    cfg = eval_config() if cfg is None else cfg
+    raw = cfg.get("smoke")
+    if not isinstance(raw, Mapping):
+        return dict(DEFAULT_SMOKE)
+    return {str(k): int(v) for k, v in raw.items()}
+
+
+def rag_scratch(cfg: Mapping[str, Any] | None = None) -> tuple[str, ...]:
+    cfg = eval_config() if cfg is None else cfg
+    raw = cfg.get("rag_exclude_paths")
+    if raw is None:
+        from llm_gate.eval.agent import RAG_SCRATCH_SEGMENTS
+
+        return RAG_SCRATCH_SEGMENTS
+    return tuple(_names(raw))
+
+
+def gate_url(explicit: str | None = None) -> str:
+    """The gate's OpenAI base URL (ending in ``/v1``); never probed."""
+    from llm_gate.agent import settings as agent_settings
+
+    gate = agent_settings.GateSettings.from_config(agent_settings.agent_config())
+    urls, _ = agent_settings.candidate_urls(explicit or None, os.environ, gate)
+    return urls[0] + "/v1"
+
+
+def gate_token() -> str:
+    """The gate token (``LLM_GATE_TOKEN``, legacy ``BLAZEN_GATEWAY_TOKEN``, or
+    ``agent.yaml token_file``); ``GateConfigError`` when there is none."""
+    from llm_gate.agent import settings as agent_settings
+
+    gate = agent_settings.GateSettings.from_config(agent_settings.agent_config())
+    return agent_settings.find_token(os.environ, gate)
+
+
+__all__ = [
+    "DEFAULT_SMOKE",
+    "allowed_models",
+    "default_manifest",
+    "eval_config",
+    "eval_dir",
+    "gate_token",
+    "gate_url",
+    "pause_on_gamemode",
+    "rag_scratch",
+    "smoke_per_kind",
+    "work_dir",
+]

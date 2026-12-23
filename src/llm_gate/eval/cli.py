@@ -1,0 +1,392 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""``llm-gate-eval`` — the evaluation harness's command line.
+
+  llm-gate-eval lock --cutoff 2026-01-31T00:00:00+00:00 --held-out ID=REASON ...
+  llm-gate-eval build --repos repos.json --name v1      # mine tasks (held-out material only)
+  llm-gate-eval merge part-a part-b --name v1           # join task sets mined separately
+  llm-gate-eval run --taskset v1 --model gate-code-fast [--rag] [--repeats 3] [--subset smoke|full]
+  llm-gate-eval report RUN.json ...                     # markdown over runs (spread per arm)
+  llm-gate-eval estimate-cloud RUN.json ... [--price-model claude-opus-5-5]
+
+Data: ``LLM_GATE_EVAL_DIR`` (default ``<state>/eval``): ``heldout.lock.json``,
+``tasks/<name>.json``, ``runs/<run>.json|.md``, ``reports/``. Scratch (repo mirrors,
+task copies): ``LLM_GATE_EVAL_WORK`` (default ``<eval dir>/work``). The gate's
+token: ``LLM_GATE_TOKEN`` (or ``agent.yaml token_file``). Needs ``git`` and
+bubblewrap (``bwrap``) for ``build`` and ``run``, and ``ruff`` for the style
+check of ``run``. See docs/EVAL.md.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import logging
+import shutil
+import subprocess
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from llm_gate.eval import agent, lock, mine, run, sandbox, settings
+from llm_gate.eval.repos import RepoSpec, git_text, mirror
+
+log = logging.getLogger("llm_gate.eval")
+
+
+def eval_dir() -> Path:
+    return settings.eval_dir()
+
+
+def work_dir() -> Path:
+    return settings.work_dir()
+
+
+def _need_tools(*, style: bool = False) -> str:
+    """Non-empty message naming a missing external tool."""
+    if shutil.which("git") is None:
+        return "git is not installed (needed to mirror and read the repositories)"
+    if not sandbox.available():
+        return (
+            "bubblewrap (`bwrap`) is not installed: tests run only inside its sandbox "
+            "(no network, no $HOME); install it (e.g. the `bubblewrap` package)"
+        )
+    if style and run.ruff_exe() is None:
+        return (
+            "ruff is not installed: the style check needs it (pip install ruff); "
+            "pass --no-style to run without it (style is then recorded as null)"
+        )
+    return ""
+
+
+def _say(msg: str) -> None:
+    print(f"{datetime.now():%H:%M:%S} {msg}", flush=True)
+
+
+def gamemode_active() -> str:
+    """Non-empty reason when a GPU shared with games must be left alone (GameMode)."""
+    exe = shutil.which("gamemoded")
+    if not exe:
+        return ""
+    try:
+        out = subprocess.run(
+            [exe, "-s"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        ).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return "GameMode is active" if "is active" in out else ""
+
+
+def cmd_lock(a: argparse.Namespace) -> int:
+    mpath = Path(a.manifest) if a.manifest else settings.default_manifest()
+    raw = mpath.read_bytes()
+    rows = lock.load_manifest(mpath)
+    held = dict(h.split("=", 1) if "=" in h else (h, "held out") for h in a.held_out)
+    lk = lock.build_lock(rows, raw, cutoff=a.cutoff, held_out=held, note=a.note)
+    path = eval_dir() / "heldout.lock.json"
+    lock.write_lock(path, lk, overwrite=a.overwrite)
+    _say(
+        f"lock {lk.lock_id} → {path} (cutoff {lk.cutoff}, {len(lk.held_out_repos)} held-out repos)"
+    )
+    return 0
+
+
+def cmd_build(a: argparse.Namespace) -> int:
+    if missing := _need_tools():
+        _say(missing)
+        return 2
+    lk = lock.load_lock(eval_dir() / "heldout.lock.json")
+    mpath = Path(a.manifest) if a.manifest else settings.default_manifest()
+    rows = {str(r["id"]): r for r in lock.load_manifest(mpath)}
+    cfg = json.loads(Path(a.repos).read_text("utf-8"))
+    specs: list[RepoSpec] = []
+    for r in cfg:
+        if a.only and r["name"] not in a.only:
+            continue
+        row = rows.get(str(r["id"]))
+        if row is None or not lock.eligible(row):
+            _say(f"skip {r['id']}: not an eligible (own, high/medium) manifest entry")
+            continue
+        g = row.get("git") or {}
+        specs.append(
+            RepoSpec(
+                id=str(r["id"]),
+                name=str(r["name"]),
+                source=str(r.get("source") or row["path"]),
+                python=str(r.get("python", "")),
+                ro_paths=tuple(r.get("ro_paths", [])),
+                pythonpath=tuple(r.get("pythonpath", [])),
+                blocked=tuple(lock.secret_files(row)),
+                held_out=lk.repo_held_out(str(r["id"])),
+                owner_emails=tuple(g.get("owner_emails") or []),
+                extra=dict(r.get("extra") or {}),
+            )
+        )
+    mirrors = work_dir() / "mirrors"
+    scratch = work_dir() / "mine"
+    tasks: list[dict[str, Any]] = []
+    drops: dict[str, Any] = {}
+    heads: dict[str, str] = {}
+    for spec in specs:
+        _say(f"mirror {spec.name}")
+        mdir = mirror(spec, mirrors)
+        head = git_text(mdir, "rev-parse", "HEAD").strip()
+        heads[spec.name] = head
+        dc, df, dq = mine.Drops(), mine.Drops(), mine.Drops()
+        if "commit" in a.kinds:
+            tasks += mine.mine_commits(
+                mdir,
+                spec,
+                lk,
+                scratch,
+                dc,
+                limit=a.commit_limit,
+                verify_timeout_s=a.verify_timeout,
+                progress=_say,
+            )
+        if "function" in a.kinds:
+            tasks += mine.mine_functions(
+                mdir,
+                spec,
+                lk,
+                head,
+                scratch,
+                df,
+                limit=a.function_limit,
+                verify_timeout_s=a.verify_timeout,
+                progress=_say,
+            )
+        if "question" in a.kinds and spec.extra.get("rag_indexed", True):
+            tasks += mine.mine_questions(mdir, spec, lk, head, dq, limit=a.question_limit)
+        drops[spec.name] = {
+            "commit": dc.to_json(),
+            "function": df.to_json(),
+            "question": dq.to_json(),
+        }
+        _say(
+            f"{spec.name}: commits {dc.to_json()['kept']} functions {df.to_json()['kept']} "
+            f"questions {dq.to_json()['kept']}"
+        )
+    mine.assign_smoke(tasks, per_kind=settings.smoke_per_kind())
+    body = json.dumps(tasks, sort_keys=True).encode()
+    doc = {
+        "name": a.name,
+        "created": datetime.now(UTC).isoformat(timespec="seconds"),
+        "lock_id": lk.lock_id,
+        "sha256": hashlib.sha256(body).hexdigest()[:16],
+        "heads": heads,
+        "repos": [s.to_json() for s in specs],
+        "drops": drops,
+        "tasks": tasks,
+    }
+    out = eval_dir() / "tasks" / f"{a.name}.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if out.exists() and not a.overwrite:
+        _say(f"{out} exists; pass --overwrite")
+        return 1
+    out.write_text(json.dumps(doc, indent=1, ensure_ascii=False) + "\n", "utf-8")
+    _say(
+        f"task set {a.name}: {len(tasks)} tasks "
+        f"({sum(1 for t in tasks if t.get('smoke'))} smoke) → {out}"
+    )
+    return 0
+
+
+def cmd_merge(a: argparse.Namespace) -> int:
+    """Join task sets mined separately (e.g. one repo each, in parallel)."""
+    lk = lock.load_lock(eval_dir() / "heldout.lock.json")
+    parts = [json.loads((eval_dir() / "tasks" / f"{n}.json").read_text("utf-8")) for n in a.parts]
+    if any(p.get("lock_id") != lk.lock_id for p in parts):
+        _say("a part was built under another lock")
+        return 2
+    tasks = [t for p in parts for t in p["tasks"]]
+    mine.assign_smoke(tasks, per_kind=settings.smoke_per_kind())
+    body = json.dumps(tasks, sort_keys=True).encode()
+    doc = {
+        "name": a.name,
+        "created": datetime.now(UTC).isoformat(timespec="seconds"),
+        "lock_id": lk.lock_id,
+        "sha256": hashlib.sha256(body).hexdigest()[:16],
+        "heads": {k: v for p in parts for k, v in p["heads"].items()},
+        "repos": [r for p in parts for r in p["repos"]],
+        "drops": {k: v for p in parts for k, v in p["drops"].items()},
+        "tasks": tasks,
+    }
+    out = eval_dir() / "tasks" / f"{a.name}.json"
+    if out.exists() and not a.overwrite:
+        _say(f"{out} exists; pass --overwrite")
+        return 1
+    out.write_text(json.dumps(doc, indent=1, ensure_ascii=False) + "\n", "utf-8")
+    _say(
+        f"task set {a.name}: {len(tasks)} tasks "
+        f"({sum(1 for t in tasks if t.get('smoke'))} smoke) → {out}"
+    )
+    return 0
+
+
+def cmd_run(a: argparse.Namespace) -> int:
+    lk = lock.load_lock(eval_dir() / "heldout.lock.json")
+    ts = json.loads((eval_dir() / "tasks" / f"{a.taskset}.json").read_text("utf-8"))
+    if ts.get("lock_id") != lk.lock_id:
+        _say(
+            f"task set was built under lock {ts.get('lock_id')}, current lock is "
+            f"{lk.lock_id}: rebuild it"
+        )
+        return 2
+    allowed = settings.allowed_models()
+    if a.model not in allowed:
+        _say(
+            f"{a.model}: only the local models in agent.yaml eval.models "
+            f"({sorted(allowed)}) are run; there is no cloud reference arm yet (it would "
+            f"need a gate route that books the spend ledger)"
+        )
+        return 2
+    if missing := _need_tools(style=not a.no_style):
+        _say(missing)
+        return 2
+    from llm_gate.agent.settings import GateConfigError
+
+    try:
+        token = settings.gate_token()
+        url = settings.gate_url(a.gateway)
+    except GateConfigError as e:
+        _say(str(e))
+        return 2
+    gw = agent.Gateway(url, token=token)
+    pause = settings.pause_on_gamemode()
+    scratch = settings.rag_scratch()
+
+    def stop() -> str:
+        return gamemode_active() if any(a.model.startswith(p) for p in pause) else ""
+
+    paths = []
+    for rep in range(a.start_repeat, a.start_repeat + a.repeats):
+        cfg = run.RunConfig(
+            model=a.model,
+            rag=a.rag,
+            repeat=rep,
+            sampling=agent.Sampling(seed=a.seed + rep - 1),
+            max_steps=a.max_steps,
+            subset=a.subset,
+            kinds=tuple(a.kinds),
+            limit=a.limit,
+            allowed_models=allowed,
+            rag_scratch=scratch,
+            style=not a.no_style,
+        )
+        if stop():
+            _say(f"not starting: {stop()}")
+            return 3
+        p = run.run_taskset(
+            ts,
+            cfg,
+            mirrors=work_dir() / "mirrors",
+            work=work_dir(),
+            gw=gw,
+            out_dir=eval_dir() / "runs",
+            lock_id=lk.lock_id,
+            progress=_say,
+            should_stop=stop,
+        )
+        paths.append(p)
+        _say(f"run → {p}")
+    return 0
+
+
+def cmd_report(a: argparse.Namespace) -> int:
+    runs = [json.loads(Path(p).read_text("utf-8")) for p in a.runs]
+    md = run.summary_md(runs)
+    if a.out:
+        Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(a.out).write_text(md, "utf-8")
+    sys.stdout.write(md)
+    return 0
+
+
+def cmd_estimate(a: argparse.Namespace) -> int:
+    from llm_gate.routing.cloud_budget import DEFAULT_PRICES
+
+    runs = [json.loads(Path(p).read_text("utf-8")) for p in a.runs]
+    prices = DEFAULT_PRICES.get(a.price_model)
+    if prices is None:
+        _say(f"no price for {a.price_model}; known: {sorted(DEFAULT_PRICES)}")
+        return 2
+    usd = run.cloud_estimate(runs, prices)
+    _say(f"one run of these tasks on {a.price_model} ≈ ${usd} (no caching; upper bound)")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    p = argparse.ArgumentParser(
+        prog="llm-gate-eval",
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("lock", help="write the held-out lock")
+    s.add_argument("--manifest", default=None, help="default: agent.yaml eval.manifest")
+    s.add_argument("--cutoff", required=True)
+    s.add_argument("--held-out", action="append", default=[], metavar="ID=REASON")
+    s.add_argument("--note", default="")
+    s.add_argument("--overwrite", action="store_true")
+    s.set_defaults(fn=cmd_lock)
+    s = sub.add_parser("build", help="mine the task set")
+    s.add_argument("--manifest", default=None, help="default: agent.yaml eval.manifest")
+    s.add_argument("--repos", required=True)
+    s.add_argument("--name", required=True)
+    s.add_argument("--kinds", nargs="+", default=["commit", "function", "question"])
+    s.add_argument("--commit-limit", type=int, default=0)
+    s.add_argument("--function-limit", type=int, default=25)
+    s.add_argument("--question-limit", type=int, default=30)
+    s.add_argument("--verify-timeout", type=float, default=mine.VERIFY_TIMEOUT_S)
+    s.add_argument("--only", nargs="*", default=[], help="repo names to mine (default all)")
+    s.add_argument("--overwrite", action="store_true")
+    s.set_defaults(fn=cmd_build)
+    s = sub.add_parser("merge", help="join task sets mined separately")
+    s.add_argument("parts", nargs="+")
+    s.add_argument("--name", required=True)
+    s.add_argument("--overwrite", action="store_true")
+    s.set_defaults(fn=cmd_merge)
+    s = sub.add_parser("run", help="run a model on a task set")
+    s.add_argument("--taskset", required=True)
+    s.add_argument("--model", required=True)
+    s.add_argument("--rag", action="store_true", help="add the search_knowledge tool")
+    s.add_argument("--repeats", type=int, default=3)
+    s.add_argument("--seed", type=int, default=1, help="seed of repeat 1 (repeat n: seed+n-1)")
+    s.add_argument(
+        "--start-repeat",
+        type=int,
+        default=1,
+        help="number of the first repeat (to add repeats to earlier runs)",
+    )
+    s.add_argument("--subset", choices=["smoke", "full"], default="smoke")
+    s.add_argument("--kinds", nargs="+", default=["commit", "function", "question"])
+    s.add_argument("--limit", type=int, default=0)
+    s.add_argument("--max-steps", type=int, default=30)
+    s.add_argument(
+        "--gateway", default="", help="the gate's URL (default: LLM_GATE_URL, agent.yaml gate_urls)"
+    )
+    s.add_argument(
+        "--no-style", action="store_true", help="skip the ruff style check (style recorded as null)"
+    )
+    s.set_defaults(fn=cmd_run)
+    s = sub.add_parser("report", help="markdown summary over run files")
+    s.add_argument("runs", nargs="+")
+    s.add_argument("--out", default="")
+    s.set_defaults(fn=cmd_report)
+    s = sub.add_parser("estimate-cloud", help="what a cloud reference run would cost")
+    s.add_argument("runs", nargs="+")
+    s.add_argument("--price-model", default="claude-opus-5-5")
+    s.set_defaults(fn=cmd_estimate)
+    a = p.parse_args(argv)
+    return int(a.fn(a))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

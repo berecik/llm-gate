@@ -49,6 +49,10 @@ product: one maintainer, no stability promises yet.
   is risky. Private and client projects stay local. The gateway's MCP tools
   `local_generate` / `local_fix` / `local_prepare` give other agents the local
   levels. See [docs/CASCADE.md](docs/CASCADE.md).
+* **An evaluation harness.** `llm-gate-eval` measures a served model on tasks
+  mined from your own held-out repositories (commit reproduction, function
+  completion, project questions), with tests run in a bubblewrap sandbox and
+  one comparable result file per run. See [docs/EVAL.md](docs/EVAL.md).
 * **Notices and questions.** Agents and scripts can `notify_owner` and
   `ask_owner` (MCP or HTTP). llm-gate writes them to a spool directory that a
   voice assistant or any other program can speak; answers come back by voice
@@ -69,7 +73,8 @@ Polish is the first language of the built-in sentences; English is included.
 | Coding agent `llm-gate code` (interactive, sessions, headless, worktree) | built; unit-tested against a fake model server, not yet measured on live models |
 | Claude Code launcher `llm-gate code --claude` | built; unsupported by Anthropic's docs, checked with Claude Code 2.1.357 |
 | Cascade `llm-gate code --cascade` and the MCP worker tools | built; unit-tested with a fake model server and a fake `claude`, not yet run live |
-| Evaluation harness, training dataset, fine-tune experiment | planned |
+| Evaluation harness `llm-gate-eval` (held-out lock, mined tasks, sandboxed tests) | built; Python test runner only, local models only (no cloud reference arm), no schedule |
+| Training dataset, fine-tune experiment | planned |
 | Continuous nightly loop | planned |
 
 See [docs/ROADMAP.md](docs/ROADMAP.md).
@@ -133,6 +138,7 @@ read.
 * [docs/CODING-AGENT.md](docs/CODING-AGENT.md) — `llm-gate code`: use, tools, permissions, sessions, headless output
 * [docs/CLAUDE-CODE.md](docs/CLAUDE-CODE.md) — `llm-gate code --claude`: Claude Code on the gate
 * [docs/CASCADE.md](docs/CASCADE.md) — the cascade: levels, policy, privacy, costs, MCP worker tools
+* [docs/EVAL.md](docs/EVAL.md) — `llm-gate-eval`: held-out lock, tasks, the fixed loop, result files
 * [docs/PRIVACY.md](docs/PRIVACY.md) — what may go where
 * [docs/OWNER-NOTICES.md](docs/OWNER-NOTICES.md) — notices, questions and the spool interface
 * [docs/MIGRATING.md](docs/MIGRATING.md) — compatibility with the earlier embedded version

@@ -25,6 +25,7 @@ had other old names, still read as a fallback:
 | Site config | `/etc/blazen`, `~/.config/blazen` | `/etc/llm-gate`, `~/.config/llm-gate` | `LLM_GATE_CONFIG_ROOT=<defaults>:/etc/blazen:~/.config/blazen` (the defaults directory is `python -c 'import llm_gate.config as c; print(c.PACKAGE_DEFAULTS)'`) |
 | Mesh | `/etc/blazen/mesh.yaml` | `/etc/llm-gate/mesh.yaml` | `LLM_GATE_MESH` |
 | Knowledge store, spend ledger, notices | `~/.local/share/blazen/{rag,cloud-spend.jsonl,proxy}` | `~/.local/share/llm-gate/…` | `LLM_GATE_STATE_DIR=~/.local/share/blazen` (or keep `BLAZEN_DATA_DIR`) |
+| Evaluation harness data (lock, task sets, runs) | `eval/` in the old state directory | `<state>/eval` | `LLM_GATE_EVAL_DIR`, or the state rule above; `BLAZEN_EVAL_DIR`, `BLAZEN_EVAL_WORK` are read too |
 | Notice spool, language file | `$XDG_RUNTIME_DIR/blazen/{announce,language}` | `$XDG_RUNTIME_DIR/llm-gate/…` | `LLM_GATE_RUNTIME_DIR` or `notify.yaml speak.*` |
 
 The store format is unchanged; an existing `rag.db` and its vectors are reused
@@ -37,6 +38,7 @@ without re-embedding.
 | the gateway module | `llm-gate` (or `python -m llm_gate.gateway`) |
 | the knowledge CLI | `llm-gate-rag` (or `python -m llm_gate.knowledge`) |
 | the owner CLI | `llm-gate-owner` (or `python -m llm_gate.owner`) |
+| the evaluation harness module | `llm-gate-eval` (or `python -m llm_gate.eval`); site model names go into `eval.models` |
 | site-specific served model names | `gate-command`, `gate-chat`, `gate-rag` by default; set `gateway.models` to keep yours |
 | response headers `X-Blazen-Upstream`, `X-Blazen-Passages` | `X-LLM-Gate-Upstream`, `X-LLM-Gate-Passages` |
 | Ollama model family `blazen`, MCP server name | `llm-gate`, `llm-gate-knowledge` |

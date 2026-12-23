@@ -8,14 +8,25 @@ The Anthropic Messages endpoint, once planned here, is built (see
 own, `llm-gate code` ([CODING-AGENT.md](CODING-AGENT.md)), and the first
 version of the cascade ([CASCADE.md](CASCADE.md)).
 
-## 1. Evaluation harness
+## 1. Evaluation harness — built
 
-A fixed test of whether a model can do *your* work, built before any
-fine-tuning: tasks drawn from your own repositories, held out by whole
-repository and by date (recorded in a lock file that dataset builders must
-respect), scored automatically (tests pass, patch applies, retrieval hit),
-one comparable result file per run and per model name served by the gateway.
-`llm-gate-rag code-eval` (retrieval only) is its first, small piece.
+`llm-gate-eval` ([EVAL.md](EVAL.md)) is built: tasks drawn from your own
+repositories, held out by whole repository and by date (a lock file that
+dataset builders must respect), scored automatically (tests in a sandbox,
+exact facts, style), one comparable result file per run and per model name
+served by the gateway. `llm-gate-rag code-eval` remains the retrieval-only
+test. What it does not do yet:
+
+* **Python only.** Commits and functions in other languages are counted and
+  dropped ("runner not implemented"); test runners for Rust, Go, JavaScript
+  and others would widen the set.
+* **No cloud reference arm.** Only the local models in `eval.models` are run.
+  A ceiling reference needs a gate route that serves a cloud coding model with
+  tools and books every call in the spend ledger, and tasks from shareable
+  repositories only. `estimate-cloud` prices such a run from local token
+  counts in the meantime.
+* **No schedule.** Runs are started by hand; the continuous loop (§4) is
+  where it would run nightly as a gate.
 
 ## 2. Training dataset
 
