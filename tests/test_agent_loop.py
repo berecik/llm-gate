@@ -24,7 +24,7 @@ from llm_gate.agent.tools import ToolContext, ToolResult
 
 def make_settings(url: str, **limits: Any) -> Settings:
     cfg = agent_config()
-    cfg["gate_url"] = url
+    cfg["gate_urls"] = [url]
     cfg["limits"].update(limits)
     s = Settings.from_config(cfg)
     s.url = url

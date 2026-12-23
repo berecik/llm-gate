@@ -302,6 +302,10 @@ byte becomes an in-stream `error` event.
 **Claude Code caveat.** Claude Code's own documentation does not support
 pointing it at non-Claude models through a gateway. It works in practice, but
 treat it as a convenience that a Claude Code update may break. The door was
-checked with Claude Code 2.1.357 on a three-file task. To use it:
-`ANTHROPIC_BASE_URL=http://<gate>:18100` and
-`ANTHROPIC_API_KEY=<gateway token>`.
+checked with Claude Code 2.1.357 on a three-file task. The simple way is
+`llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)): it finds the gate,
+checks the door's model mapping and starts `claude` with
+`ANTHROPIC_BASE_URL=http://<gate>:18100` and the gateway token as
+`ANTHROPIC_AUTH_TOKEN`, for that one child process only (paid keys removed
+from its environment). By hand, `ANTHROPIC_AUTH_TOKEN=<gateway token>` (or
+`ANTHROPIC_API_KEY`; the door accepts both headers) with the same base URL.

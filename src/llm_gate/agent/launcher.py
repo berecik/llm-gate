@@ -9,9 +9,9 @@ settings file, so plain ``claude`` keeps its normal login.
 
 Before starting it
 
-1. finds the gate: ``--gate URL``, else ``LLM_GATE_URL``, else ``agent.gate_urls``
-   in ``llm.yaml`` (tried in order: the local address first, then fallbacks),
-   else ``http://127.0.0.1:<gateway.port>``; each is probed with an
+1. finds the gate: ``--gate URL``, else ``LLM_GATE_URL``, else ``gate_urls``
+   in ``agent.yaml`` (tried in order: the local address first, then fallbacks),
+   else ``http://127.0.0.1:<llm.yaml gateway.port>``; each is probed with an
    authenticated ``GET /v1/models``;
 2. checks that the Anthropic door maps the model names Claude Code will ask for
    (a request the door rejects *after* resolving the model, so no model runs);
@@ -20,7 +20,7 @@ Before starting it
    Code at non-Claude models, so an update may break this route.
 
 The token comes from ``LLM_GATE_TOKEN`` (legacy ``BLAZEN_GATEWAY_TOKEN``), else
-from the ``KEY=VALUE`` file named by ``agent.token_file`` (read as data, never
+from the ``KEY=VALUE`` file named by ``token_file`` in ``agent.yaml`` (read as data, never
 run as shell). It is never printed, logged or put on a command line: it reaches
 the child only as ``ANTHROPIC_AUTH_TOKEN``.
 
@@ -36,7 +36,6 @@ import json
 import os
 import re
 import shutil
-import stat
 import subprocess
 import sys
 import time
@@ -44,10 +43,20 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
-from llm_gate import config, env
+from llm_gate.agent.settings import (
+    GateConfigError,
+    GateSettings,
+    NoGateError,
+    agent_config,
+    error_reason,
+    probe_gates,
+    read_env_file,  # noqa: F401 — re-exported (tests, older callers)
+)
+from llm_gate.agent.settings import candidate_urls as _candidate_urls
+from llm_gate.agent.settings import find_token as _find_token
+from llm_gate.agent.settings import normalize_url as _normalize_url
 
 PROG = "llm-gate code --claude"
 
@@ -58,12 +67,12 @@ PROG = "llm-gate code --claude"
 #: ``claude --version`` here and in docs/CLAUDE-CODE.md.
 TESTED_CLAUDE_VERSION = "2.1.357"
 
-#: Names probed on the door when ``agent.claude.models`` sets none: shaped like
+#: Names probed on the door when ``claude.models`` (agent.yaml) sets none: shaped like
 #: what Claude Code asks for by default (one per family), so a glob mapping such
 #: as ``"claude-*": gate-code`` answers for them.
 PROBE_MODELS = ("claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5")
 
-#: ``agent.claude.models`` role → the Claude Code variables it sets
+#: ``claude.models`` role (agent.yaml) → the Claude Code variables it sets
 #: (code.claude.com/docs/en/env-vars, "Model selection").
 MODEL_VARS: dict[str, tuple[str, ...]] = {
     "main": ("ANTHROPIC_MODEL",),
@@ -134,7 +143,6 @@ EXIT_NO_CLAUDE = 5
 EXIT_CHECK_FAILED = 1
 
 _VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
-_ENV_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 class LaunchError(Exception):
@@ -162,7 +170,7 @@ Runs the installed `claude` against the llm-gate gateway (your own models).
 Launcher options come first; everything after them (or after `--`) goes to
 `claude` untouched.
 
-  --gate URL    the gate to use (else LLM_GATE_URL, else agent.gate_urls)
+  --gate URL    the gate to use (else LLM_GATE_URL, else gate_urls in agent.yaml)
   --check       send one tiny request through the Anthropic door and exit
   --print-env   print the names of the variables set and removed, and exit
   -h, --help    this text (`{PROG} -- --help` shows claude's)
@@ -206,118 +214,41 @@ def parse_args(argv: Sequence[str]) -> Options:
     return opts
 
 
-@dataclass
-class Settings:
-    """``llm.yaml``: ``agent.*`` and ``gateway.port``."""
-
-    gate_urls: list[str] = field(default_factory=list)
-    token_file: Path | None = None
-    probe_timeout_s: float = 3.0
-    check_timeout_s: float = 300.0
-    command: str = "claude"
-    models: dict[str, str] = field(default_factory=dict)
-
-    @classmethod
-    def from_config(cls, cfg: config.Config) -> Settings:
-        agent = cfg.get("agent") or {}
-        if not isinstance(agent, Mapping):
-            raise LaunchError(EXIT_USAGE, "llm.yaml: agent must be a mapping")
-        urls = agent.get("gate_urls") or []
-        if isinstance(urls, str):
-            urls = [urls]
-        if not urls:
-            urls = [f"http://127.0.0.1:{int(cfg.get('gateway.port', 18100))}"]
-        token_file = agent.get("token_file") or None
-        claude = agent.get("claude") or {}
-        if not isinstance(claude, Mapping):
-            raise LaunchError(EXIT_USAGE, "llm.yaml: agent.claude must be a mapping")
-        models: dict[str, str] = {}
-        for role, name in dict(claude.get("models") or {}).items():
-            if str(role) not in MODEL_VARS:
-                raise LaunchError(
-                    EXIT_USAGE,
-                    f"llm.yaml: agent.claude.models.{role}: unknown role "
-                    f"(one of {', '.join(MODEL_VARS)})",
-                )
-            if name:
-                models[str(role)] = str(name)
-        return cls(
-            gate_urls=[str(u) for u in urls],
-            token_file=Path(str(token_file)).expanduser() if token_file else None,
-            probe_timeout_s=float(agent.get("probe_timeout_s", cls.probe_timeout_s)),
-            check_timeout_s=float(agent.get("check_timeout_s", cls.check_timeout_s)),
-            command=str(claude.get("command") or cls.command),
-            models=models,
-        )
+#: The launcher's settings are the gate settings of ``agent.yaml``, shared with
+#: the own agent (``agent/settings.py``).
+Settings = GateSettings
 
 
-# -- token and gate -------------------------------------------------------------------------
+def settings_from(cfg: Mapping[str, Any]) -> GateSettings:
+    try:
+        return GateSettings.from_config(cfg)
+    except GateConfigError as exc:
+        raise LaunchError(EXIT_USAGE, str(exc)) from None
 
 
-def read_env_file(path: Path) -> dict[str, str]:
-    """``KEY=VALUE`` lines (``export`` prefix, ``#`` comments and one pair of
-    surrounding quotes allowed). Read as data: nothing is expanded or run."""
-    out: dict[str, str] = {}
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith("export "):
-            line = line[len("export ") :].lstrip()
-        key, sep, value = line.partition("=")
-        key = key.strip()
-        if not sep or not _ENV_KEY_RE.fullmatch(key):
-            continue
-        value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
-            value = value[1:-1]
-        out[key] = value
-    return out
-
-
-def find_token(environ: Mapping[str, str], settings: Settings) -> str:
-    """The gate token: ``LLM_GATE_TOKEN`` (legacy ``BLAZEN_GATEWAY_TOKEN``), else
-    the same names in ``agent.token_file``."""
-    token = env.get_str("TOKEN", legacy="BLAZEN_GATEWAY_TOKEN", environ=environ).strip()
-    where = "LLM_GATE_TOKEN"
-    if not token and settings.token_file is not None:
-        path = settings.token_file
-        where += f" or {path}"
-        if path.is_file():
-            try:
-                pairs = read_env_file(path)
-            except (OSError, UnicodeDecodeError) as exc:
-                raise LaunchError(
-                    EXIT_USAGE, f"can't read the token file {path}: {exc.__class__.__name__}"
-                ) from None
-            token = env.get_str("TOKEN", legacy="BLAZEN_GATEWAY_TOKEN", environ=pairs).strip()
-            if token and path.stat().st_mode & (stat.S_IRWXG | stat.S_IRWXO):
-                _say(f"warning: {path} is readable by others; `chmod 600` it")
-    if not token:
-        hint = "" if settings.token_file else " (or set agent.token_file in llm.yaml)"
-        raise LaunchError(EXIT_USAGE, f"no gate token: set {where}{hint}")
-    if any(c.isspace() for c in token):
-        raise LaunchError(EXIT_USAGE, "the gate token contains whitespace")
-    return token
+def find_token(environ: Mapping[str, str], settings: GateSettings) -> str:
+    """The gate token (see :func:`llm_gate.agent.settings.find_token`)."""
+    try:
+        return _find_token(environ, settings, warn=_say)
+    except GateConfigError as exc:
+        raise LaunchError(EXIT_USAGE, str(exc)) from None
 
 
 def normalize_url(url: str) -> str:
-    u = url.strip().rstrip("/")
-    u = u.removesuffix("/v1")
-    if not u.startswith(("http://", "https://")):
-        raise LaunchError(EXIT_USAGE, f"not an http(s) URL: {url!r}")
-    return u
+    try:
+        return _normalize_url(url)
+    except GateConfigError as exc:
+        raise LaunchError(EXIT_USAGE, str(exc)) from None
 
 
 def candidate_urls(
-    opts: Options, environ: Mapping[str, str], settings: Settings
+    opts: Options, environ: Mapping[str, str], settings: GateSettings
 ) -> tuple[list[str], str]:
     """The gate addresses to try, in order, and where they came from."""
-    if opts.gate:
-        return [normalize_url(opts.gate)], "--gate"
-    if from_env := environ.get("LLM_GATE_URL", "").strip():
-        return [normalize_url(from_env)], "LLM_GATE_URL"
-    return [normalize_url(u) for u in settings.gate_urls], "agent.gate_urls"
+    try:
+        return _candidate_urls(opts.gate, environ, settings)
+    except GateConfigError as exc:
+        raise LaunchError(EXIT_USAGE, str(exc)) from None
 
 
 @dataclass
@@ -361,36 +292,15 @@ def _error_message(reply: Reply) -> str:
     return reply.body[:200].decode("utf-8", "replace")
 
 
-def _why(exc: BaseException) -> str:
-    reason = getattr(exc, "reason", None)
-    return str(reason or exc) or exc.__class__.__name__
-
-
 def find_gate(
     urls: Sequence[str], source: str, token: str, timeout: float
 ) -> tuple[str, list[str]]:
     """The first address that answers ``GET /v1/models`` with the token, and the
     model names it serves."""
-    tried: list[str] = []
-    for url in urls:
-        try:
-            reply = _request("GET", url + "/v1/models", token, timeout=timeout)
-        except (OSError, ValueError) as exc:
-            tried.append(f"{url}: {_why(exc)}")
-            continue
-        if reply.status == 200:
-            data = reply.json()
-            rows = data.get("data") if isinstance(data, dict) else None
-            names = [str(r.get("id")) for r in rows or [] if isinstance(r, dict)]
-            return url, names
-        if reply.status == 401:
-            tried.append(f"{url}: the gate refused the token (401)")
-        else:
-            tried.append(f"{url}: HTTP {reply.status}")
-    raise LaunchError(
-        EXIT_NO_GATE,
-        f"no gate answered (from {source}):\n  " + "\n  ".join(tried or ["(no address)"]),
-    )
+    try:
+        return probe_gates(urls, source, token, timeout)
+    except NoGateError as exc:
+        raise LaunchError(EXIT_NO_GATE, str(exc)) from None
 
 
 def door_mapping(url: str, token: str, names: Sequence[str], timeout: float) -> dict[str, bool]:
@@ -405,7 +315,7 @@ def door_mapping(url: str, token: str, names: Sequence[str], timeout: float) -> 
             reply = _request("POST", url + "/v1/messages", token, body=body, timeout=timeout)
         except (OSError, ValueError) as exc:
             raise LaunchError(
-                EXIT_NO_GATE, f"{url}: the Anthropic door does not answer: {_why(exc)}"
+                EXIT_NO_GATE, f"{url}: the Anthropic door does not answer: {error_reason(exc)}"
             ) from None
         if reply.status == 404:
             out[name] = False
@@ -434,8 +344,8 @@ def check_door(url: str, token: str, settings: Settings, served: Sequence[str]) 
             f"the gate's Anthropic door maps none of {what} ({', '.join(asked)}).\n"
             "  On the gate, set gateway.anthropic.models in llm.yaml, e.g.\n"
             '    gateway: { anthropic: { models: { "claude-*": gate-code } } }\n'
-            "  or here, set agent.claude.models to served names, e.g.\n"
-            "    agent: { claude: { models: { main: gate-code, haiku: gate-code-fast } } }\n"
+            "  or here, set claude.models in agent.yaml to served names, e.g.\n"
+            "    claude: { models: { main: gate-code, haiku: gate-code-fast } }\n"
             f"  The gate serves: {', '.join(served) or 'nothing'}",
         )
     if missing:
@@ -482,7 +392,7 @@ def find_claude(command: str, environ: Mapping[str, str]) -> str:
     if not found:
         raise LaunchError(
             EXIT_NO_CLAUDE,
-            f"`{command}` not found on PATH; install Claude Code or set agent.claude.command",
+            f"`{command}` not found on PATH; install Claude Code or set claude.command in agent.yaml",
         )
     return found
 
@@ -527,7 +437,10 @@ def check_route(url: str, token: str, model: str, timeout: float) -> tuple[bool,
     try:
         reply = _request("POST", url + "/v1/messages", token, body=body, timeout=timeout)
     except (OSError, ValueError) as exc:
-        return False, f"{url}: no answer after {time.monotonic() - started:.1f} s: {_why(exc)}"
+        return (
+            False,
+            f"{url}: no answer after {time.monotonic() - started:.1f} s: {error_reason(exc)}",
+        )
     took = time.monotonic() - started
     if reply.status != 200:
         return False, f"{url}: HTTP {reply.status} after {took:.1f} s: {_error_message(reply)}"
@@ -576,10 +489,10 @@ def run(
     argv: Sequence[str],
     environ: Mapping[str, str],
     *,
-    load: Callable[[str], config.Config] = config.load,
+    load: Callable[[], Mapping[str, Any]] = agent_config,
 ) -> int:
     opts = parse_args(argv)
-    settings = Settings.from_config(load("llm"))
+    settings = settings_from(load())
     if opts.print_env:
         print("set:   " + " ".join(set_names(settings.models)))
         print("unset: " + (" ".join(removed_names(environ)) or "(none present)"))

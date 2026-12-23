@@ -27,7 +27,12 @@ from llm_gate.agent.loop import Agent, Events, RunResult
 from llm_gate.agent.permissions import Decision, Policy, parse_rule
 from llm_gate.agent.prompt import system_prompt
 from llm_gate.agent.session import Session, list_sessions
-from llm_gate.agent.settings import Settings, user_permissions_file
+from llm_gate.agent.settings import (
+    GateConfigError,
+    NoGateError,
+    Settings,
+    user_permissions_file,
+)
 from llm_gate.agent.tools import ToolContext, ToolResult
 from llm_gate.agent.workspace import Tracker, WorkspaceError, Worktree
 
@@ -92,7 +97,7 @@ def build(
     client: ChatClient | None = None,
     session_dir: Path | None = None,
 ) -> Built:
-    s = settings or Settings.from_config()
+    s = settings or load_settings()
     if opts.model:
         s.model = opts.model
     if opts.max_steps:
@@ -102,9 +107,13 @@ def build(
     if client is None:
         if not s.token:
             raise SetupError(
-                "LLM_GATE_TOKEN is not set: the gate needs its token (export it, or put it "
-                "in an environment file only you can read)"
+                "LLM_GATE_TOKEN is not set: the gate needs its token (export it, or name "
+                "an environment file only you can read as token_file in agent.yaml)"
             )
+        try:
+            s.find_gate()
+        except NoGateError as exc:
+            raise SetupError(str(exc)) from exc
         client = ChatClient(
             s.url, s.token, connect_s=s.connect_s, first_byte_s=s.first_byte_s, idle_s=s.idle_s
         )
@@ -138,6 +147,14 @@ def build(
     if resumed:
         agent.load_history(session.messages())
     return Built(agent, s, policy, ctx, session, resumed)
+
+
+def load_settings() -> Settings:
+    """``agent.yaml`` and the environment; a bad gate setting is a :class:`SetupError`."""
+    try:
+        return Settings.from_config()
+    except GateConfigError as exc:
+        raise SetupError(str(exc)) from exc
 
 
 def _session(opts: Options, root: Path, model: str, directory: Path | None) -> tuple[Session, bool]:
@@ -202,7 +219,7 @@ def run_headless(
     wt: Worktree | None = None
     try:
         events = StderrEvents() if verbose else Events()
-        s = settings or Settings.from_config()
+        s = settings or load_settings()
         if opts.worktree:
             from llm_gate.agent.session import new_id
 
@@ -331,6 +348,7 @@ __all__ = [
     "StderrEvents",
     "build",
     "exit_code",
+    "load_settings",
     "result_json",
     "run_headless",
     "sessions_table",

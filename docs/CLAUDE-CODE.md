@@ -29,16 +29,16 @@ untouched. `llm-gate code --claude -- --help` shows Claude Code's own help.
 Before it starts `claude`, the launcher:
 
 1. **reads the token**: `LLM_GATE_TOKEN` (or the legacy `BLAZEN_GATEWAY_TOKEN`),
-   else the same names in the file `agent.token_file` (`KEY=VALUE` lines, read
+   else the same names in the file `token_file` of `agent.yaml` (`KEY=VALUE` lines, read
    as data — never run as shell; keep it `chmod 600`, the launcher warns
    otherwise);
 2. **finds the gate**: `--gate URL`, else `LLM_GATE_URL`, else the list
-   `agent.gate_urls` tried in order (the local address first, then
+   `gate_urls` of `agent.yaml` tried in order (the local address first, then
    fallbacks), else `http://127.0.0.1:<gateway.port>`. Each address gets an
    authenticated `GET /v1/models` with a short timeout; when none answers, the
    message lists every address and why it failed;
 3. **asks the door** whether it maps the model names Claude Code will request
-   (the names in `agent.claude.models`, else one Claude name per family). The
+   (the names in `claude.models`, else one Claude name per family). The
    question is a request the door turns down after resolving the model, so no
    model runs. When nothing is mapped it says which key to set;
 4. **compares `claude --version`** with the last tested version and warns
@@ -61,7 +61,7 @@ Nothing is written to your shell, profile or Claude Code settings. Plain
 | `ANTHROPIC_BASE_URL` | the gate that answered |
 | `ANTHROPIC_AUTH_TOKEN` | the gate token (sent as `Authorization: Bearer`) |
 | `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` | `1` (no telemetry, error reports, update checks) |
-| `ANTHROPIC_MODEL` | `agent.claude.models.main`, when set |
+| `ANTHROPIC_MODEL` | `claude.models.main`, when set |
 | `ANTHROPIC_DEFAULT_OPUS_MODEL` / `_SONNET_` / `_FABLE_` | `…models.opus` / `sonnet` / `fable` |
 | `ANTHROPIC_DEFAULT_HAIKU_MODEL`, `ANTHROPIC_SMALL_FAST_MODEL` | `…models.haiku` (also the background model) |
 | `CLAUDE_CODE_SUBAGENT_MODEL` | `…models.subagent` |
@@ -98,26 +98,29 @@ prints variable names only.
 or a model variable may override what the launcher set; check with `/status`
 inside the session if requests go somewhere unexpected.
 
-## 3. Configuration (`llm.yaml`)
+## 3. Configuration (`agent.yaml`)
+
+The launcher reads the same `agent.yaml` as the own agent
+([CODING-AGENT.md](CODING-AGENT.md) §8), so where the gate is and how its
+token is found is set once for both:
 
 ```yaml
-agent:
-  gate_urls:                       # tried in order; empty = http://127.0.0.1:<gateway.port>
-    - http://127.0.0.1:18100
-    - http://gpu-box.lan:18100
-  token_file: ~/.config/llm-gate/gate.env   # KEY=VALUE, holds LLM_GATE_TOKEN; chmod 600
-  probe_timeout_s: 3               # per address and per door question
-  check_timeout_s: 300             # --check: a cold model may take this long
-  claude:
-    command: claude                # the Claude Code executable
-    models:                        # role → a name the door maps (or a served code model)
-      main: gate-code
-      haiku: gate-code-fast        # the small/fast model for background calls
+gate_urls:                       # tried in order; empty = http://127.0.0.1:<llm.yaml gateway.port>
+  - http://127.0.0.1:18100
+  - http://gpu-box.lan:18100
+token_file: ~/.config/llm-gate/gate.env   # KEY=VALUE, holds LLM_GATE_TOKEN; chmod 600
+probe_timeout_s: 3               # per address and per door question
+check_timeout_s: 300             # --check: a cold model may take this long
+claude:
+  command: claude                # the Claude Code executable (the cascade's `claude -p` too)
+  models:                        # role → a name the door maps (or a served code model)
+    main: gate-code
+    haiku: gate-code-fast        # the small/fast model for background calls
 ```
 
 The door's own mapping lives on the gate (`gateway.anthropic.models`, e.g.
 `{"claude-haiku-*": gate-code-fast, "claude-*": gate-code}`). Either side is
-enough: a served code model's own name always works, so `agent.claude.models`
+enough: a served code model's own name always works, so `claude.models`
 alone, pointing at `gate-code` and `gate-code-fast`, needs no gate change.
 
 ## 4. What works and what does not
@@ -131,7 +134,7 @@ alone, pointing at `gate-code` and `gate-code-fast`, needs no gate change.
   server's prompt cache and are much faster.
 * **Background calls.** Claude Code makes small calls of its own (titles,
   summaries, classifiers) on its small/fast model, the `haiku` alias. Map that
-  role (`agent.claude.models.haiku` or a `claude-haiku-*` glob on the gate) to
+  role (`claude.models.haiku` or a `claude-haiku-*` glob on the gate) to
   your fast local model; an unmapped name makes those calls fail with a 404
   (the launcher warns at start). They never go to Anthropic: the door has no
   route to the cloud.

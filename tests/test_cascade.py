@@ -1,0 +1,605 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""The cascade's policy with the fake model server and scripted supervisors:
+level 0 judging first, the escalation 1 → 1b → 2, a level-2 fix, the review
+triggers and level 3, changes going back down, the round bound, the privacy,
+budget and subscription-cap cuts, the trace and the cost summary, and
+``--cascade`` on the command line."""
+
+from __future__ import annotations
+
+import io
+import json
+import subprocess
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import pytest
+from agent_fake import FakeModel, Reply, text, tools
+
+from llm_gate.agent import trace as tr
+from llm_gate.agent.cascade import (
+    Cascade,
+    CascadeConfig,
+    LocalWorker,
+    classify_project,
+    review_triggers,
+)
+from llm_gate.agent.cascade_cli import cost_main, run_cascade, trace_main
+from llm_gate.agent.settings import Settings, agent_config
+from llm_gate.agent.supervisor import ApiSupervisor, Request, Verdict
+from llm_gate.routing.cloud_budget import CloudBudget
+
+GOOD = "def add(a, b):\n    return a + b\n"
+BAD = "def add(a, b):\n    return a - b\n"
+CHECK = 'grep -q "return a + b" calc.py'
+FIX = ("edit", {"path": "calc.py", "old_string": "a - b", "new_string": "a + b"})
+
+
+@pytest.fixture(autouse=True)
+def _env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:
+    monkeypatch.setenv("LLM_GATE_TOKEN", "t0ken")
+    monkeypatch.setenv("LLM_GATE_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    for k, val in {
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@example.invalid",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@example.invalid",
+    }.items():
+        monkeypatch.setenv(k, val)
+    yield
+
+
+def make_repo(root: Path, content: str = BAD, *, checks: str | None = CHECK) -> Path:
+    root.mkdir(parents=True)
+    (root / "calc.py").write_text(content)
+    if checks is not None:
+        (root / ".llm-gate").mkdir()
+        (root / ".llm-gate" / "checks.yaml").write_text(
+            f"checks:\n  - name: adds\n    command: {json.dumps(checks)}\n    timeout_s: 30\n"
+        )
+    for args in (["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-qm", "init"]):
+        subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
+    return root
+
+
+def settings_for(url: str) -> Settings:
+    cfg = agent_config()
+    cfg["gate_urls"] = [url]
+    s = Settings.from_config(cfg, environ={"LLM_GATE_TOKEN": "t0ken"})
+    s.url, s.token = url, "t0ken"
+    return s
+
+
+@dataclass
+class FakeSup:
+    """A scripted supervisor: each call takes the next verdict (a callable
+    gets the request and may edit the worktree)."""
+
+    script: list[Any]
+    route: str = "subscription"
+    calls: list[Request] = field(default_factory=list)
+
+    def ask(self, req: Request) -> Verdict:
+        self.calls.append(req)
+        nxt = self.script.pop(0) if self.script else Verdict("error", detail="script exhausted")
+        v: Verdict = nxt(req) if callable(nxt) else nxt
+        v.route = v.route or self.route
+        return v
+
+
+def cascade(
+    fake: FakeModel,
+    repo: Path,
+    tmp_path: Path,
+    *,
+    sups: dict[str, list[Any]] | None = None,
+    **cfg_kw: Any,
+) -> Cascade:
+    cfg = CascadeConfig(**{"checks_baseline": False, "review_sample_rate": 0.0, **cfg_kw})
+    s = settings_for(fake.url)
+    worker = LocalWorker(
+        settings_factory=lambda: settings_for(fake.url),
+        session_dir=tmp_path / "sessions",
+        allow=(f"bash:{CHECK}",),
+    )
+    return Cascade(
+        repo,
+        cfg,
+        worker=worker,
+        settings=s,
+        supervisors=sups or {},
+        worktree_link=[],
+    )
+
+
+def by_model(**replies: list[Reply]) -> Any:
+    """A script that answers per requested model."""
+
+    def pick(body: dict[str, Any], idx: int) -> Reply:
+        queue = replies.get(str(body.get("model")).replace("-", "_"))
+        if queue is None:
+            return Reply(status=404, message=f"unknown model {body.get('model')}")
+        return queue.pop(0) if queue else text("I could not do it.")
+
+    return pick
+
+
+def hops(res: dict[str, Any], role: str | None = None) -> list[dict[str, Any]]:
+    return [h for h in res["levels"] if role is None or h["role"] == role]
+
+
+# -- level 0 and level 1 --------------------------------------------------------------------
+
+
+def test_easy_task_ends_at_level_1_with_no_cloud_tokens(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj")
+    sup = FakeSup([])
+    with FakeModel(by_model(gate_code_fast=[tools(FIX), text("Fixed.")])) as fake:
+        res = cascade(fake, repo, tmp_path, sups={"2": [sup], "3": [sup]}).run("fix add").data
+    assert res["status"] == "ok" and res["exit_code"] == 0
+    assert res["chain_end"] == {"level": "1", "reason": "checks pass", "cut": None}
+    assert not sup.calls and res["supervisor_calls"] == 0
+    assert res["cost"] == {"usd": 0.0, "usd_notional": 0.0}
+    assert {h["level"] for h in res["levels"]} == {"0", "1"}
+    assert "+    return a + b" in res["diff"]
+    assert res["checks"][0]["status"] == "pass"
+    assert (repo / "calc.py").read_text() == BAD  # the working tree is untouched
+    assert res["kind"] == "cascade" and res["levels"] and res["chain_end"]
+    # the first prompt told the worker which checks will run
+    assert CHECK in fake.bodies[0]["messages"][-1]["content"]
+
+
+def test_baseline_checks_are_recorded(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj")
+    with FakeModel(by_model(gate_code_fast=[tools(FIX), text("Fixed.")])) as fake:
+        res = cascade(fake, repo, tmp_path, checks_baseline=True).run("fix add").data
+    assert res["checks_before"][0]["status"] == "fail"
+    assert hops(res, "baseline")[0]["verdict"] == "fail"
+
+
+def test_fix_round_carries_the_failing_output_and_resumes_the_session(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj")
+    script = by_model(gate_code_fast=[text("Done, I think."), tools(FIX), text("Now fixed.")])
+    with FakeModel(script) as fake:
+        res = cascade(fake, repo, tmp_path).run("fix add").data
+    assert res["status"] == "ok" and res["rounds"] == 2
+    second = fake.bodies[1]["messages"]
+    assert "checks fail" in second[-1]["content"] and CHECK in second[-1]["content"]
+    # the same session: the first task and answer are still in the conversation
+    assert any(m.get("content") == "Done, I think." for m in second)
+    assert res["session"]
+
+
+# -- escalation -----------------------------------------------------------------------------
+
+
+def _l2_fix(req: Request) -> Verdict:
+    (req.root / "calc.py").write_text(GOOD)
+    return Verdict("approve", summary="flipped the operator", tokens_in=900, tokens_out=80)
+
+
+def test_planted_bug_climbs_1_1b_2_and_stops_at_2(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj")
+    l2 = FakeSup([_l2_fix])
+    l3 = FakeSup([])
+    with FakeModel(by_model(gate_code_fast=[], gate_code=[])) as fake:
+        res = cascade(fake, repo, tmp_path, sups={"2": [l2], "3": [l3]}).run("fix add").data
+    assert res["status"] == "ok"
+    assert res["chain_end"]["level"] == "2" and res["chain_end"]["cut"] is None
+    workers = hops(res, "worker")
+    assert [h["level"] for h in workers] == ["1", "1", "1b", "1b"]
+    assert len(l2.calls) == 1 and not l3.calls
+    req = l2.calls[0]
+    assert req.mode == "fix" and req.allow_edits and req.check_commands == [CHECK]
+    assert len(req.trail) == 4 and "failing: adds" in req.trail[0]
+    assert hops(res, "fix")[0]["tokens_in"] == 900
+    assert res["by_level"]["2"]["hops"] == 1
+
+
+def test_level_2_changes_go_back_down_to_level_1(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj")
+    l2 = FakeSup([Verdict("changes", changes=["calc.py: use + instead of -"])])
+    fast = [text("no"), text("no"), tools(FIX), text("Done as asked.")]
+    with FakeModel(by_model(gate_code_fast=fast)) as fake:
+        res = cascade(fake, repo, tmp_path, sups={"2": [l2]}, deep_model="").run("fix").data
+    assert res["status"] == "ok" and res["chain_end"]["level"] == "1"
+    assert [h["level"] for h in hops(res, "worker")] == ["1", "1", "1"]
+    asked = fake.bodies[2]["messages"][-1]["content"]
+    assert "use + instead of -" in asked
+
+
+def test_deep_model_that_does_not_answer_is_skipped(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj")
+    l2 = FakeSup([_l2_fix])
+    with FakeModel(by_model(gate_code_fast=[])) as fake:  # gate-code → 404
+        res = cascade(fake, repo, tmp_path, sups={"2": [l2]}).run("fix").data
+    workers = hops(res, "worker")
+    assert [h["level"] for h in workers] == ["1", "1", "1b"]
+    assert workers[-1]["verdict"] == "upstream_error"
+    assert res["chain_end"]["level"] == "2" and res["status"] == "ok"
+
+
+def test_round_bound(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj")
+    with FakeModel(by_model(gate_code_fast=[])) as fake:
+        res = (
+            cascade(fake, repo, tmp_path, deep_model="", max_rounds=3, escalate_after=10)
+            .run("fix")
+            .data
+        )
+    assert res["status"] == "failed" and res["exit_code"] == 1
+    assert res["rounds"] == 3
+    assert res["chain_end"]["reason"] == "round limit"
+    assert res["chain_end"]["cut"]["kind"] == "rounds"
+
+
+def test_supervisor_call_bound(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj")
+    l2 = FakeSup([Verdict("changes", changes=["try again"])] * 5)
+    with FakeModel(by_model(gate_code_fast=[])) as fake:
+        res = (
+            cascade(
+                fake,
+                repo,
+                tmp_path,
+                sups={"2": [l2]},
+                deep_model="",
+                escalate_after=1,
+                max_supervisor_calls=2,
+                max_rounds=10,
+            )
+            .run("fix")
+            .data
+        )
+    assert len(l2.calls) == 2 and res["status"] == "failed"
+    assert res["chain_end"]["cut"] == {"kind": "rounds", "why": "max_supervisor_calls reached"}
+
+
+# -- review triggers and level 3 ------------------------------------------------------------
+
+
+def test_risky_change_is_reviewed_although_its_checks_pass(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj", GOOD, checks="true")
+    l3 = FakeSup([Verdict("approve")])
+    write = ("write", {"path": "auth/login.py", "content": "def check(user):\n    return True\n"})
+    with FakeModel(by_model(gate_code_fast=[tools(write), text("Added.")])) as fake:
+        res = cascade(fake, repo, tmp_path, sups={"3": [l3]}).run("add a login check").data
+    assert res["status"] == "ok" and res["chain_end"]["level"] == "3"
+    assert res["review"] == {"wanted": ["risk: auth (path auth/login.py)"], "done": True}
+    req = l3.calls[0]
+    assert req.mode == "review" and "auth/login.py" in req.diff and req.risks
+
+
+def test_reviewer_changes_go_back_down_then_approve(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj", GOOD, checks="true")
+    l3 = FakeSup([Verdict("changes", changes=["deny by default"]), Verdict("approve")])
+    w1 = ("write", {"path": "auth/login.py", "content": "def check(u):\n    return True\n"})
+    w2 = ("write", {"path": "auth/login.py", "content": "def check(u):\n    return False\n"})
+    fast = [tools(w1), text("Added."), tools(w2), text("Changed.")]
+    with FakeModel(by_model(gate_code_fast=fast)) as fake:
+        res = cascade(fake, repo, tmp_path, sups={"3": [l3]}).run("login").data
+    assert res["chain_end"]["level"] == "3" and len(l3.calls) == 2
+    assert "return False" in res["diff"]
+    assert [h["level"] for h in hops(res, "worker")] == ["1", "1"]
+
+
+def test_review_unavailable_leaves_the_change_unreviewed(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj", GOOD, checks="true")
+    l3 = FakeSup([Verdict("limit", detail="usage limit reached")])
+    w = ("write", {"path": "auth/login.py", "content": "x = 1\n"})
+    with FakeModel(by_model(gate_code_fast=[tools(w), text("ok")])) as fake:
+        res = cascade(fake, repo, tmp_path, sups={"3": [l3]}).run("login").data
+    assert res["status"] == "unreviewed" and res["exit_code"] == 3
+    assert res["chain_end"]["cut"]["kind"] == "supervisor"
+    assert any("usage limit" in n for n in res["notices"])
+
+
+def test_review_triggers() -> None:
+    cfg = CascadeConfig(review_lines=5, review_files=3)
+    assert review_triggers("+x = 1\n", [{"path": "a.py", "change": "modified"}], cfg) == []
+    big = "\n".join(f"+line {i}" for i in range(6))
+    assert any(t.startswith("size: 6 lines") for t in review_triggers(big, [], cfg))
+    files = [{"path": f"f{i}.py", "change": "modified"} for i in range(3)]
+    assert any("3 files" in t for t in review_triggers("", files, cfg))
+    assert review_triggers("+shutil.rmtree(p)\n", [], cfg) == [
+        r"risk: deletion (content /\bshutil\.rmtree\b/)"
+    ]
+    assert review_triggers("", [{"path": "x.txt", "change": "deleted"}], cfg) == [
+        "risk: deletion (a file is deleted)"
+    ]
+    assert "risk: money" in review_triggers("+total = price * qty\n", [], cfg)[0]
+    assert (
+        "public_interface"
+        in review_triggers("-def api_call(a):\n+def api_call(a, b):\n", [], cfg)[0]
+    )
+    assert review_triggers("", [{"path": "db/migrations/0002.py", "change": "added"}], cfg)
+    assert "concurrency" in review_triggers("+lock = threading.Lock()\n", [], cfg)[0]
+    sampled = CascadeConfig(review_sample_rate=0.5)
+    assert review_triggers("", [], sampled, rng=lambda: 0.1)[0].startswith("sample")
+    assert review_triggers("", [], sampled, rng=lambda: 0.9) == []
+
+
+def test_large_task_is_planned_first(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj")
+    l3 = FakeSup([Verdict("plan", steps=["open calc.py", "flip the operator"])])
+    with FakeModel(by_model(gate_code_fast=[tools(FIX), text("Done.")])) as fake:
+        res = (
+            cascade(fake, repo, tmp_path, sups={"3": [l3]}, plan_task_chars=50)
+            .run("fix add " * 10)
+            .data
+        )
+    assert res["plan"] == ["open calc.py", "flip the operator"]
+    assert "2. flip the operator" in fake.bodies[0]["messages"][-1]["content"]
+    assert res["chain_end"]["level"] == "1"
+
+
+# -- cuts -----------------------------------------------------------------------------------
+
+
+def test_private_project_stays_local(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj")
+    l2, l3 = FakeSup([_l2_fix]), FakeSup([Verdict("approve")])
+    with FakeModel(by_model(gate_code_fast=[], gate_code=[])) as fake:
+        c = cascade(
+            fake,
+            repo,
+            tmp_path,
+            sups={"2": [l2], "3": [l3]},
+            privacy_projects={str(repo): "private"},
+            plan_task_chars=1,
+        )
+        res = c.run("fix add").data
+    assert not l2.calls and not l3.calls  # not even the plan
+    assert res["status"] == "failed"
+    cut = res["chain_end"]["cut"]
+    assert cut["kind"] == "privacy" and "'private'" in cut["why"]
+    assert res["privacy"]["class"] == "private" and not res["privacy"]["cloud_allowed"]
+
+
+def test_private_project_allowed_by_the_owner(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj")
+    l2 = FakeSup([_l2_fix])
+    with FakeModel(by_model(gate_code_fast=[])) as fake:
+        res = (
+            cascade(
+                fake,
+                repo,
+                tmp_path,
+                sups={"2": [l2]},
+                deep_model="",
+                privacy_projects={str(repo): "client"},
+                privacy_allow_cloud=["client"],
+            )
+            .run("fix")
+            .data
+        )
+    assert len(l2.calls) == 1 and res["chain_end"]["level"] == "2"
+
+
+def test_classify_from_the_manifest(tmp_path: Path) -> None:
+    repo = tmp_path / "work" / "app"
+    (repo / "sub").mkdir(parents=True)
+    manifest = tmp_path / "manifest.jsonl"
+    rows = [
+        {"id": "app", "path": str(repo), "origin": "client", "rag": "no"},
+        {"id": "other", "path": str(tmp_path / "other"), "origin": "own", "rag": "private"},
+        {"id": "pub", "path": str(tmp_path / "pub"), "origin": "own", "rag": "yes"},
+    ]
+    manifest.write_text("\n".join(json.dumps(r) for r in rows))
+    cfg = CascadeConfig(privacy_manifest=str(manifest))
+    assert classify_project(repo / "sub", cfg)[0] == "client"
+    assert classify_project(tmp_path / "other", cfg)[0] == "private"
+    assert classify_project(tmp_path / "pub", cfg)[0] == "shareable"
+    assert classify_project(tmp_path / "nowhere", cfg) == ("unknown", "in no manifest")
+
+
+class _SDK:
+    """The Anthropic SDK's shape: beta.messages.create(**kw) → a response."""
+
+    def __init__(self, text_out: str) -> None:
+        self.text_out = text_out
+        self.calls: list[dict[str, Any]] = []
+        outer = self
+
+        class _Msgs:
+            def create(self, **kw: Any) -> Any:
+                outer.calls.append(kw)
+                block = type("B", (), {"type": "text", "text": outer.text_out})()
+                usage = type(
+                    "U",
+                    (),
+                    {
+                        "input_tokens": 1000,
+                        "output_tokens": 100,
+                        "cache_read_input_tokens": 0,
+                        "cache_creation_input_tokens": 0,
+                    },
+                )()
+                return type(
+                    "R",
+                    (),
+                    {
+                        "content": [block],
+                        "usage": usage,
+                        "model": "claude-opus-5-5",
+                        "stop_reason": "end_turn",
+                    },
+                )()
+
+        self.beta = type("Beta", (), {"messages": _Msgs()})()
+
+
+def _api(budget: CloudBudget, sdk: _SDK, cap: float = 1.0) -> ApiSupervisor:
+    from llm_gate.llm.anthropic_llm import AnthropicLlm
+
+    return ApiSupervisor(
+        budget=budget,
+        daily_cap_usd=cap,
+        model="claude-opus-5-5",
+        api_key="sk-test-not-real",
+        llm_factory=lambda **kw: AnthropicLlm(client=sdk, **kw),
+    )
+
+
+def test_subscription_limit_falls_back_to_the_api_and_is_recorded(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj")
+    ledger = tmp_path / "ledger.jsonl"
+    budget = CloudBudget(ledger, monthly_usd=100, daily_avg_usd=10, night_reserve_usd=0)
+    sdk = _SDK('{"verdict": "changes", "changes": ["calc.py: + not -"]}')
+    sub = FakeSup([Verdict("limit", detail="Claude AI usage limit reached")])
+    with FakeModel(by_model(gate_code_fast=[text("no"), text("no"), tools(FIX), text("ok")])) as f:
+        res = (
+            cascade(
+                f,
+                repo,
+                tmp_path,
+                sups={"2": [sub, _api(budget, sdk)]},
+                deep_model="",
+                api_backup=True,
+            )
+            .run("fix")
+            .data
+        )
+    assert res["status"] == "ok"
+    fixes = hops(res, "fix")
+    assert [(h["route"], h["verdict"]) for h in fixes] == [
+        ("subscription", "limit"),
+        ("api", "changes"),
+    ]
+    assert fixes[1]["usd"] > 0 and res["cost"]["usd"] == fixes[1]["usd"]
+    rows = [json.loads(x) for x in ledger.read_text().splitlines()]
+    assert len(rows) == 1 and rows[0]["purpose"] == "cascade" and rows[0]["input_tokens"] == 1000
+    assert any("usage limit" in n for n in res["notices"])
+    assert sdk.calls and "sk-test" not in json.dumps(sdk.calls)
+
+
+def test_budget_cut_before_the_api_call(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj")
+    ledger = tmp_path / "ledger.jsonl"
+    budget = CloudBudget(ledger, monthly_usd=100, daily_avg_usd=10, night_reserve_usd=0)
+    budget.record("cascade", "claude-opus-5-5", {"input_tokens": 0, "output_tokens": 50000})
+    sdk = _SDK('{"verdict": "approve"}')
+    sub = FakeSup([Verdict("auth", detail="Not logged in · Please run /login")])
+    with FakeModel(by_model(gate_code_fast=[])) as f:
+        res = (
+            cascade(
+                f,
+                repo,
+                tmp_path,
+                sups={"2": [sub, _api(budget, sdk, cap=1.0)]},
+                deep_model="",
+            )
+            .run("fix")
+            .data
+        )
+    assert not sdk.calls  # checked before the call
+    assert res["chain_end"]["cut"]["kind"] == "budget"
+    assert "cascade API cap" in res["chain_end"]["cut"]["why"]
+    assert len(ledger.read_text().splitlines()) == 1  # nothing new recorded
+    assert any("not logged in" in n for n in res["notices"])
+
+
+def test_api_respects_the_overall_claude_budget(tmp_path: Path) -> None:
+    budget = CloudBudget(tmp_path / "l.jsonl", monthly_usd=0.0, daily_avg_usd=0.0)
+    v = _api(budget, _SDK("{}"), cap=5).ask(Request("review", "t", tmp_path))
+    assert v.outcome == "budget" and "used up" in v.detail
+
+
+def test_subscription_daily_call_cap(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj")
+    tr.Trace().hop(level="3", role="review", route="subscription", verdict="approve")
+    l2 = FakeSup([_l2_fix])
+    with FakeModel(by_model(gate_code_fast=[])) as f:
+        res = (
+            cascade(
+                f,
+                repo,
+                tmp_path,
+                sups={"2": [l2]},
+                deep_model="",
+                subscription_daily_calls=1,
+            )
+            .run("fix")
+            .data
+        )
+    assert not l2.calls
+    assert res["chain_end"]["cut"]["kind"] == "budget"
+    assert "subscription calls today" in res["chain_end"]["cut"]["why"]
+
+
+# -- trace, cost, command line --------------------------------------------------------------
+
+
+def test_trace_and_cost_summary(tmp_path: Path, capsys: Any) -> None:
+    repo = make_repo(tmp_path / "proj")
+    l2 = FakeSup([_l2_fix])
+    with FakeModel(by_model(gate_code_fast=[], gate_code=[])) as fake:
+        res = cascade(fake, repo, tmp_path, sups={"2": [l2]}).run("fix add").data
+    path = tr.find(res["cascade"])
+    assert path is not None and path.stat().st_mode & 0o777 == 0o600
+    recs = tr.read(path)
+    assert recs[0]["type"] == "start" and recs[-1]["type"] == "end"
+    assert recs[-1]["chain_end"]["level"] == "2"
+    s = tr.summary()
+    assert s["cascades"] == 1 and s["chain_ends"] == {"2": 1}
+    assert s["levels"]["2 (subscription)"]["tokens_in"] == 900
+    assert s["levels"]["1"]["hops"] == 2 and s["levels"]["1b"]["hops"] == 2
+    assert cost_main([]) == 0
+    assert "2 (subscription)" in capsys.readouterr().out
+    assert trace_main([res["cascade"][:10]]) == 0
+    out = capsys.readouterr().out
+    assert "L2" in out and "end: level 2" in out
+    assert trace_main(["--json"]) == 0 and json.loads(capsys.readouterr().out)
+    assert trace_main(["nope"]) == 1
+
+
+def test_run_cascade_text_json_and_apply(tmp_path: Path, capsys: Any) -> None:
+    repo = make_repo(tmp_path / "proj")
+    with FakeModel(by_model(gate_code_fast=[tools(FIX), text("Fixed.")])) as fake:
+        out = io.StringIO()
+        code = run_cascade(
+            repo, "fix", output="json", apply=True, out=out, cascade=cascade(fake, repo, tmp_path)
+        )
+    res = json.loads(out.getvalue())
+    assert code == 0 and res["applied"] is True
+    assert (repo / "calc.py").read_text() == GOOD
+    with FakeModel(by_model(gate_code_fast=[])) as fake:
+        out = io.StringIO()
+        code = run_cascade(
+            repo,
+            "x",
+            output="text",
+            out=out,
+            cascade=cascade(fake, repo, tmp_path, max_rounds=1),
+        )
+    assert code == 0  # already good: the checks pass at once
+    assert "[cascade " in capsys.readouterr().err
+
+
+def test_cli_cascade_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from llm_gate.agent import cli
+
+    seen: dict[str, Any] = {}
+
+    def fake_run(cwd: Path, task: str, **kw: Any) -> int:
+        seen.update(kw, cwd=cwd, task=task)
+        return 0
+
+    monkeypatch.setattr("llm_gate.agent.cascade_cli.run_cascade", fake_run)
+    assert cli.main(["--cascade", "-p", "do x", "--output", "json", "--apply", "--plan"]) == 0
+    assert seen["task"] == "do x" and seen["apply"] and seen["plan"] is True
+    assert cli.main(["--cascade"]) == 2
+    assert cli.main(["cost", "--json"]) == 0
+    assert cli.main(["trace", "--list"]) == 0
+
+
+def test_no_checks_judges_by_the_worker_finishing(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj", checks=None)
+    with FakeModel(by_model(gate_code_fast=[tools(FIX), text("Fixed.")])) as fake:
+        res = cascade(fake, repo, tmp_path).run("fix").data
+    assert res["checks_source"] == "none" and res["status"] == "ok"
+    assert hops(res, "checks")[0]["verdict"] == "none"

@@ -6,6 +6,9 @@ llm-gate code -p "task"            one task, headless (--output text|json)
 llm-gate code --continue           continue the last session of this project
 llm-gate code --resume [ID]        continue a session (no ID: the last one here)
 llm-gate code sessions             list sessions
+llm-gate code --cascade -p "task"  local models first, Claude only when needed (docs/CASCADE.md)
+llm-gate code cost [--days N]      what the cascade used, per level
+llm-gate code trace [ID]           one cascade's hops (default: the last)
 llm-gate code --claude [ARGS…]     start Claude Code on the gate instead
 """
 
@@ -63,6 +66,23 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--deny", action="append", default=[], metavar="KIND:PATTERN")
     p.add_argument("-v", "--verbose", action="store_true", help="headless: progress on stderr")
     p.add_argument("--show-reasoning", action="store_true", help="show the model's reasoning")
+    c = p.add_argument_group("cascade (docs/CASCADE.md)")
+    c.add_argument(
+        "--cascade", action="store_true", help="with -p: checks, local models, then Claude"
+    )
+    c.add_argument(
+        "--apply", action="store_true", help="cascade: apply the diff when the checks pass"
+    )
+    c.add_argument(
+        "--plan",
+        dest="plan",
+        action="store_const",
+        const=True,
+        default=None,
+        help="cascade: have level 3 plan first",
+    )
+    c.add_argument("--no-plan", dest="plan", action="store_const", const=False)
+    c.add_argument("--local-only", action="store_true", help="cascade: never call Claude")
     return p
 
 
@@ -74,10 +94,32 @@ def main(argv: list[str] | None = None) -> int:
         return _launch_claude(rest)
     if args_in[:1] == ["sessions"]:
         return _sessions(args_in[1:])
+    if args_in[:1] in (["cost"], ["trace"]):
+        from llm_gate.agent.cascade_cli import cost_main, trace_main
+
+        return (cost_main if args_in[0] == "cost" else trace_main)(args_in[1:])
     a = parser().parse_args(args_in)
     task = a.task
     if task == "-":
         task = sys.stdin.read()
+    if a.cascade:
+        from llm_gate.agent.cascade_cli import run_cascade
+
+        if task is None or not task.strip():
+            print("llm-gate code: --cascade needs a task (-p TASK)", file=sys.stderr)
+            return EXIT_CODES["usage"]
+        return run_cascade(
+            Path(a.cwd).resolve(),
+            task,
+            output=a.output,
+            apply=a.apply,
+            plan=a.plan,
+            local_only=a.local_only,
+            model=a.model,
+            allow=tuple(a.allow),
+            deny=tuple(a.deny),
+            keep_worktree=a.keep_worktree,
+        )
     opts = Options(
         cwd=Path(a.cwd).resolve(),
         model=a.model,

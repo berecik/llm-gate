@@ -11,7 +11,10 @@ with tools) on the coding models of `llm.yaml gateway.code_models` — see
 [KNOWLEDGE.md](KNOWLEDGE.md) §4.2. Standard library only; no extra packages.
 
 `llm-gate code --claude …` starts Claude Code on the gate instead (the
-launcher, a separate module); everything below is about llm-gate's own agent.
+launcher, [CLAUDE-CODE.md](CLAUDE-CODE.md)); `llm-gate code --cascade -p …`
+puts this agent inside the cascade — checks first, the local models, Claude
+only when they are stuck or the change is risky ([CASCADE.md](CASCADE.md)).
+Everything below is about llm-gate's own agent.
 
 ## 1. Use
 
@@ -73,6 +76,10 @@ Options:
 | `--allow KIND:PATTERN`, `--deny KIND:PATTERN` | session rules from the command line (repeatable) |
 | `-v, --verbose` | headless: progress on standard error |
 | `--show-reasoning` | show the model's reasoning text |
+| `--cascade` | with `-p`: run the task through the cascade ([CASCADE.md](CASCADE.md)); also `--apply`, `--plan` / `--no-plan`, `--local-only` |
+
+`llm-gate code cost [--days N] [--json]` and `llm-gate code trace [ID] [--list]
+[--json]` summarise what the cascade used.
 
 ## 2. Tools
 
@@ -358,7 +365,10 @@ file in `/etc/llm-gate/` or `~/.config/llm-gate/` overrides what it lists.
 
 | Key | Default | |
 |---|---|---|
-| `gate_url` | `""` | `""` = `LLM_GATE_URL`, else `http://127.0.0.1:<llm.yaml gateway.port>` |
+| `gate_urls` | `[]` | tried in order (probed when more than one); `LLM_GATE_URL` wins; empty = `http://127.0.0.1:<llm.yaml gateway.port>` |
+| `token_file` | `""` | a `KEY=VALUE` file holding `LLM_GATE_TOKEN`, used when the variable is not set (read as data; `chmod 600`) |
+| `probe_timeout_s`, `check_timeout_s` | 3, 300 | per address probed; `--claude --check` |
+| `claude.command`, `claude.models` | `claude`, `{}` | the Claude Code executable (launcher and cascade); the launcher's model roles |
 | `model`, `fallback_models` | `gate-code-fast`, `[gate-code]` | served model names |
 | `temperature` | `null` | the server's default |
 | `limits.*` | see §5 | |
@@ -370,9 +380,11 @@ file in `/etc/llm-gate/` or `~/.config/llm-gate/` overrides what it lists.
 | `knowledge.enabled`, `top_k`, `max_chars`, `include_private` | true, 6, 8000, true | §2 |
 | `worktree.link` | `[]` | §7 |
 | `permissions` | see §3 | the base layer |
+| `cascade.*` | see [CASCADE.md](CASCADE.md) §5 | levels, triggers, supervisors, privacy, MCP worker tools |
 
 Environment: `LLM_GATE_URL`, `LLM_GATE_TOKEN` (legacy `BLAZEN_GATEWAY_TOKEN`;
-the token is never read from a YAML file), `LLM_GATE_PERMISSIONS` (the
+the token is never read from a YAML file, only from the variable or the
+`token_file`), `LLM_GATE_PERMISSIONS` (the
 per-user rules file), `LLM_GATE_STATE_DIR`, `NO_COLOR`.
 
 ## 9. Using it from another program
@@ -386,6 +398,11 @@ The same in Python: `llm_gate.agent.headless.run_headless(Options(...), task,
 output="json", out=buffer)` returns the exit code. A session id from the result
 continues the same conversation with `--resume ID` (e.g. "the tests still
 fail: …").
+
+The cascade ([CASCADE.md](CASCADE.md)) does exactly this in-process, with the
+project's checks between rounds; agents behind the gateway reach it through
+the MCP tools `local_generate`, `local_fix` and `local_prepare` (off until
+`cascade.mcp.roots` names the repositories they may work on).
 
 ## 10. Limits of this version
 

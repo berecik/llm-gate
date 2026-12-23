@@ -26,6 +26,7 @@ import pytest
 
 from llm_gate import config
 from llm_gate.agent import launcher as la
+from llm_gate.agent.settings import agent_config
 
 TOKEN = "tok-UNIQUE-7f3a9c"
 MAPPED = {"claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5", "gate-code", "gate-code-fast"}
@@ -171,8 +172,12 @@ def _environ(claude_bin: Path, tmp_path: Path, **extra: str) -> dict[str, str]:
 
 
 def _loader(**agent: Any) -> Any:
-    def load(name: str) -> config.Config:
-        return config.Config(name=name, data={"gateway": {"port": 18100}, "agent": dict(agent)})
+    """agent.yaml as the launcher reads it: the given keys over the defaults."""
+
+    def load() -> dict[str, Any]:
+        base = agent_config()
+        base.update(agent)
+        return base
 
     return load
 
@@ -319,7 +324,7 @@ def test_no_gate_answers_names_every_address(claude_bin: Path, tmp_path: Path, c
         assert exc.value.code == la.EXIT_NO_GATE
         msg = str(exc.value)
         assert dead in msg and wrong.url in msg and "refused the token" in msg
-        assert "agent.gate_urls" in msg
+        assert "agent.yaml gate_urls" in msg
         _no_token(msg)
     finally:
         wrong.close()
@@ -337,8 +342,11 @@ def test_gate_flag_and_env_win_over_config(
         ["http://x:2"],
         "LLM_GATE_URL",
     )
-    assert la.candidate_urls(la.Options(), {}, s) == (["http://127.0.0.1:1"], "agent.gate_urls")
-    default = la.Settings.from_config(_loader()("llm"))
+    assert la.candidate_urls(la.Options(), {}, s) == (
+        ["http://127.0.0.1:1"],
+        "agent.yaml gate_urls",
+    )
+    default = la.settings_from(_loader()())
     assert default.gate_urls == ["http://127.0.0.1:18100"]
     with pytest.raises(la.LaunchError):
         la.normalize_url("ftp://x")
@@ -353,7 +361,7 @@ def test_missing_token(claude_bin: Path, tmp_path: Path) -> None:
     with pytest.raises(la.LaunchError) as exc:
         la.run([], environ, load=_loader())
     assert exc.value.code == la.EXIT_USAGE
-    assert "LLM_GATE_TOKEN" in str(exc.value) and "agent.token_file" in str(exc.value)
+    assert "LLM_GATE_TOKEN" in str(exc.value) and "token_file" in str(exc.value)
 
 
 def test_token_from_legacy_variable_and_from_file(tmp_path: Path) -> None:
@@ -393,7 +401,7 @@ def test_unmapped_door_says_which_key_to_set(claude_bin: Path, tmp_path: Path) -
             la.run(["--gate", g.url], _environ(claude_bin, tmp_path), load=_loader())
         assert exc.value.code == la.EXIT_DOOR
         msg = str(exc.value)
-        assert "gateway.anthropic.models" in msg and "agent.claude.models" in msg
+        assert "gateway.anthropic.models" in msg and "claude.models in agent.yaml" in msg
         assert "gate-code-fast" in msg  # what the gate serves
         # the probe never had a model run: every request had an empty message list
         assert all(b["messages"] == [] for b in g.messages())
@@ -421,8 +429,8 @@ def test_partly_mapped_door_warns(
 
 def test_unknown_model_role_is_refused() -> None:
     with pytest.raises(la.LaunchError) as exc:
-        la.Settings.from_config(_loader(claude={"models": {"tiny": "x"}})("llm"))
-    assert "agent.claude.models.tiny" in str(exc.value)
+        la.settings_from(_loader(claude={"models": {"tiny": "x"}})())
+    assert "claude.models.tiny" in str(exc.value)
 
 
 # -- version, --check, --print-env ----------------------------------------------------------

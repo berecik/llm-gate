@@ -1,0 +1,1084 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""The cascade: each kind of compute for what it is good at.
+
+One policy, used by ``llm-gate code --cascade`` and by the gateway's MCP
+worker tools (``gateway/local_tools.py``). See docs/CASCADE.md.
+
+Levels
+
+* **0** — the project's checks (:mod:`.checks`): tests, linters, type
+  checkers. They judge every result first and cost nothing.
+* **1** — the own agent on the fast local model, headless, in a git worktree.
+* **1b** — the same session continued on the deep local model, when it answers.
+* **2** — a supervisor (Claude) debugs and fixes, with the whole trail.
+* **3** — a supervisor plans at the start of a large task and reviews at the
+  end of a risky or large change.
+
+The policy (thresholds under ``cascade:`` in ``agent.yaml``)
+
+* A local round = one worker run, then the checks. Passing checks end the
+  chain at that level unless a review trigger fires (risk patterns by path
+  and content, change size, a sampling rate); then level 3 reviews.
+* After ``escalate_after`` failed rounds at a level the chain climbs: 1 → 1b
+  → 2. Fix rounds carry the failing checks' output and resume the session.
+* The chain ends at the first supervisor that answers ``approve`` (a level-2
+  fix counts when the checks pass after it). A supervisor's ``changes`` go
+  back down to the lowest local level (``changes_to``) as a new round.
+* Bounds: ``max_rounds`` local rounds, ``max_supervisor_calls`` supervisor
+  calls, ``max_time_s`` wall time.
+* Cuts: a project whose class (manifest or ``privacy.projects``) is in
+  ``privacy.local_only`` never leaves the local levels unless the class is in
+  ``privacy.allow_cloud``; a supervisor that is out of budget, at its plan
+  limit or logged out ends the chain where it is. The result says the chain
+  was cut, and why.
+* Claude is reached on the subscription first (``claude -p``); the API key
+  only with ``api_backup: true``, under the ledger purpose ``cascade`` and its
+  own daily cap.
+"""
+
+from __future__ import annotations
+
+import os
+import random
+import re
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from llm_gate.agent.checks import (
+    Check,
+    CheckResult,
+    ChecksError,
+    all_pass,
+    discover,
+    failure_report,
+    run_checks,
+)
+from llm_gate.agent.client import ChatClient
+from llm_gate.agent.headless import (
+    RESULT_SCHEMA_VERSION,
+    Options,
+    SetupError,
+    build,
+    load_settings,
+)
+from llm_gate.agent.permissions import Policy, parse_rule
+from llm_gate.agent.settings import Settings, user_permissions_file
+from llm_gate.agent.supervisor import (
+    ApiSupervisor,
+    ClaudeCli,
+    Request,
+    Supervisor,
+    Verdict,
+)
+from llm_gate.agent.trace import Trace, subscription_calls_today
+from llm_gate.agent.workspace import Worktree, find_root
+
+#: Exit codes of ``llm-gate code --cascade``.
+CASCADE_EXIT = {"ok": 0, "failed": 1, "usage": 2, "unreviewed": 3}
+
+#: Risk areas: a change touching one of these (by path, or by a line it adds
+#: or removes) is reviewed at level 3 although its checks pass.
+DEFAULT_RISK: dict[str, dict[str, list[str]]] = {
+    "auth": {
+        "paths": [r"(^|/)(auth|login|session|permissions?|acl|oauth|jwt|crypto|security)\b"],
+        "content": [
+            r"\b(password|passwd|secret|api[_-]?key|jwt|bcrypt|argon2|hmac|csrf)\b",
+            r"\bauthori[sz]",
+            r"\bauthenticat",
+        ],
+    },
+    "money": {
+        "paths": [r"(^|/)(payments?|billing|invoices?|pricing|checkout|wallet|ledger)\b"],
+        "content": [r"\b(price|amount|currency|refund|invoice|charge|payment|balance)\b"],
+    },
+    "migrations": {
+        "paths": [r"(^|/)(migrations?|alembic)/", r"\.sql$"],
+        "content": [r"\b(ALTER|DROP|CREATE)\s+(TABLE|INDEX|COLUMN)\b"],
+    },
+    "deletion": {
+        "paths": [],
+        "content": [
+            r"\brm\s+-[a-zA-Z]*[rf]",
+            r"\bshutil\.rmtree\b",
+            r"\bos\.(remove|unlink|rmdir)\b",
+            r"\.unlink\(",
+            r"\bDELETE\s+FROM\b",
+            r"\bTRUNCATE\b",
+            r"\bremove_dir_all\b",
+        ],
+    },
+    "concurrency": {
+        "paths": [],
+        "content": [
+            r"\b(threading|multiprocessing|asyncio)\b",
+            r"\b(Lock|RLock|Semaphore|Mutex|RwLock|Condition)\b",
+            r"\bgo\s+func\b",
+            r"\bsync\.(Mutex|WaitGroup)\b",
+            r"\bAtomic\w*\b",
+        ],
+    },
+    "public_interface": {
+        "paths": [r"(^|/)(api|openapi|proto)\b", r"\.proto$", r"(^|/)__init__\.py$"],
+        # a signature removed or changed: a definition on a removed line
+        "content_removed": [
+            r"^\s*(def|class|async def)\s+[A-Za-z]",
+            r"^\s*pub\s+(fn|struct|enum|trait)\b",
+            r"^\s*export\s",
+            r"^\s*func\s+[A-Z]",
+        ],
+    },
+}
+
+
+# -- configuration ---------------------------------------------------------------------------
+
+
+@dataclass
+class CascadeConfig:
+    fast_model: str = "gate-code-fast"
+    deep_model: str = "gate-code"
+    max_rounds: int = 6
+    escalate_after: int = 2
+    max_supervisor_calls: int = 3
+    max_time_s: float = 3600.0
+    changes_to: str = "fast"
+    worker_max_steps: int = 40
+    worker_max_time_s: float = 900.0
+    checks_baseline: bool = True
+    checks_output_chars: int = 6000
+    plan_enabled: bool = True
+    plan_task_chars: int = 2000
+    review_enabled: bool = True
+    review_lines: int = 300
+    review_files: int = 10
+    review_sample_rate: float = 0.0
+    risk: dict[str, dict[str, list[str]]] = field(default_factory=lambda: dict(DEFAULT_RISK))
+    level2_model: str = "opus"
+    level2_edit: bool = True
+    level2_max_turns: int = 40
+    level2_timeout_s: float = 1200.0
+    level3_model: str = "fable"
+    level3_max_turns: int = 30
+    level3_timeout_s: float = 900.0
+    subscription_daily_calls: int = 40
+    claude_extra_args: list[str] = field(default_factory=list)
+    api_backup: bool = False
+    api_purpose: str = "cascade"
+    api_daily_usd: float = 1.0
+    api_level2_model: str = ""
+    api_level3_model: str = ""
+    api_max_tokens: int = 4096
+    privacy_manifest: str = ""
+    privacy_local_only: list[str] = field(default_factory=lambda: ["private", "client"])
+    privacy_allow_cloud: list[str] = field(default_factory=list)
+    privacy_projects: dict[str, str] = field(default_factory=dict)
+    mcp_roots: list[str] = field(default_factory=list)
+    mcp_max_steps: int = 30
+    mcp_max_time_s: float = 600.0
+
+    @classmethod
+    def from_config(cls, cfg: Mapping[str, Any] | None) -> CascadeConfig:
+        c = dict(cfg or {})
+        d = cls()
+
+        def sub(key: str) -> dict[str, Any]:
+            v = c.get(key) or {}
+            return dict(v) if isinstance(v, Mapping) else {}
+
+        models, worker, checks = sub("models"), sub("worker"), sub("checks")
+        plan, review, sup, api = sub("plan"), sub("review"), sub("supervisor"), sub("api")
+        privacy, mcp = sub("privacy"), sub("mcp")
+        l2 = dict(sup.get("level2") or {})
+        l3 = dict(sup.get("level3") or {})
+        api_models = dict(api.get("models") or {})
+        risk = review.get("risk")
+        return cls(
+            fast_model=str(models.get("fast", d.fast_model) or ""),
+            deep_model=str(models.get("deep", d.deep_model) or ""),
+            max_rounds=int(c.get("max_rounds", d.max_rounds)),
+            escalate_after=max(1, int(c.get("escalate_after", d.escalate_after))),
+            max_supervisor_calls=int(c.get("max_supervisor_calls", d.max_supervisor_calls)),
+            max_time_s=float(c.get("max_time_s", d.max_time_s)),
+            changes_to=str(c.get("changes_to", d.changes_to)),
+            worker_max_steps=int(worker.get("max_steps", d.worker_max_steps)),
+            worker_max_time_s=float(worker.get("max_time_s", d.worker_max_time_s)),
+            checks_baseline=bool(checks.get("baseline", d.checks_baseline)),
+            checks_output_chars=int(checks.get("output_chars", d.checks_output_chars)),
+            plan_enabled=bool(plan.get("enabled", d.plan_enabled)),
+            plan_task_chars=int(plan.get("task_chars", d.plan_task_chars)),
+            review_enabled=bool(review.get("enabled", d.review_enabled)),
+            review_lines=int(review.get("lines", d.review_lines)),
+            review_files=int(review.get("files", d.review_files)),
+            review_sample_rate=float(review.get("sample_rate", d.review_sample_rate)),
+            risk=dict(risk) if isinstance(risk, Mapping) else dict(DEFAULT_RISK),
+            level2_model=str(l2.get("model", d.level2_model) or ""),
+            level2_edit=bool(l2.get("edit", d.level2_edit)),
+            level2_max_turns=int(l2.get("max_turns", d.level2_max_turns)),
+            level2_timeout_s=float(l2.get("timeout_s", d.level2_timeout_s)),
+            level3_model=str(l3.get("model", d.level3_model) or ""),
+            level3_max_turns=int(l3.get("max_turns", d.level3_max_turns)),
+            level3_timeout_s=float(l3.get("timeout_s", d.level3_timeout_s)),
+            subscription_daily_calls=int(
+                sup.get("subscription_daily_calls", d.subscription_daily_calls)
+            ),
+            claude_extra_args=[str(a) for a in (sup.get("extra_args") or [])],
+            api_backup=bool(c.get("api_backup", d.api_backup)),
+            api_purpose=str(api.get("purpose", d.api_purpose)),
+            api_daily_usd=float(api.get("daily_usd", d.api_daily_usd)),
+            api_level2_model=str(api_models.get("level2", "") or ""),
+            api_level3_model=str(api_models.get("level3", "") or ""),
+            api_max_tokens=int(api.get("max_tokens", d.api_max_tokens)),
+            privacy_manifest=str(privacy.get("manifest", "") or ""),
+            privacy_local_only=[
+                str(x) for x in privacy.get("local_only", d.privacy_local_only) or []
+            ],
+            privacy_allow_cloud=[str(x) for x in privacy.get("allow_cloud") or []],
+            privacy_projects={str(k): str(v) for k, v in (privacy.get("projects") or {}).items()},
+            mcp_roots=[str(x) for x in mcp.get("roots") or []],
+            mcp_max_steps=int(mcp.get("max_steps", d.mcp_max_steps)),
+            mcp_max_time_s=float(mcp.get("max_time_s", d.mcp_max_time_s)),
+        )
+
+
+# -- privacy ---------------------------------------------------------------------------------
+
+
+def _inside(path: Path, base: Path) -> bool:
+    try:
+        path.relative_to(base)
+    except ValueError:
+        return False
+    return True
+
+
+def _real(p: str | Path) -> Path:
+    return Path(os.path.realpath(os.path.expanduser(os.path.expandvars(str(p)))))
+
+
+def classify_project(project: Path, cfg: CascadeConfig) -> tuple[str, str]:
+    """The project's privacy class and where it came from.
+
+    ``privacy.projects`` (path → class) first, then the project manifest
+    (``origin: client`` → ``client``; ``rag: private`` → ``private``;
+    ``rag: yes`` → ``shareable``; otherwise ``unmarked``). The deepest match
+    wins. A project in neither is ``unknown``."""
+    project = _real(project)
+    best: tuple[int, str, str] | None = None
+    for path, cls in cfg.privacy_projects.items():
+        p = _real(path)
+        if _inside(project, p) and (best is None or len(p.parts) > best[0]):
+            best = (len(p.parts), cls, f"agent.yaml cascade.privacy.projects[{path}]")
+    if best is not None:
+        return best[1], best[2]
+    from llm_gate import paths
+    from llm_gate.knowledge.manifest import load_manifest, local_host, map_path
+
+    mpath = (
+        _real(cfg.privacy_manifest)
+        if cfg.privacy_manifest
+        else paths.state_root() / "corpus" / "manifest.jsonl"
+    )
+    here = local_host()
+    for e in load_manifest(mpath):
+        local = map_path(e, {}, here)
+        if local is None:
+            continue
+        p = _real(local)
+        if not _inside(project, p) or (best is not None and len(p.parts) <= best[0]):
+            continue
+        if e.origin == "client":
+            cls = "client"
+        elif e.rag == "private":
+            cls = "private"
+        elif e.rag == "yes":
+            cls = "shareable"
+        else:
+            cls = "unmarked"
+        best = (len(p.parts), cls, f"manifest {mpath.name}: {e.id}")
+    if best is not None:
+        return best[1], best[2]
+    return "unknown", "in no manifest"
+
+
+def cloud_allowed(cls: str, cfg: CascadeConfig) -> bool:
+    return cls not in cfg.privacy_local_only or cls in cfg.privacy_allow_cloud
+
+
+# -- review triggers -------------------------------------------------------------------------
+
+
+def _diff_lines(diff: str) -> tuple[list[str], list[str]]:
+    added, removed = [], []
+    for line in diff.splitlines():
+        if line.startswith(("+++", "---")):
+            continue
+        if line.startswith("+"):
+            added.append(line[1:])
+        elif line.startswith("-"):
+            removed.append(line[1:])
+    return added, removed
+
+
+def review_triggers(
+    diff: str,
+    files: list[dict[str, str]],
+    cfg: CascadeConfig,
+    *,
+    rng: Callable[[], float] = random.random,
+) -> list[str]:
+    """Why a change whose checks pass should still be reviewed (empty = no
+    review): a risk area by path or content, its size, or the sample."""
+    out: list[str] = []
+    added, removed = _diff_lines(diff)
+    paths = [f["path"] for f in files]
+    for name, spec in cfg.risk.items():
+        hit = ""
+        for pat in spec.get("paths") or []:
+            rx = re.compile(pat, re.IGNORECASE)
+            if m := next((p for p in paths if rx.search(p)), None):
+                hit = f"path {m}"
+                break
+        if not hit:
+            for pat in spec.get("content") or []:
+                rx = re.compile(pat)
+                if any(rx.search(line) for line in (*added, *removed)):
+                    hit = f"content /{pat}/"
+                    break
+        if not hit:
+            for pat in spec.get("content_removed") or []:
+                rx = re.compile(pat)
+                if any(rx.search(line) for line in removed):
+                    hit = f"removed or changed definition /{pat}/"
+                    break
+        if not hit and name == "deletion" and any(f.get("change") == "deleted" for f in files):
+            hit = "a file is deleted"
+        if hit:
+            out.append(f"risk: {name} ({hit})")
+    n = len(added) + len(removed)
+    if cfg.review_lines and n >= cfg.review_lines:
+        out.append(f"size: {n} lines changed (review from {cfg.review_lines})")
+    if cfg.review_files and len(files) >= cfg.review_files:
+        out.append(f"size: {len(files)} files changed (review from {cfg.review_files})")
+    if cfg.review_sample_rate > 0 and rng() < cfg.review_sample_rate:
+        out.append(f"sample: {cfg.review_sample_rate:.0%} of changes are reviewed")
+    return out
+
+
+# -- the local worker ------------------------------------------------------------------------
+
+
+@dataclass
+class WorkerRun:
+    model: str
+    stop_reason: str
+    final: str = ""
+    error: str = ""
+    session: str = ""
+    steps: int = 0
+    tokens_in: int = 0
+    tokens_out: int = 0
+    seconds: float = 0.0
+    commands: list[dict[str, Any]] = field(default_factory=list)
+    refused: list[dict[str, Any]] = field(default_factory=list)
+    tool_calls: dict[str, int] = field(default_factory=dict)
+    tool_errors: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def unavailable(self) -> bool:
+        """The model never answered (unknown to the gate, no upstream)."""
+        return self.stop_reason == "upstream_error" and self.steps <= 1 and not self.commands
+
+
+@dataclass
+class LocalWorker:
+    """The own agent, headless, in-process (:func:`headless.build` +
+    :meth:`Agent.run`), one run per round. The session is resumed across
+    rounds and models, so a fix round sees the whole trail."""
+
+    settings_factory: Callable[[], Settings] = load_settings
+    client: ChatClient | None = None
+    session_dir: Path | None = None
+    allow: tuple[str, ...] = ()
+    deny: tuple[str, ...] = ()
+    knowledge_private: bool | None = None  # None = agent.yaml's choice
+
+    def run(
+        self,
+        root: Path,
+        task: str,
+        model: str,
+        *,
+        resume: str | None,
+        max_steps: int,
+        max_time: float,
+    ) -> WorkerRun:
+        s = self.settings_factory()
+        s.fallback_models = []  # the level is the model: no silent fallback
+        if self.knowledge_private is not None:
+            s.knowledge = {**s.knowledge, "include_private": self.knowledge_private}
+        opts = Options(
+            cwd=root,
+            model=model,
+            max_steps=max_steps,
+            max_time=max_time,
+            allow=self.allow,
+            deny=self.deny,
+            resume=resume,
+        )
+        started = time.monotonic()
+        built = build(
+            opts,
+            root,
+            interactive=False,
+            settings=s,
+            client=self.client,
+            session_dir=self.session_dir,
+        )
+        result = built.agent.run(task)
+        t = built.agent.totals
+        return WorkerRun(
+            model=built.agent.model,
+            stop_reason=result.stop_reason,
+            final=result.final,
+            error=result.error,
+            session=built.session.id,
+            steps=result.steps,
+            tokens_in=t.prompt_tokens,
+            tokens_out=t.completion_tokens,
+            seconds=round(time.monotonic() - started, 2),
+            commands=list(built.ctx.commands),
+            refused=list(built.agent.refused),
+            tool_calls=dict(t.tool_calls),
+            tool_errors=dict(t.tool_errors),
+        )
+
+
+# -- prompts for the local rounds ------------------------------------------------------------
+
+
+def first_prompt(task: str, checks: list[Check], steps: list[str]) -> str:
+    out = [task.strip()]
+    if steps:
+        out.append("A plan to follow:\n" + "\n".join(f"{i}. {s}" for i, s in enumerate(steps, 1)))
+    if checks:
+        out.append(
+            "When you are done, the project's checks will be run: "
+            + "; ".join(c.command for c in checks)
+            + ". Run them yourself before you finish if you can. Do not weaken, skip or "
+            "delete tests to make them pass."
+        )
+    return "\n\n".join(out)
+
+
+def fix_prompt(results: list[CheckResult], note: str = "") -> str:
+    lead = note or "The project's checks fail after your change."
+    return (
+        f"{lead}\n\n{failure_report(results)}\n\nFind the cause and fix it. Do not weaken, "
+        "skip or delete tests. Finish with a short summary of what you changed."
+    )
+
+
+def changes_prompt(changes: list[str], who: str) -> str:
+    items = "\n".join(f"- {c}" for c in changes)
+    return (
+        f"{who} asked for these changes:\n{items}\n\nMake them, run the checks, and finish "
+        "with a short summary."
+    )
+
+
+# -- the cascade -----------------------------------------------------------------------------
+
+
+@dataclass
+class CascadeResult:
+    data: dict[str, Any]
+
+    @property
+    def status(self) -> str:
+        return str(self.data["status"])
+
+    @property
+    def exit_code(self) -> int:
+        return int(self.data["exit_code"])
+
+
+class _End(Exception):
+    def __init__(self, level: str, reason: str, cut: dict[str, str] | None = None) -> None:
+        super().__init__(reason)
+        self.level = level
+        self.reason = reason
+        self.cut = cut
+
+
+@dataclass
+class Cascade:
+    """One cascade run over ``project``. ``local_only`` stops at the local
+    levels (the MCP worker tools); ``supervisors`` replaces the built ones
+    (tests)."""
+
+    project: Path
+    cfg: CascadeConfig
+    worker: LocalWorker = field(default_factory=LocalWorker)
+    settings: Settings | None = None
+    local_only: bool = False
+    plan: bool | None = None  # None = by the task's size
+    supervisors: dict[str, list[Supervisor]] | None = None
+    trace_dir: Path | None = None
+    rng: Callable[[], float] = random.random
+    clock: Callable[[], float] = time.monotonic
+    worktree_link: list[str] | None = None
+    keep_worktree: bool = False
+    extra_checks: list[Check] = field(default_factory=list)  # run after the discovered ones
+
+    # -- building ------------------------------------------------------------------------
+    def _supervisors(self, level: str) -> list[Supervisor]:
+        if self.supervisors is not None:
+            return list(self.supervisors.get(level, []))
+        s = self.settings or load_settings()
+        two = level == "2"
+        out: list[Supervisor] = [
+            ClaudeCli(
+                command=s.gate.command,
+                timeout_s=self.cfg.level2_timeout_s if two else self.cfg.level3_timeout_s,
+                max_turns=self.cfg.level2_max_turns if two else self.cfg.level3_max_turns,
+                extra_args=list(self.cfg.claude_extra_args),
+            )
+        ]
+        if self.cfg.api_backup:
+            from llm_gate.routing.cloud_budget import CloudBudget
+
+            out.append(
+                ApiSupervisor(
+                    budget=CloudBudget.from_config(),
+                    purpose=self.cfg.api_purpose,
+                    daily_cap_usd=self.cfg.api_daily_usd,
+                    model=self.cfg.api_level2_model if two else self.cfg.api_level3_model,
+                    max_tokens=self.cfg.api_max_tokens,
+                )
+            )
+        return out
+
+    # -- running -------------------------------------------------------------------------
+    def run(self, task: str) -> CascadeResult:
+        started = self.clock()
+        project = find_root(self.project)
+        s = self.settings or load_settings()
+        trace = Trace(directory=self.trace_dir)
+        link = s.worktree_link if self.worktree_link is None else self.worktree_link
+        wt = Worktree.create(project, f"cascade-{trace.id}", link)
+        try:
+            return self._run(task, project, s, trace, wt, started)
+        finally:
+            if not self.keep_worktree:
+                wt.remove()
+
+    def _policy(self, root: Path, s: Settings) -> Policy:
+        try:
+            policy = Policy.load(root, s.permissions, user_permissions_file())
+        except ValueError as exc:
+            raise SetupError(f"permissions: {exc}") from exc
+        for verdict, rules in (("allow", self.worker.allow), ("deny", self.worker.deny)):
+            for text in rules:
+                kind, pattern = parse_rule(text)
+                (policy.grant if verdict == "allow" else policy.forbid)(kind, pattern)
+        return policy
+
+    def _run(
+        self, task: str, project: Path, s: Settings, trace: Trace, wt: Worktree, started: float
+    ) -> CascadeResult:
+        cfg = self.cfg
+        root = wt.path
+        policy = self._policy(root, s)
+        try:
+            checks, checks_source = discover(root)
+        except ChecksError as exc:
+            raise SetupError(str(exc)) from exc
+        known = {c.command for c in checks}
+        checks = checks + [c for c in self.extra_checks if c.command not in known]
+        privacy, privacy_why = classify_project(project, cfg)
+        cloud = not self.local_only and cloud_allowed(privacy, cfg)
+        trace.write(
+            {
+                "type": "start",
+                "id": trace.id,
+                "task": task[:200],
+                "project": str(project),
+                "privacy": privacy,
+                "checks": [c.command for c in checks],
+                "checks_source": checks_source,
+                "local_only": self.local_only,
+            }
+        )
+        st = _State(task=task)
+        deadline = time.monotonic() + cfg.max_time_s
+
+        def checks_now(role: str = "checks") -> list[CheckResult]:
+            t0 = time.monotonic()
+            res = run_checks(
+                checks, root, policy, output_chars=cfg.checks_output_chars, deadline=deadline
+            )
+            verdict = "pass" if all_pass(res) else "fail"
+            trace.hop(
+                level="0",
+                role=role,
+                verdict=verdict if checks else "none",
+                seconds=round(time.monotonic() - t0, 2),
+                detail=", ".join(f"{r.name}:{r.status}" for r in res),
+            )
+            return res
+
+        def cut_reason(why_local: str) -> dict[str, str]:
+            if self.local_only:
+                return {"kind": "local_only", "why": why_local}
+            return {
+                "kind": "privacy",
+                "why": f"project class {privacy!r} ({privacy_why}) stays on the local levels "
+                "(cascade.privacy.local_only)",
+            }
+
+        def supervise(level: str, req: Request) -> Verdict:
+            """The subscription first, then the API backup (when enabled)."""
+            last = Verdict("unavailable", detail="no supervisor configured")
+            for sup in self._supervisors(level):
+                if (
+                    sup.route == "subscription"
+                    and cfg.subscription_daily_calls
+                    and subscription_calls_today(self.trace_dir) >= cfg.subscription_daily_calls
+                ):
+                    last = Verdict(
+                        "budget",
+                        route="subscription",
+                        detail=f"{cfg.subscription_daily_calls} subscription calls today "
+                        "(cascade.supervisor.subscription_daily_calls)",
+                    )
+                    trace.hop(
+                        level=level,
+                        role=req.mode,
+                        route="subscription",
+                        verdict="budget",
+                        detail=last.detail,
+                    )
+                    continue
+                v = sup.ask(req)
+                st.supervisor_calls += 1
+                trace.hop(
+                    level=level,
+                    role=req.mode,
+                    model=v.model or req.model,
+                    route=v.route or sup.route,
+                    tokens_in=v.tokens_in,
+                    tokens_out=v.tokens_out,
+                    usd=v.usd,
+                    usd_notional=v.usd_notional,
+                    verdict=v.outcome,
+                    seconds=v.seconds,
+                    detail=v.summary or v.detail or "; ".join(v.changes)[:300],
+                )
+                if v.outcome in ("limit", "auth"):
+                    st.notices.append(
+                        f"Claude ({v.route}) could not be used: "
+                        + (
+                            "the plan's usage limit is reached"
+                            if v.outcome == "limit"
+                            else "Claude Code is not logged in"
+                        )
+                        + (f" ({v.detail[:200]})" if v.detail else "")
+                    )
+                if v.available:
+                    return v
+                last = v
+            return last
+
+        def unavailable_cut(v: Verdict) -> dict[str, str]:
+            kind = "budget" if v.outcome == "budget" else "supervisor"
+            return {"kind": kind, "why": f"{v.outcome}: {v.detail}"[:400]}
+
+        local_levels = [("1", cfg.fast_model)]
+        if cfg.deep_model and cfg.deep_model != cfg.fast_model:
+            local_levels.append(("1b", cfg.deep_model))
+        changes_idx = 1 if cfg.changes_to == "deep" and len(local_levels) > 1 else 0
+
+        def review_or_end(level: str, triggers: list[str], results: list[CheckResult]) -> None:
+            """Checks pass at ``level``: end here, or have level 3 review."""
+            if not triggers or not cfg.review_enabled:
+                raise _End(level, "checks pass")
+            st.review_wanted = triggers
+            if not cloud:
+                raise _End(
+                    level,
+                    "checks pass; review wanted but not allowed",
+                    cut_reason("a local-only run (--local-only, or an MCP worker tool)"),
+                )
+            if st.supervisor_calls >= cfg.max_supervisor_calls:
+                raise _End(
+                    level,
+                    "checks pass; review wanted",
+                    {"kind": "rounds", "why": "max_supervisor_calls reached"},
+                )
+            diff, _ = wt.diff()
+            v = supervise(
+                "3",
+                Request(
+                    "review",
+                    task,
+                    root,
+                    diff,
+                    results,
+                    list(st.trail),
+                    triggers,
+                    model=cfg.level3_model,
+                ),
+            )
+            if v.outcome == "approve":
+                st.reviewed = True
+                raise _End("3", "approved by the reviewer")
+            if v.outcome == "changes":
+                st.trail.append(f"level 3 review asked for: {'; '.join(v.changes)[:500]}")
+                st.prompt = changes_prompt(v.changes, "The reviewer")
+                st.level_idx, st.fails = changes_idx, 0
+                return
+            raise _End(level, "checks pass; review wanted", unavailable_cut(v))
+
+        # level 0 before anything: what fails already
+        if checks and cfg.checks_baseline:
+            st.before = checks_now("baseline")
+
+        # level 3 plan for a large task
+        want_plan = (
+            self.plan
+            if self.plan is not None
+            else (cfg.plan_enabled and len(task) >= cfg.plan_task_chars)
+        )
+        if want_plan and cloud and st.supervisor_calls < cfg.max_supervisor_calls:
+            v = supervise("3", Request("plan", task, root, model=cfg.level3_model))
+            if v.outcome == "plan":
+                st.steps = v.steps
+                st.trail.append(f"level 3 plan: {len(v.steps)} steps")
+        st.prompt = first_prompt(task, checks, st.steps)
+
+        results: list[CheckResult] = []
+        end: _End
+        try:
+            while True:
+                if st.rounds >= cfg.max_rounds:
+                    raise _End(
+                        local_levels[st.level_idx][0],
+                        "round limit",
+                        {"kind": "rounds", "why": f"max_rounds {cfg.max_rounds} reached"},
+                    )
+                if self.clock() - started > cfg.max_time_s:
+                    raise _End(
+                        local_levels[st.level_idx][0],
+                        "time limit",
+                        {"kind": "time", "why": f"max_time_s {cfg.max_time_s:g} reached"},
+                    )
+                alive = [i for i, (lv, _) in enumerate(local_levels) if lv not in st.dead]
+                if not alive:
+                    raise _End(
+                        local_levels[st.level_idx][0],
+                        "no local model answers",
+                        {"kind": "local", "why": "; ".join(st.trail[-2:])[:400]},
+                    )
+                if st.level_idx not in alive:
+                    later = [i for i in alive if i > st.level_idx]
+                    st.level_idx = later[0] if later else alive[0]
+                level, model = local_levels[st.level_idx]
+                wr = self.worker.run(
+                    root,
+                    st.prompt,
+                    model,
+                    resume=st.session,
+                    max_steps=self.worker_steps(),
+                    max_time=min(cfg.worker_max_time_s, max(30.0, deadline - time.monotonic())),
+                )
+                st.rounds += 1
+                st.add(wr)
+                trace.hop(
+                    level=level,
+                    role="worker",
+                    model=wr.model,
+                    tokens_in=wr.tokens_in,
+                    tokens_out=wr.tokens_out,
+                    verdict=wr.stop_reason,
+                    seconds=wr.seconds,
+                    detail=wr.error or wr.final[:200],
+                )
+                nxt = [
+                    i
+                    for i, (lv, _) in enumerate(local_levels)
+                    if i > st.level_idx and lv not in st.dead
+                ]
+                if wr.unavailable:
+                    st.dead.add(level)
+                    st.trail.append(f"level {level} ({model}) did not answer: {wr.error[:200]}")
+                    if nxt:
+                        st.level_idx, st.fails = nxt[0], 0
+                        continue
+                    if not st.session:  # no local model has worked on it at all
+                        raise _End(
+                            level,
+                            "no local model answers",
+                            {"kind": "local", "why": wr.error[:300]},
+                        )
+                    results = st.last_checks  # the state the earlier rounds left
+                else:
+                    st.session = wr.session or st.session
+                    results = checks_now()
+                    st.last_checks = results
+                    passed = all_pass(results) if checks else wr.stop_reason == "done"
+                    if passed:
+                        diff, files = wt.diff()
+                        review_or_end(
+                            level, review_triggers(diff, files, cfg, rng=self.rng), results
+                        )
+                        continue
+                    st.fails += 1
+                    failing = ", ".join(r.name for r in results if not r.ok) or wr.stop_reason
+                    st.trail.append(
+                        f"round {st.rounds}, level {level} ({wr.model}): {wr.stop_reason}; "
+                        f"failing: {failing}"
+                    )
+                    st.prompt = (
+                        fix_prompt(results)
+                        if checks
+                        else "You did not finish the task. Continue it and finish with a summary."
+                    )
+                    if st.fails < cfg.escalate_after:
+                        continue
+                    if nxt:
+                        st.level_idx, st.fails = nxt[0], 0
+                        continue
+                # level 2
+                if not cloud:
+                    raise _End(
+                        level,
+                        "local levels could not make the checks pass",
+                        cut_reason("a local-only run (--local-only, or an MCP worker tool)"),
+                    )
+                if st.supervisor_calls >= cfg.max_supervisor_calls:
+                    raise _End(
+                        level,
+                        "local levels could not make the checks pass",
+                        {"kind": "rounds", "why": "max_supervisor_calls reached"},
+                    )
+                diff, _ = wt.diff()
+                v = supervise(
+                    "2",
+                    Request(
+                        "fix",
+                        task,
+                        root,
+                        diff,
+                        results,
+                        list(st.trail),
+                        allow_edits=cfg.level2_edit,
+                        check_commands=[c.command for c in checks],
+                        model=cfg.level2_model,
+                    ),
+                )
+                if not v.available:
+                    raise _End(
+                        level, "local levels could not make the checks pass", unavailable_cut(v)
+                    )
+                after = checks_now() if cfg.level2_edit else results
+                st.last_checks = after
+                if v.outcome == "approve" and (all_pass(after) if checks else True):
+                    st.trail.append(f"level 2 fixed it: {v.summary[:300]}")
+                    diff, files = wt.diff()
+                    trig = review_triggers(diff, files, cfg, rng=self.rng)
+                    if not trig:
+                        raise _End("2", "fixed by the supervisor; checks pass")
+                    review_or_end("2", trig, after)
+                    continue
+                if v.outcome == "changes":
+                    st.trail.append(f"level 2 asked for: {'; '.join(v.changes)[:500]}")
+                    st.prompt = changes_prompt(v.changes, "A senior engineer")
+                else:
+                    st.trail.append("level 2's own fix did not make the checks pass")
+                    st.prompt = fix_prompt(
+                        after, "A senior engineer tried a fix; the checks still fail."
+                    )
+                st.level_idx, st.fails = changes_idx, 0
+        except _End as e:
+            end = e
+        diff, files = wt.diff()
+        final_checks = st.last_checks or results
+        ok = all_pass(final_checks) if checks else bool(st.workers and st.last_stop == "done")
+        if not ok:
+            status = "failed"
+        elif st.review_wanted and not st.reviewed and end.cut is not None:
+            status = "unreviewed"
+        else:
+            status = "ok"
+        code = CASCADE_EXIT[status]
+        chain_end = {"level": end.level, "reason": end.reason, "cut": end.cut}
+        hops = [r for r in _read_trace(trace) if r.get("type") == "hop"]
+        rec_end = trace.write(
+            {
+                "type": "end",
+                "status": status,
+                "chain_end": chain_end,
+                "rounds": st.rounds,
+                "supervisor_calls": st.supervisor_calls,
+                "usd": round(sum(float(h.get("usd") or 0) for h in hops), 6),
+                "wall_s": round(self.clock() - started, 2),
+            }
+        )
+        by_level: dict[str, dict[str, Any]] = {}
+        for h in hops:
+            row = by_level.setdefault(
+                str(h.get("level")),
+                {"hops": 0, "tokens_in": 0, "tokens_out": 0, "usd": 0.0, "usd_notional": 0.0},
+            )
+            row["hops"] += 1
+            row["tokens_in"] += int(h.get("tokens_in") or 0)
+            row["tokens_out"] += int(h.get("tokens_out") or 0)
+            row["usd"] = round(row["usd"] + float(h.get("usd") or 0), 6)
+            row["usd_notional"] = round(row["usd_notional"] + float(h.get("usd_notional") or 0), 6)
+        data = {
+            "version": RESULT_SCHEMA_VERSION,
+            "kind": "cascade",
+            "cascade": trace.id,
+            "session": st.session,
+            "status": status,
+            "stop_reason": end.reason,
+            "exit_code": code,
+            "error": "" if ok else end.reason,
+            "final": st.final,
+            "model": st.model,
+            "project": str(project),
+            "worktree": {"path": str(root), "kept": self.keep_worktree},
+            "files_changed": files,
+            "diff": diff,
+            "commands": st.commands,
+            "refused": st.refused,
+            "todos": [],
+            "steps": st.steps_total,
+            "tokens": {
+                "prompt": st.tokens_in,
+                "completion": st.tokens_out,
+                "total": st.tokens_in + st.tokens_out,
+            },
+            "tool_calls": st.tool_calls,
+            "tool_errors": st.tool_errors,
+            "wall_s": rec_end["wall_s"],
+            # the cascade's own fields
+            "levels": hops,
+            "by_level": by_level,
+            "chain_end": chain_end,
+            "privacy": {"class": privacy, "source": privacy_why, "cloud_allowed": cloud},
+            "checks": [r.as_dict() for r in final_checks],
+            "checks_before": [r.as_dict() for r in st.before],
+            "checks_source": checks_source,
+            "plan": st.steps,
+            "review": {"wanted": st.review_wanted, "done": st.reviewed},
+            "rounds": st.rounds,
+            "supervisor_calls": st.supervisor_calls,
+            "cost": {
+                "usd": rec_end["usd"],
+                "usd_notional": round(sum(float(h.get("usd_notional") or 0) for h in hops), 6),
+            },
+            "notices": st.notices,
+            "trail": st.trail,
+        }
+        return CascadeResult(data)
+
+    def worker_steps(self) -> int:
+        return self.cfg.worker_max_steps
+
+
+def _read_trace(trace: Trace) -> list[dict[str, Any]]:
+    from llm_gate.agent.trace import read
+
+    return read(trace.path)
+
+
+@dataclass
+class _State:
+    task: str
+    prompt: str = ""
+    session: str | None = None
+    level_idx: int = 0
+    fails: int = 0
+    rounds: int = 0
+    supervisor_calls: int = 0
+    trail: list[str] = field(default_factory=list)
+    steps: list[str] = field(default_factory=list)
+    notices: list[str] = field(default_factory=list)
+    dead: set[str] = field(default_factory=set)
+    before: list[CheckResult] = field(default_factory=list)
+    last_checks: list[CheckResult] = field(default_factory=list)
+    review_wanted: list[str] = field(default_factory=list)
+    reviewed: bool = False
+    workers: int = 0
+    last_stop: str = ""
+    final: str = ""
+    model: str = ""
+    tokens_in: int = 0
+    tokens_out: int = 0
+    steps_total: int = 0
+    commands: list[dict[str, Any]] = field(default_factory=list)
+    refused: list[dict[str, Any]] = field(default_factory=list)
+    tool_calls: dict[str, int] = field(default_factory=dict)
+    tool_errors: dict[str, int] = field(default_factory=dict)
+
+    def add(self, wr: WorkerRun) -> None:
+        self.workers += 1
+        self.last_stop = wr.stop_reason
+        if wr.final:
+            self.final = wr.final
+        self.model = wr.model
+        self.tokens_in += wr.tokens_in
+        self.tokens_out += wr.tokens_out
+        self.steps_total += wr.steps
+        self.commands += wr.commands
+        self.refused += wr.refused
+        for k, v in wr.tool_calls.items():
+            self.tool_calls[k] = self.tool_calls.get(k, 0) + v
+        for k, v in wr.tool_errors.items():
+            self.tool_errors[k] = self.tool_errors.get(k, 0) + v
+
+
+def apply_diff(project: Path, diff: str) -> str:
+    """``git apply`` the cascade's diff to the project's working tree; returns
+    an error message, or ``""``."""
+    if not diff.strip():
+        return ""
+    import subprocess
+
+    r = subprocess.run(
+        ["git", "apply", "--whitespace=nowarn", "-"],
+        cwd=project,
+        input=diff,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+    return "" if r.returncode == 0 else (r.stderr.strip() or f"git apply: exit {r.returncode}")
+
+
+def config_from(settings: Settings) -> CascadeConfig:
+    return CascadeConfig.from_config(settings.raw.get("cascade"))
+
+
+__all__ = [
+    "CASCADE_EXIT",
+    "DEFAULT_RISK",
+    "Cascade",
+    "CascadeConfig",
+    "CascadeResult",
+    "LocalWorker",
+    "WorkerRun",
+    "apply_diff",
+    "changes_prompt",
+    "classify_project",
+    "cloud_allowed",
+    "config_from",
+    "first_prompt",
+    "fix_prompt",
+    "review_triggers",
+]

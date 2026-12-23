@@ -1,0 +1,272 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+# The cascade: `llm-gate code --cascade`
+
+Each kind of compute for what it is good at. The project's own checks judge
+every result first and cost nothing; the local models do the work; Claude is
+called only when the local levels are stuck, when a large task needs a plan,
+or when a change is risky enough to deserve a second pair of eyes — and then
+on your Claude subscription first. One policy (`llm_gate.agent.cascade`) is
+used by the command line and by the gateway's MCP worker tools.
+
+```sh
+llm-gate code --cascade -p "fix the failing test in tests/test_money.py"
+llm-gate code --cascade -p "…" --output json      # the result as JSON (§7)
+llm-gate code --cascade -p "…" --apply            # apply the diff when the checks pass
+llm-gate code --cascade -p "…" --plan             # have level 3 plan first
+llm-gate code --cascade -p "…" --local-only       # never call Claude
+llm-gate code cost                                # what the cascade used, per level
+llm-gate code trace                               # the last cascade, hop by hop
+```
+
+The work happens in a fresh git worktree of the project (uncommitted changes
+included, as `--worktree` does, [CODING-AGENT.md](CODING-AGENT.md) §7). Your
+working tree is untouched unless you pass `--apply`.
+
+## 1. Levels
+
+| Level | Who | What it does | Costs |
+|---|---|---|---|
+| 0 | the project's checks | tests, linters, type checkers; judge every round | nothing |
+| 1 | the own agent on the fast local model (`cascade.models.fast`) | does the task, then fix rounds with the failing output | local compute |
+| 1b | the same session on the deep local model (`cascade.models.deep`), when it answers | takes over when level 1 is stuck | local compute |
+| 2 | Claude (`cascade.supervisor.level2.model`, default `opus`) | debugs and fixes with the whole trail of earlier rounds | subscription (or the API backup) |
+| 3 | Claude (`cascade.supervisor.level3.model`, default `fable`) | plans a large task at the start; reviews a risky or large change at the end | subscription (or the API backup) |
+
+**Level 0 — the checks.** From `.llm-gate/checks.yaml` in the project:
+
+```yaml
+checks:
+  - name: tests
+    command: python -m pytest -q
+    timeout_s: 600
+  - name: lint
+    command: ruff check .
+```
+
+or, without that file, detected: a `Makefile` with a `check` target
+(`make check`), else its `lint` and `test` targets; `pyproject.toml` (`ruff
+check .` with `[tool.ruff]`, `mypy` with `[tool.mypy]`, `pytest -q` with
+`[tool.pytest.ini_options]` or a `tests/` folder — the project's
+`.venv/bin/` copy when the worktree has one, see `worktree.link`);
+`package.json` (`npm run lint`, `npm test`); `Cargo.toml` (`cargo test`);
+`go.mod` (`go vet ./...`, `go test ./...`). A project without checks is
+judged by the worker finishing its task.
+
+Checks go through the **same permission policy** as the agent's `bash` tool
+([CODING-AGENT.md](CODING-AGENT.md) §3). Nobody is asked during a cascade, so a
+check the rules do not allow is *refused* — reported, not run — and counts as
+not passed. Allow it in your rules or with `--allow 'bash:COMMAND'`. Each
+check's output is kept trimmed (`cascade.checks.output_chars`, head and tail).
+
+## 2. The policy
+
+| Rule | Default (`agent.yaml`) | |
+|---|---|---|
+| Baseline checks | `cascade.checks.baseline: true` | run once before any work, reported as `checks_before` |
+| Plan first | `plan.enabled: true`, `plan.task_chars: 2000` | a task text this long (or `--plan`) is planned at level 3; the steps go into the worker's prompt |
+| Stop at a local level | — | the checks pass and no review trigger fires |
+| Escalate | `escalate_after: 2` | after this many failed rounds at a level: 1 → 1b → 2 (a level whose model does not answer is skipped) |
+| Fix rounds | — | carry the failing checks' output and resume the same session |
+| Review triggers | `review.lines: 300`, `review.files: 10`, `review.sample_rate: 0.0`, the risk areas below | a change whose checks pass goes to level 3 for review when any fires |
+| Stop rule | — | the chain ends at the first supervisor that answers `approve`; a level-2 fix counts when the checks pass after it |
+| Changes go down | `changes_to: fast` | a supervisor's `changes` become a new round at the lowest local level (`deep` to start at 1b) |
+| Round bound | `max_rounds: 6` | local rounds in all |
+| Supervisor bound | `max_supervisor_calls: 3` | plan, fix and review calls in all |
+| Time bound | `max_time_s: 3600`; per round `worker.max_time_s: 900`, `worker.max_steps: 40` | |
+| Privacy cut | `privacy.local_only: [private, client]`, `privacy.allow_cloud: []` | §4 |
+| Budget cut | `supervisor.subscription_daily_calls: 40`; `api.daily_usd: 1.0` and the overall Claude budget | §5 |
+
+**Risk areas** (`cascade.review.risk`; a mapping there replaces the built-in
+list): a change matches when a changed path matches one of `paths`, an added
+or removed line matches one of `content`, or a removed line matches one of
+`content_removed` (all regular expressions).
+
+| Area | Paths | Content |
+|---|---|---|
+| `auth` | `auth`, `login`, `session`, `permission(s)`, `acl`, `oauth`, `jwt`, `crypto`, `security` | passwords, secrets, API keys, JWT, bcrypt/argon2, HMAC, CSRF, authorization, authentication |
+| `money` | `payment(s)`, `billing`, `invoice(s)`, `pricing`, `checkout`, `wallet`, `ledger` | price, amount, currency, refund, invoice, charge, payment, balance |
+| `migrations` | `migration(s)/`, `alembic/`, `*.sql` | `ALTER`/`DROP`/`CREATE TABLE`/`INDEX`/`COLUMN` |
+| `deletion` | a deleted file | `rm -r`/`-f`, `shutil.rmtree`, `os.remove`/`unlink`/`rmdir`, `.unlink(`, `DELETE FROM`, `TRUNCATE`, `remove_dir_all` |
+| `concurrency` | — | threading, multiprocessing, asyncio, locks and semaphores, `go func`, `sync.Mutex`/`WaitGroup`, atomics |
+| `public_interface` | `api`, `openapi`, `proto`, `*.proto`, `__init__.py` | a removed or changed definition (`def`, `class`, `pub fn`/`struct`/`enum`/`trait`, `export`, exported Go `func`) |
+
+The result says how the chain ended: `chain_end = {level, reason, cut}`, with
+`cut = {kind, why}` when it stopped short — `privacy`, `budget`,
+`supervisor` (a plan limit, no login, a timeout, an unusable answer),
+`rounds`, `time`, `local` (no local model answered) or `local_only`.
+
+| `status` | exit code | |
+|---|---|---|
+| `ok` | 0 | the checks pass (and a wanted review approved, or none wanted) |
+| `failed` | 1 | the checks still fail where the chain ended |
+| — | 2 | bad options or configuration (no git repository, unreadable `checks.yaml`) |
+| `unreviewed` | 3 | the checks pass, a review was wanted but the chain was cut before it |
+
+## 3. Reaching Claude: subscription first
+
+**The subscription route** runs the installed Claude Code as a child process
+in the cascade's worktree. The command line (the prompt goes in on standard
+input):
+
+```
+claude -p --output-format json --json-schema '<the verdict schema>'
+       --max-turns N --no-session-persistence --restricted
+       --tools Read,Glob,Grep --allowedTools Read,Glob,Grep
+       --disallowedTools 'mcp__*,WebFetch,WebSearch' --strict-mcp-config
+       --permission-mode dontAsk --permission-prompts none
+       --model <opus | fable | the configured name>  [supervisor.extra_args…]
+```
+
+A level-2 fix run (`supervisor.level2.edit: true`) gets `--tools
+Read,Glob,Grep,Edit,Write,Bash` and `--allowedTools` with `Edit`, `Write` and
+`Bash(<check command>)` / `Bash(<check command> *)` for each of the project's
+checks — it may edit the worktree and run the checks, nothing else. What the
+flags do, from Claude Code's CLI reference and headless guide
+(code.claude.com/docs/en/cli-reference, /headless): `--restricted` removes the
+command-running tools and WebFetch unless `--tools` names them, confines the
+file tools to the working directory, loads only managed settings and
+`--settings` (so neither a user `apiKeyHelper` nor a project's hooks apply),
+and refuses `bypassPermissions`; `dontAsk` denies every call not pre-allowed;
+`--permission-prompts none` lets nothing wait for a person; `--json-schema`
+puts the verdict in `structured_output`; `--max-turns` bounds the run.
+
+Its **environment** is yours minus every API key, provider switch and gateway
+variable: every `ANTHROPIC_*` variable (keys, `ANTHROPIC_BASE_URL`,
+`ANTHROPIC_AUTH_TOKEN`, model overrides), every `CLAUDE_CODE_USE_*`, every
+`LLM_GATE_*` and `BLAZEN_*`, `OPENAI_API_KEY`, `CHAT_GPT_KEY`, the Bedrock /
+Vertex / Foundry credentials (the launcher's removal list,
+`launcher.REMOVED_VARS`). The subscription's own `CLAUDE_CODE_OAUTH_TOKEN`
+(from `claude setup-token`) is kept; `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`
+is set. So the child can only use your subscription login.
+
+The fixed prompt asks for **one JSON verdict**: `{"verdict": "approve"}`, or
+`{"verdict": "changes", "changes": ["…"]}` (each item an instruction a
+smaller model can carry out), or in plan mode `{"verdict": "plan", "steps":
+["…"]}`. It carries the task, why a review was triggered, the trail of earlier
+rounds, the checks with their failing output and the diff — all passed through
+the secret redactor first. The answer is read from `structured_output`, else
+from the last JSON object in the text (code fences and prose around it are
+tolerated); anything else is `garbage`. `is_error` with a usage-limit message
+is `limit`, a missing login is `auth`; a run past its timeout is stopped
+(`timeout`). None of these is a verdict: the API backup is tried when it is
+enabled, otherwise the chain ends where it is (`cut.kind: supervisor`), and a
+limit or a missing login is listed under `notices` for you.
+
+**The API backup** (`cascade.api_backup: true`, off by default) makes one
+Messages API call through llm-gate's Claude backend with `ANTHROPIC_API_KEY`
+— never the subscription's credentials. It has no tools: it reads the diff and
+the check output and answers with a verdict (changes go down to the local
+levels). Before each call the cascade checks the ledger: today's spend under
+the purpose `cascade` plus an upper estimate of the call must stay under
+`api.daily_usd`, and the overall Claude budget (`llm.yaml budget`) must allow
+it; after the call the tokens and dollars are recorded under that purpose.
+
+**Honest limits.**
+
+* The subscription route depends on the installed Claude Code and its flags
+  (checked with 2.1.357); a newer version may rename or change them. Its
+  usage-limit and login messages are recognised by their wording.
+* A subscription call is not billed per call, but it uses your plan's usage
+  limits; `supervisor.subscription_daily_calls` caps how many the cascade may
+  make in a day. `total_cost_usd` from Claude Code is recorded as
+  `usd_notional` (what the same call would cost on the API), not as spend.
+* Settings that Claude Code always loads (managed settings) still apply.
+* A level-2 run that edits the worktree also runs the project's checks, which
+  run the project's code with your rights.
+
+## 4. Privacy
+
+The project's class comes from `cascade.privacy.projects` (path → class, the
+deepest match wins), else from the project manifest
+([KNOWLEDGE.md](KNOWLEDGE.md), `privacy.manifest`, default
+`<state>/corpus/manifest.jsonl`): `origin: client` → `client`, `rag: private`
+→ `private`, `rag: yes` → `shareable`, other entries → `unmarked`; a project in
+neither is `unknown`. A class in `privacy.local_only` (default `private` and
+`client`) ends at the local levels — no plan, no fix, no review is sent to
+Claude — unless the class is also in `privacy.allow_cloud`. The result says
+so: `chain_end.cut = {kind: privacy, why: …}` and `privacy = {class, source,
+cloud_allowed}`.
+
+The local workers search the knowledge base with private passages allowed (the
+models are local); nothing the supervisor sees comes from the knowledge base.
+
+## 5. Configuration — `agent.yaml`, `cascade:`
+
+| Key | Default | |
+|---|---|---|
+| `models.fast`, `models.deep` | `gate-code-fast`, `gate-code` | levels 1 and 1b (`deep: ""` = no 1b) |
+| `max_rounds`, `escalate_after`, `max_supervisor_calls`, `max_time_s` | 6, 2, 3, 3600 | §2 |
+| `changes_to` | `fast` | `fast` or `deep` |
+| `worker.max_steps`, `worker.max_time_s` | 40, 900 | per local round |
+| `checks.baseline`, `checks.output_chars` | true, 6000 | |
+| `plan.enabled`, `plan.task_chars` | true, 2000 | |
+| `review.enabled`, `review.lines`, `review.files`, `review.sample_rate`, `review.risk` | true, 300, 10, 0.0, built in | §2 |
+| `supervisor.level2` | `{model: opus, edit: true, max_turns: 40, timeout_s: 1200}` | |
+| `supervisor.level3` | `{model: fable, max_turns: 30, timeout_s: 900}` | |
+| `supervisor.subscription_daily_calls` | 40 | 0 = no cap |
+| `supervisor.extra_args` | `[]` | more `claude -p` arguments |
+| `api_backup` | false | §3 |
+| `api.purpose`, `api.daily_usd`, `api.models.level2`, `api.models.level3`, `api.max_tokens` | `cascade`, 1.0, `""`, `""`, 4096 | `""` = the Claude backend's default model |
+| `privacy.manifest`, `privacy.local_only`, `privacy.allow_cloud`, `privacy.projects` | `""`, `[private, client]`, `[]`, `{}` | §4 |
+| `mcp.roots`, `mcp.max_steps`, `mcp.max_time_s` | `[]`, 30, 600 | §6 |
+
+The `claude` executable is `claude.command` (shared with the launcher).
+
+## 6. MCP worker tools
+
+The gateway's MCP endpoint (`POST /mcp`) offers three tools that run **the
+local levels only** (checks, fast and deep local model — never Claude) for an
+agent behind the gateway, such as Claude Code or an IDE agent. They are
+advertised only when `cascade.mcp.roots` lists at least one folder.
+
+| Tool | Input | Returns |
+|---|---|---|
+| `local_generate` | `repo`, `spec`, optional `files`, `max_steps`, `max_time_s` | `status`, `diff`, `files_changed`, `checks` (name, command, status, exit code, output), `chain_end`, `review_wanted`, `levels`, `rounds`, `final`, `refused`, `tokens`, `wall_s` |
+| `local_fix` | `repo`, `failure` (the failing output), optional `check` (the command, run again after the fix), `files`, limits | the same |
+| `local_prepare` | `repo`, `question`, optional `max_files` (1–30), limits | `files` (path, why), `symbols`, `notes`, `passages` (shareable knowledge-base passages), `tokens`, `wall_s` |
+
+* `repo` is an absolute path to the top of a git repository **inside one of
+  `mcp.roots`** (symbolic links are resolved first); anything else is refused.
+* A repository whose class stays local (§4) is refused: what these tools return
+  goes into the caller's context, which may be a cloud model.
+* The work happens in a throw-away worktree; **nothing is applied** — the
+  caller reviews the diff and runs `git apply` itself. `local_prepare` is
+  read-only (writes and commands are denied).
+* Steps and time are capped by `mcp.max_steps` / `mcp.max_time_s`; one job runs
+  at a time (a second call gets an error saying so).
+* The local workers inside the gateway reach the gate like any client: through
+  `gate_urls` with the gateway's own token.
+
+## 7. Trace, cost and the JSON result
+
+Every hop is one JSONL record under `<state>/agent/cascade/<id>.jsonl`
+(mode 0600, strings redacted): `level`, `role` (`baseline`, `checks`,
+`worker`, `plan`, `fix`, `review`), `model`, `route` (`local`, `subscription`,
+`api`), `tokens_in`, `tokens_out`, `usd` (money spent: the API route only),
+`usd_notional`, `verdict`, `seconds`, `detail`; plus a `start` and an `end`
+record. `llm-gate code cost [--days N] [--json]` sums them per level and
+route; `llm-gate code trace [ID] [--json] [--list]` shows one cascade.
+
+`--output json` prints the headless result ([CODING-AGENT.md](CODING-AGENT.md)
+§7: `version`, `session`, `status`, `stop_reason`, `exit_code`, `error`,
+`final`, `model`, `project`, `worktree`, `files_changed`, `diff`, `commands`,
+`refused`, `steps`, `tokens`, `tool_calls`, `tool_errors`, `wall_s`) with
+`kind: "cascade"` and the cascade's own fields: `cascade` (the trace id),
+`levels` (every hop), `by_level` (hops, tokens and dollars per level),
+`chain_end`, `privacy`, `checks`, `checks_before`, `checks_source`, `plan`,
+`review` (`wanted` triggers, `done`), `rounds`, `supervisor_calls`, `cost`
+(`usd`, `usd_notional`), `notices`, `trail`, and `applied`.
+
+## 8. Limits of this version
+
+* Not yet measured on live models: thresholds are first guesses.
+  `scripts/live-check-cascade.sh` runs the four reference scenarios (an easy
+  task ends at level 1 with zero cloud tokens; a planted bug reaches level 2
+  and stops there; a risky change is reviewed although its tests pass; a
+  private project stays local).
+* "Large" is measured by the task text's length or `--plan`, not by what the
+  task turns out to need.
+* The cascade runs headless; the interactive prompt has no `/cascade` command
+  yet.
+* Claude Code sessions that come in through the gateway's Anthropic door are
+  not under this policy (they are Claude Code's own loop on the local models).

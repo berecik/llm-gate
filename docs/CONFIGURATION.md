@@ -43,7 +43,7 @@ spelling (see [MIGRATING.md](MIGRATING.md)).
 | Variable | Meaning |
 |---|---|
 | `LLM_GATE_TOKEN` | bearer token for the gateway; required to start it, and by `llm-gate code` to call it |
-| `LLM_GATE_URL` | where `llm-gate code` finds the gate (default `agent.gate_url`, else `http://127.0.0.1:<gateway.port>`) |
+| `LLM_GATE_URL` | where `llm-gate code` (and `--claude`) finds the gate; wins over `gate_urls` in `agent.yaml` (default `http://127.0.0.1:<gateway.port>`) |
 | `LLM_GATE_PERMISSIONS` | the per-user permission rules of `llm-gate code` (default `$XDG_CONFIG_HOME/llm-gate/permissions.yaml`) |
 | `LLM_GATE_CONFIG_ROOT` | config directories (above) |
 | `LLM_GATE_STATE_DIR` | state root (default `~/.local/share/llm-gate`): `rag/`, `proxy/`, `cloud-spend.jsonl`, `corpus/`, `models/`, `agent/` (coding-agent sessions and worktrees) |
@@ -120,14 +120,29 @@ notices (`proxy.*`) and the header put above knowledge passages in prompts
 
 ## 7. `agent.yaml`
 
-The coding agent, `llm-gate code` — see [CODING-AGENT.md](CODING-AGENT.md) §8
-for every key. In short: `gate_url`, `model` (`gate-code-fast`) and
-`fallback_models` (`[gate-code]`); `limits` (`max_steps`, `max_wall_s`,
-`context_tokens`, `compact_at`, `keep_tool_results`, `max_output_tokens`,
-`stream_retries`); `timeouts`; `instructions` (`AGENTS.md` / `CLAUDE.md`
-from the project root, capped); per-tool limits under `tools`; `knowledge`
-(`search_knowledge`, private passages allowed for the local coding models);
-`worktree.link`; and `permissions`, the base allow / ask / deny rules
-(CODING-AGENT.md §3). Per-user rules live in a separate
-`~/.config/llm-gate/permissions.yaml`, per-project rules in the project's
-`.llm-gate/permissions.yaml`.
+Both coding engines read it: the own agent, `llm-gate code` — see
+[CODING-AGENT.md](CODING-AGENT.md) §8 for every key — and the Claude Code
+launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
+
+* **The gate**, shared by both: `gate_urls` (tried in order with an
+  authenticated `GET /v1/models` when there is more than one; empty =
+  `http://127.0.0.1:<llm.yaml gateway.port>`; `LLM_GATE_URL` wins),
+  `token_file` (a `KEY=VALUE` file holding `LLM_GATE_TOKEN`, read as data,
+  used when the variable is not set), `probe_timeout_s` (3),
+  `check_timeout_s` (300, `--claude --check`), `claude.command` (`claude`)
+  and `claude.models` (launcher: role → a name the door maps).
+* **The own agent:** `model` (`gate-code-fast`) and `fallback_models`
+  (`[gate-code]`); `limits` (`max_steps`, `max_wall_s`, `context_tokens`,
+  `compact_at`, `keep_tool_results`, `max_output_tokens`, `stream_retries`);
+  `timeouts`; `instructions` (`AGENTS.md` / `CLAUDE.md` from the project root,
+  capped); per-tool limits under `tools`; `knowledge` (`search_knowledge`,
+  private passages allowed for the local coding models); `worktree.link`; and
+  `permissions`, the base allow / ask / deny rules (CODING-AGENT.md §3).
+  Per-user rules live in a separate `~/.config/llm-gate/permissions.yaml`,
+  per-project rules in the project's `.llm-gate/permissions.yaml`.
+* **The cascade** (`cascade:`): models per level, rounds and escalation,
+  review triggers, the supervisors (`claude -p` on the subscription; the API
+  backup off by default, with its ledger purpose `cascade` and daily cap),
+  privacy classes that stay local, and `mcp.roots` for the gateway's worker
+  tools (empty = not offered). Every key and default:
+  [CASCADE.md](CASCADE.md) §5.

@@ -1,0 +1,149 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""``llm-gate code --cascade -p TASK``, ``llm-gate code cost`` and
+``llm-gate code trace [ID]`` (see docs/CASCADE.md)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any, TextIO
+
+from llm_gate.agent import trace as tr
+from llm_gate.agent.cascade import CASCADE_EXIT, Cascade, LocalWorker, apply_diff, config_from
+from llm_gate.agent.checks import ChecksError
+from llm_gate.agent.headless import SetupError, load_settings
+from llm_gate.agent.workspace import WorkspaceError, find_root
+
+
+def run_cascade(
+    cwd: Path,
+    task: str,
+    *,
+    output: str = "text",
+    apply: bool = False,
+    plan: bool | None = None,
+    local_only: bool = False,
+    model: str = "",
+    allow: tuple[str, ...] = (),
+    deny: tuple[str, ...] = (),
+    keep_worktree: bool = False,
+    out: TextIO | None = None,
+    cascade: Cascade | None = None,
+) -> int:
+    out = out or sys.stdout
+    try:
+        if cascade is None:
+            s = load_settings()
+            cfg = config_from(s)
+            if model:
+                cfg.fast_model = model
+            cascade = Cascade(
+                cwd,
+                cfg,
+                worker=LocalWorker(allow=allow, deny=deny),
+                settings=s,
+                local_only=local_only,
+                plan=plan,
+                keep_worktree=keep_worktree,
+            )
+        result = cascade.run(task).data
+    except (SetupError, WorkspaceError, ChecksError, ValueError) as exc:
+        return _usage(str(exc), output, out)
+    applied = ""
+    if apply and result["status"] in ("ok", "unreviewed") and result["diff"]:
+        err = apply_diff(find_root(cwd), result["diff"])
+        result["applied"] = not err
+        applied = err or "applied to the working tree"
+        if err:
+            result["apply_error"] = err
+    else:
+        result["applied"] = False
+    if output == "json":
+        out.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+    else:
+        if result["final"]:
+            out.write(result["final"].rstrip() + "\n")
+        if result["diff"] and not result["applied"]:
+            out.write("\n" + result["diff"])
+        _summary(result, sys.stderr, applied)
+    out.flush()
+    return int(result["exit_code"])
+
+
+def _usage(message: str, output: str, out: TextIO) -> int:
+    code = CASCADE_EXIT["usage"]
+    if output == "json":
+        out.write(
+            json.dumps(
+                {
+                    "version": 1,
+                    "kind": "cascade",
+                    "status": "error",
+                    "stop_reason": "usage",
+                    "exit_code": code,
+                    "error": message,
+                }
+            )
+            + "\n"
+        )
+    else:
+        print(f"llm-gate code --cascade: {message}", file=sys.stderr)
+    return code
+
+
+def _summary(r: dict[str, Any], err: TextIO, applied: str) -> None:
+    ce = r["chain_end"]
+    cut = ce.get("cut")
+    err.write(
+        f"[cascade {r['cascade']}] {r['status']}: ended at level {ce['level']} "
+        f"({ce['reason']}); {r['rounds']} local round(s), {r['supervisor_calls']} "
+        f"supervisor call(s); API ${r['cost']['usd']:.4f}\n"
+    )
+    if cut:
+        err.write(f"  chain cut ({cut['kind']}): {cut['why']}\n")
+    err.writelines(f"  check {c['name']}: {c['status']}\n" for c in r["checks"])
+    err.writelines(f"  notice: {n}\n" for n in r["notices"])
+    if applied:
+        err.write(f"  {applied}\n")
+    elif r["diff"]:
+        err.write("  not applied (--apply applies it when the checks pass)\n")
+
+
+def cost_main(argv: list[str]) -> int:
+    p = argparse.ArgumentParser(prog="llm-gate code cost", description="Cascade use per level.")
+    p.add_argument("--days", type=float, default=30.0)
+    p.add_argument("--json", action="store_true")
+    a = p.parse_args(argv)
+    s = tr.summary(a.days)
+    print(json.dumps(s, indent=2) if a.json else tr.render_summary(s))
+    return 0
+
+
+def trace_main(argv: list[str]) -> int:
+    p = argparse.ArgumentParser(prog="llm-gate code trace", description="One cascade's hops.")
+    p.add_argument("id", nargs="?", default="", help="a cascade id or its start (default: last)")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--list", action="store_true", help="list cascades")
+    a = p.parse_args(argv)
+    if a.list:
+        for f in tr.traces()[:50]:
+            recs = tr.read(f)
+            start = next((r for r in recs if r.get("type") == "start"), {})
+            end = next((r for r in recs if r.get("type") == "end"), {})
+            level = (end.get("chain_end") or {}).get("level", "?")
+            print(
+                f"{f.stem}  {end.get('status', 'running?'):<11} L{level:<3} {start.get('task', '')[:70]}"
+            )
+        return 0
+    path = tr.find(a.id)
+    if path is None:
+        print(f"no cascade trace {a.id!r}" if a.id else "no cascade traces yet", file=sys.stderr)
+        return 1
+    recs = tr.read(path)
+    print(json.dumps(recs, indent=2, ensure_ascii=False) if a.json else tr.render_trace(recs))
+    return 0
+
+
+__all__ = ["cost_main", "run_cascade", "trace_main"]

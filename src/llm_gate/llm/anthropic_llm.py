@@ -107,7 +107,7 @@ class AnthropicLlm:
                     self.purpose,
                     str(getattr(resp, "model", "") or self.model),
                     resp.usage,
-                    who="ide" if self.purpose == "ide" else "chat",
+                    who=self.purpose if self.purpose in ("ide", "cascade") else "chat",
                 )
             except OSError:
                 pass  # a ledger write failure must not cost the answer
@@ -137,6 +137,39 @@ class AnthropicLlm:
         if not text:
             raise AnthropicError("claude returned no text")
         return text
+
+    def chat_with_usage(
+        self, user: str, *, system: str | None = None
+    ) -> tuple[str, dict[str, int], float]:
+        """One answer with what it used: (text, ``usage`` as plain ints, dollars).
+        Recorded in the ledger under :attr:`purpose` like :meth:`chat`."""
+        kwargs = self._kwargs(user, system, None)
+        try:
+            resp = self._sdk().beta.messages.create(**kwargs)
+        except AnthropicError:
+            raise
+        except Exception as exc:
+            raise AnthropicError(f"claude call failed: {type(exc).__name__}: {exc}") from exc
+        self._record(resp)
+        usage = getattr(resp, "usage", None)
+        keys = (
+            "input_tokens",
+            "output_tokens",
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+        )
+        u = {k: int(getattr(usage, k, 0) or 0) for k in keys} if usage is not None else {}
+        usd = 0.0
+        if self.budget is not None and usage is not None:
+            usd = float(self.budget.cost(str(getattr(resp, "model", "") or self.model), usage))
+        if getattr(resp, "stop_reason", None) == "refusal":
+            raise AnthropicError("claude declined the request")
+        text = "".join(
+            getattr(block, "text", "")
+            for block in getattr(resp, "content", []) or []
+            if getattr(block, "type", "") == "text"
+        ).strip()
+        return text, u, usd
 
     def chat_stream(
         self,

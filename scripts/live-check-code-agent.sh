@@ -9,7 +9,7 @@
 #
 # Environment:
 #   LLM_GATE_TOKEN   the gate's token (required)
-#   LLM_GATE_URL     the gate (default: agent.gate_url, else the local gateway port)
+#   LLM_GATE_URL     the gate (default: gate_urls in agent.yaml, else the local gateway port)
 #   MODEL            served model to use (default: agent.model, e.g. gate-code-fast)
 #   WORKTREE=1       run with --worktree (the scratch working tree must stay clean)
 #   MAX_STEPS        step limit (default 40)

@@ -39,7 +39,16 @@ product: one maintainer, no stability promises yet.
   permission (allow / ask / deny rules, every part of a command line
   checked), your knowledge base as a tool, sessions on disk, and a headless
   mode with a JSON result and a diff, optionally in a fresh git worktree. See
-  [docs/CODING-AGENT.md](docs/CODING-AGENT.md).
+  [docs/CODING-AGENT.md](docs/CODING-AGENT.md). `llm-gate code --claude`
+  starts the installed Claude Code on the same local models instead, for one
+  session ([docs/CLAUDE-CODE.md](docs/CLAUDE-CODE.md)).
+* **A cascade.** `llm-gate code --cascade -p TASK` lets the project's checks
+  judge first, the local models do the work, and Claude (on your subscription,
+  through `claude -p`; an API key only as an opted-in backup under its own daily
+  cap) debug, plan or review only when the local levels are stuck or the change
+  is risky. Private and client projects stay local. The gateway's MCP tools
+  `local_generate` / `local_fix` / `local_prepare` give other agents the local
+  levels. See [docs/CASCADE.md](docs/CASCADE.md).
 * **Notices and questions.** Agents and scripts can `notify_owner` and
   `ask_owner` (MCP or HTTP). llm-gate writes them to a spool directory that a
   voice assistant or any other program can speak; answers come back by voice
@@ -58,8 +67,10 @@ Polish is the first language of the built-in sentences; English is included.
 | Notices and questions | built, in daily use |
 | Anthropic Messages endpoint (`/v1/messages`) onto the local coding models | built; checked with Claude Code 2.1.357 (see below) |
 | Coding agent `llm-gate code` (interactive, sessions, headless, worktree) | built; unit-tested against a fake model server, not yet measured on live models |
+| Claude Code launcher `llm-gate code --claude` | built; unsupported by Anthropic's docs, checked with Claude Code 2.1.357 |
+| Cascade `llm-gate code --cascade` and the MCP worker tools | built; unit-tested with a fake model server and a fake `claude`, not yet run live |
 | Evaluation harness, training dataset, fine-tune experiment | planned |
-| Continuous nightly loop, cascade of local and paid agents | planned |
+| Continuous nightly loop | planned |
 
 See [docs/ROADMAP.md](docs/ROADMAP.md).
 
@@ -120,6 +131,8 @@ read.
 * [docs/CONFIGURATION.md](docs/CONFIGURATION.md) — files, layering, environment, every section
 * [docs/KNOWLEDGE.md](docs/KNOWLEDGE.md) — the knowledge base, compute pool, IDE doors, coding models
 * [docs/CODING-AGENT.md](docs/CODING-AGENT.md) — `llm-gate code`: use, tools, permissions, sessions, headless output
+* [docs/CLAUDE-CODE.md](docs/CLAUDE-CODE.md) — `llm-gate code --claude`: Claude Code on the gate
+* [docs/CASCADE.md](docs/CASCADE.md) — the cascade: levels, policy, privacy, costs, MCP worker tools
 * [docs/PRIVACY.md](docs/PRIVACY.md) — what may go where
 * [docs/OWNER-NOTICES.md](docs/OWNER-NOTICES.md) — notices, questions and the spool interface
 * [docs/MIGRATING.md](docs/MIGRATING.md) — compatibility with the earlier embedded version

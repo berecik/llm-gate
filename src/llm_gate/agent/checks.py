@@ -1,0 +1,281 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Level 0 of the cascade: the project's own checks, without a model.
+
+Tests, linters and type checkers judge every result first and cost nothing.
+Which checks a project has:
+
+1. ``.llm-gate/checks.yaml`` in the project, when it exists::
+
+       checks:
+         - name: tests
+           command: make test
+           timeout_s: 600
+         - name: lint
+           command: ruff check .
+
+   (a mapping ``name: command`` or ``name: {command, timeout_s}`` works too);
+2. else detection from common files, in this order:
+
+   * ``Makefile`` with a ``check`` target → ``make check``; else its ``lint``
+     and ``test`` targets;
+   * ``pyproject.toml`` → ``ruff check .`` when ``[tool.ruff]`` is there,
+     ``mypy`` when ``[tool.mypy]`` is, ``pytest -q`` when
+     ``[tool.pytest.ini_options]`` is or a ``tests/`` folder exists (the
+     project's ``.venv/bin/`` copy of a tool is used when there is one);
+   * ``package.json`` → ``npm run lint`` and ``npm test`` for the scripts it has;
+   * ``Cargo.toml`` → ``cargo test``;
+   * ``go.mod`` → ``go vet ./...`` and ``go test ./...``.
+
+Every check runs through the same permission policy as the agent's ``bash``
+tool. Nobody can be asked during a cascade, so a check the policy does not
+allow is *refused* (reported, not run): allow it in the permission rules
+(``.llm-gate/permissions.yaml`` cannot lift a deny; the user file can) or with
+``--allow bash:COMMAND``.
+"""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import time
+import tomllib
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from llm_gate.agent.permissions import Policy
+from llm_gate.agent.tools import _cap, _kill, _shell, child_env
+
+CHECKS_FILE = ".llm-gate/checks.yaml"
+DEFAULT_TIMEOUT_S = 600.0
+DEFAULT_OUTPUT_CHARS = 6000
+_MAKE_TARGET = re.compile(r"^([A-Za-z0-9_.-]+)\s*:(?!=)", re.MULTILINE)
+_NPM_NO_TEST = "no test specified"
+
+
+@dataclass(slots=True)
+class Check:
+    name: str
+    command: str
+    timeout_s: float = DEFAULT_TIMEOUT_S
+
+
+@dataclass(slots=True)
+class CheckResult:
+    name: str
+    command: str
+    status: str  # pass | fail | timeout | refused | error
+    exit_code: int | None = None
+    seconds: float = 0.0
+    output: str = ""  # trimmed: head and tail kept
+
+    @property
+    def ok(self) -> bool:
+        return self.status == "pass"
+
+    def as_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+class ChecksError(ValueError):
+    """``.llm-gate/checks.yaml`` cannot be read."""
+
+
+def _from_file(path: Path) -> list[Check]:
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError) as exc:
+        raise ChecksError(f"{CHECKS_FILE}: {exc}") from exc
+    items = data.get("checks", data) if isinstance(data, dict) else data
+    out: list[Check] = []
+    if isinstance(items, dict):
+        items = [
+            {"name": k, **(v if isinstance(v, dict) else {"command": v})} for k, v in items.items()
+        ]
+    if not isinstance(items, list):
+        raise ChecksError(f"{CHECKS_FILE}: checks must be a list or a mapping")
+    for i, it in enumerate(items):
+        if not isinstance(it, dict) or not isinstance(it.get("command"), str):
+            raise ChecksError(f"{CHECKS_FILE}: check {i + 1} needs a command")
+        out.append(
+            Check(
+                str(it.get("name") or it["command"].split()[0]),
+                it["command"].strip(),
+                float(it.get("timeout_s", DEFAULT_TIMEOUT_S)),
+            )
+        )
+    return out
+
+
+def _tool(root: Path, name: str) -> str:
+    """The project's virtualenv copy of a Python tool, when it has one."""
+    return f".venv/bin/{name}" if (root / ".venv" / "bin" / name).exists() else name
+
+
+def _python_checks(root: Path) -> list[Check]:
+    try:
+        data = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return []
+    tool = data.get("tool") or {}
+    out = []
+    if "ruff" in tool:
+        out.append(Check("ruff", f"{_tool(root, 'ruff')} check ."))
+    if "mypy" in tool:
+        files = (tool.get("mypy") or {}).get("files")
+        out.append(Check("mypy", _tool(root, "mypy") + ("" if files else " .")))
+    if "ini_options" in (tool.get("pytest") or {}) or (root / "tests").is_dir():
+        out.append(Check("pytest", f"{_tool(root, 'pytest')} -q"))
+    return out
+
+
+def _node_checks(root: Path) -> list[Check]:
+    import json
+
+    try:
+        data = json.loads((root / "package.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    scripts = data.get("scripts") if isinstance(data, dict) else None
+    if not isinstance(scripts, dict):
+        return []
+    out = []
+    if "lint" in scripts:
+        out.append(Check("lint", "npm run lint"))
+    test = scripts.get("test")
+    if isinstance(test, str) and _NPM_NO_TEST not in test:
+        out.append(Check("test", "npm test"))
+    return out
+
+
+def discover(root: Path) -> tuple[list[Check], str]:
+    """The project's checks and where they came from (``checks.yaml``, the
+    file they were detected from, or ``none``)."""
+    f = root / CHECKS_FILE
+    if f.is_file():
+        return _from_file(f), CHECKS_FILE
+    make = root / "Makefile"
+    if make.is_file():
+        try:
+            targets = set(_MAKE_TARGET.findall(make.read_text(encoding="utf-8", errors="replace")))
+        except OSError:
+            targets = set()
+        if "check" in targets:
+            return [Check("check", "make check")], "Makefile"
+        found = [Check(t, f"make {t}") for t in ("lint", "test") if t in targets]
+        if found:
+            return found, "Makefile"
+    for name, finder in (("pyproject.toml", _python_checks), ("package.json", _node_checks)):
+        if (root / name).is_file() and (found := finder(root)):
+            return found, name
+    if (root / "Cargo.toml").is_file():
+        return [Check("cargo-test", "cargo test")], "Cargo.toml"
+    if (root / "go.mod").is_file():
+        return [Check("go-vet", "go vet ./..."), Check("go-test", "go test ./...")], "go.mod"
+    return [], "none"
+
+
+def run_check(
+    check: Check,
+    root: Path,
+    policy: Policy,
+    *,
+    output_chars: int = DEFAULT_OUTPUT_CHARS,
+    deadline: float | None = None,
+) -> CheckResult:
+    """Run one check in ``root`` if the policy allows it without asking."""
+    d = policy.check_bash(check.command, root)
+    if d.verdict != "allow":
+        why = "denied" if d.verdict == "deny" else "needs permission"
+        return CheckResult(
+            check.name,
+            check.command,
+            "refused",
+            output=f"not run: {why} ({d.reason}); allow it with --allow 'bash:{check.command}'",
+        )
+    timeout = check.timeout_s
+    if deadline is not None:
+        timeout = max(1.0, min(timeout, deadline - time.monotonic()))
+    started = time.monotonic()
+    try:
+        proc = subprocess.Popen(
+            [*_shell(), check.command],
+            cwd=root,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=child_env(),
+            start_new_session=True,
+        )
+    except OSError as exc:
+        return CheckResult(check.name, check.command, "error", output=str(exc))
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill(proc)
+        out, _ = proc.communicate()
+        text = _cap(out.decode("utf-8", errors="replace"), output_chars)
+        return CheckResult(
+            check.name,
+            check.command,
+            "timeout",
+            None,
+            round(time.monotonic() - started, 2),
+            f"{text}\n[stopped after {timeout:.0f} s]",
+        )
+    text = _cap(out.decode("utf-8", errors="replace"), output_chars)
+    return CheckResult(
+        check.name,
+        check.command,
+        "pass" if proc.returncode == 0 else "fail",
+        proc.returncode,
+        round(time.monotonic() - started, 2),
+        text.strip(),
+    )
+
+
+def run_checks(
+    checks: list[Check],
+    root: Path,
+    policy: Policy,
+    *,
+    output_chars: int = DEFAULT_OUTPUT_CHARS,
+    deadline: float | None = None,
+) -> list[CheckResult]:
+    return [
+        run_check(c, root, policy, output_chars=output_chars, deadline=deadline) for c in checks
+    ]
+
+
+def all_pass(results: list[CheckResult]) -> bool:
+    """Every check passed. A refused check counts as not passed: the result
+    cannot be judged without it."""
+    return all(r.ok for r in results)
+
+
+def failure_report(results: list[CheckResult], max_chars: int = 8000) -> str:
+    """The failing checks with their output, for the next fix round."""
+    parts = []
+    for r in results:
+        if r.ok:
+            continue
+        head = f"## {r.name}: {r.status}" + (
+            f" (exit {r.exit_code})" if r.exit_code is not None else ""
+        )
+        parts.append(f"{head}\n$ {r.command}\n{r.output}")
+    return _cap("\n\n".join(parts), max_chars)
+
+
+__all__ = [
+    "CHECKS_FILE",
+    "Check",
+    "CheckResult",
+    "ChecksError",
+    "all_pass",
+    "discover",
+    "failure_report",
+    "run_check",
+    "run_checks",
+]

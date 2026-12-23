@@ -6,9 +6,27 @@
 # gateway.code_models). It runs on your machine, in your project folder.
 version: 1
 
-# Where the gate is: '' = $LLM_GATE_URL, else http://127.0.0.1:<llm.yaml gateway.port>.
-# The token comes from $LLM_GATE_TOKEN only (never from this file).
-gate_url: ""
+# agent.yaml is read by both coding engines: the own agent (`llm-gate code`)
+# and the Claude Code launcher (`llm-gate code --claude`, docs/CLAUDE-CODE.md).
+
+# Where the gate is. $LLM_GATE_URL wins; else these addresses are tried in
+# order (the local one first, then fallbacks on other machines); empty =
+# http://127.0.0.1:<llm.yaml gateway.port>. With more than one, each is probed
+# with an authenticated GET /v1/models and the first that answers is used.
+gate_urls: []
+# The token: $LLM_GATE_TOKEN (legacy $BLAZEN_GATEWAY_TOKEN), else the same
+# names in this KEY=VALUE file (read as data, never run; chmod 600). The token
+# itself never goes into this file.
+token_file: ""
+probe_timeout_s: 3            # per address (and per door question of the launcher)
+check_timeout_s: 300          # `llm-gate code --claude --check`: a cold model may take this long
+
+# `llm-gate code --claude` (the launcher) and the cascade's `claude -p`.
+claude:
+  command: claude             # the Claude Code executable
+  # Launcher only: role → a name the gate's Anthropic door maps (or a served
+  # code model). Roles: main, opus, sonnet, haiku, fable, subagent.
+  models: {}
 
 # The served model to use, then the ones to fall back to when it is unknown to
 # the gate or none of its upstreams answers (before the first byte).
@@ -200,3 +218,55 @@ permissions:
       - reboot
     write:
       - ".llm-gate/**"         # the agent never edits its own permissions
+
+# The cascade: `llm-gate code --cascade -p TASK` and the gateway's MCP worker
+# tools. See docs/CASCADE.md for the levels and the policy.
+cascade:
+  models:
+    fast: gate-code-fast      # level 1
+    deep: gate-code           # level 1b ('' = none); used when it answers
+  max_rounds: 6               # local rounds (worker run + checks) in all
+  escalate_after: 2           # failed rounds at a level before the next level
+  max_supervisor_calls: 3     # Claude calls (plan, fix, review) per task
+  max_time_s: 3600
+  changes_to: fast            # where a supervisor's changes go: fast | deep
+  worker:
+    max_steps: 40             # model turns per local round
+    max_time_s: 900
+  checks:
+    baseline: true            # run the checks once before the work (reported)
+    output_chars: 6000        # of each check's output kept (head and tail)
+  plan:
+    enabled: true             # level 3 plans a large task first
+    task_chars: 2000          # "large" = a task text at least this long (or --plan)
+  review:                     # level 3 reviews a change whose checks pass when:
+    enabled: true
+    lines: 300                # this many lines change, or
+    files: 10                 # this many files, or
+    sample_rate: 0.0          # by chance (0.05 = one change in twenty), or
+    # risk: {}                # a risk area matches; the built-in areas (auth, money,
+                              # migrations, deletion, concurrency, public_interface)
+                              # are replaced by a mapping here: name: {paths: [regex],
+                              # content: [regex], content_removed: [regex]}
+  supervisor:                 # Claude, through `claude -p` on your subscription
+    level2: {model: opus, edit: true, max_turns: 40, timeout_s: 1200}
+    level3: {model: fable, max_turns: 30, timeout_s: 900}
+    subscription_daily_calls: 40   # 0 = no cap
+    extra_args: []            # more `claude -p` arguments
+  # The API key route (ANTHROPIC_API_KEY through llm-gate's Claude backend),
+  # only when the subscription route cannot answer. Off by default.
+  api_backup: false
+  api:
+    purpose: cascade          # the spend ledger's purpose for these calls
+    daily_usd: 1.0            # its own daily cap, checked before every call
+    models: {level2: "", level3: ""}   # '' = the Claude backend's default model
+    max_tokens: 4096
+  privacy:
+    manifest: ""              # '' = <state>/corpus/manifest.jsonl
+    local_only: [private, client]   # classes that never reach Claude
+    allow_cloud: []           # classes allowed anyway (the owner's word)
+    projects: {}              # path: class, over the manifest
+  mcp:                        # local_generate / local_fix / local_prepare
+    roots: []                 # repositories they may work on; [] = not offered
+    max_steps: 30
+    max_time_s: 600

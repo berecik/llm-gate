@@ -14,7 +14,10 @@ IDEs reach the knowledge base three ways:
   passages, streamed when asked;
 * ``POST /mcp`` — an MCP server (Streamable HTTP, JSON responses) whose
   ``search_knowledge`` tool serves agents in JetBrains Air / Claude Code. Its
-  results land in a cloud agent's context, so it never returns private sources;
+  results land in a cloud agent's context, so it never returns private sources.
+  When ``agent.yaml cascade.mcp.roots`` names folders it also offers the local
+  worker tools ``local_generate`` / ``local_fix`` / ``local_prepare``
+  (``local_tools.py``, docs/CASCADE.md);
 * :func:`make_ollama_handler` — the Ollama protocol on its own port, tokenless
   (Ollama clients send no key). A caller outside ``private_from`` (loopback by
   default) never gets private sources.
@@ -34,7 +37,7 @@ from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
-from llm_gate.gateway import anthropic, owner_doors
+from llm_gate.gateway import anthropic, local_tools, owner_doors
 from llm_gate.gateway.passthrough import Passthrough, relay
 from llm_gate.llm.localllm import LlmError
 from llm_gate.llm.openai import OpenAiError
@@ -339,12 +342,19 @@ class Gateway:
         if method == "ping":
             return _rpc_result(rid, {})
         if method == "tools/list":
-            return _rpc_result(rid, {"tools": MCP_TOOLS + owner_doors.advertised_tools()})
+            return _rpc_result(
+                rid,
+                {
+                    "tools": MCP_TOOLS
+                    + owner_doors.advertised_tools()
+                    + local_tools.advertised_tools()
+                },
+            )
         if method == "tools/call":
             name, args = params.get("name"), params.get("arguments") or {}
             try:
                 text = self._mcp_tool(str(name), args)
-            except owner_doors.DoorError as exc:
+            except (owner_doors.DoorError, local_tools.LocalToolError) as exc:
                 return _rpc_result(
                     rid, {"content": [{"type": "text", "text": str(exc)}], "isError": True}
                 )
@@ -358,6 +368,8 @@ class Gateway:
     def _mcp_tool(self, name: str, args: dict[str, Any]) -> str:
         if name in owner_doors.MCP_TOOL_NAMES:  # notices and questions (notify.yaml)
             return owner_doors.mcp_tool(name, args)
+        if name in local_tools.MCP_TOOL_NAMES:  # the local workers (agent.yaml cascade.mcp)
+            return local_tools.mcp_tool(name, args, knowledge=self.knowledge)
         if self.knowledge is None:
             raise GatewayError(404, "the knowledge base is off on this host")
         if name == "knowledge_status":

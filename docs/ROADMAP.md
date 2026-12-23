@@ -5,8 +5,8 @@ the work that is planned, in rough order. Nothing here is promised by a date.
 
 The Anthropic Messages endpoint, once planned here, is built (see
 [KNOWLEDGE.md](KNOWLEDGE.md) §4.3), and so is a coding agent of llm-gate's
-own, `llm-gate code` ([CODING-AGENT.md](CODING-AGENT.md)), whose headless mode
-is meant to be the local worker of the cascade below.
+own, `llm-gate code` ([CODING-AGENT.md](CODING-AGENT.md)), and the first
+version of the cascade ([CASCADE.md](CASCADE.md)).
 
 ## 1. Evaluation harness
 
@@ -41,12 +41,14 @@ with one short report per night.
 
 ## 5. Cascade orchestration
 
-Use each kind of compute for what it is good at: checks without a model
-(tests, linters, type checkers) judge first; fast local agents generate; a
-slower local tier handles what needs more context; paid models supervise,
-debug and plan, and are called only when the level below has something they
-would change. One policy for agents that come in through the gateway and for
-agents that call local models through MCP.
+The first version is built ([CASCADE.md](CASCADE.md)): checks judge first,
+the fast and the deep local model work, Claude debugs, plans and reviews only
+when needed, on the subscription first; one policy for `llm-gate code
+--cascade` and the MCP worker tools. Still to come: measuring it live against
+Claude alone on the same tasks, tuning the thresholds from those
+measurements, the cascade's cost in the nightly report, voice notices when a
+chain is cut or a plan limit is reached, and the same policy for Claude Code
+sessions that come in through the gateway's Anthropic door.
 
 ## 6. Operations
 
