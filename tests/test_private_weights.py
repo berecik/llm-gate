@@ -246,7 +246,8 @@ def test_the_usage_file_has_numbers_only(
         import time
 
         time.sleep(0.02)
-    first, second = (json.loads(x) for x in lines)
+    # Each line is written after its client has the answer: the order is not fixed.
+    first, second = sorted((json.loads(x) for x in lines), key=lambda r: r["status"])
     assert set(first) <= {
         *("at", "door", "model", "status", "seconds", "ttfb_s", "tool_calls"),
         *usage_log.TOKENS,
