@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# loop.yaml — `llm-gate-loop run`, one command for a nightly timer. See docs/LOOP.md.
+#
+# Everything is off until `enabled: true`. The retrain has a switch of its own, and
+# so has putting its result into use.
+version: 1
+enabled: false
+
+steps:
+  index: check                # check = is the last index run recent; run = run it; off
+  usage: true                 # sum up the numbers kept (llm.yaml gateway.usage_log)
+  tune: false                 # re-weigh the search on its test questions
+tune_every_days: 7
+
+retrain:
+  enabled: false
+  every_days: 7
+  min_new_examples: 200       # fewer new ones than this since the last training: no training
+  max_nights: 8               # a cycle that takes longer is given up
+  dataset_config: ""          # `llm-gate-dataset build --config` file
+
+# When the GPU may be used, local time; both empty = any time. `grace_s` before the
+# end everything is asked to stop.
+window: { start: "", end: "", grace_s: 300 }
+slot: ""                      # the GPU's slot (docs/SLOTS.md); "" = none is taken
+slot_wait_s: 600
+
+# Your commands, each a list of words (no shell). The contract: docs/LOOP.md §3.
+commands:
+  train: []
+  serve: []
+  promote: []
+  rollback: []
+
+serve:
+  port: 0                     # a spare local port for the model under test
+  name: candidate             # the name it is served under there
+  ready_s: 600                # it must answer by then
+  base: ""                    # a word for your base model; change it when that changes
+  live_model: ""              # the gate's name of the model a promotion replaces
+
+eval:
+  taskset: ""                 # of llm-gate-eval
+  skip_tasks: []              # as `llm-gate-eval run --skip-tasks`
+  kinds: [commit, function]
+  repeats: 3                  # per model, fixed beforehand
+  max_age_days: 30            # older measurements of the current model are repeated
+
+# When the candidate counts as better (docs/LOOP.md §4).
+decide:
+  margin: 0.03                # the least gain in the share of passed test-based tasks
+  confidence: 0.95            # one-sided
+  tool_call_margin: 0.01      # the most the share of malformed tool calls may rise by
+
+promote: false                # false = the report says "would promote"
+keep_versions: 2              # finished models kept besides the current and the previous
+synced_paths: []              # folders that are copied elsewhere: no model is written there
+report: { keep_days: 90, notice: true }

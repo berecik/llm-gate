@@ -78,6 +78,7 @@ request, so look often. It is there too when the lease was lost. Without `slot r
 | Bulk embedding (`llm-gate-rag index`) on a worker with a `slot` | never waits: leaves that worker out and uses the others. What is not embedded stays searchable by words and is embedded by the next run |
 | One question to the knowledge base | does not look at slots |
 | `llm-gate-eval` | wrap it in `slot run` |
+| `llm-gate-loop run` with `slot` in `loop.yaml` | waits up to `slot_wait_s` (600 s), holds the slot while it trains and measures, and gives it back for the rest of the night when a person needs the GPU ([LOOP.md](LOOP.md) §2) |
 | `/cascade`, `llm-gate new`, the MCP worker tools | a person waits for them: no slot |
 
 A ladder inside `slot run` does not give way to a person, because the slot is its

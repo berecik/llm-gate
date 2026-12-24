@@ -90,7 +90,7 @@ Polish is the first language of the built-in sentences; English is included.
 | Training datasets `llm-gate-dataset` (commits, functions, checked questions, session logs) | built; it trains nothing, names of people are not detected |
 | systemd units and timers (examples), operations guide | built; checked with `systemd-analyze verify`, not yet run as shipped |
 | Fine-tune experiment | planned |
-| Continuous nightly loop | planned |
+| Continuous nightly loop `llm-gate-loop` (retrain, measure, promote or discard; all of it opt-in) | built, not yet run with a real trainer |
 
 See [docs/ROADMAP.md](docs/ROADMAP.md).
 
@@ -158,6 +158,7 @@ read. Hardened example units, backup and upgrades:
 * [docs/NEW-PROJECT.md](docs/NEW-PROJECT.md) — `llm-gate new`: a new project after a conversation
 * [docs/EVAL.md](docs/EVAL.md) — `llm-gate-eval`: held-out lock, tasks, the fixed loop, result files
 * [docs/DATASET.md](docs/DATASET.md) — `llm-gate-dataset`: what may be trained on, example types, format, the held-out and secret gates
+* [docs/LOOP.md](docs/LOOP.md) — `llm-gate-loop`: the nightly loop, the contract of your training commands, when a new model is taken
 * [docs/SLOTS.md](docs/SLOTS.md) — `llm-gate slot`: one big job at a time on a GPU
 * [docs/OPERATIONS.md](docs/OPERATIONS.md) — installing, systemd units, who can reach what, backup and restore, upgrades, token rotation
 * [docs/PRIVACY.md](docs/PRIVACY.md) — what may go where

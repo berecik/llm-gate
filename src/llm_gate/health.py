@@ -580,6 +580,26 @@ class Health:
         s = Slots()
         return Check("slots", OK, ", ".join(f"{n} {s.words(n)}" for n in self._slots()))
 
+    def loop(self) -> Check:
+        from llm_gate.loop import report
+        from llm_gate.loop.store import Refused, Store
+
+        store = Store(self.state / "loop")
+        try:
+            store.resolve(quick=True)
+        except Refused as exc:
+            return Check("loop", FAIL, f"the promoted model: {report.REASONS[exc.code]}")
+        if why := store.misplaced():
+            return Check("loop", WARN, f"its directory is not a place for private models ({why})")
+        last = report.latest(store)
+        if last is None:
+            return Check("loop", WARN, "no night yet")
+        age = (self.now() - datetime.fromisoformat(last["finished"])).total_seconds()
+        text = f"last night {_age(age)}" + ("" if last["ok"] else ", a step FAILED")
+        state = (last["steps"].get("retrain") or {}).get("state")
+        text += f", {report.STATES[state]}" if state in report.STATES else ""
+        return Check("loop", OK if last["ok"] and age < 36 * 3600 else WARN, text)
+
     def _slots(self) -> list[str]:
         return sorted({*Slots().names(), *configured(self.mesh)})
 
@@ -602,6 +622,8 @@ class Health:
         ]
         if self._slots():
             checks.append(self.slots)
+        if load("loop").get("enabled") is True:
+            checks.append(self.loop)
         out = []
         for fn in checks:
             try:

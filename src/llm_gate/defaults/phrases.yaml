@@ -100,6 +100,23 @@ messages:
   health.slots:
     pl: "przydział karty graficznej"
     en: "the GPU slots"
+  health.loop:
+    pl: "nocna pętla"
+    en: "the nightly loop"
+
+  # -- `llm-gate-loop run`, one a night (docs/LOOP.md) --------------------------
+  loop.live:
+    pl: "Nowy model do kodu wypadł lepiej i już działa."
+    en: "The new coding model did better and is now in use."
+  loop.would_promote:
+    pl: "Nowy model do kodu wypadł lepiej i czeka na twoją decyzję."
+    en: "The new coding model did better and waits for your decision."
+  loop.kept:
+    pl: "Nowy model do kodu nie okazał się lepszy, zostaje dotychczasowy."
+    en: "The new coding model was not found to be better, so the current one stays."
+  loop.failed:
+    pl: "Nocna pętla miała problem. Szczegóły są w raporcie."
+    en: "The nightly loop had a problem. The report has the details."
 
 prompts:
   # Appended to the system prompt before the knowledge-base passages

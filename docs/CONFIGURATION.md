@@ -2,10 +2,10 @@
 
 ## 1. Files and layering
 
-llm-gate reads five YAML files: `llm.yaml` (models, routing, gateway, budget),
+llm-gate reads six YAML files: `llm.yaml` (models, routing, gateway, budget),
 `rag.yaml` (knowledge base), `notify.yaml` (notices and questions),
-`phrases.yaml` (the Polish and English sentences it says) and `agent.yaml`
-(the coding agent, `llm-gate code`). The shipped
+`phrases.yaml` (the Polish and English sentences it says), `agent.yaml`
+(the coding agent, `llm-gate code`) and `loop.yaml` (the nightly loop). The shipped
 defaults live in the package (`src/llm_gate/defaults/`); each later layer is
 deep-merged on top, so an override lists only the keys it changes:
 
@@ -152,7 +152,8 @@ One line per part: the gate, the conversation, coding and embedding model server
 the age of the index, the last complete evaluation and its held-out lock, the spend
 with its caps and open reservations, disk and mounts, units and timers, notices, the
 listen addresses and who may use them, the modes of the secret files and the state
-directory, the project classes; and who holds which GPU slot, when there are any. Exit code 1 when something needs you; `--json` for a
+directory, the project classes; and who holds which GPU slot, when there are any, and one for the nightly loop, when it is on.
+Exit code 1 when something needs you; `--json` for a
 program, `--sentence [--lang pl|en]` for one sentence a voice assistant can say.
 It asks no model anything and spends nothing. A server that systemd starts on
 demand is not connected to, because that would load the model. Run it with the
@@ -237,3 +238,29 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
 * **Training datasets** (`dataset:`, read by `llm-gate-dataset`): where
   projects, held-out clones and session logs are, what may not appear, the
   local model that writes questions. See [DATASET.md](DATASET.md) §5.
+
+## 8. `loop.yaml`
+
+The nightly loop, see [LOOP.md](LOOP.md). A switch is on only when it says `true`.
+
+| Key | Default | |
+|---|---|---|
+| `enabled` | false | the whole loop |
+| `steps.index`, `steps.usage`, `steps.tune` | `check`, true, false | `index`: `check`, `run` or `off` |
+| `tune_every_days` | 7 | |
+| `retrain.enabled` | false | |
+| `retrain.every_days`, `.min_new_examples`, `.max_nights` | 7, 200, 8 | |
+| `retrain.dataset_config` | `""` | a file for `llm-gate-dataset build --config` |
+| `window.start`, `.end`, `.grace_s` | `""`, `""`, 300 | when the GPU may be used, local time |
+| `slot`, `slot_wait_s` | `""`, 600 | the GPU's slot ([SLOTS.md](SLOTS.md)) |
+| `commands.train`, `.serve`, `.promote`, `.rollback` | `[]` | lists of words; contract in LOOP.md §3 |
+| `serve.port`, `.name`, `.ready_s` | 0, `candidate`, 600 | the model under test |
+| `serve.base` | `""` | a word for your base model: a new one starts the measurements again |
+| `serve.live_model` | `""` | the gate's name of the model that a promotion replaces |
+| `eval.taskset`, `.skip_tasks`, `.kinds`, `.repeats` | `""`, `[]`, `[commit, function]`, 3 | as for `llm-gate-eval run` |
+| `eval.max_age_days` | 30 | older measurements of the current model are repeated |
+| `decide.margin`, `.confidence`, `.tool_call_margin` | 0.03, 0.95, 0.01 | LOOP.md §4 |
+| `promote` | false | false = a better model waits for `llm-gate-loop promote` |
+| `keep_versions` | 2 | |
+| `synced_paths` | `[]` | folders that are copied elsewhere: no model is written there |
+| `report.keep_days`, `report.notice` | 90, true | |

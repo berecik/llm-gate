@@ -31,9 +31,9 @@ test. What it does not do yet:
   §8) judges what `llm-gate new` builds from five synthetic specifications by
   hidden checks. It is built and unit-tested with fakes; no live run has been
   made. Five cases are a start, and a Rust case is missing.
-* **No gate on a schedule.** An example timer starts a weekly run
-  ([OPERATIONS.md](OPERATIONS.md) §2); nothing acts on its result. The continuous
-  loop (§4) is where it would run nightly as a gate.
+* **No schedule of its own.** An example timer starts a weekly run
+  ([OPERATIONS.md](OPERATIONS.md) §2) on whose result nothing acts; the continuous
+  loop (§4) uses the harness as its gate.
 
 ## 2. Training dataset — built
 
@@ -57,9 +57,13 @@ the baseline on held-out tasks without breaking tool calls.
 
 ## 4. Continuous loop
 
-Nightly: index new commits, collect metadata-only usage, re-tune search, and —
-only if the owner opts in — retrain, re-evaluate and promote or discard,
-with one short report per night.
+`llm-gate-loop` ([LOOP.md](LOOP.md)) is built and tested with fakes, not yet run
+with a real trainer: nightly it checks the index, sums up metadata-only usage,
+re-tunes the search and — only if the owner opts in — retrains, re-evaluates and
+promotes or discards, with one short report per night.
+
+Open: a live run; measurements supplied by a host program from its own labelled
+use.
 
 ## 5. Cascade orchestration
 

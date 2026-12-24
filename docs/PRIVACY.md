@@ -100,7 +100,7 @@ server in `routing.tasks` together with a cloud backend.
 to `<state>/gateway/usage/<day>.jsonl`: time, door (`openai` or `anthropic`), served
 model name, status, seconds, time to first byte, tokens, and the number of tool calls.
 There is no text, path, project name or client address in it. Files are readable by
-their owner only and deleted after `keep_days` (90).
+their owner only and deleted after `keep_days` (90). [LOOP.md](LOOP.md) sums them up.
 
 ### The cloud fallback of the coding models
 

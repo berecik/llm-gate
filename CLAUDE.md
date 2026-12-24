@@ -6,10 +6,10 @@ checks, conventions, git). When the two files disagree, the stricter one wins.
 - `README.md` is the overview; `docs/` has one page per part (gateway and
   configuration, knowledge base, privacy, owner notices, coding agent,
   Claude Code launcher, cascade, ladder, new projects, evaluation harness,
-  training datasets, GPU slots, operations, roadmap).
+  training datasets, continuous loop, GPU slots, operations, roadmap).
 - The package is `src/llm_gate/`: `gateway`, `knowledge`, `llm`, `routing`,
-  `owner`, `agent`, `eval`, `dataset`, plus `config`, `env`, `paths`, `i18n`,
-  `mesh`.
+  `owner`, `agent`, `eval`, `dataset`, `loop`, plus `config`, `env`, `paths`,
+  `i18n`, `mesh`.
 - Plan before changing a protocol door, the privacy rules, the spend ledger
   or the permission checks of the coding agent.
 - Scratch projects and live-check output go outside the repository (a
