@@ -23,7 +23,7 @@ import json
 import os
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +36,7 @@ from llm_gate.agent.cascade import (
 )
 from llm_gate.agent.checks import Check
 from llm_gate.agent.settings import agent_config
+from llm_gate.config import load
 
 TEXT_MAX = 20000
 FILES_MAX = 50
@@ -203,6 +204,22 @@ def _limits(args: dict[str, Any], cfg: CascadeConfig) -> tuple[int, float]:
 
 # -- the tools -------------------------------------------------------------------------------
 
+#: These tools answer a cloud agent.
+PRIVATE_WEIGHTS = (
+    "the local model was tuned on private material (private_weights); its work stays "
+    "with the local models"
+)
+
+
+def _tuned(cfg: CascadeConfig) -> bool:
+    """Is a model of the cascade marked in this gate's own configuration?"""
+    models = (load("llm").get("gateway") or {}).get("code_models") or {}
+    specs = [models.get(m) for m in (cfg.fast_model, cfg.deep_model)]
+    return any(
+        isinstance(s, Mapping) and s.get("private_weights") not in (None, False) for s in specs
+    )
+
+
 CascadeFactory = Callable[..., Cascade]
 WorkerFactory = Callable[..., LocalWorker]
 
@@ -223,6 +240,8 @@ def _run_local(
     cfg.plan_enabled = False
     c = cascade_factory(repo, cfg, extra_checks=extra)
     r = c.run(task).data
+    if r["privacy"].get("private_weights"):
+        raise LocalToolError(403, PRIVATE_WEIGHTS)
     return {
         "status": r["status"],
         "error": r["error"],
@@ -274,6 +293,8 @@ def _prepare(
     )
     started = time.monotonic()
     wr = worker.run(repo, prompt, cfg.fast_model, resume=None, max_steps=steps, max_time=secs)
+    if wr.private_weights:
+        raise LocalToolError(403, PRIVATE_WEIGHTS)
     if wr.gate_away:
         raise LocalToolError(503, wr.error[:300])
     if wr.unavailable or wr.stop_reason == "upstream_error":
@@ -337,6 +358,8 @@ def mcp_tool(
     if name not in MCP_TOOL_NAMES or not c.mcp_roots:
         raise LocalToolError(404, f"unknown tool {name!r}")
     repo = repo_path(args, c)
+    if _tuned(c):
+        raise LocalToolError(403, PRIVATE_WEIGHTS)
     steps, secs = _limits(args, c)
     if not _JOB.acquire(blocking=False):
         raise LocalToolError(409, "a local job is already running; try again later")

@@ -65,6 +65,43 @@ What else holds:
   given private passages, and the gateway itself runs no tools. An agent that
   runs commands needs its own permission rules.
 
+### A model tuned on private material
+
+A fine-tuned model can recite what it was trained on. Mark such a model in `llm.yaml`:
+
+```yaml
+gateway: { code_models: { gate-code-fast: { upstreams: [gpu-box-coder], private_weights: true } } }
+```
+
+The mark only ever makes something more local. No header, project class or earlier
+answer lifts it:
+
+* **Every conversation it takes part in is private**, from its first request and for
+  every model it goes on with: no cloud fallback, no `gateway.cloud_models` route.
+  While a marked model is configured, a conversation under way that the gate does not
+  remember counts as private for every caller.
+* **Every name of the same server is marked too**, because the server answers with
+  the same weights. That includes a server that is only a fallback.
+* **Claude does not see its work.** A cascade, ladder or `llm-gate new` with a marked
+  model has no Claude plan, fix or review, also in a `shareable` project; the result
+  says so (`chain_end.cut.kind: privacy`, `privacy.private_weights`). The MCP worker
+  tools refuse, because a cloud agent would read their answer.
+* The gate tells its clients: `private_weights` in `/v1/models` and the header
+  `X-LLM-Gate-Private-Weights: true` on answers.
+
+Limits: after such a change is in your project, the project's own class decides who
+may read it. Text a person copies from an answer into another conversation is
+recognised only when it is quoted. The mark covers `code_models`; do not name the same
+server in `routing.tasks` together with a cloud backend.
+
+### Numbers about use
+
+`gateway.usage_log.enabled: true` (off by default) writes one line per coding request
+to `<state>/gateway/usage/<day>.jsonl`: time, door (`openai` or `anthropic`), served
+model name, status, seconds, time to first byte, tokens, and the number of tool calls.
+There is no text, path, project name or client address in it. Files are readable by
+their owner only and deleted after `keep_days` (90).
+
 ### The cloud fallback of the coding models
 
 Off by default. With `cloud_fallback: true` on a code model, Claude may answer

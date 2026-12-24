@@ -52,11 +52,13 @@ from typing import Any
 
 from llm_gate.gateway.cloud_code import COST_HEADER, CloudReply, max_usd
 from llm_gate.gateway.passthrough import (
+    PRIVATE_WEIGHTS_HEADER,
     NoUpstream,
     Passthrough,
     _host,
     usage_of,
 )
+from llm_gate.gateway.usage_log import ToolCalls
 
 log = logging.getLogger("llm_gate.gateway")
 
@@ -774,10 +776,12 @@ def serve(
         )
     except NoUpstream as exc:
         log.info("gateway %s anthropic %s → 503 (%s)", client, model.name, exc)
+        pt.count("anthropic", model, 503, time.monotonic() - started)
         send_error(h, 503, str(exc), rid)
         return
     ttfb = time.monotonic() - started
     outcome, usage = "ok", {}
+    calls = ToolCalls()
     try:
         if not 200 <= reply.status < 300:
             msg = _upstream_message(reply.body)
@@ -798,12 +802,15 @@ def serve(
                 return
             msg_out = from_openai(data, model=requested, show_thinking=show)
             usage = usage_of(data)
+            calls.feed(reply.body)
             payload = json.dumps(msg_out, ensure_ascii=False).encode("utf-8")
             h.send_response(200)
             h.send_header("Content-Type", "application/json")
             h.send_header("request-id", rid)
             h.send_header("X-LLM-Gate-Upstream", reply.upstream.name)
             h.send_header("X-LLM-Gate-Passages", str(passages))
+            if model.private_weights:
+                h.send_header(PRIVATE_WEIGHTS_HEADER, "true")
             if isinstance(reply, CloudReply):
                 h.send_header(COST_HEADER, f"{reply.cost_usd:.6f}")
             h.send_header("Content-Length", str(len(payload)))
@@ -816,6 +823,8 @@ def serve(
         h.send_header("request-id", rid)
         h.send_header("X-LLM-Gate-Upstream", reply.upstream.name)
         h.send_header("X-LLM-Gate-Passages", str(passages))
+        if model.private_weights:
+            h.send_header(PRIVATE_WEIGHTS_HEADER, "true")
         h.send_header("Transfer-Encoding", "chunked")
         h.end_headers()
         tr = StreamTranslator(requested, show_thinking=show)
@@ -830,6 +839,7 @@ def serve(
             except (OSError, http.client.HTTPException) as exc:
                 broke = type(exc).__name__
                 break
+            calls.feed(line)
             try:
                 for ev in tr.feed(line):
                     _chunk(h.wfile, ev)
@@ -853,6 +863,9 @@ def serve(
         h.close_connection = True
     finally:
         reply.close()  # a streaming server stops generating when its socket closes
+        ok = outcome == "ok" or outcome.startswith("upstream ") and reply.status >= 400
+        status = reply.status if ok else 499 if outcome.startswith("client") else 502
+        pt.count("anthropic", model, status, time.monotonic() - started, ttfb, usage, calls.n)
         log.info(
             "gateway %s anthropic %s → %s via %s@%s %d%s ttfb %.1f s, %.1f s, "
             "passages %d, tokens %s%s, %s",

@@ -45,6 +45,7 @@ import yaml
 from llm_gate.agent.allowance import NOT_A_CALL, purpose_refusal, routes
 from llm_gate.agent.cascade import (
     CASCADE_EXIT,
+    PRIVATE_WEIGHTS_CUT,
     Cascade,
     CascadeConfig,
     LocalWorker,
@@ -57,6 +58,7 @@ from llm_gate.agent.cascade import (
     consult,
     fix_prompt,
     gpu_round,
+    private_among,
     review_triggers,
     served_models,
 )
@@ -757,6 +759,7 @@ class _Run:
             )
         except GateAway as exc:
             self.gate_away = exc
+        self.tuned = private_among(self.served, [self.ccfg.deep_model, self.ccfg.fast_model])
         self.tasks: list[Task] = []
         self.before: list[CheckResult] = []
         self.last: list[CheckResult] = []
@@ -773,11 +776,15 @@ class _Run:
         self.final_checks = "unknown"  # on the tree of the result
 
     # -- shared pieces -------------------------------------------------------------------
+    def may_ask(self) -> bool:
+        """May Claude see this job? Not once a model with private weights worked on it."""
+        return self.cloud and not self.tuned
+
     def supervisors(self, level: str) -> list[Supervisor]:
         """The cascade's supervisors behind the shared meter; none at all when
         the project may not reach the cloud. (Every supervisor of a ladder
         comes from here: the place for a budget purpose of its own.)"""
-        if not self.cloud:
+        if not self.may_ask():
             return []
         return [Metered(x, self.meter) for x in self.base._supervisors(level)]
 
@@ -796,6 +803,8 @@ class _Run:
     def cloud_cut(self) -> dict[str, str]:
         if self.ladder.local_only:
             return {"kind": "local_only", "why": "a local-only run (--local-only)"}
+        if self.cloud:
+            return {"kind": "privacy", "why": PRIVATE_WEIGHTS_CUT}
         cls, why = self.privacy
         return {
             "kind": "privacy",
@@ -861,7 +870,7 @@ class _Run:
             outline=self.outline(),
             max_tasks=self.cfg.max_tasks,
         )
-        tasks, why = self.split_cloud(req) if self.cloud else (None, self.cloud_cut()["why"])
+        tasks, why = self.split_cloud(req) if self.may_ask() else (None, self.cloud_cut()["why"])
         if tasks is None:
             tasks, why = self.split_local(req, why)
         if tasks is None:
@@ -1065,6 +1074,7 @@ class _Run:
                 self.privacy,
                 tuple(self.checks),
                 self.checks_source,
+                self.tuned,
             ),
             start_level=level,
             clock=self.clock,
@@ -1099,6 +1109,7 @@ class _Run:
                 o.status, o.error = "dropped" if a.late else "failed", a.error
                 return o
             o.results.append(res)
+            self.tuned = self.tuned or bool(res["privacy"].get("private_weights"))
             for n in res["notices"]:
                 if n not in self.notices:
                     self.notices.append(n)
@@ -1401,7 +1412,7 @@ class _Run:
             if not self.ccfg.review_enabled:
                 cut = {"kind": "supervisor", "why": "cascade.review.enabled is false"}
                 return "unreviewed", "checks pass; review wanted", "", cut
-            if not self.cloud:
+            if not self.may_ask():
                 reason = "checks pass; review wanted but not allowed"
                 return "unreviewed", reason, "", self.cloud_cut()
             if cut := self.time_cut():
@@ -1540,7 +1551,8 @@ class _Run:
             "privacy": {
                 "class": self.privacy[0],
                 "source": self.privacy[1],
-                "cloud_allowed": self.cloud,
+                "cloud_allowed": self.may_ask(),
+                "private_weights": self.tuned,
             },
             "checks": [r.as_dict() for r in self.last],
             "checks_before": [r.as_dict() for r in self.before],

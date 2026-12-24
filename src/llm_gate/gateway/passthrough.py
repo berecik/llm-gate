@@ -52,7 +52,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler
 from typing import Any
 from urllib.parse import urlsplit
@@ -68,11 +68,13 @@ from llm_gate.gateway.cloud_code import (
     header_allows,
     max_usd,
 )
+from llm_gate.gateway.usage_log import ToolCalls, UsageLog
 from llm_gate.slots import PRIORITY_HEADER, Slots, slot_of
 
 log = logging.getLogger("llm_gate.gateway")
 
 RAG_SUFFIX = "+rag"
+PRIVATE_WEIGHTS_HEADER = "X-LLM-Gate-Private-Weights"  # on answers of such a model
 RAG_MODES = ("off", "first")
 # 404 = a model alias missing mid-switch, 408/429 = busy, 5xx = loading / broken.
 FAILOVER_STATUS = frozenset({404, 408, 429, 500, 502, 503, 504})
@@ -105,6 +107,9 @@ class CodeModel:
     rag_private: bool = False  # private passages for private_from callers
     cloud_fallback: bool = False  # Claude when no upstream answers (cloud_code.py)
     cloud: CloudRoute | None = None  # a gateway.cloud_models route: Claude only
+    # Tuned on private material, which it may recite: every conversation with it
+    # is private.
+    private_weights: bool = False
 
 
 @dataclass(frozen=True)
@@ -185,8 +190,23 @@ def code_models_from_config(
             rag=rag,
             rag_private=bool(spec.get("rag_private", False)),
             cloud_fallback=spec.get("cloud_fallback") is True,
+            # Anything but a plain "no" counts: a typo must not open the cloud.
+            private_weights=spec.get("private_weights") not in (None, False),
         )
-    return out
+    return _spread_private_weights(out)
+
+
+def _spread_private_weights(models: dict[str, CodeModel]) -> dict[str, CodeModel]:
+    """A server that answers for a model with private weights has them under every
+    name: the other models it is an upstream of count the same."""
+    urls = {u for m in models.values() if m.private_weights for up in m.upstreams for u in up.urls}
+    for name, m in models.items():
+        if not m.private_weights and any(u in urls for up in m.upstreams for u in up.urls):
+            log.warning(
+                "gateway: %s shares a server with a model of private_weights: also private", name
+            )
+            models[name] = replace(m, private_weights=True)
+    return models
 
 
 def cloud_models_from_config(
@@ -434,6 +454,9 @@ class Passthrough:
         cloud_models: Mapping[str, CodeModel] | None = None,
     ) -> None:
         self.models = dict(models)
+        self._tuned = any(m.private_weights for m in self.models.values())
+        #: counts and timings per request (usage_log.py); None = not kept
+        self.usage_log: UsageLog | None = None
         self.cloud = cloud
         self.cloud_models = dict(cloud_models or {}) if cloud is not None else {}
         # Set by the gateway: remember an answer made from private passages, and
@@ -453,6 +476,20 @@ class Passthrough:
         self.blocks = BlockCache(clock=clock)
         # by first user message: what the cloud fallback goes by
         self._private_seen = PrivateSeen(clock=clock)
+
+    def count(
+        self,
+        door: str,
+        model: CodeModel,
+        status: int,
+        seconds: float,
+        ttfb: float = 0.0,
+        usage: Mapping[str, Any] | None = None,
+        tool_calls: int = 0,
+    ) -> None:
+        """One line in the usage file, when it is on."""
+        if self.usage_log is not None:
+            self.usage_log.add(door, model.name, status, seconds, ttfb, usage or {}, tool_calls)
 
     # -- names ---------------------------------------------------------------------------
     def names(self) -> list[str]:
@@ -491,22 +528,27 @@ class Passthrough:
         query_of: Callable[[Any], str],
     ) -> tuple[dict[str, Any], int, bool]:
         """The body to forward (``x_rag`` dropped), how many passages it got, and
-        whether the conversation has, or may have, private ones.
+        whether the conversation is, or may be, private: it has private passages
+        or had an answer of a model with ``private_weights``.
         ``query_of`` turns the first user message's content into retrieval text."""
         out = {k: v for k, v in body.items() if k != "x_rag"}
         messages = body.get("messages")
         idx = first_user_index(messages) if isinstance(messages, list) else None
         if idx is None or not isinstance(messages, list):
-            return out, 0, trusted  # nothing to know the conversation by
+            # nothing to know the conversation by
+            return out, 0, trusted or self._tuned
         include_private = bool(model.rag_private and trusted)
         query = query_of(messages[idx].get("content"))
         roles = [m.get("role") if isinstance(m, dict) else "" for m in messages]
         # One under way that is not remembered (a restart, eviction, an edited first
         # message) may hold private passages, whatever the models are set to now.
-        unknown = trusted and sum(r not in ("system", "developer") for r in roles) > 1
+        # The same for what a tuned model wrote, whoever the caller is.
+        unknown = (trusted or self._tuned) and sum(
+            r not in ("system", "developer") for r in roles
+        ) > 1
         conv = hashlib.sha256(query.encode()).hexdigest()
         if self._context is None or not rag or not query.strip():
-            return out, 0, self._private_seen.note(conv, False, unknown=unknown)
+            return out, 0, self._private_seen.note(conv, model.private_weights, unknown=unknown)
         key = hashlib.sha256(f"{int(include_private)}\0{query}".encode()).hexdigest()
         cached = self.blocks.get(key)
         if cached is None:
@@ -520,12 +562,17 @@ class Passthrough:
             msgs = list(messages)
             msgs[idx] = with_block(messages[idx], block)
             out["messages"] = msgs
-        return out, n, self._private_seen.note(conv, private, unknown=unknown)
+        return (
+            out,
+            n,
+            self._private_seen.note(conv, private or model.private_weights, unknown=unknown),
+        )
 
     def cloud_ok(self, headers: Any, body: Mapping[str, Any], private: bool) -> bool:
         """May this request go to Claude? The caller said so, its conversation got
-        no private passage, and it quotes no answer made from one, also not in
-        a tool result or in a tool call's arguments."""
+        no private passage and no answer of a model with ``private_weights``, and it
+        quotes no answer made from one, also not in a tool result or in a tool call's
+        arguments."""
         if self.cloud is None or private or not header_allows(headers):
             return False
         for m in body.get("messages") or ():
@@ -776,6 +823,7 @@ def relay(
         )
     except (NoUpstream, CloudRefused) as exc:
         log.info("gateway %s %s → 503 (%s)", client, model.name, exc)
+        pt.count("openai", model, 503, time.monotonic() - started)
         data = json.dumps({"error": {"message": str(exc), "code": 503}}).encode()
         h.close_connection = True
         h.send_response(503)
@@ -788,18 +836,22 @@ def relay(
         return
     ttfb = time.monotonic() - started
     usage: dict[str, Any] = {}
+    calls = ToolCalls()
     outcome = "ok"
     try:
         h.send_response(reply.status)
         h.send_header("Content-Type", reply.content_type)
         h.send_header("X-LLM-Gate-Upstream", reply.upstream.name)
         h.send_header("X-LLM-Gate-Passages", str(passages))
+        if model.private_weights:
+            h.send_header(PRIVATE_WEIGHTS_HEADER, "true")
         if not (stream and 200 <= reply.status < 300):
             if isinstance(reply, CloudReply):
                 h.send_header(COST_HEADER, f"{reply.cost_usd:.6f}")
             h.send_header("Content-Length", str(len(reply.body)))
             h.end_headers()
             h.wfile.write(reply.body)
+            calls.feed(reply.body)
             try:
                 usage = usage_of(json.loads(reply.body))
             except (ValueError, UnicodeDecodeError):
@@ -822,6 +874,7 @@ def relay(
                     break
                 done = done or line.strip() == b"data: [DONE]"
                 usage.update(sse_usage(line))
+                calls.feed(line)
                 _chunk(h.wfile, line)
             if broke:
                 # After the first byte: no failover, say so in the stream.
@@ -848,6 +901,8 @@ def relay(
         h.close_connection = True
     finally:
         reply.close()  # a streaming server stops generating when its socket closes
+    status = reply.status if outcome == "ok" else 499 if outcome.startswith("client") else 502
+    pt.count("openai", model, status, time.monotonic() - started, ttfb, usage, calls.n)
     log.info(
         "gateway %s %s → %s@%s %d%s ttfb %.1f s, %.1f s, passages %d, tokens %s%s, %s",
         client,
@@ -866,6 +921,7 @@ def relay(
 
 
 __all__ = [
+    "PRIVATE_WEIGHTS_HEADER",
     "RAG_SUFFIX",
     "CodeModel",
     "NoUpstream",

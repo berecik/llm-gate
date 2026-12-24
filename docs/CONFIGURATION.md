@@ -111,6 +111,11 @@ The commented shipped file is the reference; the important parts:
   upstream does, for requests sent with `X-LLM-Gate-Cloud: allow` that hold
   nothing private ([PRIVACY.md](PRIVACY.md) §2). Needs a `budget` block,
   `ANTHROPIC_API_KEY` and the `cloud` extra.
+  `private_weights: true` marks a model tuned on private material: every
+  conversation with it stays local ([PRIVACY.md](PRIVACY.md) §2).
+* **`gateway.usage_log`** — `{enabled: false, keep_days: 90}`: numbers per coding
+  request (model, door, status, seconds, tokens, tool calls), never text
+  ([PRIVACY.md](PRIVACY.md) §2).
 * **`gateway.cloud_fallback`** — how that call is made: `model` (`""` = the
   Claude backend's default, `LLM_GATE_CLAUDE_MODEL`), `max_tokens` (16000),
   `effort` (`medium`). Every call first reserves the most it can cost, one input

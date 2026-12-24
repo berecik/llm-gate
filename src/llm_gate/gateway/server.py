@@ -256,10 +256,14 @@ class Gateway:
             code.quotes_private = lambda t: t in code_answers or t in self._private_answers
 
     def models(self) -> dict[str, Any]:
+        def mark(name: str) -> dict[str, Any]:  # read by the cascade
+            found = self.code.resolve(name) if self.code and name not in self.served else None
+            return {"private_weights": True} if found and found[0].private_weights else {}
+
         return {
             "object": "list",
             "data": [
-                {"id": name, "object": "model", "owned_by": "llm-gate"}
+                {"id": name, "object": "model", "owned_by": "llm-gate", **mark(name)}
                 for name in [*self.served, *(self.code.names() if self.code else [])]
             ],
         }

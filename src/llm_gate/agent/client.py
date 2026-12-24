@@ -116,6 +116,8 @@ class ChatClient:
         self.idle_s = idle_s
         # A job that holds a GPU slot, not a person who needs the GPU.
         self.batch = bool(os.environ.get(LEASE_ENV))
+        # A model tuned on private material has answered.
+        self.private_weights = False
 
     # -- transport ---------------------------------------------------------------------
     def _connect(self, timeout: float) -> tuple[http.client.HTTPConnection, str]:
@@ -240,6 +242,8 @@ class ChatClient:
                     if not connected and isinstance(exc, TimeoutError)
                     else away_kind(exc),
                 ) from exc
+            if resp.getheader("X-LLM-Gate-Private-Weights"):
+                self.private_weights = True
             if resp.status >= 400:
                 data = resp.read()
                 raise GateError(

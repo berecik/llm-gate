@@ -35,7 +35,7 @@ from typing import Any
 
 from llm_gate import env
 from llm_gate.config import load
-from llm_gate.gateway import anthropic
+from llm_gate.gateway import anthropic, usage_log
 from llm_gate.gateway.cloud_code import PURPOSE_CODE, CloudCoder, CloudRoute
 from llm_gate.gateway.passthrough import (
     Passthrough,
@@ -204,13 +204,15 @@ def _code_models(cfg: dict[str, Any], knowledge: Any, *, reserved: list[str]) ->
         )
     for name in direct:
         log.info("cloud model %s → Claude (needs X-LLM-Gate-Cloud: allow)", name)
-    return Passthrough(
+    pt = Passthrough(
         models,
         timeouts=Timeouts.from_config(cfg.get("passthrough")),
         context=context,
         cloud=_cloud(cfg) if direct or any(m.cloud_fallback for m in models.values()) else None,
         cloud_models=direct,
     )
+    pt.usage_log = usage_log.from_config(cfg)
+    return pt
 
 
 def _cloud(cfg: dict[str, Any]) -> CloudCoder:

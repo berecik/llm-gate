@@ -127,6 +127,7 @@ class Probe:
     names: list[str] | None = None  # the models it lists; None = no list
     away: bool = False
     why: str = ""
+    private: frozenset[str] = frozenset()  # of ``names``: tuned on private material
 
 
 def probe(url: str, token: str, timeout: float, *, proxies: bool = False) -> Probe:
@@ -158,7 +159,9 @@ def probe(url: str, token: str, timeout: float, *, proxies: bool = False) -> Pro
     rows = data.get("data") if isinstance(data, dict) else None
     if not isinstance(rows, list):
         return Probe(url, status)
-    return Probe(url, status, [str(r["id"]) for r in rows if isinstance(r, dict) and r.get("id")])
+    listed = [r for r in rows if isinstance(r, dict) and r.get("id")]
+    private = frozenset(str(r["id"]) for r in listed if r.get("private_weights"))
+    return Probe(url, status, [str(r["id"]) for r in listed], private=private)
 
 
 def _plain(model: str) -> str:

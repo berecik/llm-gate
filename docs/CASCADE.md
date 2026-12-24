@@ -246,7 +246,11 @@ can only make it more local; a file that cannot be read counts as `private`.
 `client`) ends at the local levels — no plan, no fix, no review is sent to
 Claude — unless the class is also in `privacy.allow_cloud`. The result says
 so: `chain_end.cut = {kind: privacy, why: …}` and `privacy = {class, source,
-cloud_allowed}`.
+cloud_allowed, private_weights}`.
+
+A local model that the gate marks `private_weights` (tuned on private material,
+[PRIVACY.md](PRIVACY.md) §2) keeps the run at the local levels in every project,
+`shareable` ones too, and `privacy.allow_cloud` does not change that.
 
 The local workers search the knowledge base with private passages allowed (the
 models are local); nothing the supervisor sees comes from the knowledge base.

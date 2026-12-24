@@ -59,6 +59,7 @@ class FakeModel:
         ]
         self.lock = threading.Lock()
         self.served: list[str] | None = None  # GET /v1/models lists these (None = 404)
+        self.private_weights: set[str] = set()  # models marked so, in the list and in answers
         state = self
 
         class H(BaseHTTPRequestHandler):
@@ -69,7 +70,12 @@ class FakeModel:
 
             def do_GET(self) -> None:
                 if self.path == "/v1/models" and state.served is not None:
-                    self._send(200, {"object": "list", "data": [{"id": m} for m in state.served]})
+                    mark = {"private_weights": True}
+                    listed = [
+                        {"id": m, **(mark if m in state.private_weights else {})}
+                        for m in state.served
+                    ]
+                    self._send(200, {"object": "list", "data": listed})
                 else:
                     self._send(404, {"error": {"message": "not found"}})
 
@@ -108,6 +114,8 @@ class FakeModel:
                     return
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
+                if body.get("model") in state.private_weights:
+                    self.send_header("X-LLM-Gate-Private-Weights", "true")
                 self.send_header("Connection", "close")
                 self.end_headers()
                 self.close_connection = True

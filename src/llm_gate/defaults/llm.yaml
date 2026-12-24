@@ -118,7 +118,13 @@ gateway:
   # cloud_fallback: true on a model lets Claude answer when no upstream does. It
   # needs the budget block above, a request sent with `X-LLM-Gate-Cloud: allow`,
   # and a conversation without private passages (docs/PRIVACY.md §2).
+  # private_weights: true marks a model tuned on private material: every
+  # conversation with it stays local, whatever the caller allows, and so does the
+  # work it did in a cascade.
   code_models: {}
+  # Numbers per coding request in <state>/gateway/usage/<day>.jsonl: model, door,
+  # status, seconds, tokens, tool calls. Never text, paths or project names.
+  usage_log: { enabled: false, keep_days: 90 }
   cloud_fallback:
     model: ""                   # "" = the Claude backend's default; needs a price
     max_tokens: 16000           # reserved as output for every call

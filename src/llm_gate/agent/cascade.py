@@ -43,7 +43,7 @@ import os
 import random
 import re
 import time
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -472,6 +472,7 @@ class WorkerRun:
     tool_calls: dict[str, int] = field(default_factory=dict)
     tool_errors: dict[str, int] = field(default_factory=dict)
     gate_wait_s: float = 0.0  # spent waiting for the gate to come back
+    private_weights: bool = False  # a model tuned on private material answered
 
     @property
     def gate_away(self) -> bool:
@@ -561,6 +562,7 @@ class LocalWorker:
             tool_calls=dict(t.tool_calls),
             tool_errors=dict(t.tool_errors),
             gate_wait_s=round(built.agent.client.waited_s - waited, 2),
+            private_weights=built.agent.client.private_weights,
         )
 
 
@@ -633,6 +635,7 @@ class Parent:
     privacy: tuple[str, str]  # class, and where it came from
     checks: tuple[Check, ...]
     checks_source: str
+    private_weights: bool = False  # the tree holds work of a model with private weights
 
 
 def consult(
@@ -800,6 +803,12 @@ class Cascade:
         checks = checks + [c for c in self.extra_checks if c.command not in known]
         privacy, privacy_why = parent.privacy if parent else classify_project(project, cfg)
         cloud = not self.local_only and cloud_allowed(privacy, cfg)
+        tuned = parent.private_weights if parent else False
+
+        def may_ask() -> bool:
+            """May Claude see this work? Not what a model with private weights wrote."""
+            return cloud and not tuned
+
         trace.write(
             {
                 "type": "start",
@@ -834,6 +843,8 @@ class Cascade:
         def cut_reason(why_local: str) -> dict[str, str]:
             if self.local_only:
                 return {"kind": "local_only", "why": why_local}
+            if cloud:
+                return {"kind": "privacy", "why": PRIVATE_WEIGHTS_CUT}
             return {
                 "kind": "privacy",
                 "why": f"project class {privacy!r} ({privacy_why}) stays on the local levels "
@@ -867,7 +878,7 @@ class Cascade:
             if not triggers or not cfg.review_enabled:
                 raise _End(level, "checks pass")
             st.review_wanted = triggers
-            if not cloud:
+            if not may_ask():
                 raise _End(
                     level,
                     "checks pass; review wanted but not allowed",
@@ -915,6 +926,7 @@ class Cascade:
             )
         except GateAway as exc:
             gate_away = str(exc)
+        tuned = tuned or private_among(served, [m for _, m in local_levels])
         for lv, mdl in local_levels:
             if served is not None and mdl not in served:
                 st.dead.add(lv)
@@ -942,7 +954,12 @@ class Cascade:
             else (cfg.plan_enabled and len(task) >= cfg.plan_task_chars)
         )
         no_local = bool(gate_away) or len(st.dead) == len(local_levels)
-        if want_plan and cloud and not no_local and st.supervisor_calls < cfg.max_supervisor_calls:
+        if (
+            want_plan
+            and may_ask()
+            and not no_local
+            and st.supervisor_calls < cfg.max_supervisor_calls
+        ):
             v = supervise("3", Request("plan", task, root, model=cfg.level3_model))
             if v.outcome == "plan":
                 st.steps = v.steps
@@ -1004,6 +1021,7 @@ class Cascade:
                     raise _End(level, "the GPU slot was not free", why) from exc
                 st.rounds += 1
                 st.add(wr)
+                tuned = tuned or wr.private_weights
                 trace.hop(
                     level=level,
                     role="worker",
@@ -1073,7 +1091,7 @@ class Cascade:
                     # The checks had no time left because of the gate, not of the work.
                     why = {"kind": "time", "why": f"max_time_s {cfg.max_time_s:g} reached"}
                     raise _End(level, "time limit", why)
-                if not cloud:
+                if not may_ask():
                     raise _End(
                         level,
                         "local levels could not make the checks pass",
@@ -1216,7 +1234,12 @@ class Cascade:
             "levels": hops,
             "by_level": by_level,
             "chain_end": chain_end,
-            "privacy": {"class": privacy, "source": privacy_why, "cloud_allowed": cloud},
+            "privacy": {
+                "class": privacy,
+                "source": privacy_why,
+                "cloud_allowed": may_ask(),
+                "private_weights": tuned,
+            },
             "checks": [r.as_dict() for r in final_checks],
             "checks_before": [r.as_dict() for r in st.before],
             "checks_source": checks_source,
@@ -1264,6 +1287,26 @@ def gpu_round(slot: Held | None, deadline: float) -> AbstractContextManager[None
     return nullcontext() if slot is None else slot.round(deadline - time.monotonic())
 
 
+#: Why Claude is not asked about work that a model with private weights did.
+PRIVATE_WEIGHTS_CUT = (
+    "a local model of this run was tuned on private material (private_weights), so its work "
+    "stays on the local levels"
+)
+
+
+class Served(list[str]):
+    """The names the gate lists; ``private``: those with ``private_weights``."""
+
+    private: Collection[str] = ()
+
+
+def private_among(served: list[str] | None, models: Iterable[str]) -> bool:
+    """Is one of ``models`` known to have private weights? (An answer says it too,
+    for a list that could not be read.)"""
+    private = served.private if isinstance(served, Served) else ()
+    return any(m in private for m in models)
+
+
 def served_models(
     s: Settings,
     timeout: float = 10.0,
@@ -1282,7 +1325,11 @@ def served_models(
     urls = list(dict.fromkeys([s.url, *s.urls])) if wait > 0 else [s.url]
     found = find_waiting(urls, s.token, timeout, models, wait_s=wait)
     hit = found.best or found.other
-    return hit.names if hit else None
+    if hit is None or hit.names is None:
+        return None
+    names = Served(hit.names)
+    names.private = hit.private
+    return names
 
 
 def _read_trace(trace: Trace) -> list[dict[str, Any]]:
@@ -1368,6 +1415,7 @@ def config_from(settings: Settings) -> CascadeConfig:
 __all__ = [
     "CASCADE_EXIT",
     "DEFAULT_RISK",
+    "PRIVATE_WEIGHTS_CUT",
     "Cascade",
     "CascadeConfig",
     "CascadeResult",
@@ -1385,6 +1433,7 @@ __all__ = [
     "first_prompt",
     "fix_prompt",
     "gpu_round",
+    "private_among",
     "review_triggers",
     "slot_for",
 ]
