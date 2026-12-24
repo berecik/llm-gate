@@ -301,12 +301,12 @@ def stays_inside(tool: str, args: Mapping[str, Any], policy: Policy) -> bool:
     its arguments and the files as they are now tell? The loop asks before the call
     and after it. (``search_knowledge`` and links met by ``grep`` report
     through ``ToolContext.private_seen``.) An unknown tool: no."""
-    if tool in ("todo", "search_knowledge"):
-        return True
+    if tool in ("todo", "search_knowledge", "web_search", "web_fetch"):
+        return True  # what the web tools bring in is public
     if tool in ("move", "copy"):
         ends = (str(args.get(k) or "..") for k in ("source", "destination"))
         return all(_clean_path(policy, p, policy.root) for p in ends)
-    if tool in ("read", "glob", "grep", "edit", "write", "delete", "mkdir"):
+    if tool in ("read", "glob", "grep", "edit", "write", "delete", "mkdir", "download"):
         return _clean_path(policy, str(args.get("path") or "."), policy.root)
     if tool == "bash":
         return bash_stays_inside(str(args.get("command") or ""), policy)

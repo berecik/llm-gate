@@ -23,7 +23,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from llm_gate.agent.client import ChatClient, GateError
 from llm_gate.agent.permissions import KEPT, Decision, Policy, path_matches, tree
@@ -31,6 +31,9 @@ from llm_gate.agent.procgroup import drain, start_group, stop_group
 from llm_gate.agent.searches import TooMany
 from llm_gate.agent.settings import Settings
 from llm_gate.knowledge.secrets import is_forbidden
+
+if TYPE_CHECKING:
+    from llm_gate.agent.webtools import Web
 
 SKIP_DIRS = frozenset(
     {
@@ -57,6 +60,8 @@ SECRET_ENV = (
     "ANTHROPIC_AUTH_TOKEN",
     "OPENAI_API_KEY",
     "CHAT_GPT_KEY",
+    "BRAVE_SEARCH_API_KEY",
+    "BRAVE_API_KEY",
 )
 TOOL_ALIASES = {
     "read_file": "read",
@@ -97,6 +102,15 @@ TOOL_ALIASES = {
     "knowledge": "search_knowledge",
     "todo_write": "todo",
     "todos": "todo",
+    "search_web": "web_search",
+    "websearch": "web_search",
+    "internet_search": "web_search",
+    "fetch": "web_fetch",
+    "fetch_url": "web_fetch",
+    "webfetch": "web_fetch",
+    "open_url": "web_fetch",
+    "download_file": "download",
+    "wget": "download",
 }
 ARG_ALIASES = {
     "path": ("file_path", "filename", "file", "filepath", "directory", "folder", "dir"),
@@ -107,6 +121,8 @@ ARG_ALIASES = {
     "new_string": ("new", "new_str", "replacement", "new_text"),
     "command": ("cmd", "script"),
     "pattern": ("regex", "query_pattern", "glob_pattern"),
+    "url": ("link", "uri", "href"),
+    "query": ("q", "search_query"),
 }
 
 
@@ -132,6 +148,9 @@ class ToolContext:
     deadline: float | None = None  # time.monotonic() at which the task's time is up
     # a result held private passages, or ones whose class is not known
     private_seen: bool = False
+    # the tool that first read something private in this session, "" = none did
+    private_material: str = ""
+    web: Web | None = None  # the internet tools (webtools.py), None = off
 
 
 class ToolError(Exception):
@@ -213,6 +232,7 @@ def _remember(ctx: ToolContext, p: Path) -> None:
 
 
 _SHOWN = 20_000_000  # bytes of a file whose text goes into a diff
+_CONTROL = re.compile(r"[\x00-\x06\x0e-\x1a\x1c-\x1f]")
 
 
 def content_of(p: Path) -> str | None:
@@ -224,11 +244,15 @@ def content_of(p: Path) -> str | None:
         return None
     size = p.stat().st_size
     with p.open("rb") as f:
-        if size > _SHOWN or b"\0" in f.read(8192):
-            f.seek(0)
-            digest = hashlib.file_digest(f, "sha256").hexdigest()
-            return f"[{size} bytes, sha256 {digest}]\n"
-    return p.read_text(encoding="utf-8", errors="replace")
+        if size <= _SHOWN and b"\0" not in f.read(8192):
+            text = p.read_text(encoding="utf-8", errors="replace")
+            # Some binary files have no NUL near the start; text in another encoding than
+            # UTF-8 has no control characters.
+            if "\ufffd" not in text or not _CONTROL.search(text):
+                return text
+        f.seek(0)
+        digest = hashlib.file_digest(f, "sha256").hexdigest()
+    return f"[{size} bytes, sha256 {digest}]\n"
 
 
 def unified(old: str, new: str, name: str, *, context: int = 3) -> str:
@@ -978,7 +1002,7 @@ _I = {"type": "integer"}
 _B = {"type": "boolean"}
 
 
-def all_tools(*, knowledge: bool = True) -> dict[str, Tool]:
+def all_tools(*, knowledge: bool = True, web: Web | None = None) -> dict[str, Tool]:
     tools = [
         Tool(
             "read",
@@ -1127,6 +1151,10 @@ def all_tools(*, knowledge: bool = True) -> dict[str, Tool]:
                 _knowledge,
             ),
         )
+    if web is not None:
+        from llm_gate.agent.webtools import web_tools
+
+        tools += web_tools(web)
     return {t.name: t for t in tools}
 
 

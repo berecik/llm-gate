@@ -306,6 +306,7 @@ class Settings:
     knowledge: dict[str, Any]
     worktree_link: list[str]
     permissions: dict[str, Any]
+    web: dict[str, Any] = field(default_factory=dict)  # read by webtools.WebSettings
     raw: dict[str, Any] = field(default_factory=dict)
     gate: GateSettings = field(default_factory=GateSettings)
     # every address to try, in order (``url`` is the first); see :meth:`find_gate`
@@ -350,6 +351,7 @@ class Settings:
             knowledge=dict(c.get("knowledge") or {}),
             worktree_link=[str(x) for x in ((c.get("worktree") or {}).get("link") or [])],
             permissions=dict(c.get("permissions") or {}),
+            web=c.get("web") or {},
             raw=c,
             gate=gate,
             urls=urls,

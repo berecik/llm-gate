@@ -7,7 +7,10 @@ Each line is one record with a ``type``:
 * ``meta`` — first line: id, created, project root, model, llm-gate version,
   ``private: false`` (it starts with nothing private in it);
 * ``private`` — from here on it may hold private material (and why), so it is
-  never sent to the cloud again (docs/PRIVACY.md);
+  never sent to the cloud again (docs/PRIVACY.md). ``material: false``: only a command
+  of unknown reach ran, which does not close the web tools; another record follows
+  when something private is read;
+* ``web`` — a request of the web tools: tool, host, status, bytes;
 * ``message`` — a chat message exactly as sent to the model (system, user,
   assistant with tool calls, tool results);
 * ``tool`` — one tool call: name, arguments, the permission verdict and its
@@ -119,11 +122,22 @@ class Session:
             return True
         return any(rec.get("type") == "private" for rec in self.records())
 
+    def private_material(self, root: Path) -> str:
+        """What first brought private material in, ``""`` = nothing did. As
+        :meth:`may_hold_private`, but a command of unknown reach alone does not count."""
+        if self.meta.get("private") is not False or self.meta.get("root") != str(root):
+            return "an earlier session"
+        for rec in self.records():
+            if rec.get("type") == "private" and rec.get("material") is not False:
+                return str(rec.get("why") or "a tool")
+        return ""
+
     def append(self, record: dict[str, Any]) -> None:
         rec = {"ts": round(time.time(), 3), **scrub(record)}
         line = json.dumps(rec, ensure_ascii=False)
         fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        with os.fdopen(fd, "a", encoding="utf-8") as f:
+        # Half a character (a surrogate) in a tool's result must not end the session.
+        with os.fdopen(fd, "a", encoding="utf-8", errors="replace") as f:
             f.write(line + "\n")
 
     def records(self) -> Iterator[dict[str, Any]]:

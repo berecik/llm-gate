@@ -329,6 +329,8 @@ advertised only when `cascade.mcp.roots` lists at least one folder.
 * The work happens in a throw-away worktree; **nothing is applied** — the
   caller reviews the diff and runs `git apply` itself. `local_prepare` is
   read-only (writes and commands are denied).
+* The workers have no internet tools, also where `web.enabled` is true, unless
+  `web.mcp_workers` is ([CODING-AGENT.md](CODING-AGENT.md) §11).
 * They work on a repository whose checks fail already (as with `--fix-baseline`):
   the caller asked for exactly this work, and a failing test is often the task.
 * Steps and time are capped by `mcp.max_steps` / `mcp.max_time_s`; one job runs

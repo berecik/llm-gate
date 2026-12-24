@@ -91,6 +91,39 @@ knowledge:
   # false when `model` points at anything else.
   include_private: true
 
+# The internet tools web_search, web_fetch and download (docs/CODING-AGENT.md §11).
+# Off. What leaves the machine is the query or URL the model writes. Only public
+# addresses are reached. Rules of the kind `web` (hosts) work as those below: a host
+# without one asks, and is refused in a headless run.
+web:
+  enabled: false
+  # Projects of class private or client, and sessions that have read something
+  # private, get none of the three tools unless this is true.
+  allow_private: false
+  # true: `allow: web:` in a project's own .llm-gate/permissions.yaml counts. A
+  # repository from elsewhere could then open the internet for itself.
+  project_rules: false
+  # true: the workers of the MCP tools (cascade.mcp) get the internet tools too.
+  mcp_workers: false
+  # search:
+  #   provider: searxng         # an instance of your own, with json in its search.formats
+  #   url: http://gpu-box:8888
+  #   # or: provider: brave     # the key is in this environment variable, never here
+  #   # key_env: BRAVE_SEARCH_API_KEY
+  #   max_results: 8
+  # allow_hosts: []             # no question for these, e.g. [docs.python.org, "*.readthedocs.io"]
+  # deny_hosts: []              # never, whatever a rule or an answer says
+  # ports: [80, 443]
+  # use_proxy: false            # true = HTTP_PROXY, HTTPS_PROXY, NO_PROXY count
+  # max_searches: 20            # per run, as the next three
+  # max_fetches: 40
+  # max_downloads: 10
+  # max_total_mb: 200
+  # max_job_requests: 300       # for a whole cascade, ladder or `llm-gate new`
+  # max_job_mb: 1000
+  # max_download_mb: 50         # one file
+  # The other limits: docs/CODING-AGENT.md §11.
+
 # --headless --worktree: runs in a fresh git worktree under the state
 # directory. `link` lists git-ignored folders to symlink into it from the
 # project (e.g. .venv, node_modules). Careful: a virtualenv with the project

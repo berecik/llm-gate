@@ -169,6 +169,7 @@ class Interview:
         s = copy.deepcopy(self.settings)
         s.model, s.fallback_models = self.models[0], self.models[1:]
         s.knowledge = {**s.knowledge, "include_private": False}
+        s.web = {}  # the person has not chosen a privacy class yet
         return build(
             Options(cwd=root, deny=("write:**", "bash:*")),
             root,

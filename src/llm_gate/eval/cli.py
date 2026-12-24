@@ -670,6 +670,7 @@ def cmd_generate(a: argparse.Namespace) -> int:
     def for_agents() -> Settings:
         x = load_settings()
         x.knowledge = {**x.knowledge, "enabled": a.knowledge}
+        x.web = {}  # a model is measured on what it can do itself
         return x
 
     pause = settings.pause_on_gamemode()

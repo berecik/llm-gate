@@ -24,16 +24,17 @@ from llm_gate.agent.cascade import Cascade, LocalWorker, apply_diff, config_from
 from llm_gate.agent.cascade_cli import print_summary
 from llm_gate.agent.headless import Built, SetupError
 from llm_gate.agent.loop import Events, RunResult, target_of
-from llm_gate.agent.permissions import KINDS, Decision, Policy
+from llm_gate.agent.permissions import KINDS, Decision, Policy, parse_rule
 from llm_gate.agent.session import Session, list_sessions
 from llm_gate.agent.tools import ToolResult, render_todos
+from llm_gate.agent.webtools import WebJob
 from llm_gate.agent.workspace import WorkspaceError
 
 HELP = """\
 /help                         this list
 /model [NAME]                 show or change the model
 /permissions                  show the rules
-/permissions allow KIND PAT   allow for this session (KIND: bash, read, write)
+/permissions allow KIND PAT   allow for this session (KIND: bash, read, write, web)
 /permissions deny KIND PAT    deny for this session
 /cost                         tokens, requests and time so far
 /compact                      shorten old tool results now
@@ -132,7 +133,7 @@ class TermEvents(Events):
     def tool_start(self, name: str, args: dict[str, Any]) -> None:
         self._nl()
         target = target_of(args)
-        if name == "search_knowledge":
+        if name in ("search_knowledge", "web_search"):
             target = args.get("query", "")
         self._w(self.st.cyan(f"● {name}") + f" {str(target)[:300]}\n")
 
@@ -186,7 +187,7 @@ def session_rules(policy: Policy) -> tuple[tuple[str, ...], tuple[str, ...]]:
         out = []
         for kind in KINDS:
             for pat in policy.session.patterns(verdict, kind):
-                if kind != "bash":
+                if kind in ("read", "write"):
                     full = Path(os.path.expanduser(pat))
                     if full == policy.root:
                         pat = "**"
@@ -358,7 +359,11 @@ class Repl:
                 config_from(s),
                 # a copy per round: a run sets its own model and limits
                 worker=LocalWorker(
-                    lambda: copy.deepcopy(s), allow=allow, deny=deny, stop_on_interrupt=True
+                    lambda: copy.deepcopy(s),
+                    allow=allow,
+                    deny=deny,
+                    stop_on_interrupt=True,
+                    web=WebJob(material=self.b.ctx.private_material),
                 ),
                 settings=s,
                 local_only=local_only,
@@ -399,6 +404,11 @@ class Repl:
         pol = self.b.policy
         if len(args) >= 3 and args[0] in ("allow", "deny") and args[1] in KINDS:
             pattern = " ".join(args[2:])
+            try:
+                parse_rule(f"{args[1]}:{pattern}")
+            except ValueError as exc:
+                self._w(str(exc))
+                return
             (pol.grant if args[0] == "allow" else pol.forbid)(args[1], pattern)
             self._w(f"{args[0]} {args[1]} {pattern!r} for this session")
             return

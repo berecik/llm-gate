@@ -975,6 +975,8 @@ class _Run:
             deny=(*self.worker.deny, "write:**", "bash:*"),
             knowledge_private=False,
             links=self.wt.targets,
+            project=self.project,
+            privacy=self.privacy[0],
         )
         levels = [("1b", self.ccfg.deep_model), ("1", self.ccfg.fast_model)]
         problem = "no local model answers"

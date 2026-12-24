@@ -170,6 +170,19 @@ options and paths. **Test, lint and build runs do not end a session**, although 
 project's own code runs in them and may print something from outside the project;
 that is a stated limit, not a check.
 
+### The coding agent's internet tools
+
+Off by default (`agent.yaml web.enabled`). When on, a search query goes to the
+configured provider and a URL to its host, both written by the model; nothing else is
+sent. Projects of class `private` or `client`, and sessions that have read a private
+passage, a file outside the project, a secret-shaped file or the environment, get none of
+the tools unless `web.allow_private` is true. In a cascade, a ladder and `llm-gate new` the
+class is that of the real project, and what one step has read closes the tools for all
+after it. The workers of the MCP tools have none unless `web.mcp_workers` is true.
+A query or URL with something secret-shaped is refused.
+Only public addresses are reached. The rules, their limits and what stays open:
+[CODING-AGENT.md](CODING-AGENT.md) §11.
+
 ## 3. Network
 
 * The gateway listens on `127.0.0.1` unless you add addresses to

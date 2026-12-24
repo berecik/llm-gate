@@ -45,7 +45,7 @@ import re
 import shlex
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from functools import partial
+from functools import lru_cache, partial
 from pathlib import Path, PurePath
 from typing import Any, Literal
 
@@ -53,10 +53,11 @@ import yaml
 
 from llm_gate.agent import gitindex, gitwrites, searches, shellparse
 from llm_gate.agent.shellparse import SimpleCommand, Word
+from llm_gate.agent.webclient import WebError, clean_host, inner_address
 from llm_gate.knowledge.secrets import is_forbidden
 
 Verdict = Literal["allow", "ask", "deny"]
-KINDS = ("bash", "read", "write")
+KINDS = ("bash", "read", "write", "web")
 _MAX_GLOB = 5000  # files of one glob that are looked at
 _RANK: dict[str, int] = {"allow": 0, "ask": 1, "deny": 2}
 
@@ -313,6 +314,16 @@ def worst(decisions: Iterable[Decision], *, kind: str = "", target: str = "") ->
 
 #: Rules that no ``--allow`` changes, by the name they are counted under.
 UNREADABLE = "a command that cannot be checked"
+#: What a command is asked about when it reads, or may read, something private.
+MATERIAL_RULES = frozenset(
+    {
+        "a read outside the project",
+        "a read of a secret file",
+        _SEARCH_PRINTS,
+        _GIT_PRINTS,
+        UNREADABLE,
+    }
+)
 #: Never suggested: they print the environment.
 _PRINT_ENV = frozenset({"env", "printenv", "set", "export", "declare", "typeset"})
 
@@ -390,6 +401,8 @@ class RuleSet:
                         f"{source}: {verdict}.{kind} must be a list"
                     )
                 out.setdefault(verdict, {})[str(kind)] = [str(p) for p in pats if str(p).strip()]
+            for pat in (out.get(verdict) or {}).get("web", []):
+                check_host_pattern(pat, f"{source}: {verdict}.web")
         return cls(out, source)
 
     @classmethod
@@ -417,7 +430,43 @@ def parse_rule(text: str) -> tuple[str, str]:
     kind = kind.strip()
     if not sep or kind not in KINDS or not pattern.strip():
         raise ValueError(f"a rule is KIND:PATTERN with KIND one of {', '.join(KINDS)}: {text!r}")
+    if kind == "web":
+        check_host_pattern(pattern.strip(), repr(text))
     return kind, pattern.strip()
+
+
+def check_host_pattern(pattern: str, where: str) -> None:
+    """:class:`ValueError` for a ``web`` pattern that no host can match, such as a URL
+    or ``example.org:443``: a deny rule that never applies must not pass for one."""
+    try:
+        _host_pattern(pattern)
+    except WebError as exc:
+        raise ValueError(
+            f"{where}: {pattern!r} is not a host; write docs.example.org, *.example.org or * "
+            "(no port, no path; an IPv6 address in full, without wildcards)"
+        ) from exc
+
+
+@lru_cache(maxsize=1024)
+def _host_pattern(pattern: str) -> str:
+    """``pattern`` as hosts are written when they are compared; :class:`WebError` if
+    no host can match it."""
+    pat = pattern.strip()
+    if not set(pat) & set("*?"):
+        return inner_address(clean_host(pat))
+    pat = pat.lower().removesuffix(".")
+    try:
+        labels = [x if x.isascii() else x.encode("idna").decode() for x in pat.split(".")]
+    except UnicodeError as exc:
+        raise WebError("not a host") from exc
+    pat = ".".join(labels)
+    clean_host(re.sub(r"[*?]", "a", pat))  # one of the names it stands for
+    return pat
+
+
+def host_matches(pattern: str, host: str) -> bool:
+    """``example.org`` is that host alone, ``*.example.org`` those below it, ``*`` all."""
+    return fnmatch.fnmatchcase(inner_address(host), _host_pattern(pattern))
 
 
 def command_matches(pattern: str, words: list[str]) -> bool:
@@ -521,6 +570,7 @@ class Policy:
         self.user = user or RuleSet({}, "user")
         self.project = project or RuleSet({}, "project")
         self.session = RuleSet({}, "session")
+        self.ignored_web: list[str] = []  # hosts allowed by the project's file, without effect
         self._index_moved = False  # does the line checked now change git's index?
         self._files_moved = False  # … or files, so that .gitignore may be another one?
         self.links = {n: Path(os.path.realpath(p)) for n, p in (links or {}).items()}
@@ -534,15 +584,22 @@ class Policy:
         *,
         links: Mapping[str, Path] | None = None,
         returns_diff: bool = False,
+        project_web: bool = False,
     ) -> Policy:
-        return cls(
+        """``project_web``: hosts that the project's own file allows count too. Else a
+        repository from elsewhere could open the internet for itself."""
+        project = RuleSet.from_file(Path(root) / ".llm-gate" / "permissions.yaml")
+        ignored = [] if project_web else project.rules.get("allow", {}).pop("web", [])
+        policy = cls(
             root,
             base=RuleSet.of(base, "agent.yaml permissions"),
             user=RuleSet.from_file(user_file),
-            project=RuleSet.from_file(Path(root) / ".llm-gate" / "permissions.yaml"),
+            project=project,
             links=links,
             returns_diff=returns_diff,
         )
+        policy.ignored_web = ignored
+        return policy
 
     # -- session -----------------------------------------------------------------------
     def grant(self, kind: str, pattern: str) -> None:
@@ -558,6 +615,10 @@ class Policy:
                 self.grant("bash", p)
         elif d.kind in ("read", "write") and d.target:
             self.grant(d.kind, d.target)
+        elif d.kind == "web":  # the hosts, and for a download the file
+            for _, rule in d.needs:
+                if rule:
+                    self.grant(*parse_rule(rule))
 
     # -- paths -------------------------------------------------------------------------
     def resolve(self, path: str | Path, cwd: Path | None = None) -> Path:
@@ -740,6 +801,20 @@ class Policy:
         reasons = list(dict.fromkeys(d.reason for d in named if d.verdict == top.verdict))
         more = f"; and {len(reasons) - 3} more" if len(reasons) > 3 else ""
         return replace(top, reason="; ".join(reasons[:3]) + more)
+
+    def check_web(self, host: str, *, free: str = "") -> Decision:
+        """A request to ``host``. ``free``: why no rule is needed to allow it."""
+        reason = f"no rule allows the host {host}"
+        if any(host_matches(p, host) for p in self.ignored_web):
+            reason += " (the project's own permissions file does not count: web.project_rules)"
+        return self._decide(
+            "web",
+            lambda pat: host_matches(pat, host),
+            builtin="allow" if free else "ask",
+            reason=free or reason,
+            shown=host,
+            needs=(f"no web rule for {host}", f"web:{host}"),
+        )
 
     # -- commands ----------------------------------------------------------------------
     def check_bash(self, command: str, cwd: Path | None = None) -> Decision:
@@ -1565,7 +1640,9 @@ __all__ = [
     "RuleSet",
     "Verdict",
     "allow_options",
+    "check_host_pattern",
     "command_matches",
+    "host_matches",
     "merge_by_rule",
     "parse_rule",
     "path_matches",

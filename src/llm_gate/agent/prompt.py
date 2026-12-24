@@ -32,7 +32,7 @@ go on without it, or say in your final reply what you could not do.
 - Never push, never install packages from the network, never change files outside \
 the project.
 - For a task with more than three steps, keep a todo list with the todo tool.
-{knowledge}
+{knowledge}{web}
 Environment: {system}, today is {today}.{git}"""
 
 KNOWLEDGE_LINE = (
@@ -98,10 +98,13 @@ def system_prompt(
     instruction_files: list[str],
     max_chars: int,
     knowledge: bool = True,
+    web: str = "",
 ) -> str:
+    """``web``: the lines about the internet tools, when there are any."""
     text = BASE.format(
         root=root,
         knowledge=KNOWLEDGE_LINE if knowledge else "",
+        web=web,
         system=f"{platform.system()} {platform.machine()}",
         today=date.today().isoformat(),
         git=git_summary(root),

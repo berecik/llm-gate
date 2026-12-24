@@ -52,7 +52,7 @@ leaves.
 | `/help` | the list |
 | `/model [NAME]` | show or change the served model |
 | `/permissions` | the rules of every layer |
-| `/permissions allow KIND PATTERN` | allow for this session (`KIND`: `bash`, `read`, `write`) |
+| `/permissions allow KIND PATTERN` | allow for this session (`KIND`: `bash`, `read`, `write`, `web`) |
 | `/permissions deny KIND PATTERN` | deny for this session |
 | `/cost` | tokens in/out/cached, requests, model time, tool calls and failures |
 | `/compact` | shorten old tool results now |
@@ -107,6 +107,9 @@ Options:
 | `delete` | `path`, `recursive` | removes a file, an empty folder, or with `recursive` a folder with all in it |
 | `bash` | `command`, `timeout` | runs in the project root, output and exit code |
 | `search_knowledge` | `query`, `project`, `top_k` | passages from the knowledge base |
+| `web_search` | `query`, `max_results` | search results from the internet; the web tools are **off** until you switch them on (§11) |
+| `web_fetch` | `url`, `max_chars`, `offset` | a page or text file from the internet as text, in parts |
+| `download` | `url`, `path`, `sha256`, `overwrite` | saves a file from the internet in the project |
 | `todo` | `items` (`text`, `status`: `pending`/`in_progress`/`done`) | the task list |
 
 Errors come back as text starting with `Error:` that says what to do next —
@@ -307,7 +310,9 @@ Rules are grouped by verdict and kind:
   word (`npm run *`); a lone `*` matches any command;
 * `read`, `write` — path globs: relative patterns are inside the project
   (`docs/**`, `**/*.py`, `src` = the folder and everything in it), absolute
-  or `~/` patterns match absolute paths.
+  or `~/` patterns match absolute paths;
+* `web` — hosts of the internet tools (§11): `docs.example.org` is that host alone,
+  `*.example.org` those below it, `*` all.
 
 ```yaml
 # .llm-gate/permissions.yaml (in the project) or ~/.config/llm-gate/permissions.yaml
@@ -436,7 +441,7 @@ A gate that is away altogether is waited for first (`gate_wait_s`, §8).
 One JSONL file per session, `<state>/agent/sessions/<id>.jsonl` (mode 600;
 `<state>` is `LLM_GATE_STATE_DIR` or `~/.local/share/llm-gate`). Records:
 `meta` (id, created, root, model, version), `message` (every message as sent),
-`private` (see below), `tool` (name, arguments, verdict and reason, ok, size,
+`private` (see below), `web` (§11), `tool` (name, arguments, verdict and reason, ok, size,
 seconds), `usage`
 (model, tokens, finish reason, seconds), `compact`, `end` (stop reason, steps,
 seconds, token totals, tool calls and failures per tool). **Every string is
@@ -597,6 +602,7 @@ file in `/etc/llm-gate/` or `~/.config/llm-gate/` overrides what it lists.
 | `tools.grep.max_matches`, `tools.glob.max_files` | 200, 300 | |
 | `tools.move.max_files`, `tools.copy.max_files`, `max_bytes`, `tools.delete.max_files` | 1000, 1000, 50000000, 200 | files and folders in one call, §2 |
 | `knowledge.enabled`, `top_k`, `max_chars`, `include_private` | true, 6, 8000, true | §2 |
+| `web.*` | off | the internet tools, §11 |
 | `worktree.link` | `[]` | §7 |
 | `permissions` | see §3 | the base layer |
 | `cascade.*` | see [CASCADE.md](CASCADE.md) §5 | levels, triggers, supervisors, privacy, MCP worker tools |
@@ -661,7 +667,7 @@ the MCP tools `local_generate`, `local_fix` and `local_prepare` (off until
 
 ## 10. Limits of this version
 
-* No images, no web fetch, no sub-agents; one model at a time.
+* No images, no sub-agents; one model at a time. The limits of the internet tools: §11.
 * The context size is an estimate; set `limits.context_tokens` to what your
   model server is started with.
 * Outside a git repository, files changed by commands (not by the tools) are
@@ -697,3 +703,192 @@ the MCP tools `local_generate`, `local_fix` and `local_prepare` (off until
   programs read for options (`PYTEST_ADDOPTS`, `MAKEFLAGS`, …) do not.
 * Permission rules hold for what the agent asks to run; an allowed test runner
   or build tool runs the project's own code with your rights.
+
+## 11. Internet tools
+
+`web_search`, `web_fetch` and `download` let the agent look something up and save
+files. They are **off**: until `web.enabled` is true the model is not offered them. With
+them on, the system prompt says how to use them: search, read the best one or two pages,
+follow their links, name the addresses used.
+
+```yaml
+# ~/.config/llm-gate/agent.yaml, with a SearXNG of your own
+web:
+  enabled: true
+  search: {provider: searxng, url: "http://gpu-box:8888"}
+  allow_hosts: [docs.python.org, "*.readthedocs.io"]
+```
+
+```yaml
+# or with Brave Search; the key is in the environment: export BRAVE_SEARCH_API_KEY=…
+web:
+  enabled: true
+  search: {provider: brave}
+```
+
+SearXNG answers with JSON only when its `settings.yml` lists `json` under
+`search.formats`. Without a provider there is no `web_search`; the other two work.
+
+* `web_fetch` turns HTML into text (headings, lists, code, links as `text (address)`; no
+  scripts, menus or hidden parts) and shows other text as it is. A long page comes in
+  parts, and the result says which `offset` is next. PDFs and binary files are left to
+  `download`. JavaScript is not run, there are no forms and no logins. Reading the HTML
+  stops after 1.5 seconds or 2 million characters of text, and the result then says that the
+  rest is missing.
+* `download` writes to a temporary file in the project and renames it. The file is never
+  made executable, unpacked or opened. The result gives size, type and SHA-256; with a
+  `sha256` that differs nothing is kept, no new folder either. The path follows the rules
+  of `write`. Besides, whatever a rule says:
+  * nothing goes into `.git` or `.llm-gate`, through a link, or to a file with the name of
+    an instruction file (`instructions.files`: `AGENTS.md`, `CLAUDE.md`), in any folder;
+  * a place where programs find files by themselves asks each time, so a headless run
+    refuses it: names and folders that start with a dot (`.env`, `.npmrc`,
+    `.gitattributes`, `.github/`, `.vscode/`, `.venv/` …), `venv/`, `node_modules/`,
+    `site-packages/`, `sitecustomize.py`, `usercustomize.py`, `*.pth`.
+
+### What may leave the machine
+
+Only what the model writes: a query (to the provider) or a URL. The project's files, the
+conversation, the gate's token and other keys are never attached.
+
+* **Private projects get none of the tools**: class `private` or `client`, or one listed
+  in `cascade.privacy.local_only`; also a project that contains such a one, whose
+  instruction files are links to elsewhere, or whose class cannot be read. The rounds of a
+  cascade, a ladder and `llm-gate new` go by the class of the real project. In a
+  repository with several working trees one private tree closes all of them, and a layout
+  that cannot be read (a worktree of a repository with a separate git directory) is closed.
+  `unknown` and `unmarked` projects may use the tools, as they may use the cascade's
+  Claude levels ([CASCADE.md](CASCADE.md) §4).
+* **A session that has read something private gets none from then on**, resumed or not: a
+  private passage (or one without a class) from `search_knowledge`, a file outside the
+  project, a secret-shaped file, the environment (`env`, or `$NAME` other than `HOME`,
+  `PWD`, `USER`, `PATH`, `LANG`, `LC_*`, `TERM`, `SHELL`, `TMPDIR`, a few of the shell's own and
+  what the same line sets), a `file:` address, a command that cannot be read with
+  confidence, or a program that shows other machines, accounts, keys, logs, databases, the
+  clipboard or other processes (`ssh`, `gh`, `pass`, `kubectl`, `docker inspect`,
+  `journalctl`, `psql`, `aws`, `ps` …). An unknown program alone (`python x.py`, `curl`) does
+  not count here, although it ends the fallback to Claude (§6).
+* **It closes the web for the whole job**: what one round of a cascade, one task of a
+  ladder or one stage of `llm-gate new` has read may reach the next through the working tree
+  or a summary, so none after it gets the tools.
+* `web.allow_private: true` lifts all of this.
+* **The workers of the MCP tools** (`local_generate`, `local_fix`, `local_prepare`) have no
+  web tools, also with `web.enabled`: the program that calls them chooses the task.
+  `web.mcp_workers: true` gives them the tools, under the same rules.
+* `search_knowledge` includes private passages by default (§2), so one use of it often
+  closes the web for the session. For research, set `knowledge.include_private: false`.
+* A query or URL with something that looks like a secret, or that contains the gate's token
+  or a key from the environment, is refused, not rewritten. It is looked at as the server
+  would read it: percent-decoded, without invisible characters, full-width letters made
+  plain, in upper or lower case. A `password: …` or `token=…` counts when the value has
+  eight characters with letters and digits (or `!@$^*`), so that "password hashing: bcrypt vs
+  argon2" can be searched. The session file and the JSON result do not have the known keys.
+  A query has at most 300 characters and a URL 500: enough for real ones, too little to
+  carry a file away.
+* `llm-gate new` has no internet while it talks with you, as the class is not chosen yet,
+  and `llm-gate-eval` never has.
+
+### Which hosts
+
+A host asks before its first use; `a` allows it for the session. A headless run cannot
+ask: the refusal names the rule, `--allow web:docs.example.org`. Rules of the kind `web`
+work like the others (§3), with one exception: `allow` rules for `web` in the **project's
+own** `.llm-gate/permissions.yaml` do not count, as a repository from elsewhere could open
+the internet for itself; `web.project_rules: true` makes them count. Its `ask` and `deny`
+rules always do. A pattern that no host can match (with a port or a path) is an error.
+`web.allow_hosts` needs no question; `web.deny_hosts` is
+final, no rule or answer lifts it. The search provider needs no rule. For
+unattended research on any host set `allow_hosts: ["*"]`, and read "What is still open".
+
+A redirect to another host needs that host allowed too. If it is not, the tool says so,
+and the next call with the same URL asks for both.
+
+Whatever the rules say:
+
+* `http` and `https` only, on ports 80 and 443 (`web.ports`: other ports are mostly
+  development servers and admin pages); no user name or password in a URL;
+* only addresses of the public internet: not this machine, private networks, link-local
+  (cloud metadata), CGNAT (many VPNs), multicast or their IPv6 forms, and not the gate
+  or a server of `mesh.yaml`. Every address of the name must pass, and the connection goes
+  to the address that was checked, so a DNS answer that changes in between has no effect.
+  Each redirect is checked the same way; `https` never becomes `http`;
+* the certificate is checked against the name. No cookies, no `Referer`, nothing kept
+  between calls, one fixed `User-Agent`;
+* the provider's address is yours to choose, so it may be a private one. It gets no
+  redirect and is the only one to see the key. `web.search.key_env` must be a name that
+  the agent's commands do not see.
+
+### Text from the web is data
+
+Results stand between marks with a random number, under a line that says that the text is
+the website's and no instruction; so do the title, the address a redirect led to and the
+type of a file. Only common character sets are decoded. Hidden parts (`hidden`,
+`display: none`, `visibility: hidden`, a font size or opacity of 0) are left out, invisible
+characters are removed, and what looks like a
+tool call or a mark of a chat template is broken up (`<tool_call>` becomes `‹tool_call>`),
+so a page cannot call a tool, not even when the model repeats it.
+
+Web text is public, so it neither ends nor restores the fallback to Claude (§6). In a
+project that may use the cascade's Claude levels, a downloaded file is part of the diff
+they see.
+
+### Settings (`web:`)
+
+| Key | Default | |
+|---|---|---|
+| `enabled`, `allow_private` | false, false | |
+| `project_rules`, `mcp_workers` | false, false | see above |
+| `search.provider`, `url`, `key_env`, `max_results` | `""`, `""`, `BRAVE_SEARCH_API_KEY`, 8 | `searxng` or `brave` |
+| `allow_hosts`, `deny_hosts` | `[]`, `[]` | |
+| `ports`, `use_proxy` | `[80, 443]`, false | true: `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` count |
+| `max_query_chars`, `max_url_chars`, `max_redirects` | 300, 500, 5 | |
+| `connect_s`, `fetch_s`, `download_s` | 10, 30, 300 | the last two for the whole request |
+| `page_chars`, `max_page_chars` | 12000, 40000 | a part of a page: default, most |
+| `max_page_mb`, `max_download_mb` | 5, 50 | |
+| `max_searches`, `max_fetches`, `max_downloads`, `max_total_mb` | 20, 40, 10, 200 | per run: one task, one prompt, or one round of a cascade |
+| `max_job_requests`, `max_job_mb` | 300, 1000 | for all rounds and tasks of one cascade, ladder or `llm-gate new` together |
+
+An unknown key under `web` is an error. The session file has a `web` record per request
+(tool, host, status, bytes), and so has the JSON result (`web`, only while the tools
+are on). Queries and full URLs are in the session file like the arguments of every tool,
+redacted; the cascade's trace has none of it.
+
+### What is still open
+
+* A page can still talk the model into something. With `allow_hosts: ["*"]` nobody sees
+  the URLs it then writes, and up to 40 URLs of 500 characters can carry project text
+  away; a job of many rounds up to 300. A secret that is encoded (base64), split up, or has
+  no known shape (a password of letters only) is not recognised.
+* **A host name carries data too.** With `*.example.org` allowed, whoever runs the name
+  servers of `example.org` sees every name that is looked up below it, before any page is
+  asked for.
+* **A search query goes to the provider without a question**, and from a SearXNG on to the
+  search engines it asks. `deny_hosts` with the provider's host, or no provider, stops it.
+* **A later run starts open.** The mark "has read something private" belongs to a session or
+  a job. If one of them wrote private text into a file of the project, a new run may read
+  that file and use the web: files of a project count by the class of the project. Mark
+  a project that takes in such text as `private`.
+* **A clone of a private project is `unknown`** until its folder is listed: nothing in
+  it says what it was cloned from. (A class that stays local in
+  `.llm-gate/project.yaml` does go with it.)
+* The answers of a model trained on private material end the cascade's Claude levels, but
+  not the web tools.
+* Hidden text is recognised by the attributes of an element, not by a style sheet.
+* **A downloaded file can run through an allowed command.** `./x.sh`, `sh x.sh`,
+  `python x.py` and `chmod` ask, but the test runners on the shipped list load what they
+  find: `conftest.py`, `test_*.py`, `Makefile`, `package.json`, `setup.py`, `setup.cfg`,
+  `pyproject.toml`, `tox.ini`, `noxfile.py`, `Cargo.toml`, `build.rs`, `CMakeLists.txt`,
+  `*.config.js`, and any module with the name of one that is imported. A downloaded file can
+  also be moved to such a name afterwards. The same holds for files the agent writes
+  itself.
+* The marks are on the tool's result only. A downloaded file that is then opened with
+  `read` or `cat` is shown as any other file.
+* A download in a git repository is part of the diff, also a large one. One that git
+  ignores is not, and in a `--worktree` run or a cascade it is gone with the worktree.
+* `use_proxy` with a plain `http://` page: the proxy looks the name up itself, so the
+  address check holds for what this machine resolved, not for what the proxy reaches.
+* A deny rule names hosts, not owners: the same site under another name or by its IP
+  address is another host.
+* `git clone`, `git fetch` and `git pull` are commands, not web tools: they reach the network
+  whether `web` is on or not, so they ask, and `--allow 'bash:git fetch'` or an `allow` rule
+  lets them run (§3).

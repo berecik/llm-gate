@@ -37,6 +37,7 @@ from llm_gate.agent.settings import (
     user_permissions_file,
 )
 from llm_gate.agent.tools import ToolContext, ToolResult
+from llm_gate.agent.webtools import WebJob, guidance, open_web
 from llm_gate.agent.workspace import Tracker, WorkspaceError, Worktree
 
 RESULT_SCHEMA_VERSION = 1
@@ -136,8 +137,12 @@ def build(
     session_dir: Path | None = None,
     project: Path | None = None,
     cloud: bool = True,
+    privacy: str = "",
+    web_job: WebJob | None = None,
 ) -> Built:
     """``project``: whose privacy class counts, when ``root`` is a worktree of it.
+    ``privacy``: that class, where the caller has decided it already. ``web_job``: what
+    this agent shares with the others of a cascade or ladder.
     ``cloud=False``: never let the gate fall back to Claude, whatever the class.
     :class:`GateAway` when no gate came back in time (``gate_wait_s``)."""
     s = settings or load_settings()
@@ -159,12 +164,17 @@ def build(
             raise SetupError(str(exc)) from exc
         client = ChatClient(s.url, s.token, **client_options(s))
     try:
+        web = open_web(s, root, project or root, privacy=privacy, job=web_job)
+    except ValueError as exc:
+        raise SetupError(str(exc)) from exc
+    try:
         policy = Policy.load(
             root,
             s.permissions,
             user_permissions_file(),
             links=opts.links,
             returns_diff=opts.returns_diff,
+            project_web=web is not None and web.settings.project_rules,
         )
     except ValueError as exc:
         raise SetupError(f"permissions: {exc}") from exc
@@ -175,7 +185,7 @@ def build(
             except ValueError as exc:
                 raise SetupError(str(exc)) from exc
             (policy.grant if verdict == "allow" else policy.forbid)(kind, pattern)
-    ctx = ToolContext(root, policy, s, client)
+    ctx = ToolContext(root, policy, s, client, web=web)
     session, resumed = _session(opts, root, s.model, session_dir)
     agent = Agent(
         s,
@@ -186,6 +196,7 @@ def build(
             instruction_files=s.instruction_files,
             max_chars=s.instructions_max_chars,
             knowledge=bool(s.knowledge.get("enabled", True)),
+            web=guidance(web) if web is not None else "",
         ),
         session=session,
         events=events,
@@ -371,6 +382,8 @@ def result_json(
         "tool_calls": dict(agent.totals.tool_calls),
         "tool_errors": dict(agent.totals.tool_errors),
         "wall_s": round(wall, 2),
+        # only where the web tools are on: tool, host, status and bytes of each request
+        **({"web": list(built.ctx.web.requests)} if built.ctx.web is not None else {}),
     }
 
 

@@ -37,6 +37,7 @@ from llm_gate.agent.cascade import (
 )
 from llm_gate.agent.checks import Check
 from llm_gate.agent.settings import agent_config
+from llm_gate.agent.webtools import WebJob
 from llm_gate.config import load
 
 TEXT_MAX = 20000
@@ -271,7 +272,7 @@ def _run_local(
 
 
 def _default_cascade(repo: Path, cfg: CascadeConfig, **kw: Any) -> Cascade:
-    worker = LocalWorker(knowledge_private=False)
+    worker = LocalWorker(knowledge_private=False, web=WebJob(mcp=True))
     # The caller asked for exactly this work: a failing test is often the task.
     return Cascade(repo, cfg, worker=worker, local_only=True, fix_baseline=True, **kw)
 
@@ -287,7 +288,9 @@ def _prepare(
     knowledge: Any,
     worker_factory: WorkerFactory,
 ) -> dict[str, Any]:
-    worker = worker_factory(deny=("write:**", "bash:*"), knowledge_private=False)
+    worker = worker_factory(
+        deny=("write:**", "bash:*"), knowledge_private=False, web=WebJob(mcp=True)
+    )
     prompt = (
         f"Question about this repository: {question}\n\n"
         "Do not change anything. Use read, glob and grep (and search_knowledge) to find "

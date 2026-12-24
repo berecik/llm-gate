@@ -37,7 +37,8 @@ product: one maintainer, no stability promises yet.
 * **A coding agent.** `llm-gate code` is a terminal coding agent on your own
   models through the gate: read, search, edit, run commands with your
   permission (allow / ask / deny rules, every part of a command line
-  checked), your knowledge base as a tool, sessions on disk, and a headless
+  checked), your knowledge base as a tool, web search, page reading and downloads
+  (off by default, and closed to private projects), sessions on disk, and a headless
   mode with a JSON result and a diff, optionally in a fresh git worktree. See
   [docs/CODING-AGENT.md](docs/CODING-AGENT.md). `llm-gate code --claude`
   starts the installed Claude Code on the same local models instead, for one

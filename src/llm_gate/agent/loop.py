@@ -62,6 +62,7 @@ from llm_gate.agent.tools import (
     normalise_args,
     resolve_tool,
 )
+from llm_gate.agent.webtools import is_material, map_strings
 
 CHARS_PER_TOKEN = 3.5
 STOP_REASONS = (
@@ -182,7 +183,7 @@ class Agent:
         self.tools = (
             tools
             if tools is not None
-            else all_tools(knowledge=bool(settings.knowledge.get("enabled", True)))
+            else all_tools(knowledge=bool(settings.knowledge.get("enabled", True)), web=ctx.web)
         )
         self.clock = clock
         self.models = settings.models()
@@ -194,6 +195,8 @@ class Agent:
         # Off unless the builder says so; a private session never may.
         self.cloud = False
         self.private = session is None or session.may_hold_private(ctx.root)
+        if session is not None:
+            ctx.private_material = session.private_material(ctx.root)
         self.cloud_answers = 0
         self._logged = 0  # messages already written to the session
         self._log_new()
@@ -217,17 +220,32 @@ class Agent:
         self.session = session
         self.private = session.may_hold_private(self.ctx.root)
         self.ctx.private_seen = False
+        self.ctx.private_material = session.private_material(self.ctx.root)
         self.load_history(session.messages())
 
-    def _note_private(self, why: str) -> None:
-        """From now on this session is for local models only."""
-        if not self.private:
+    def _note_private(self, why: str, args: dict[str, Any]) -> None:
+        """From now on this session is for local models only; and without the web
+        tools when what was read is private as far as can be told."""
+        material = not self.ctx.private_material and (
+            self.ctx.private_seen or is_material(why, args, self.ctx.policy)
+        )
+        if material:
+            self.ctx.private_material = why
+            if self.ctx.web is not None:
+                self.ctx.web.close_job(why)
+        if material or not self.private:
             self.private = True
-            self._log({"type": "private", "why": why})
+            self._log({"type": "private", "why": why, **({} if material else {"material": False})})
 
     def _log(self, record: dict[str, Any]) -> None:
         if self.session is not None:
-            self.session.append(record)
+            self.session.append(self._clean(record))
+
+    def _clean(self, value: Any) -> Any:
+        """Where the web tools are on: without the values of known keys, which the
+        model may have put into a URL that was then refused."""
+        web = self.ctx.web
+        return value if web is None else map_strings(value, web.clean)
 
     def _log_new(self) -> None:
         for m in self.messages[self._logged :]:
@@ -437,15 +455,14 @@ class Agent:
                     self.events.tool_start(name, args)
                     decision = self._decide(tool, args)
                     if decision.verdict != "allow":
-                        self.refused.append(
-                            {
-                                "tool": name,
-                                "target": decision.target or target_of(args),
-                                "verdict": "refused",
-                                "reason": decision.reason,
-                                "needs": [{"rule": r, "allow": a} for r, a in decision.needs],
-                            }
-                        )
+                        row = {
+                            "tool": name,
+                            "target": decision.target or target_of(args),
+                            "verdict": "refused",
+                            "reason": decision.reason,
+                            "needs": [{"rule": r, "allow": a} for r, a in decision.needs],
+                        }
+                        self.refused.append(self._clean(row))
                         result = ToolResult(
                             f"Error: not permitted — {decision.reason}. Do not try the same "
                             "thing another way; continue without it, or say in your final "
@@ -455,10 +472,13 @@ class Agent:
                     else:
                         # Before and after: a command may remove the link it read.
                         if not stays_inside(name, args, self.ctx.policy):
-                            self._note_private(name)
+                            self._note_private(name, args)
+                        asked = len(self.ctx.web.requests) if self.ctx.web else 0
                         result = self._run_tool(tool, args)
+                        for rec in self.ctx.web.requests[asked:] if self.ctx.web else []:
+                            self._log({"type": "web", **rec})
                         if self.ctx.private_seen or not stays_inside(name, args, self.ctx.policy):
-                            self._note_private(name)
+                            self._note_private(name, args)
         self.totals.tool_calls[name] += 1
         if not result.ok:
             self.totals.tool_errors[name] += 1
@@ -493,6 +513,8 @@ class Agent:
         started = self.clock()
         deadline = time.monotonic() + self.settings.limits.max_wall_s
         self.ctx.deadline = deadline
+        if self.ctx.web is not None:
+            self.ctx.web.start_run()
         # Time spent waiting for the gate to come back is not the task's.
         waited = self.client.waited_s
         self._add({"role": "user", "content": task})
@@ -609,7 +631,7 @@ def _example(tool: Tool) -> str:
 
 def target_of(args: dict[str, Any]) -> str:
     """What a call is about, in a word for the terminal and the log."""
-    for k in ("command", "path", "pattern", "query"):
+    for k in ("command", "url", "path", "pattern", "query"):
         if isinstance(args.get(k), str):
             return str(args[k])
     ends = [args[k] for k in ("source", "destination") if isinstance(args.get(k), str)]

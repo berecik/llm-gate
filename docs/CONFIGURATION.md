@@ -51,6 +51,7 @@ spelling (see [MIGRATING.md](MIGRATING.md)).
 | `LLM_GATE_TOKEN_SHAREABLE` | a second token that never yields a private passage ([PRIVACY.md](PRIVACY.md) §3) |
 | `LLM_GATE_URL` | where `llm-gate code` (and `--claude`) finds the gate; wins over `gate_urls` in `agent.yaml` (default `http://127.0.0.1:<gateway.port>`) |
 | `LLM_GATE_EVAL_DIR`, `LLM_GATE_EVAL_WORK` | the evaluation harness's data (default `<state>/eval`) and scratch (default `<eval dir>/work`), see [EVAL.md](EVAL.md) |
+| `BRAVE_SEARCH_API_KEY` | the key of `web_search` with Brave (another name: `agent.yaml web.search.key_env`); hidden from the agent's commands |
 | `LLM_GATE_EVAL_MODELS`, `LLM_GATE_EVAL_PAUSE_ON_GAMEMODE` | override `agent.yaml eval.models` / `eval.pause_on_gamemode` (comma-separated) |
 | `LLM_GATE_DATASET_DIR` | training datasets (default `<state>/corpus/datasets`), see [DATASET.md](DATASET.md) |
 | `LLM_GATE_PERMISSIONS` | the per-user permission rules of `llm-gate code` (default `$XDG_CONFIG_HOME/llm-gate/permissions.yaml`) |
@@ -204,7 +205,10 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   `timeouts`; `instructions` (`AGENTS.md` / `CLAUDE.md` from the project root,
   capped); per-tool limits under `tools` (`bash`, `read`, `grep`, `glob`, `move`,
   `copy`, `delete`; CODING-AGENT.md §8); `knowledge` (`search_knowledge`,
-  private passages allowed for the local coding models); `worktree.link`; and
+  private passages allowed for the local coding models); `web` (the internet tools
+  `web_search`, `web_fetch`, `download`: off; provider, hosts, caps, `allow_private`,
+  `project_rules`, `mcp_workers`;
+  CODING-AGENT.md §11); `worktree.link`; and
   `permissions`, the base allow / ask / deny rules (CODING-AGENT.md §3).
   Per-user rules live in a separate `~/.config/llm-gate/permissions.yaml`,
   per-project rules in the project's `.llm-gate/permissions.yaml`.

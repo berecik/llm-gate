@@ -90,6 +90,7 @@ from llm_gate.agent.supervisor import (
     Verdict,
 )
 from llm_gate.agent.trace import Trace
+from llm_gate.agent.webtools import WebJob
 from llm_gate.agent.workspace import Worktree, find_root
 from llm_gate.limits import amount, count
 from llm_gate.slots import Held, SlotBusy
@@ -542,6 +543,12 @@ class LocalWorker:
     wait_until: float = math.inf  # the job's end (monotonic): no gate is waited for after it
     slot: Held | None = None  # the round is stopped when this slot is lost
     links: Mapping[str, Path] = field(default_factory=dict)  # the worktree's linked folders
+    #: Set by the cascade and the ladder: the real project (a round works in a worktree,
+    #: which no list of projects names) and the class they work by.
+    project: Path | None = None
+    privacy: str = ""
+    #: One for all rounds: ``replace()`` hands the same one on.
+    web: WebJob = field(default_factory=WebJob)
 
     def bound_wait(self, s: Settings) -> None:
         """Keep the wait for a gate that is away within the job's own time."""
@@ -585,6 +592,9 @@ class LocalWorker:
                 client=self.client,
                 session_dir=self.session_dir,
                 cloud=False,  # a local level (or MCP worker) is never silently Claude
+                project=self.project,
+                privacy=self.privacy,
+                web_job=self.web,
             )
         except GateAway as exc:
             seconds = round(time.monotonic() - started, 2)
@@ -911,7 +921,14 @@ class Cascade:
         deadline = time.monotonic() + cfg.max_time_s
         worker = self.worker
         if isinstance(worker, LocalWorker):
-            worker = replace(worker, wait_until=deadline, slot=self.slot, links=wt.targets)
+            worker = replace(
+                worker,
+                wait_until=deadline,
+                slot=self.slot,
+                links=wt.targets,
+                project=parent.project if parent else project,
+                privacy=privacy,
+            )
 
         def checks_now(role: str = "checks") -> list[CheckResult]:
             t0 = time.monotonic()
