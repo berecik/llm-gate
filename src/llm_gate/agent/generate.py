@@ -265,6 +265,19 @@ def judge_gate(
         for p in sorted((root / "acceptance").rglob("*"))
         if p.is_file() and p.stat().st_size < 1_000_000 and "__pycache__" not in p.parts
     )
+    if not tests.strip():
+        # A worker that puts them into a service's folder is told where, not what to name.
+        there = sorted(
+            f"{p.relative_to(root)}/"
+            for p in root.glob("*/acceptance")
+            if p.is_dir() and not p.is_symlink()
+        )
+        found = f" (move the tests found in {', '.join(there)})" if there else ""
+        where = (
+            "the folder acceptance/ at the root of the project holds no test: the acceptance "
+            f"tests of every service belong there, not into a service's folder{found}"
+        )
+        return [*out, where]
     out += [
         f"no acceptance test names the feature {f.id} (put the id into the test's name)"
         for f in spec.features
@@ -364,7 +377,8 @@ tests are run many times, also on a busy machine.""",
         (
             "the acceptance tests",
             f"""\
-Acceptance tests in the folder acceptance/, run by `make acceptance` only, never by `make \
+Acceptance tests in the folder acceptance/ at the root of the project (for every service: \
+never in a service's own folder), run by `make acceptance` only, never by `make \
 check`. They look at the project from outside: they start the real program or services on a \
 free port, use only commands and requests, and stop them again. They must not import the \
 project's code, so that they can load now. Cover every line of `acceptance` in the \

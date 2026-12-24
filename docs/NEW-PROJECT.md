@@ -105,7 +105,9 @@ setup it goes on with the command that failed.
 than none. So the judge counts only when `make check` is green, `make smoke` is
 green and ran at least one test per service, `make acceptance` is *red* and at
 least one test per feature ran and failed, an acceptance test names every
-feature's id, the contracts exist and can be read, and the lock files fit (below).
+feature's id, the contracts exist and can be read, and the lock files fit (below). The acceptance
+tests of every service are in `acceptance/` at the root, the folder build agents may not
+change; the gate says so when it finds them in a service's folder instead.
 The numbers come from
 the test runner's own summary (pytest, unittest, vitest, jest, cargo, `go test
 -v`, `node --test` with its `spec` or `tap` reporter); a runner that is not known counts as zero tests. The

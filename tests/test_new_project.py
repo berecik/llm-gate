@@ -912,6 +912,16 @@ def test_judge_gate_verdicts(tmp_path: Path) -> None:
     assert "1 failed" in _gate(tmp_path, **{**good, "acceptance": (1, "1 failed")})[0]
 
 
+def test_judge_gate_says_where_acceptance_tests_belong(tmp_path: Path) -> None:
+    for p, c in CLI_JUDGE.items():
+        inside = p.replace("acceptance/", "api/acceptance/")
+        (tmp_path / inside).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / inside).write_text(c)
+    (problem,) = _gate(tmp_path)
+    assert "acceptance/ at the root" in problem and "found in api/acceptance/" in problem
+    assert "names the feature" not in problem
+
+
 @pytest.mark.parametrize(
     ("output", "expected"),
     [
