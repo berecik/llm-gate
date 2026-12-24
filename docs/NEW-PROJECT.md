@@ -108,7 +108,7 @@ least one test per feature ran and failed, an acceptance test names every
 feature's id, the contracts exist and can be read, and the lock files fit (below).
 The numbers come from
 the test runner's own summary (pytest, unittest, vitest, jest, cargo, `go test
--v`, `node --test`); a runner that is not known counts as zero tests. The
+-v`, `node --test` with its `spec` or `tap` reporter); a runner that is not known counts as zero tests. The
 reasons go back to the model up to `new.judge_rounds` times in all. When it
 still fails, its files stay there uncommitted: mend them and use `--resume`.
 
@@ -121,7 +121,9 @@ together, after each round.
 **Wrong acceptance tests** are not found by this gate: a test that fails because a
 helper of its own is wrong is as red as one that fails because nothing is built. The
 judge is told to compare HTTP header names without regard to case, and to add one
-test of its HTTP helpers alone that passes from the start. Nothing checks that it did.
+test of its HTTP helpers alone that passes from the start and closes the small server it
+starts (one left open keeps `node --test` running until the time limit). Nothing checks
+that it did.
 
 **When `accept` (or `build`) fails**, `error` has the last reply of the worker and
 the end of the output of every check that still fails. A worker that says it is done

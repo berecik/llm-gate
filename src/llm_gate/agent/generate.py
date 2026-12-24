@@ -176,7 +176,9 @@ class StageError(Exception):
 
 _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _COUNT = re.compile(r"(\d+) (passed|failed)\b")
-_TAP = re.compile(r"^\W*(pass|fail) (\d+)$")  # node --test
+# node --test: "# pass 3" (tap) or "ℹ pass 3" (spec, the default of newer
+# versions); to Unicode, and so to \w, that sign is a letter.
+_TAP = re.compile(r"^[\Wℹ]*(pass|fail) (\d+)$")
 _FILES = re.compile(r"^\W*(Test Files|Test Suites|Snapshots)\b")
 _UNITTEST = re.compile(r"^Ran (\d+) tests? in", re.MULTILINE)
 _UNITTEST_BAD = re.compile(r"\b(?:failures|errors)=(\d+)")
@@ -358,7 +360,8 @@ specification. Every test's name holds the id of its feature ({ids}), for exampl
 fail fast: at most 10 seconds of waiting for a service, none when its process has ended. \
 HTTP header names are case-insensitive: compare them that way. If the tests read HTTP answers \
 through helpers, add one more test, of the helpers alone, that passes now: it starts a tiny \
-server of its own and gets the status, a header and the body back through them.""",
+server of its own, gets the status, a header and the body back through them, and closes that \
+server also when it fails: with a server left open the test run never ends.""",
         ),
     ]
     return [p for p in parts if contracts or p[0] != "the contracts"]

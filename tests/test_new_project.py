@@ -452,7 +452,8 @@ def test_the_judge_is_split_in_order() -> None:
         for n, (step, head) in enumerate(zip(steps, want, strict=True), 1):
             assert f"This is part {n} of {len(want)}. Write only this:\n{head}" in step
             assert JUDGE in step and "Do NOT build the features" in step
-        assert ["case-insensitive" in s for s in steps] == [False] * (len(want) - 1) + [True]
+        for words in ("case-insensitive", "closes that server"):
+            assert [words in s for s in steps] == [False] * (len(want) - 1) + [True]
 
 
 def test_a_judge_part_that_touches_the_rules_is_done_again(tmp_path: Path) -> None:
@@ -766,6 +767,8 @@ def test_judge_gate_verdicts(tmp_path: Path) -> None:
         ("test result: ok. 5 passed; 0 failed; 0 ignored", (5, 0)),
         ("--- PASS: TestA (0.00s)\n    --- FAIL: TestB/x (0.00s)", (1, 1)),
         ("# pass 3\n# fail 1", (3, 1)),
+        ("✔ test_f1_a (6.8ms)\nℹ tests 4\nℹ pass 3\nℹ fail 1\nℹ cancelled 0", (3, 1)),
+        ("\x1b[34mℹ pass 2\x1b[39m\n\x1b[34mℹ fail 0\x1b[39m", (2, 0)),
         ("Ran 3 tests in 0.1s\n\nFAILED (failures=1, errors=1)", (1, 2)),
         ("ERROR: x (unittest.loader._FailedTest.x)\nRan 1 test in 0s\nFAILED (errors=1)", (0, 0)),
         ("\x1b[32m2 passed\x1b[0m", (2, 0)),
