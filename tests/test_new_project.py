@@ -38,7 +38,7 @@ from llm_gate.agent.generate import (
 )
 from llm_gate.agent.interview import Interview, InterviewError, find_object
 from llm_gate.agent.ladder import LadderConfig
-from llm_gate.agent.new_cli import main
+from llm_gate.agent.new_cli import main, not_reviewed
 from llm_gate.agent.settings import agent_config
 from llm_gate.agent.spec import ProjectSpec, SetupStep, load_spec
 from llm_gate.agent.supervisor import Verdict
@@ -205,6 +205,10 @@ def script(judge: Any, build: Any, *more: Rule) -> Any:
     return rules((SPLIT, text("no")), *more, (JUDGE, judge), (BUILD, build), (DOCS, docs))
 
 
+def judge_calls() -> list[tuple[str, Any]]:
+    return [("write", {"path": p, "content": c}) for p, c in CLI_JUDGE.items()]
+
+
 CLI = script(files(**CLI_JUDGE), files(**{"wordtool.py": CLI_BUILT}))
 
 
@@ -291,6 +295,45 @@ def test_todo_api_from_start_to_end(tmp_path: Path) -> None:
     tracked = git(root, "ls-files").splitlines()
     assert "api/uv.lock" in tracked and not any(".venv" in t for t in tracked)
     assert read_state(root)["ran"][0] == "api: uv init --bare --name todo-api"
+
+
+def test_the_result_tells_every_stage_and_every_refusal(tmp_path: Path) -> None:
+    turns = {
+        JUDGE: tools(("bash", {"command": "pip install a"}), *judge_calls()),
+        BUILD: tools(
+            ("bash", {"command": "npm install b"}),
+            ("write", {"path": "Makefile", "content": "x"}),
+            ("write", {"path": "wordtool.py", "content": CLI_BUILT}),
+        ),
+    }
+    with FakeModel(script(turns[JUDGE], turns[BUILD])) as fake:
+        r = go(fake, tmp_path, spec_of("cli-tool"))
+    assert r["schema"] == 1 and r["error"] == "", r
+    keys = {"tool", "target", "reason", "stage", "task"}
+    assert all(set(c) == keys and c["reason"] for c in r["refused"]), r["refused"]
+    by = {(c["stage"], c["tool"], c["target"], c["task"]) for c in r["refused"]}
+    (task_row,) = r["stages"][3]["tasks"]
+    assert ("judge", "bash", "pip install a", "the root Makefile") in by, by
+    assert ("build", "bash", "npm install b", task_row["id"]) in by, by
+    assert [c for c in by if c[:2] == ("build", "write") and c[2].endswith("Makefile")], by
+    assert set(r["refused_installs"]) == {"pip install a", "npm install b"}
+    assert (task_row["status"], task_row["error"], task_row["highest_level"]) == ("ok", "", "1")
+    assert task_row["rounds"] == 1 and task_row["ladder"] == r["stages"][3]["runs"][0]["id"]
+    for s in r["stages"]:
+        worked = s["name"] in ("judge", "build", "docs")
+        assert (s["rounds"] > 0) == (s["tokens"]["total"] > 0) == worked, s
+        assert s["highest_level"] == ("1" if worked else ""), s
+        assert s["tokens"]["total"] == s["tokens"]["prompt"] + s["tokens"]["completion"]
+        assert s["seconds"] >= 0 and (s["name"] == "build" or s["tasks"] == [])
+
+
+def test_a_refused_setup_command_is_in_the_result(tmp_path: Path) -> None:
+    spec = spec_of("todo-api")
+    with FakeModel([]) as fake:
+        r = go(fake, tmp_path, spec, approved=[])
+    (row,) = r["refused"]
+    assert (row["tool"], row["target"], row["stage"]) == ("setup", spec.setup[0].command, "setup")
+    assert "nobody approved" in row["reason"]
 
 
 def test_private_never_asks_claude_and_ends_unreviewed(tmp_path: Path) -> None:
@@ -410,8 +453,8 @@ def test_a_judge_part_that_touches_the_rules_is_done_again(tmp_path: Path) -> No
         gen = generator(fake, tmp_path, spec_of("cli-tool"))
         real, jobs = gen.cascade, []
 
-        def cascade(job: str, stage: Any, *, judged: bool) -> dict[str, Any]:
-            res = real(job, stage, judged=judged)
+        def cascade(job: str, stage: Any, *, judged: bool, **kw: Any) -> dict[str, Any]:
+            res = real(job, stage, judged=judged, **kw)
             if not judged:
                 jobs.append(job)
                 if len(jobs) == 2:
@@ -761,9 +804,6 @@ def cli(
         out=out,
         settings=s,
         session_dir=tmp_path / "s",
-        worker=LocalWorker(
-            settings_factory=lambda: settings_for(fake.url), session_dir=tmp_path / "s"
-        ),
         generator={"setup_runner": fake_setup, "supervisors": {}},
         **{**kw, **parts},
     )
@@ -794,6 +834,83 @@ def test_cli_conversation_to_project(tmp_path: Path) -> None:
     assert "no planning or review by Claude" in out and "summary: changed" in out
     entry = reg.lookup(tmp_path / "work" / "p")
     assert entry is not None and (entry.cls, entry.confirmed) == ("private", True)
+
+
+def talk(
+    tmp_path: Path, turns: list[Reply], answers: list[str], *argv: str, max_turns: int = 12
+) -> tuple[int, str, list[str]]:
+    """The whole conversation through the command line, ending with the
+    specification: (exit code, standard output, what the model was told)."""
+    left, out = list(answers), io.StringIO()
+    with FakeModel(list(turns)) as fake:
+        s = settings_for(fake.url)
+        s.raw["new"] = {"max_turns": max_turns}
+        code = main(
+            [str(tmp_path / "p"), "--spec-only", *argv],
+            out=out,
+            reader=lambda _p: left.pop(0),
+            settings=s,
+            session_dir=tmp_path / "s",
+        )
+        told = [str(b["messages"][-1]["content"]) for b in fake.bodies]
+        assert not fake.script, "the model was not asked for every turn"
+    assert not left, f"not asked for: {left}"
+    assert not (tmp_path / "p").exists()
+    return code, out.getvalue(), told
+
+
+def test_a_whole_conversation_to_the_edited_specification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("EDITOR", "sed -i s/^summary:.*/summary:\\ by\\ hand/")
+    d = full()
+    turns = [
+        reply(message="Hello.", questions=["Which language?"], spec={"summary": "counts words"}),
+        reply(
+            message="Good.",
+            questions=["What for a missing file?"],
+            spec={"services": d["services"], "constraints": ["no dependencies"]},
+        ),
+        # a patch that cannot be used is sent back and changes nothing
+        reply(spec={"features": "count words", "summary": "lost"}, ready=True),
+        reply(spec={"features": d["features"]}, ready=True, message="That is all."),
+        reply(spec={"conventions": [{"text": "Uses pytest.", "source": "demo/src/calc.py"}]}),
+    ]
+    answers = ["a word counter", "Python", "exit code 2", "privacy client", "edit", "yes"]
+    code, out, told = talk(tmp_path, turns, answers)
+    shown = capsys.readouterr().err
+    assert code == 0
+    spec = load_spec(out)
+    assert (spec.summary, spec.privacy, spec.name) == ("by hand", "client", "p")
+    assert spec.as_dict()["services"] == d["services"]
+    assert spec.as_dict()["features"] == d["features"]
+    assert spec.constraints == ["no dependencies"] and spec.assumptions == []
+    assert [c.text for c in spec.conventions] == ["Uses pytest."]
+    assert "a word counter" in told[0] and "Python" in told[1] and "exit code 2" in told[2]
+    assert "Still missing" in told[1] and "could not be used" in told[3]
+    assert "1. Which language?" in shown and "1. What for a missing file?" in shown
+    assert "That is all." in shown and "summary: counts words" in shown and "lost" not in shown
+
+
+@pytest.mark.parametrize(
+    ("answers", "max_turns"), [(["Python", "/done"], 12), (["Python", "8080"], 2)]
+)
+def test_a_conversation_cut_short_records_its_assumptions(
+    tmp_path: Path, answers: list[str], max_turns: int
+) -> None:
+    turns = [
+        reply(questions=["Which language?"], spec={"summary": "counts words"}),
+        reply(questions=["Which port?", "Which licence?"], spec={"assumptions": ["UTF-8"]}),
+        reply(spec={k: v for k, v in full().items() if k != "assumptions"}, ready=True),
+        reply(),
+    ]
+    code, out, told = talk(tmp_path, turns, ["x", *answers, "yes"], max_turns=max_turns)
+    assert code == 0 and "answers no more questions" in told[2]
+    assert load_spec(out).assumptions == [
+        "UTF-8",
+        "Not answered, decided by the model: Which port?",
+        "Not answered, decided by the model: Which licence?",
+    ]
 
 
 def test_cli_choices_at_the_confirmation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -884,6 +1001,74 @@ def test_cli_resume_with_another_class_changes_the_file(tmp_path: Path) -> None:
         _, out = cli(fake, tmp_path, *args)
     assert json.loads(out)["privacy"]["class"] == "shareable"
     assert "privacy: shareable" in (root / ".llm-gate/project.yaml").read_text()
+
+
+RISKY = script(files(**CLI_JUDGE), files(**{"wordtool.py": CLI_BUILT + "# password\n"}))
+
+
+def test_cli_says_once_and_plainly_what_was_not_reviewed(tmp_path: Path) -> None:
+    root = tmp_path / "work" / "p"
+    with FakeModel(RISKY) as fake:
+        code, out = cli(fake, tmp_path, "--spec", str(FIXTURES / "cli-tool.yaml"))
+        assert code == 3 and "[new] unreviewed" in out, out
+        assert "done, not reviewed" in out and "cascade.privacy.local_only" not in out
+        assert out.count("Nothing went wrong") == out.count("Not reviewed: ") == 1
+        said = out[out.index("Not reviewed: ") :]
+        assert "build" in said.splitlines()[0] and "normal end of a private project" in said
+        assert f"git -C {root} log -p" in said
+        command = f"llm-gate new {root} --resume --privacy shareable"
+        assert command in said
+        # and that command does what it says
+        assert cli(fake, tmp_path, "--resume", "--privacy", "shareable")[0] == 0
+    entry = reg.lookup(root)
+    assert entry is not None and (entry.cls, entry.confirmed) == ("shareable", True)
+
+
+def test_cli_local_only_is_named_as_the_reason(tmp_path: Path) -> None:
+    args = ("--spec", str(FIXTURES / "cli-tool.yaml"), "--privacy", "shareable", "--local-only")
+    with FakeModel(RISKY) as fake:
+        code, out = cli(fake, tmp_path, *args)
+    assert code == 3 and "normal end of a run with --local-only" in out, out
+    assert "changes the class" not in out and "ask for a review" in out
+
+
+def test_a_review_that_was_wanted_and_failed_is_not_called_normal() -> None:
+    cut = {"name": "build", "status": "unreviewed", "detail": "budget: none left"}
+    privacy = {"class": "shareable", "cloud_allowed": True}
+    lines = not_reviewed({"privacy": privacy, "project": "/x", "stages": [cut]}, CascadeConfig())
+    assert "did not happen: budget: none left" in "\n".join(lines)
+    assert "normal" not in "\n".join(lines)
+
+
+def test_cli_ctrl_c_in_a_local_agent_ends_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from llm_gate.agent.loop import Agent, RunResult
+
+    stopped = RunResult("interrupted", "", 1, 0.0)
+    monkeypatch.setattr(Agent, "run", lambda *_a, **_k: stopped)
+    with FakeModel([]) as fake:
+        code, out = cli(fake, tmp_path, "--spec", str(FIXTURES / "cli-tool.yaml"))
+    assert code == 130 and "go on with" in out
+
+
+def test_main_asks_a_settings_function_again_for_each_round(tmp_path: Path) -> None:
+    asked = []
+    with FakeModel(CLI) as fake:
+
+        def settings() -> Any:
+            asked.append(1)
+            s = settings_for(fake.url)
+            manifest = {"manifest": str(tmp_path / "none.jsonl")}
+            s.raw["cascade"] = {**s.raw["cascade"], "privacy": manifest}
+            s.knowledge = {**s.knowledge, "enabled": False}
+            return s
+
+        argv = [str(tmp_path / "p"), "--spec", str(FIXTURES / "cli-tool.yaml")]
+        code = main(argv, out=io.StringIO(), settings=settings, session_dir=tmp_path / "s")
+        assert not fake.rag_bodies
+    assert code in (0, 3) and len(asked) > 3
+    assert list((tmp_path / "s").rglob("*.jsonl"))
 
 
 def test_gateway_entry_point(monkeypatch: pytest.MonkeyPatch) -> None:

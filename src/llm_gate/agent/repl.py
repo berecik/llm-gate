@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from llm_gate import paths
-from llm_gate.agent.cascade import Cascade, LocalWorker, WorkerRun, apply_diff, config_from
+from llm_gate.agent.cascade import Cascade, LocalWorker, apply_diff, config_from
 from llm_gate.agent.cascade_cli import print_summary
 from llm_gate.agent.headless import Built, SetupError
 from llm_gate.agent.loop import Events, RunResult
@@ -174,17 +174,6 @@ class TermEvents(Events):
                 return "always"
             if a in ("", "n", "no", "nie"):
                 return "no"
-
-
-class _CascadeWorker(LocalWorker):
-    """The agent turns Ctrl-C into a result; here it must end the whole cascade,
-    not only the round."""
-
-    def run(self, *args: Any, **kw: Any) -> WorkerRun:
-        r = super().run(*args, **kw)
-        if r.stop_reason == "interrupted":
-            raise KeyboardInterrupt
-        return r
 
 
 def session_rules(policy: Policy) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -368,7 +357,9 @@ class Repl:
                 self.b.ctx.root,
                 config_from(s),
                 # a copy per round: a run sets its own model and limits
-                worker=_CascadeWorker(lambda: copy.deepcopy(s), allow=allow, deny=deny),
+                worker=LocalWorker(
+                    lambda: copy.deepcopy(s), allow=allow, deny=deny, stop_on_interrupt=True
+                ),
                 settings=s,
                 local_only=local_only,
                 plan=plan or None,

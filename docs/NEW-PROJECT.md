@@ -159,7 +159,18 @@ npm workspaces) would test the old code, so it is refused.
 
 A new project is `private` unless you choose otherwise. **What `private`
 costs:** no planning or review by Claude. Local models do everything, and the
-result ends `unreviewed` by design, although its checks are green.
+result ends `unreviewed` (exit code 3) by design, although its checks are green.
+That is the normal end of a `private` or `client` project and of `--local-only`,
+not a fault. The summary says once which stages nobody reviewed, why, and what
+you can do:
+
+* read the changes yourself: `git -C DIR log -p`, one commit per stage;
+* if Claude may see the code after all, `llm-gate new DIR --resume --privacy
+  shareable` changes the class. It does not review finished stages again: ask
+  for the review in Claude Code in that folder.
+
+When Claude was allowed but the review did not happen (a budget, a limit, no
+login), the summary names that reason instead.
 
 The class is written to `<state>/agent/privacy.jsonl` before any agent works on
 the project, because an unlisted project may reach Claude. An entry can make a
@@ -185,12 +196,40 @@ base. For a class that may reach Claude they see shareable passages only.
 
 Exit codes: 0 `ok`, 1 `failed` (also when the gate stays away for `gate_wait_s`,
 [CODING-AGENT.md](CODING-AGENT.md) §8), 2 bad options or nothing created, 3
-`unreviewed`, 130 interrupted. `--output json` prints `kind: "new"`, `status`,
-`error`, `project`, `privacy`, `stages` (each with `status`, `detail`,
-`seconds`, `commit` and its `runs`), `supervisor_calls`, `refused_installs`
-(packages the agents wanted), `notices` and `resume`. The runs' traces are
-shown by `llm-gate code trace ID`. When a ladder fails, the work of its
-finished tasks is kept as a diff in the project's `.git/llm-gate/`.
+`unreviewed` (§5: often the normal end), 130 interrupted.
+
+`--output json` prints:
+
+* `schema`: the version of this result, now 1; `kind: "new"`, `status`,
+  `exit_code`, `error`, `project`, `name`, `privacy`, `supervisor_calls`,
+  `notices`, `wall_s`, `resume`;
+* `stages`, each with `name`, `status` (`ok`, `unreviewed`, `failed`, `done` = in
+  an earlier run), `detail`, `seconds` (wall time), `commit`, `rounds`,
+  `highest_level` (`0` checks, `1`, `1b`, `2`, `3`; empty when no agent ran),
+  `tokens` (`prompt`, `completion`, `total`, of all levels), `tasks` and `runs`.
+  `tasks` are those of the stage's ladders: `id`, `title`, `status`
+  ([LADDER.md](LADDER.md) §6), `error`, `rounds`, `highest_level` and `ladder`
+  (the run's id);
+* `refused`: every tool call of a local agent that the permission rules refused,
+  with `tool`, `target`, `reason`, `stage` and `task`. `task` is the id of the
+  ladder's task (empty for its split) or the part of the judge. A refused setup
+  command is there with `tool: "setup"`. What Claude was refused is not listed;
+* `refused_installs`: the packages among them, each once.
+
+**Stable for a program that reads it**, until `schema` changes: `schema`, `kind`,
+`status`, `exit_code`, `error`, `project`, `privacy.class`,
+`privacy.cloud_allowed`, `supervisor_calls`, `wall_s`, `resume`; of each stage
+everything but `detail` and `runs`; and the five fields of `refused`. New fields
+may appear without a new version, and everything else may change. A run that could
+not start has only `version`, `schema`, `kind`, `status`, `exit_code` and `error`.
+
+The runs' traces are shown by `llm-gate code trace ID`. When a ladder fails, the
+work of its finished tasks is kept as a diff in the project's `.git/llm-gate/`.
+
+**From Python**, `llm_gate.agent.new_cli.main(argv, out=…, settings=…)` is the same
+command. `settings` (a `Settings`, or a function that returns one and is asked
+again for each round) holds for the conversation, the generator and every local
+agent.
 
 `agent.yaml`, `new:`
 
@@ -221,11 +260,11 @@ bounds the `ladder:` keys.
 
 ## 8. Limits of this version
 
-* **One live run so far**: a small to-do API, built by local models in 22
-  minutes; its checks and acceptance tests pass. How good a project a local
-  model builds from nothing is **not measured**. The defaults are guesses.
-* That run led to the `delete` tool, the leftovers notice and the judge in
-  parts. These three have not been run on live models yet.
+* **A few tiny live runs so far**, all by local models: a to-do API in 22 minutes,
+  two command-line tools in 10 and 15. Their checks and acceptance tests pass.
+  How good a project a local model builds from nothing is **hardly measured**.
+  The defaults are guesses.
+* The conversation (§1) has been tested with a scripted model only.
 * The macOS sandbox has never run on a Mac (§4).
 * The same class of model writes the acceptance tests and the code. The gate
   proves that the tests run and can fail, not that they ask for the right
@@ -247,4 +286,4 @@ bounds the `ladder:` keys.
 from five synthetic specifications and judges them by *hidden* black-box checks:
 how many pass, how far that is from what the project's own checks say, whether
 those notice a broken program, the time, and the highest level that was needed.
-It is built and has not been run on live models yet.
+Only its smallest case has been run on live models, once.

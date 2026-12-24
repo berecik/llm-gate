@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import re
@@ -14,6 +15,7 @@ import sys
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -30,6 +32,7 @@ from llm_gate.agent.cascade import (
 )
 from llm_gate.agent.client import GateAway
 from llm_gate.agent.generate import (
+    NEW_SCHEMA,
     RESULT_VERSION,
     GenerateResult,
     Generator,
@@ -40,7 +43,7 @@ from llm_gate.agent.generate import (
 from llm_gate.agent.headless import SetupError, load_settings
 from llm_gate.agent.interview import Interview, InterviewError
 from llm_gate.agent.ladder import LadderConfig
-from llm_gate.agent.repl import TermEvents, _CascadeWorker
+from llm_gate.agent.repl import TermEvents
 from llm_gate.agent.settings import Settings, user_permissions_file
 from llm_gate.agent.setup_run import PROBED, missing_programs, refusal, sandbox_problem
 from llm_gate.agent.spec import (
@@ -160,7 +163,7 @@ class NewCommand:
     settings: Settings
     term: Terminal
     interactive: bool
-    worker: LocalWorker | None = None
+    worker: LocalWorker
     session_dir: Path | None = None
     generator: dict[str, Any] | None = None  # more fields for Generator (tests)
 
@@ -404,7 +407,7 @@ class NewCommand:
             LadderConfig.from_config(self.settings.raw.get("ladder")),
             self.cascade_cfg,
             self.settings,
-            worker=self.worker or _CascadeWorker(),
+            worker=self.worker,
             approved=approved,
             confirmed=self.confirmed,
             local_only=self.args.local_only,
@@ -413,13 +416,41 @@ class NewCommand:
         ).run()
 
 
-def summary(r: dict[str, Any], say: Callable[[str], None]) -> None:
+def not_reviewed(r: dict[str, Any], cfg: CascadeConfig) -> list[str]:
+    """What an ``unreviewed`` end means, and what the person can do about it."""
+    p, at = r["privacy"], shlex.quote(r["project"])
+    stages = [s for s in r["stages"] if s["status"] == "unreviewed"]
+    names = ", ".join(s["name"] for s in stages)
+    out = [f"Not reviewed: the work of the stages {names}. All checks pass; no reviewer read it."]
+    local_class = not cloud_allowed(p["class"], cfg)
+    if p["cloud_allowed"]:
+        whys = dict.fromkeys(s["detail"] for s in stages if s["detail"])
+        out.append(f"Claude was allowed, but the review did not happen: {'; '.join(whys)}")
+    else:
+        what = f"a {p['class']} project" if local_class else "a run with --local-only"
+        out.append(
+            f"That is the normal end of {what}: Claude does the reviews, and it never sees this "
+            "code. Nothing went wrong."
+        )
+    out.append(f"You can read the changes yourself: git -C {at} log -p")
+    open_class = next((c for c in PRIVACY if cloud_allowed(c, cfg)), "")
+    if not local_class:
+        out.append("Or ask for a review in Claude Code in that folder.")
+    elif open_class:
+        out.append(
+            f"Or, if Claude may see this code: llm-gate new {at} --resume --privacy {open_class} "
+            "changes the class; then ask for a review in Claude Code in that folder."
+        )
+    return out
+
+
+def summary(r: dict[str, Any], say: Callable[[str], None], cfg: CascadeConfig) -> None:
     say(f"\n[new] {r['status']}: {r['project']} ({r['wall_s']:.0f} s)")
     p = r["privacy"]
     say(f"  privacy: {p['class']} ({p['source']}); {r['supervisor_calls']} supervisor call(s)")
     if r["status"] == "unreviewed":
-        why = "" if p["cloud_allowed"] else ", as expected: this run could not use Claude"
-        say(f"  the checks are green, but nobody reviewed the code{why}")
+        for line in not_reviewed(r, cfg):
+            say(f"  {line}")
     for n in r["notices"]:
         say(f"  notice: {n}")
     if r["refused_installs"]:
@@ -434,9 +465,17 @@ def main(
     *,
     out: TextIO | None = None,
     reader: Callable[[str], str] = input,
-    settings: Settings | None = None,
-    **parts: Any,
+    settings: Settings | Callable[[], Settings] | None = None,
+    worker: LocalWorker | None = None,
+    session_dir: Path | None = None,
+    generator: dict[str, Any] | None = None,
 ) -> int:
+    """The command. A program that calls it (the benchmark, a test) may bring
+    ``settings``: they hold for the conversation, the generator and every local
+    agent. A function is asked again for each agent's round, as the
+    configuration is without it. ``worker`` replaces the local agent as a whole,
+    ``session_dir`` is where sessions are kept, ``generator`` has more fields
+    for :class:`Generator`."""
     args = parser().parse_args(argv)
     out = out or sys.stdout
     # Standard output carries the result only, when something will read it.
@@ -447,8 +486,17 @@ def main(
     if not headless and not args.resume and not interactive:
         return _usage("nobody can answer here; use -p TEXT or --spec FILE", args.output, out)
     try:
-        s = settings or load_settings()
-        got = NewCommand(args, s, term, interactive, **parts).run()
+        fresh: Callable[[], Settings]
+        if settings is None:
+            fresh = load_settings
+        elif isinstance(settings, Settings):
+            fresh = partial(copy.deepcopy, settings)  # a run changes its own copy
+        else:
+            fresh = settings
+        s = fresh()
+        worker = worker or LocalWorker(fresh, session_dir=session_dir, stop_on_interrupt=True)
+        command = NewCommand(args, s, term, interactive, worker, session_dir, generator)
+        got = command.run()
     except (Usage, SpecError, InterviewError, SetupError, WorkspaceError, ValueError) as exc:
         return _usage(str(exc), args.output, out)
     except GateAway as exc:
@@ -470,7 +518,7 @@ def main(
     if args.output == "json":
         out.write(json.dumps(got.data, ensure_ascii=False, indent=2) + "\n")
     else:
-        summary(got.data, term.say)
+        summary(got.data, term.say, command.cascade_cfg)
     out.flush()
     return got.exit_code
 
@@ -480,6 +528,7 @@ def _usage(message: str, output: str, out: TextIO, reason: str = "usage") -> int
     if output == "json":
         row = {
             "version": RESULT_VERSION,
+            "schema": NEW_SCHEMA,
             "kind": "new",
             "status": "error" if reason == "usage" else reason,
             "exit_code": code,

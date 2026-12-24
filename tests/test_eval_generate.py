@@ -124,6 +124,15 @@ WORKING = files(GOOD, CLIENT + REAL)
 BROKEN = files(BAD, EMPTY)
 
 
+REFUSED = {
+    "tool": "bash",
+    "target": "pip install x",
+    "reason": "no",
+    "stage": "build",
+    "task": "t1",
+}
+
+
 class FakeNew:
     """Stands in for ``llm-gate new``: writes a project, commits it and answers
     as ``--output json`` does."""
@@ -142,15 +151,16 @@ class FakeNew:
             (root / name).write_text(text)
         for args in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "x"]):
             subprocess.run(["git", *args], cwd=root, check=True)
-        levels = {"0": {"tokens_in": 0}, "1b": {"tokens_in": 7, "tokens_out": 3}}
         stages = [{"name": s, "status": "ok", "seconds": 1.0, "runs": []} for s in STAGES]
-        stages[2]["runs"] = [{"kind": "cascade", "status": "ok", "by_level": levels}]
+        stages[2] |= {"highest_level": "1b", "tokens": {"prompt": 7, "completion": 3}}
+        stages[3] |= {"highest_level": "1", "tokens": {"prompt": 1, "completion": 1}}
         return {
             "status": "ok",
             "error": "",
             "privacy": {"class": "private", "source": "t", "cloud_allowed": False},
             "stages": stages,
             "supervisor_calls": 0,
+            "refused": [REFUSED],
             "refused_installs": ["pip install x"],
             "notices": [],
             "wall_s": 120.0,
@@ -285,8 +295,8 @@ def test_a_working_project(tmp_path: Path) -> None:
     assert r["rebuild"] == {"ok": True, "lockfile": False, "detail": ""}
     g = r["generation"]
     assert (g["highest_level"], g["stage_reached"], g["wall_s"]) == ("1b", "docs", 120.0)
-    assert g["refusals"] == ["install: pip install x"]
-    assert r["usage"] == {"prompt_tokens": 7, "completion_tokens": 3}
+    assert g["refusals"] == [REFUSED]
+    assert r["usage"] == {"prompt_tokens": 8, "completion_tokens": 4}
     assert "--local-only" in fake.argv and "--allow-setup" not in fake.argv
     assert fake.argv[fake.argv.index("--privacy") + 1] == "private"
     assert "checks" not in fake.spec and "/hello/ann" not in fake.spec
@@ -311,6 +321,7 @@ def test_a_project_that_does_not_start(tmp_path: Path) -> None:
     assert (r["hidden_rate"], r["own_rate"], r["gap"]) == (0.0, 1.0, 1.0)
     assert "exit code 4" in r["hidden"]["services"][0]["detail"]
     assert probes(r) == {"stopped": "not_reached", "http-500": "not_reached"}
+    assert "they run server.py, the program of `python3 server.py`" in r["probes"][0]["why"]
     assert r["rebuild"]["ok"] is False
 
 
@@ -322,6 +333,7 @@ def test_a_failed_generation_is_judged_as_it_is(tmp_path: Path) -> None:
     assert (r["hidden_rate"], r["own_rate"], r["error"]) == (0.0, 0.0, "")
     assert r["generation"]["stage_reached"] == "init" and r["rebuild"]["ok"] is None
     assert set(probes(r).values()) == {"no_baseline"}
+    assert "was green before" in r["probes"][0]["why"]
 
 
 @needs_bwrap
@@ -351,6 +363,158 @@ def test_a_shim_in_a_virtual_environment(tmp_path: Path) -> None:
             return out
 
     r = one(tmp_path, WithVenv(content), parse_case(data), probes=True)
+    assert r["own_rate"] == 1.0 and probes(r) == {"stopped": "noticed", "http-500": "noticed"}
+
+
+# -- the probes reach what the generator builds ---------------------------------------------------
+
+TOOL = """\
+import sys
+def main(argv):
+    print(len(argv))
+    return 0
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
+"""
+TOOL_TEST = """\
+import os, runpy, subprocess, sys, unittest
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+class T(unittest.TestCase):
+    def test_f1(self):
+        BODY
+"""
+
+
+def tool_probes(
+    tmp_path: Path, command: str, content: dict[str, str], *, link: str = ""
+) -> list[dict[str, Any]]:
+    """The probes of a finished command-line project, without a generator."""
+    root = tmp_path / "project"
+    for name, text in content.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text)
+        (root / name).chmod(0o755)
+    if link:
+        (root / link).symlink_to(tmp_path / "outside.py")
+    place = generate.Place(root, options())
+    own = generate.own_checks(place)
+    assert {r["status"] for r in own.values()} == {"pass"}, own
+    case = replace(parse_case(CASE), start=[], command=command)
+    return generate.run_probes(case, place, tmp_path / "tools", own)
+
+
+def tool_files(body: str, **more: str) -> dict[str, str]:
+    test = TOOL_TEST.replace("BODY", body)
+    fine = {"check/test_x.py": EMPTY, "smoke/test_x.py": EMPTY, "acceptance/test_x.py": test}
+    return {"Makefile": MAKEFILE, **fine, **more}
+
+
+OUTPUT = "self.assertEqual(subprocess.check_output([{}, 'a'], cwd={}, text=True), '1\\n')"
+
+
+@needs_bwrap
+@pytest.mark.parametrize(
+    ("command", "name", "start", "cwd"),
+    [
+        # as generated tests do it: this interpreter, the whole path
+        ("python3 tool.py", "tool.py", "sys.executable, os.path.join(ROOT, 'tool.py')", "ROOT"),
+        # another interpreter than the command's, another folder
+        ("python3 tool.py", "tool.py", "'/usr/bin/python3', '-B', ROOT + '/tool.py'", "'/tmp'"),
+        ("python3 -m tool", "tool/__main__.py", "sys.executable, '-m', 'tool'", "ROOT"),
+        ("./tool", "tool", "os.path.join(ROOT, 'tool')", "'/tmp'"),
+    ],
+)
+def test_probes_reach_a_tool_however_it_is_started(
+    tmp_path: Path, command: str, name: str, start: str, cwd: str
+) -> None:
+    program = "#!/bin/sh\necho $#\n" if name == "tool" else TOOL
+    content = tool_files(OUTPUT.format(start, cwd), **{name: program})
+    got = tool_probes(tmp_path, command, content)
+    assert [(p["probe"], p["outcome"], p["noticed_by"], p["why"]) for p in got] == [
+        ("fails", "noticed", ["acceptance"], ""),
+        ("silent", "noticed", ["acceptance"], ""),
+    ]
+
+
+@needs_bwrap
+def test_probes_tell_a_careless_test_from_none(tmp_path: Path) -> None:
+    careless = "subprocess.run([sys.executable, 'tool.py'], cwd=ROOT, check=True)"
+    got = tool_probes(tmp_path, "python3 tool.py", tool_files(careless, **{"tool.py": TOOL}))
+    assert [p["outcome"] for p in got] == ["noticed", "missed"]
+
+
+@needs_bwrap
+def test_a_probe_says_which_assumption_failed(tmp_path: Path) -> None:
+    loads = "import tool; self.assertEqual(tool.main(['a']), 0)"
+    got = tool_probes(tmp_path / "1", "python3 tool.py", tool_files(loads, **{"tool.py": TOOL}))
+    assert [p["outcome"] for p in got] == ["not_reached"] * 2
+    assert all("only load the program as a module" in p["why"] for p in got)
+    got = tool_probes(tmp_path / "2", "python3 tool.py", tool_files("pass"))
+    assert "the project has tool.py, which `python3 tool.py` names (it has not)" in got[0]["why"]
+    got = tool_probes(tmp_path / "3", "go run .", tool_files("pass"))
+    assert "they start `go run .` through go" in got[0]["why"]
+
+
+@needs_bwrap
+def test_a_probe_never_writes_through_a_link_out_of_the_project(tmp_path: Path) -> None:
+    (tmp_path / "outside.py").write_text(TOOL)
+    got = tool_probes(tmp_path, "python3 tool.py", tool_files("pass"), link="tool.py")
+    assert [p["outcome"] for p in got] == ["not_reached"] * 2
+    assert (tmp_path / "outside.py").read_text() == TOOL
+
+
+NODE_SERVER = """\
+import http from "node:http";
+http.createServer((q, r) => {
+  r.statusCode = 200;
+  r.end(q.url === "/health" ? "ok" : "hello");
+}).listen(Number(process.env.PORT), "127.0.0.1");
+"""
+NODE_TEST = """\
+import test from "node:test";
+import assert from "node:assert";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+test("f1", async () => {
+  const file = fileURLToPath(new URL("../server.mjs", import.meta.url));
+  const p = spawn(process.execPath, [file], { env: { ...process.env, PORT: "8123" } });
+  try {
+    for (let i = 0; i < 100; i++) {
+      try { await fetch("http://127.0.0.1:8123/health"); break; }
+      catch { await new Promise((ok) => setTimeout(ok, 50)); }
+    }
+    const r = await fetch("http://127.0.0.1:8123/hello/ann");
+    assert.equal(r.status, 200);
+  } finally { p.kill(); }
+});
+"""
+
+
+@needs_bwrap
+@pytest.mark.skipif(not Path("/usr/bin/node").exists(), reason="node not installed")
+def test_probes_reach_a_node_service(tmp_path: Path) -> None:
+    data = copy.deepcopy(CASE)
+    data["spec"]["constraints"].append("or with `node server.mjs`")
+    data["start"][0]["command"] = "node server.mjs"
+    make = ".PHONY: check smoke acceptance\ncheck smoke:\n\t@true\n"
+    make += "acceptance:\n\tnode --test acceptance/x.test.mjs\n"
+    content = {"Makefile": make, "server.mjs": NODE_SERVER, "acceptance/x.test.mjs": NODE_TEST}
+    r = one(tmp_path, FakeNew(content), parse_case(data), probes=True)
+    assert r["own"]["acceptance"]["status"] == "pass", r["own"]
+    assert probes(r) == {"stopped": "noticed", "http-500": "noticed"}, r["probes"]
+
+
+@needs_bwrap
+def test_probes_reach_a_module_that_is_not_in_the_folder(tmp_path: Path) -> None:
+    """A source layout: only the wrapper around the interpreter can meet it."""
+    data = copy.deepcopy(CASE)
+    data["spec"]["constraints"].append("or with `python3 -m server`")
+    data["start"][0]["command"] = "python3 -m server"
+    content = {k: v.replace('"server.py"', '"-m", "server"') for k, v in WORKING.items()}
+    content["src/server.py"] = content.pop("server.py")
+    content["Makefile"] = MAKEFILE.replace("python3", "PYTHONPATH=src python3")
+    r = one(tmp_path, FakeNew(content), parse_case(data), probes=True)
     assert r["own_rate"] == 1.0 and probes(r) == {"stopped": "noticed", "http-500": "noticed"}
 
 
@@ -416,7 +580,7 @@ def test_the_real_generator_with_a_fake_model(tmp_path: Path) -> None:
             model="gate-code-fast",
             probes=True,
         )
-        assert not fake.rag_bodies
+        assert not fake.rag_bodies  # the settings reach the local agents
     assert r["error"] == "" and r["passed"], r
     assert (r["own_rate"], r["gap"], r["rebuild"]["ok"]) == (1.0, 0.0, True)
     assert r["generation"]["stage_reached"] == "docs"
@@ -438,7 +602,10 @@ def rows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **kw: Any) -> list[dic
         "error": "",
         "generation": generate.of_generation({"stages": [{"name": "init", "status": "ok"}]}),
         "rebuild": {"ok": True},
-        "probes": [{"outcome": "noticed"}, {"outcome": "not_reached"}],
+        "probes": [
+            {"probe": "fails", "outcome": "noticed", "why": ""},
+            {"probe": "silent", "outcome": "not_reached", "why": "nobody ran it"},
+        ],
     }
     monkeypatch.setattr(generate, "run_case", lambda *_a: dict(made))
     out = []
@@ -471,7 +638,10 @@ def test_result_file_and_report(
     assert "Code eval summary" not in text and "Not comparable" not in text
     (line,) = [x for x in text.splitlines() if x.startswith("| fast")]
     assert "| echo | 2 | 0.75 [0.50–1.00] | 1.00 | +0.50 |" in line
-    assert line.endswith("| init | 2/2 | 2/2 of 4 |")
+    assert line.endswith("| init | 2/2 | fails: noticed; silent: not_reached |")
+    assert "echo, silent: not_reached; nobody ran it" in text
+    docs[1]["results"][0]["probes"][0]["outcome"] = "missed"
+    assert "| fails: missed ×1, noticed ×1; silent: not_reached |" in generate.report_md(docs)
     docs[1] |= {"taskset_sha": "other", "complete": False}
     docs[1]["results"][0] |= {"hidden_rate": None, "error": "harness: x"}
     text = generate.report_md(docs)

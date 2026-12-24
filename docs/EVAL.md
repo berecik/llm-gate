@@ -429,20 +429,28 @@ without a network, each step on a restored copy of the finished project:
    again. `ok` when every check that passed before passes again; `null` when the
    setup stage was not finished. `lockfile` says whether there was one.
 5. **Probes**: the program that the specification's start command names is
-   replaced by a wrapper that is broken for that command only, and the targets
-   that were green run again. Services: `stopped` (ends at once), `http-500`
-   (answers its health path, everything else with 500). Tools: `fails` (exit 1),
-   `silent` (exit 0, no output). `noticed` = a green target turns red; `missed` =
-   all stay green although the broken program ran; `not_reached` = they never
-   start the program that way, so the probe says nothing; `no_baseline` = nothing
-   was green.
+   broken, and `make smoke` and `make acceptance`, if they were green, run again
+   (not `make check`: its linters would find the stub, not the tests). Services:
+   `stopped` (ends at once), `http-500` (answers its health path, everything else
+   with 500). Tools: `fails` (exit 1), `silent` (exit 0, no output). `noticed` = a
+   green target turns red; `missed` = all stay green although the broken program
+   ran; `not_reached` = they never ran it, so the probe says nothing;
+   `no_baseline` = nothing was green. For the last two `why` says which
+   assumption failed.
+
+   A Python script or module in the project is replaced by a stub, and a node
+   script is caught inside node, so it does not matter which path or interpreter
+   a test uses. Loaded as a module, the program is still the real one. Any other
+   program (`go run .`) gets a wrapper that is broken for the arguments of the
+   command only.
 
 **Result files** are those of §6, one per arm and repeat, with `set: generate`
 and without a `lock_id`. `taskset_sha` is a hash of the cases; `report` warns when
 runs differ in it, in the privacy class or in the limits. Each result adds
 `hidden`, `own`, `gap`, `rebuild`, `probes` and `generation` (status, stages and
 their seconds, `stage_reached`, `highest_level`, `supervisor_calls`, `refusals`,
-`wall_s`). A generation that never started, or a failure of the harness, is an
+`wall_s`). The table shows the outcomes of each kind of probe, and under it why
+a probe said nothing. A generation that never started, or a failure of the harness, is an
 `error` and is left out of the means.
 
 ### A case
@@ -486,9 +494,9 @@ running state, so a check must make the data it looks at.
 
 ### What it can and cannot tell
 
-* **Not yet run on live models.** The hidden checks are proved passable by
-  hand-written reference programs; the setup commands that need packages from the
-  network have not been run.
+* **Hardly run on live models**: `csv-sum` only. The hidden checks are proved
+  passable by hand-written reference programs; the other cases' setup commands,
+  which need packages from the network, have not been run by the benchmark.
 * **Five tiny cases prove little.** They can show that something is broken, not
   that generated projects are good. With three repeats, look at the [min–max].
 * Hidden checks cover only what the specification fixes: behaviour from outside.
@@ -497,7 +505,8 @@ running state, so a check must make the data it looks at.
   what a check asks for stays the author's job.
 * The probes are coarse. They show that the project's tests talk to the program
   and look at its answers, not that they would catch a subtle error. A test that
-  starts the program in another way, or loads it as a module, is `not_reached`.
+  only loads the program as a module, or runs a binary it built itself (Go), is
+  `not_reached`.
 * The checks are hidden from the prompt, not secret. They are in this public
   repository, so a model may have been trained on them, Claude or a command of an
   agent could read the installed package, and a knowledge base that indexes this
@@ -505,8 +514,10 @@ running state, so a check must make the data it looks at.
   keep cases of your own outside the index (`generate.cases_dir`).
 * The Go case has no dependencies and so no lock file; the rebuild uses llm-gate's
   package cache, so it proves the lock file, not the download.
-* `refusals` holds the installs that agents wanted and refused setup commands; the
-  generator does not report other refused tool calls.
+* `refusals` is the generator's `refused` ([NEW-PROJECT.md](NEW-PROJECT.md) §6):
+  every refused tool call of a local agent, and refused setup commands. Older
+  result files hold installs and setup commands only; do not compare the column
+  with theirs.
 * A toolchain that needs a writable home of its own (`cargo` with dependencies) is
   not prepared for the sandbox; there is no Rust case.
 * Each run adds the temporary folders to `<state>/agent/privacy.jsonl`, as every

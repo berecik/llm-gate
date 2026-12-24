@@ -764,6 +764,7 @@ class _Run:
         self.planned_by: dict[str, str] = {}
         self.notices: list[str] = []
         self.trail: list[str] = []
+        self.refused: list[dict[str, Any]] = []  # by the local planner
         self.wanted: list[str] = []
         self.reviewed = False
         self.replans = 0
@@ -929,6 +930,7 @@ class _Run:
                         )
                 except SlotBusy as exc:
                     return None, f"{why}; local planner: {exc}"
+                self.refused += wr.refused
                 self.trace.hop(
                     level=level,
                     role="split",
@@ -1510,7 +1512,15 @@ class _Run:
             "files_changed": files,
             "diff": diff,
             "commands": [c for r in results for c in r["commands"]],
-            "refused": [c for r in results for c in r["refused"]],
+            "refused": [
+                *({**c, "task": ""} for c in self.refused),
+                *(
+                    {**c, "task": o.task.id}
+                    for o in self.outcomes
+                    for r in o.results
+                    for c in r["refused"]
+                ),
+            ],
             "todos": [],
             "steps": sum(r["steps"] for r in results),
             "tokens": {

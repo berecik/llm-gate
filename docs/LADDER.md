@@ -172,7 +172,9 @@ shows the ladder, then its cascades (`--json`: the ladder's records only).
 * `chain_end`, `privacy`, `checks`, `checks_before`, `checks_source`,
   `review`, `replans`, `rounds`, `supervisor_calls`, `notices`, `trail`,
   `applied`;
-* `branch` (§8): `null` without `--branch`.
+* `branch` (§8): `null` without `--branch`;
+* `refused`: each refused tool call also names its `task` (empty: the local
+  planner's).
 
 **Stable for a program that reads it** — these keep their name and meaning
 until `schema` changes: `schema`, `kind`, `status`, `exit_code`, `error`,

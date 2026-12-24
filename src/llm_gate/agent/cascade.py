@@ -497,6 +497,8 @@ class LocalWorker:
     deny: tuple[str, ...] = ()
     knowledge_private: bool | None = None  # None = agent.yaml's choice
     batch: bool = False  # part of a job that holds a GPU slot
+    #: The agent turns Ctrl-C into a result. True = it ends the whole job, not only the round.
+    stop_on_interrupt: bool = False
 
     def run(
         self,
@@ -541,6 +543,8 @@ class LocalWorker:
         if self.batch:
             built.agent.client.batch = True
         result = built.agent.run(task)
+        if self.stop_on_interrupt and result.stop_reason == "interrupted":
+            raise KeyboardInterrupt
         t = built.agent.totals
         return WorkerRun(
             model=built.agent.model,

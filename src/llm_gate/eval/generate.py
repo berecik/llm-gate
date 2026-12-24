@@ -32,7 +32,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from llm_gate.agent.generate import LOCKFILES, STAGES, count_tests
+from llm_gate.agent.generate import LOCKFILES, STAGES, count_tests, highest_level
 from llm_gate.agent.settings import Settings, user_permissions_file
 from llm_gate.agent.setup_run import SANDBOX_PATH, SetupConfig, cache_dir, run_setup
 from llm_gate.eval import blackbox, run, sandbox
@@ -42,12 +42,13 @@ log = logging.getLogger("llm_gate.eval")
 
 SET = "generate"
 ARMS = ("local", "claude")
-LEVELS = ("0", "1", "1b", "2", "3")
 TARGETS = ("check", "smoke", "acceptance")
 #: How the probes break the program that the specification's command starts.
 HTTP_PROBES = ("stopped", "http-500")
 TOOL_PROBES = ("fails", "silent")
-_REACHED = "llm-gate-probe: the broken program was started"
+#: What the broken program leaves in the project's folder: it was run, or only
+#: loaded as a module (then it behaves as before).
+_RUN, _LOADED = ".llm-gate-probe-run", ".llm-gate-probe-loaded"
 _OUTPUT = 200_000
 _TAIL = 2000
 
@@ -62,14 +63,12 @@ Generate = Callable[[list[str]], dict[str, Any]]
 
 
 def run_new(argv: list[str], settings: Callable[[], Settings]) -> dict[str, Any]:
-    """The real one, through the entry of the command line. ``settings`` also
-    goes to the local agents, so that ``knowledge.enabled`` holds for them."""
+    """The real one, through the entry of the command line. ``settings`` hold
+    for its local agents too, ``knowledge.enabled`` among them."""
     from llm_gate.agent import new_cli
-    from llm_gate.agent.repl import _CascadeWorker
 
     out = io.StringIO()
-    worker = _CascadeWorker(settings_factory=settings)
-    if new_cli.main(argv, out=out, settings=settings(), worker=worker) == 130:
+    if new_cli.main(argv, out=out, settings=settings) == 130:
         raise Interrupted
     data = json.loads(out.getvalue())
     if not isinstance(data, dict):
@@ -169,19 +168,16 @@ class Place:
         timeout_s: float,
         *,
         ro: Sequence[Path] = (),
-        path_first: str = "",
+        env: Mapping[str, str] | None = None,
         stdin: bytes = b"",
         root: Path | None = None,
     ) -> sandbox.Result:
-        env = self.env()
-        if path_first:
-            env["PATH"] = f"{path_first}:{env['PATH']}"
         return sandbox.run(
             root or self.project,
             cmd,
             timeout_s=timeout_s,
             ro=[*self.ro(), *ro],
-            env=env,
+            env={**self.env(), **(env or {})},
             output_limit=_OUTPUT,
             stdin=stdin,
         )
@@ -267,14 +263,16 @@ def own_checks(
     targets: Sequence[str] = TARGETS,
     *,
     ro: Sequence[Path] = (),
-    path_first: str = "",
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """The project's make targets, each on its own in the sandbox."""
     out: dict[str, dict[str, Any]] = {}
-    script = f'make "$1"; code=$?; [ -e /tmp/{_MARK} ] && echo "{_REACHED}"; exit $code'
+    marks = [place.project / name for name in (_RUN, _LOADED)]
     for t in targets:
-        cmd = ["/bin/bash", "-c", script, "bash", t]
-        r = place.run(cmd, place.o.own_timeout_s, ro=ro, path_first=path_first)
+        for m in marks:
+            m.unlink(missing_ok=True)
+        cmd = ["/bin/bash", "-c", 'make "$1"', "bash", t]
+        r = place.run(cmd, place.o.own_timeout_s, ro=ro, env=env)
         passed, failed = count_tests(r.output)
         status = "timeout" if r.timed_out else "pass" if r.returncode == 0 else "fail"
         out[t] = {
@@ -282,7 +280,8 @@ def own_checks(
             "passed": passed,
             "failed": failed,
             "seconds": r.seconds,
-            "reached": _REACHED in r.output,
+            "reached": marks[0].exists(),
+            "loaded": marks[1].exists(),
             "output": "" if status == "pass" else r.output[-_TAIL:],
         }
     return out
@@ -299,35 +298,132 @@ def own_rate(own: Mapping[str, Mapping[str, Any]]) -> float:
 
 # -- the probes ------------------------------------------------------------------------------
 
-_MARK = "llm-gate-probe-reached"
+#: Takes the place of a Python program. Run with the arguments the command
+#: fixes, it is broken; loaded as a module it is the real one, so that a test
+#: that only imports it is not mistaken for one that looks at the program.
+_PYTHON_STUB = """\
+import os, sys
+_args, _real, _exit, _exec = {plan!r}
+_run = __name__ == "__main__" and sys.argv[1 : len(_args) + 1] == _args
+if _run or __name__ != "__main__":
+    open({root!r} + "/" + ({run!r} if _run else {loaded!r}), "w").close()
+if _run and _exec:
+    os.execv(_exec[0], _exec)
+if _run:
+    raise SystemExit(_exit)
+exec(compile(open(_real, "rb").read(), __file__, "exec", dont_inherit=True))
+"""
+
+#: Loaded into every node process (``NODE_OPTIONS``): a test often starts node
+#: as ``process.execPath``, past every wrapper on ``PATH``.
+_NODE_GUARD = """\
+import fs from "node:fs";
+import http from "node:http";
+const at = process.argv[1] && fs.existsSync(process.argv[1]) ? fs.realpathSync(process.argv[1]) : "";
+for (const p of PLAN) {
+  if (at !== p.file || !p.args.every((a, i) => process.argv[i + 2] === a)) continue;
+  fs.writeFileSync(p.mark, "");
+  if (!p.ready) process.exit(p.exit);
+  http.createServer((q, r) => {
+    q.resume();
+    r.statusCode = q.url === p.ready.path ? p.ready.status : 500;
+    r.end("{}");
+  }).listen(Number(process.env[p.port_env]), "127.0.0.1");
+  await new Promise(() => {});
+}
+"""
 
 
-def plant(case: Case, probe: str, place: Place, tools: Path) -> Path:
-    """Put a wrapper in place of every program that starts the project. Called
-    with the arguments the specification fixes, it plays the broken program;
-    called with others it is the real one. Returns the folder of the wrappers
-    for programs on ``PATH``."""
+def _program(command: str, cwd: Path) -> tuple[str, Path | None, list[str]]:
+    """What ``command`` starts: ``(kind, file, further arguments)``. The kind is
+    ``python``, ``node`` or ``""`` (another program, or a Python module that is
+    not in ``cwd``); a script's file need not exist."""
+    program, *args = shlex.split(command)
+    name = Path(program).name
+    kind = "python" if re.fullmatch(r"python[\d.]*", name) else "node" if name == "node" else ""
+    for i, a in enumerate(args):
+        if not kind:
+            break
+        if kind == "python" and a == "-m" and len(args) > i + 1:
+            module = cwd.joinpath(*args[i + 1].split("."))
+            for f in (module / "__main__.py", module.with_name(module.name + ".py")):
+                if f.is_file():
+                    return kind, f, args[i + 2 :]
+            break
+        if not a.startswith("-"):
+            return kind, cwd / a, args[i + 1 :]
+        if a in ("-c", "-e", "-W", "-X", "-r"):  # code, or an option with a value
+            break
+    return "", None, args
+
+
+@dataclass
+class Planted:
+    """A broken program in the project's place."""
+
+    env: dict[str, str]
+    assumes: list[str]  # what must hold for the project's checks to meet it
+
+
+def plant(case: Case, probe: str, place: Place, tools: Path) -> Planted:
+    """Break every program that starts the project. A Python script or module is
+    replaced itself and a node script is caught inside node, so it does not
+    matter how a check spells the path or which interpreter it uses. For any
+    other program a wrapper stands in, broken for the arguments the
+    specification fixes and the real one for all others."""
     folder = tools / f"probe-{probe}"
     folder.mkdir(parents=True, exist_ok=True)
     driver = _tool_copy(tools)
     root = place.project
     path = place.env()["PATH"]
+    env = {"PATH": f"{folder}:{path}"}
+    assumes: list[str] = []
+    guarded: list[dict[str, Any]] = []
     broken: dict[tuple[Path, Path], list[tuple[str, str]]] = {}
     starts: list[tuple[str, str, Start | None]] = [(s.command, s.cwd, s) for s in case.start]
     for command, cwd, s in starts or [(case.command, ".", None)]:
-        program, *args = shlex.split(command)
-        if "/" in program:
-            at = root / cwd / program
-            real = at.with_name(at.name + ".real")
+        code = 0 if probe == "silent" else 1
+        serve: list[str] = []
+        if probe == "http-500" and s is not None:
+            serve = [python3(), "-I", str(driver), "stub", s.port_env]
+            serve += [s.ready["path"], str(s.ready["status"])]
+        kind, file, args = _program(command, root / cwd)
+        if file is not None:
+            shown = os.path.relpath(file, root)
+            # A link out of the project is never written through.
+            if not file.is_file() or not file.resolve().is_relative_to(root.resolve()):
+                assumes.append(f"the project has {shown}, which `{command}` names (it has not)")
+                continue
+            assumes.append(f"they run {shown}, the program of `{command}`")
+            file = file.resolve()
+        if kind == "python" and file is not None:
+            real = folder / f"real-{len(assumes)}"
+            shutil.copyfile(file, real)
+            first = real.read_bytes().split(b"\n", 1)[0].decode("utf-8", "replace")
+            stub = _PYTHON_STUB.format(
+                plan=(args, str(real), code, serve), root=str(root), run=_RUN, loaded=_LOADED
+            )
+            # The same file, so that it stays executable.
+            file.write_text((first + "\n" if first.startswith("#!") else "") + stub, "utf-8")
+        elif kind == "node" and file is not None:
+            row = {"file": str(file), "args": args, "exit": code, "mark": str(root / _RUN)}
+            if serve and s is not None:
+                row |= {"port_env": s.port_env, "ready": s.ready}
+            guarded.append(row)
         else:
-            at, real = folder / program, Path(shutil.which(program, path=path) or program)
-        does = "exit 1"
-        if probe == "silent":
-            does = "exit 0"
-        elif probe == "http-500" and s is not None:
-            words = [python3(), "-I", str(driver), "stub", s.port_env]
-            does = "exec " + shlex.join([*words, s.ready["path"], str(s.ready["status"])])
-        broken.setdefault((at, real), []).append((" ".join(args), does))
+            program, *args = shlex.split(command)
+            assumes.append(f"they start `{command}` through {program}, with these arguments first")
+            if "/" in program:
+                at = root / cwd / program
+                real = at.with_name(at.name + ".real")
+            else:
+                at, real = folder / program, Path(shutil.which(program, path=path) or program)
+            does = f"exec {shlex.join(serve)}" if serve else f"exit {code}"
+            broken.setdefault((at, real), []).append((" ".join(args), does))
+    if guarded:
+        guard = folder / "guard.mjs"
+        guard.write_text(_NODE_GUARD.replace("PLAN", json.dumps(guarded)), encoding="utf-8")
+        env["NODE_OPTIONS"] = f"--import={guard.as_uri()}"
     for (at, real), calls in broken.items():
         if real.parent == at.parent:
             if not os.path.lexists(at):
@@ -336,13 +432,13 @@ def plant(case: Case, probe: str, place: Place, tools: Path) -> Path:
         lines = ["#!/bin/bash", 'case "$*" in']
         for line, does in calls:
             pattern = f"{shlex.quote(line)}|{shlex.quote(line + ' ')}*" if line else "*"
-            lines.append(f"{pattern}) : > /tmp/{_MARK}; {does} ;;")
+            lines.append(f"{pattern}) : > {shlex.quote(str(root / _RUN))}; {does} ;;")
         # -a: a Python that is told its own name still finds its environment, and
         # what it starts as sys.executable comes through here again.
         lines += ["esac", f'exec -a "$0" {shlex.quote(str(real))} "$@"']
         at.write_text("\n".join(lines) + "\n", encoding="utf-8")
         at.chmod(0o755)
-    return folder
+    return Planted(env, assumes)
 
 
 def run_probes(
@@ -350,16 +446,19 @@ def run_probes(
 ) -> list[dict[str, Any]]:
     """``noticed``: a target that was green is red with the broken program.
     ``missed``: all stay green although the broken program ran. ``not_reached``:
-    they never start the program with the specification's command, so the probe
-    says nothing. ``no_baseline``: nothing was green before."""
+    they never ran it, so the probe says nothing; ``why`` names the assumption
+    that did not hold. ``no_baseline``: nothing was green before.
+
+    Not ``make check``: its linters would find the stub, not the tests."""
     green = [t for t in ("smoke", "acceptance") if own.get(t, {}).get("status") == "pass"]
     out = []
     for probe in HTTP_PROBES if case.http else TOOL_PROBES:
         row: dict[str, Any] = {"probe": probe, "outcome": "no_baseline", "noticed_by": []}
+        row["why"] = "neither `make smoke` nor `make acceptance` was green before"
         if green:
             place.restore()
-            folder = plant(case, probe, place, tools)
-            got = own_checks(place, green, ro=[tools], path_first=str(folder))
+            planted = plant(case, probe, place, tools)
+            got = own_checks(place, green, ro=[tools], env=planted.env)
             row["noticed_by"] = [
                 t for t in green if got[t]["reached"] and got[t]["status"] != "pass"
             ]
@@ -367,7 +466,18 @@ def run_probes(
             row["outcome"] = (
                 "noticed" if row["noticed_by"] else "missed" if reached else "not_reached"
             )
+            row["why"] = "" if reached else _unreached(planted, green, got)
         out.append(row)
+    return out
+
+
+def _unreached(
+    planted: Planted, targets: Sequence[str], got: Mapping[str, Mapping[str, Any]]
+) -> str:
+    names = " and ".join(f"`make {t}`" for t in targets)
+    out = f"the probe assumes of {names}: {'; '.join(planted.assumes)}. That did not happen"
+    if any(got[t]["loaded"] for t in targets):
+        out += "; they only load the program as a module"
     return out
 
 
@@ -422,11 +532,7 @@ def rebuild(
 def of_generation(g: Mapping[str, Any]) -> dict[str, Any]:
     """What the benchmark keeps of the result of ``llm-gate new``."""
     stages = list(g.get("stages") or [])
-    runs = [r for s in stages for r in s.get("runs") or []]
-    used = {str(level) for r in runs for level in r.get("by_level") or {}}
-    tokens = [row for r in runs for row in (r.get("by_level") or {}).values()]
-    refused = [f"install: {x}" for x in g.get("refused_installs") or []]
-    refused += [f"setup: {r['command']}" for r in runs if r.get("status") == "refused"]
+    tokens = [s.get("tokens") or {} for s in stages]
     finished = [s["name"] for s in stages if s["status"] != "failed"]
     return {
         "status": g.get("status"),
@@ -436,13 +542,13 @@ def of_generation(g: Mapping[str, Any]) -> dict[str, Any]:
         "stages": {s["name"]: s["status"] for s in stages},
         "stage_reached": finished[-1] if finished else "",
         "stage_seconds": {s["name"]: s.get("seconds") for s in stages},
-        "highest_level": max((x for x in used if x in LEVELS), key=LEVELS.index, default=""),
+        "highest_level": highest_level(str(s.get("highest_level") or "") for s in stages),
         "supervisor_calls": int(g.get("supervisor_calls") or 0),
-        "refusals": refused,
+        "refusals": list(g.get("refused") or []),
         "notices": list(g.get("notices") or []),
         "usage": {
-            "prompt_tokens": sum(int(t.get("tokens_in") or 0) for t in tokens),
-            "completion_tokens": sum(int(t.get("tokens_out") or 0) for t in tokens),
+            "prompt_tokens": sum(int(t.get("prompt") or 0) for t in tokens),
+            "completion_tokens": sum(int(t.get("completion") or 0) for t in tokens),
         },
     }
 
@@ -566,7 +672,9 @@ def run_cases(
 _LEGEND = (
     "hidden = share of the hidden checks that pass; own = share of the project's own tests "
     "that pass; gap = own − hidden (above 0: the project believes itself better than it is). "
-    "min = minutes of the generation; probes = noticed / those that say something, of all."
+    "min = minutes of the generation; refusals = tool calls and setup commands that were refused. "
+    "probes = what the project's own tests did when its program was broken: noticed, missed, "
+    "not_reached (they never ran it: says nothing), no_baseline (they were not green before)."
 )
 _HEADER = (
     "| arm | case | runs | hidden | own | gap | min | highest level | Claude calls "
@@ -592,9 +700,9 @@ def _line(arm: str, case: str, rows: Sequence[Mapping[str, Any]]) -> str:
     good = [r for r in rows if r.get("hidden_rate") is not None]
     gens = [r["generation"] for r in good]
     rebuilt = [r["rebuild"]["ok"] for r in good if r["rebuild"]["ok"] is not None]
-    probes = [p["outcome"] for r in good for p in r.get("probes") or []]
-    told = [p for p in probes if p in ("noticed", "missed")]
-    levels = [g["highest_level"] for g in gens if g["highest_level"]]
+    probes: dict[str, list[str]] = {}
+    for p in (p for r in good for p in r.get("probes") or []):
+        probes.setdefault(str(p["probe"]), []).append(str(p["outcome"]))
     cells = [
         arm,
         case,
@@ -603,12 +711,12 @@ def _line(arm: str, case: str, rows: Sequence[Mapping[str, Any]]) -> str:
         _spread([float(r["own_rate"]) for r in good]),
         _spread([float(r["gap"]) for r in good], "+.2f"),
         _spread([float(g["wall_s"] or 0) / 60 for g in gens], ".0f"),
-        max(levels, key=LEVELS.index, default="–"),
+        highest_level(g["highest_level"] for g in gens) or "–",
         _spread([float(g["supervisor_calls"]) for g in gens], ".0f"),
         _spread([float(len(g["refusals"])) for g in gens], ".0f"),
         _counts([g["stage_reached"] or "none" for g in sorted(gens, key=_stage)]),
         f"{sum(rebuilt)}/{len(rebuilt)}" if rebuilt else "–",
-        f"{told.count('noticed')}/{len(told)}" + (f" of {len(probes)}" if probes else ""),
+        "; ".join(f"{kind}: {_counts(sorted(got))}" for kind, got in probes.items()) or "–",
     ]
     return "| " + " | ".join(cells) + " |"
 
@@ -654,6 +762,16 @@ def report_md(runs: Sequence[Mapping[str, Any]]) -> str:
     if errors:
         notes.append("Not counted (the generation never ran, or the harness failed):")
         notes += [f"* {e}" for e in errors]
+    silent = [
+        f"{r['run_id']} {x['id']}, {p['probe']}: {p['outcome']}; {p['why']}"
+        for r in runs
+        for x in r["results"]
+        for p in x.get("probes") or []
+        if p.get("why")
+    ]
+    if silent:
+        notes.append("Probes that say nothing, and why:")
+        notes += [f"* {s}" for s in silent]
     if part := [str(r["run_id"]) for r in runs if not r.get("complete")]:
         notes.append(f"Incomplete runs (partial numbers): {', '.join(part)}")
     return "\n".join([*lines, *([""] if notes else []), *notes]) + "\n"

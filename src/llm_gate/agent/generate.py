@@ -28,7 +28,7 @@ import os
 import re
 import subprocess
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -71,10 +71,13 @@ from llm_gate.agent.setup_run import (
 )
 from llm_gate.agent.spec import SPEC_FILE, ProjectSpec
 from llm_gate.agent.supervisor import Supervisor
+from llm_gate.agent.trace import LEVELS
 from llm_gate.agent.workspace import _GIT_ID, WorkspaceError, git, snapshot, tree_diff
 
 STAGES = ("init", "setup", "judge", "build", "accept", "docs")
 RESULT_VERSION = 1
+#: Version of the generator's JSON result (docs/NEW-PROJECT.md §6 lists its stable fields).
+NEW_SCHEMA = 1
 _TRAILER = "llm-gate-stage"
 _CHECK_TIMEOUT_S = 900
 #: Characters of a test run that are read for its counts.
@@ -421,6 +424,10 @@ def leftovers(names: list[str]) -> list[str]:
 # -- the generator ---------------------------------------------------------------------------
 
 
+def highest_level(used: Iterable[str]) -> str:
+    return max((x for x in used if x in LEVELS), key=LEVELS.index, default="")
+
+
 @dataclass
 class Stage:
     name: str
@@ -428,7 +435,34 @@ class Stage:
     seconds: float = 0.0
     detail: str = ""
     commit: str = ""
+    rounds: int = 0
+    highest_level: str = ""  # "" = no agent ran
+    tokens: dict[str, int] = field(
+        default_factory=lambda: {"prompt": 0, "completion": 0, "total": 0}
+    )
+    tasks: list[dict[str, Any]] = field(default_factory=list)  # of its ladders
     runs: list[dict[str, Any]] = field(default_factory=list)
+
+    def add(self, res: Mapping[str, Any]) -> None:
+        """Count one cascade or ladder."""
+        self.rounds += int(res["rounds"])
+        self.highest_level = highest_level([self.highest_level, *res["by_level"]])
+        for row in res["by_level"].values():
+            self.tokens["prompt"] += int(row["tokens_in"])
+            self.tokens["completion"] += int(row["tokens_out"])
+        self.tokens["total"] = self.tokens["prompt"] + self.tokens["completion"]
+        self.tasks += [
+            {
+                "id": t["id"],
+                "title": t["title"],
+                "status": t["status"],
+                "error": t["error"],
+                "rounds": t["rounds"],
+                "highest_level": highest_level(t["by_level"]),
+                "ladder": res["ladder"],
+            }
+            for t in res.get("tasks") or []
+        ]
 
 
 @dataclass
@@ -509,6 +543,7 @@ class Generator:
         self.calls_left = self.cfg.max_supervisor_calls
         self.stages: list[Stage] = []
         self.notices: list[str] = []
+        self.refused: list[dict[str, Any]] = []
         self.refused_installs: list[str] = []
         self.privacy = ("private", "not decided yet")
         self.links: list[str] = []
@@ -550,10 +585,16 @@ class Generator:
                 stage.status, stage.detail = "failed", str(exc)
                 error = f"{name}: {exc}"
             stage.seconds = round(time.monotonic() - t0, 2)
-            self.say(f"      {stage.status}" + (f": {stage.detail}" if stage.detail else ""))
+            if stage.status == "unreviewed" and not self.cloud():
+                self.say("      done, not reviewed")  # the summary says why, once
+            else:
+                self.say(f"      {stage.status}" + (f": {stage.detail}" if stage.detail else ""))
             if error:
                 break
         return self.result(error)
+
+    def cloud(self) -> bool:
+        return not self.local_only and cloud_allowed(self.privacy[0], self.cascade_cfg)
 
     def remaining(self) -> float:
         return self.deadline - time.monotonic()
@@ -565,6 +606,7 @@ class Generator:
         return GenerateResult(
             {
                 "version": RESULT_VERSION,
+                "schema": NEW_SCHEMA,
                 "kind": "new",
                 "status": status,
                 "exit_code": CASCADE_EXIT[status],
@@ -574,10 +616,11 @@ class Generator:
                 "privacy": {
                     "class": cls,
                     "source": why,
-                    "cloud_allowed": not self.local_only and cloud_allowed(cls, self.cascade_cfg),
+                    "cloud_allowed": self.cloud(),
                 },
                 "stages": [vars(s) for s in self.stages],
                 "supervisor_calls": self.cfg.max_supervisor_calls - self.calls_left,
+                "refused": self.refused,
                 "refused_installs": self.refused_installs,
                 "notices": self.notices,
                 "wall_s": round(time.monotonic() - self.started, 2),
@@ -609,9 +652,10 @@ class Generator:
             raise WorkspaceError(f"cannot take back what the checks wrote: {err}")
         return res
 
-    def cascade(self, job: str, stage: Stage, *, judged: bool) -> dict[str, Any]:
+    def cascade(self, job: str, stage: Stage, *, judged: bool, task: str = "") -> dict[str, Any]:
         """One cascade on the project. ``judged: False`` = the checks it is
-        there to write do not exist yet, so none are looked for."""
+        there to write do not exist yet, so none are looked for. ``task`` names
+        the job in the result."""
         parent = Parent("new", stage.name, self.root, self.privacy, (), "none")
         c = self.cascade_cfg
         res = (
@@ -634,7 +678,7 @@ class Generator:
             .run(job)
             .data
         )
-        self.account(res, stage)
+        self.account(res, stage, task)
         return res
 
     def ladder(self, job: str, stage: Stage) -> dict[str, Any]:
@@ -668,10 +712,16 @@ class Generator:
             self.notices.append(f"the work of the finished tasks, not applied: {kept}")
         return res
 
-    def account(self, res: dict[str, Any], stage: Stage) -> None:
+    def refuse(self, stage: Stage, call: Mapping[str, Any], task: str = "") -> None:
+        row = {k: str(call.get(k) or "") for k in ("tool", "target", "reason")}
+        self.refused.append({**row, "stage": stage.name, "task": str(call.get("task") or task)})
+
+    def account(self, res: dict[str, Any], stage: Stage, task: str = "") -> None:
+        stage.add(res)
         self.calls_left -= int(res["supervisor_calls"])
         self.notices += [n for n in res["notices"] if n not in self.notices]
         for r in res["refused"]:
+            self.refuse(stage, r, task)
             target = str(r.get("target") or "")
             install = r.get("tool") == "bash" and target.split(" ")[0] in INSTALLERS
             if install and target not in self.refused_installs:
@@ -738,6 +788,9 @@ class Generator:
             done=ran,
         )
         stage.runs = [r.as_dict() for r in results]
+        for r in results:
+            if r.status == "refused":
+                self.refuse(stage, {"tool": "setup", "target": r.command, "reason": r.output})
         if results and results[-1].status != "ok":
             r = results[-1]
             raise StageError(f"`{r.command}` in {r.cwd}: {r.status}\n{r.output[-2000:]}")
@@ -768,17 +821,20 @@ class Generator:
     def write_judge(self, stage: Stage, problems: list[str]) -> None:
         """The first round writes the parts one by one; a later one mends the
         whole. A resumed run does the parts again unless the last one is there."""
-        steps = [] if any((self.root / "acceptance").glob("*")) else judge_steps(self.spec)
+        steps = []
+        if not any((self.root / "acceptance").glob("*")):
+            names = [name for name, _ in _judge_parts(self.spec)]
+            steps = list(zip(names, judge_steps(self.spec), strict=True))
         for _ in range(self.cfg.judge_rounds):
             if self.remaining() <= 0:
                 break
             refused = False
-            for job in list(steps) or [judge_job(self.spec)]:
+            for name, job in list(steps) or [("the whole judge", judge_job(self.spec))]:
                 if problems:
                     job += "\n\nSome of it is there already, but this is wrong:\n" + "\n".join(
                         f"- {p}" for p in problems
                     )
-                res = self.cascade(job, stage, judged=False)
+                res = self.cascade(job, stage, judged=False, task=name)
                 if res["status"] not in (*_USABLE, "no_change"):
                     raise StageError(f"the judge could not be written: {res['error']}")
                 if any(f["path"].startswith(".llm-gate/") for f in res["files_changed"]):
@@ -873,6 +929,7 @@ class Generator:
 
 
 __all__ = [
+    "NEW_SCHEMA",
     "STAGES",
     "GenerateResult",
     "Generator",
@@ -880,6 +937,7 @@ __all__ = [
     "StageError",
     "count_tests",
     "docs_problems",
+    "highest_level",
     "judge_gate",
     "protected_paths",
     "read_state",
