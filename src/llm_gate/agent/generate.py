@@ -356,8 +356,9 @@ Smoke tests: for every service at least one real test that it starts (or loads) 
 `make check` and `make smoke` must pass once they are written. Change the generated code \
 only as far as that needs. When a service has no program yet, writing one is part of this \
 job: the smallest program that starts and answers its health path (a command-line tool: \
-prints its help), and no feature. A test that starts a service waits at most 10 seconds for \
-it to answer and fails at once when its process has ended: the tests are run many times.""",
+prints its help), and no feature. A test that starts a service waits at most 30 seconds for \
+it to answer, time to compile it included, and fails at once when its process has ended: the \
+tests are run many times, also on a busy machine.""",
         ),
         (_CONTRACTS, f"The contracts between the services: {contracts}."),
         (
@@ -369,7 +370,8 @@ free port, use only commands and requests, and stop them again. They must not im
 project's code, so that they can load now. Cover every line of `acceptance` in the \
 specification. Every test's name holds the id of its feature ({ids}), for example \
 `test_{spec.features[0].id}_...`. They must run and FAIL now, because nothing is built, and \
-fail fast: at most 10 seconds of waiting for a service, none when its process has ended. \
+fail fast: at most 30 seconds of waiting for a service, time to compile it included, none \
+when its process has ended. \
 HTTP header names are case-insensitive: compare them that way. If the tests read HTTP answers \
 through helpers, add one more test, of the helpers alone, that passes now: it starts a tiny \
 server of its own, gets the status, a header and the body back through them, and closes that \

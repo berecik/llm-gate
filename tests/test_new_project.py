@@ -630,7 +630,7 @@ def test_mending_names_the_problem_and_not_every_part() -> None:
         assert any(words in part for part in judge_steps(spec)) and words not in job
     smoke = judge_steps(spec)[1]
     assert "When a service has no program yet, writing one is part of this job" in smoke
-    assert "waits at most 10 seconds" in smoke
+    assert "waits at most 30 seconds" in smoke
 
 
 def test_a_judge_that_proves_nothing_stops_the_run(tmp_path: Path) -> None:
