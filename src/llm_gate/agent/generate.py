@@ -638,6 +638,24 @@ def stages_done(root: Path) -> list[str]:
     return [s for s in STAGES if s in found]
 
 
+#: What an installer is told when it fetches something: `go version` or `uv run
+#: pytest` in a refused line is no wish for a package.
+_FETCHES = re.compile(
+    r"\b(install|add|get|sync|ci|download|update|upgrade|tidy|vendor|fetch|restore|i)\b"
+)
+
+
+def wants_install(command: str) -> bool:
+    """Does a refused command ask an installer for packages, in any of its parts?"""
+    for part in re.split(r"[;&|\n]+", command):
+        words = part.split()
+        while words and "=" in words[0] and not words[0].startswith("-"):
+            words = words[1:]  # VAR=value in front
+        if words and Path(words[0]).name in INSTALLERS and _FETCHES.search(" ".join(words[1:])):
+            return True
+    return False
+
+
 def stage_commit(root: Path, name: str) -> str:
     """The commit of a finished stage; ``""`` when there is none."""
     r = git(root, "log", "-1", "--format=%H", f"--grep=^{_TRAILER}: {name}$", check=False)
@@ -858,7 +876,7 @@ class Generator:
         for r in res["refused"]:
             self.refuse(stage, r, task)
             target = str(r.get("target") or "")
-            install = r.get("tool") == "bash" and target.split(" ")[0] in INSTALLERS
+            install = r.get("tool") == "bash" and wants_install(target)
             if install and target not in self.refused_installs:
                 self.refused_installs.append(target)
         kind = str(res["kind"])

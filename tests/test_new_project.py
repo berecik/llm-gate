@@ -1479,3 +1479,28 @@ def test_gateway_entry_point(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_shipped_defaults_are_the_code_defaults() -> None:
     assert NewConfig.from_config(agent_config()["new"]) == NewConfig()
+
+
+@pytest.mark.parametrize(
+    ("command", "wanted"),
+    [
+        ("pip install requests", True),
+        ("cd api && uv add httpx", True),
+        ("go get example.com/x", True),
+        ("go mod tidy", True),
+        ("CGO_ENABLED=0 go install ./...", True),
+        ("python -m pip install x", True),
+        ("npm ci", True),
+        ("go version; gofmt -v 2>&1 | head; which go gofmt", False),
+        ("go version", False),
+        ("go build ./...", False),
+        ("uv run pytest -q", False),
+        ("python -m pytest", False),
+        ("npm test", False),
+        ("cat install.md", False),
+    ],
+)
+def test_only_a_wish_for_packages_counts_as_a_refused_install(command: str, wanted: bool) -> None:
+    from llm_gate.agent.generate import wants_install
+
+    assert wants_install(command) is wanted
