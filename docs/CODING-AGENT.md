@@ -154,6 +154,14 @@ Built in:
   **writing through the link is denied**. Only plain readers (`ls`, `cat`, `grep`,
   `find`, `diff`, …) get a path there; another program (`ruff check --fix .venv`,
   `pytest --basetemp=.venv/x`) might write to it, so that asks;
+* a command that would print a secret-shaped file of the project asks like a `read` of
+  it, also when it does not name one plainly: `cat .e*`, `git show HEAD:.env` (there now
+  or not), and a recursive `grep` or `rg` over a folder that holds such a file. The
+  refusal of a search names the options that leave the files out
+  (`--exclude=.env`, `--glob '!.env'`); a search with none below it runs as before.
+  At most 50 000 entries are looked at, more asks. `node_modules`, `site-packages` and
+  `.git` below the searched folder are not looked into, nor does `rg` count as reading
+  hidden files unless it is told to (§10);
 * `sudo`, `su`, `doas`, `pkexec` are denied; a download piped into an
   interpreter (`curl … | sh`) is denied;
 * a command that changes files (`rm`, `mv`, `cp`, `touch`, `tee`, `ln`,
@@ -537,5 +545,9 @@ the MCP tools `local_generate`, `local_fix` and `local_prepare` (off until
 * The command reader is conservative by design: perfectly good shell that it
   cannot read (loops, here-documents) asks. Put such work into a script and
   allow the script.
+* The check of what a command would print (§3) reads names, not contents. It does not see
+  a secret file in `git log -p`, `git diff`, `git show REV` or `git grep` without a path,
+  one named by an object id (`git show 1a2b3c`) or by a variable (`F=.env; cat $F`), a
+  recursive `diff`, or a program or test that opens it.
 * Permission rules hold for what the agent asks to run; an allowed test runner
   or build tool runs the project's own code with your rights.

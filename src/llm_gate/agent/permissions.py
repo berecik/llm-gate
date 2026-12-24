@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import fnmatch
 import glob
+import itertools
 import os
 import re
 import shlex
@@ -48,12 +49,13 @@ from typing import Any, Literal
 
 import yaml
 
-from llm_gate.agent import shellparse
+from llm_gate.agent import searches, shellparse
 from llm_gate.agent.shellparse import SimpleCommand, Word
 from llm_gate.knowledge.secrets import is_forbidden
 
 Verdict = Literal["allow", "ask", "deny"]
 KINDS = ("bash", "read", "write")
+_MAX_GLOB = 5000  # files of one glob that are looked at
 _RANK: dict[str, int] = {"allow": 0, "ask": 1, "deny": 2}
 
 PRIVILEGE = frozenset({"sudo", "su", "doas", "pkexec", "run0"})
@@ -135,6 +137,7 @@ DANGEROUS_VARS = frozenset(
         "GIT_CONFIG_COUNT",
         "PYTHONSTARTUP",
         "PYTHONPATH",
+        "RIPGREP_CONFIG_PATH",
         "NODE_OPTIONS",
         "PAGER",
         "GIT_PAGER",
@@ -725,6 +728,11 @@ class Policy:
         lines = prog == "sed" and _prints_lines(words)
         may_write = not lines and (prog not in LINK_READERS or _guarded(argv))
         for w in words[1:]:
+            if prog in searches.GREPS and w.value.startswith(("--exclude=", "--exclude-dir=")):
+                continue  # what is left out is not read
+            if w.glob and not w.dynamic and not writer and not w.value.startswith("-"):
+                extra.extend(self._globbed(w.value, cwd, may_write))
+                continue
             for cand in _path_candidates(w):
                 if cand.dynamic:
                     if writer or cand.value.startswith(("~", "$HOME", "${HOME}")):
@@ -744,6 +752,8 @@ class Policy:
                     extra.append(self.check_write(p))
                 elif linked or (rel := self._view(p)) is None or is_forbidden(rel):
                     extra.append(self.check_read(p, may_write=may_write))
+        if not writer:
+            extra.extend(self._unnamed(argv, words, cwd, piped=c.piped))
         if prog == "cd":
             target = words[1] if len(words) > 1 else None
             if target is None or target.dynamic or target.value == "-":
@@ -757,6 +767,69 @@ class Policy:
         shown = " ".join(_quote(a) for a in argv)
         free = "prints lines by number" if lines else ""
         return _Part(argv, shown, hard, builtin_deny, guarded, spellings, free), cwd
+
+    def _globbed(self, pattern: str, cwd: Path, may_write: bool) -> list[Decision]:
+        """The secret-looking files, and those outside, that a glob brings in."""
+        out: list[Decision] = []
+        for one in (pattern, *_braces(pattern)):
+            whole = self.resolve(one, cwd)
+            if _looks_like_path(one, False) and self._view(whole) is None:
+                out.append(self.check_read(whole))
+                continue
+            found = glob.iglob(os.path.join(glob.escape(str(cwd)), one))
+            names = list(itertools.islice(found, _MAX_GLOB + 1))
+            if len(names) > _MAX_GLOB:
+                return [*out, self._unseen(f"{one} matches too many files to look at each")]
+            out += [
+                self.check_read(p, may_write=may_write)
+                for p in dict.fromkeys(self.resolve(n) for n in names)
+                if not self.inside(p) or is_forbidden(p.relative_to(self.root))
+            ]
+        return out
+
+    @staticmethod
+    def _unseen(why: str, verdict: Verdict = "ask") -> Decision:
+        return Decision(verdict, why, needs=[("a search that would print a secret file", "")])
+
+    def _unnamed(
+        self, argv: list[str], words: list[Word], cwd: Path, *, piped: bool
+    ) -> list[Decision]:
+        """The secret-looking files a command prints without a word that is one's
+        path now: in an older state of git, or below a folder it searches."""
+        out = [self.check_read(self.root / p.lstrip("/")) for p in searches.git_files(argv)]
+        search = searches.read_search(argv, piped=piped)
+        if search is None:
+            return out
+        globs = {w.value for w in words if w.glob and not w.dynamic}
+        folders: list[Path] = []
+        for name in search.paths:
+            names = (
+                itertools.islice(glob.iglob(os.path.join(glob.escape(str(cwd)), name)), _MAX_GLOB)
+                if name in globs
+                else [name]
+            )
+            folders += [p for n in names if (p := self.resolve(n, cwd)).exists()]
+        if not folders:  # none named, or none understood
+            folders = [cwd]
+        try:
+            hits = searches.files_searched(search, [f for f in folders if f.is_dir()], self._view)
+        except searches.TooMany:
+            why = "there are too many files to look for secret ones: search a smaller folder"
+            return [*out, self._unseen(why)]
+        held = [(p, d) for p in hits if not (d := self.check_read(p)).allowed]
+        if not held:
+            return out
+        seen = [self._view(p) or p for p, _ in held]
+        options = dict.fromkeys(
+            search.without(rel, is_dir=p.is_dir()) for rel, (p, _) in zip(seen, held, strict=True)
+        )
+        more = f" and {len(seen) - 3} more" if len(seen) > 3 else ""
+        why = (
+            f"the search would read {', '.join(str(p) for p in seen[:3])}{more} (secret-looking, "
+            f"or outside the project); leave them out with {' '.join(options)}"
+        )
+        denied = any(d.verdict == "deny" for _, d in held)
+        return [*out, self._unseen(why, "deny" if denied else "ask")]
 
     def _plain_cd(self, c: SimpleCommand, cwd: Path, new: Path) -> bool:
         """``cd FOLDER`` with a folder of the project that is there (else the shell
@@ -933,7 +1006,21 @@ def _path_candidates(w: Word) -> list[Word]:
         return [Word(w.value.split("=", 1)[1], w.dynamic, w.glob)]
     if w.value.startswith("-"):
         return []
-    return [w]
+    return [w, *(Word(v, w.dynamic, w.glob) for v in _braces(w.value))]
+
+
+def _braces(value: str, most: int = 64) -> list[str]:
+    """What ``{a,b}`` makes of a word (also of a quoted one, where it makes
+    nothing: a path more is looked at, that is all)."""
+    todo, out = [value], list[str]()
+    while todo and len(out) + len(todo) <= most:
+        v = todo.pop()
+        m = re.search(r"\{([^{}]*,[^{}]*)\}", v)
+        if m is None:
+            out.append(v)
+        else:
+            todo += [v[: m.start()] + x + v[m.end() :] for x in m[1].split(",")]
+    return [v for v in out if v != value]
 
 
 def _looks_like_path(v: str, writer: bool) -> bool:
