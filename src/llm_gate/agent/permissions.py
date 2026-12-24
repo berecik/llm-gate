@@ -39,17 +39,19 @@ from __future__ import annotations
 import fnmatch
 import glob
 import itertools
+import math
 import os
 import re
 import shlex
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path, PurePath
 from typing import Any, Literal
 
 import yaml
 
-from llm_gate.agent import searches, shellparse
+from llm_gate.agent import gitindex, searches, shellparse
 from llm_gate.agent.shellparse import SimpleCommand, Word
 from llm_gate.knowledge.secrets import is_forbidden
 
@@ -192,6 +194,47 @@ GUARDS: dict[str, tuple[str, ...]] = {
     ),
     "date": ("-s", "--set"),
 }
+# The rules that a command which would print a secret file is counted under.
+_SEARCH_PRINTS = "a search that would print a secret file"
+_GIT_PRINTS = "a git command that would print a secret file"
+# They change how git reads the paths it is given.
+_PATHSPECS = re.compile(r"--\w+-pathspecs|GIT_\w+_PATHSPECS=.*", re.DOTALL)
+# git commands that leave the index as it is. After another one in the same line the
+# index is not the one that is read before the line runs.
+_INDEX_KEPT = frozenset(
+    [
+        "diff",
+        "show",
+        "log",
+        "whatchanged",
+        "diff-tree",
+        "diff-index",
+        "diff-files",
+        "format-patch",
+        "status",
+        "grep",
+        "blame",
+        "annotate",
+        "ls-files",
+        "ls-tree",
+        "rev-parse",
+        "rev-list",
+        "branch",
+        "remote",
+        "cat-file",
+        "shortlog",
+        "describe",
+        "reflog",
+        "merge-base",
+    ]
+)
+# They may give git another repository or index (also from the agent's environment).
+_GIT_PLACES = ("GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE", "GIT_COMMON_DIR")
+# `$F`, `${F}`, `$1`, `$@`; how many values of a line's variables are tried.
+_VARIABLE = re.compile(r"\$(?:\{(\w+|@)\}|([A-Za-z_]\w*|[0-9@*]))")
+_MAX_VALUES = 64
+_MAX_VALUE = 4096  # characters of one value
+_SETS_VARS = frozenset({"export", "declare", "typeset", "readonly", "local"})
 # git options before the subcommand.
 _GIT_FLAGS = frozenset({"--no-pager", "-P", "-p", "--paginate", "--no-optional-locks", "--bare"})
 _GIT_UNSAFE = ("-c", "--exec-path", "--git-dir", "--work-tree", "--namespace", "--config-env")
@@ -438,6 +481,7 @@ class Policy:
         self.user = user or RuleSet({}, "user")
         self.project = project or RuleSet({}, "project")
         self.session = RuleSet({}, "session")
+        self._index_moved = False  # does the line checked now change git's index?
         self.links = {n: Path(os.path.realpath(p)) for n, p in (links or {}).items()}
 
     @classmethod
@@ -602,7 +646,8 @@ class Policy:
     def check_bash(self, command: str, cwd: Path | None = None) -> Decision:
         if not command.strip():
             return Decision("deny", "empty command", [], "bash", command)
-        parts, extra = self._parts(command, cwd or self.root, depth=0)
+        self._index_moved = False
+        parts, extra = self._parts(command, cwd or self.root, depth=0, known={})
         decisions = [
             self._decide(
                 "bash",
@@ -619,9 +664,12 @@ class Policy:
         ]
         return worst([*decisions, *extra], kind="bash", target=command)
 
-    def _parts(self, line: str, cwd: Path, depth: int) -> tuple[list[_Part], list[Decision]]:
+    def _parts(
+        self, line: str, cwd: Path, depth: int, known: dict[str, list[str]]
+    ) -> tuple[list[_Part], list[Decision]]:
         """The normalised parts of ``line`` and the path decisions their
-        arguments and redirections need."""
+        arguments and redirections need. ``known``: the values its variables may
+        have; those the line sets are added."""
         try:
             cmds = shellparse.parse(line)
         except shellparse.ParseError as exc:
@@ -633,9 +681,21 @@ class Policy:
         # Where the rest of the line runs is certain only after a `cd` that comes
         # first, in this shell, and always runs.
         leads = not any(c.after == "&" or c.braced for c in cmds)
+        # What runs in the background may do so before or after the rest.
+        self._index_moved = self._index_moved or any(c.after == "&" for c in cmds)
         for n, c in enumerate(cmds):
             start = cwd
-            got, cwd = self._part(c, cwd, depth, prev_words=prev, extra=extra, parts=parts)
+            # With the values put in, a command is only checked more: what is not
+            # known before the shell runs stays so, and none of it is allowed for this.
+            tried = _with_values(c, known)
+            if tried is None:
+                extra.append(self._unseen("its variables have too many values to look at each"))
+            for one in tried or []:
+                self._part(one, start, depth, prev_words=prev, extra=extra, parts=[], known=known)
+            got, cwd = self._part(
+                c, cwd, depth, prev_words=prev, extra=extra, parts=parts, known=known
+            )
+            _learn(c, known)
             if got is not None:
                 if n == 0 and leads and self._plain_cd(c, start, cwd):
                     got.free = "a folder of the project"
@@ -652,6 +712,7 @@ class Policy:
         prev_words: list[str],
         extra: list[Decision],
         parts: list[_Part],
+        known: dict[str, list[str]],
     ) -> tuple[_Part | None, Path]:
         hard: Decision | None = None
 
@@ -694,9 +755,9 @@ class Policy:
         argv = [w.value for w in words]
         spellings = [list(argv)]
         folder, slash, base = argv[0].rpartition("/")
-        if slash and (at := self._view(self.resolve(folder or "/", cwd))) is not None:
+        if slash and (seen := self._view(self.resolve(folder or "/", cwd))) is not None:
             # `../x` from a folder of the project; never a bare name, which is another program
-            spellings.append([f"{at}/{base}" if at.parts else f"./{base}", *argv[1:]])
+            spellings.append([f"{seen}/{base}" if seen.parts else f"./{base}", *argv[1:]])
         argv[0] = self._program(argv[0], cwd)
         prog = argv[0]
         # sh -c "…": the string is a command line of its own.
@@ -704,7 +765,13 @@ class Policy:
             if depth >= 3:
                 ask("shell inside shell nested too deeply")
             else:
-                sub, sub_extra = self._parts(argv[2], cwd, depth + 1)
+                inner = {k: list(v) for k, v in known.items()}
+                before = c.words[: len(c.words) - len(words)]  # `env F=x sh -c …`
+                _learn(SimpleCommand(assigns=[*c.assigns, *(w.value for w in before)]), inner)
+                given = [w.value for w in words[3:]]
+                inner |= {str(i): [v] for i, v in enumerate(given)}
+                inner |= {k: [" ".join(given[1:])] for k in "@*"}
+                sub, sub_extra = self._parts(argv[2], cwd, depth + 1, inner)
                 parts.extend(sub)
                 extra.extend(sub_extra)
                 return None, cwd
@@ -712,8 +779,9 @@ class Policy:
             ask(f"{prog} runs text as commands")
         if prog == "xargs":
             ask("xargs runs a command built from its input")
+        at = cwd
         if prog == "git":
-            argv, why = _git_normalise(argv, words, self, cwd)
+            argv, why, at = _git_normalise(argv, words, self, cwd)
             if why:
                 ask(why)
         if re.fullmatch(r"python[0-9.]*", prog):
@@ -754,6 +822,18 @@ class Policy:
                     extra.append(self.check_read(p, may_write=may_write))
         if not writer:
             extra.extend(self._unnamed(argv, words, cwd, piped=c.piped))
+            if prog == "git":
+                odd = any(_PATHSPECS.fullmatch(a) for a in (*c.assigns, *c.argv))
+                own = "--bare" not in c.argv and not any(
+                    re.match(r"GIT_\w+=", a)
+                    for a in (*c.assigns, *c.argv, *(f"{k}=" for k in known))
+                )
+                extra.extend(self._git_prints(argv, words, at, odd=odd, own=own))
+                self._index_moved = self._index_moved or not (
+                    argv[1:2] == []
+                    or argv[1] in _INDEX_KEPT
+                    or argv[1:3] in (["stash", "list"], ["stash", "show"])
+                )
         if prog == "cd":
             target = words[1] if len(words) > 1 else None
             if target is None or target.dynamic or target.value == "-":
@@ -788,8 +868,8 @@ class Policy:
         return out
 
     @staticmethod
-    def _unseen(why: str, verdict: Verdict = "ask") -> Decision:
-        return Decision(verdict, why, needs=[("a search that would print a secret file", "")])
+    def _unseen(why: str, verdict: Verdict = "ask", rule: str = _SEARCH_PRINTS) -> Decision:
+        return Decision(verdict, why, needs=[(rule, "")])
 
     def _unnamed(
         self, argv: list[str], words: list[Word], cwd: Path, *, piped: bool
@@ -830,6 +910,61 @@ class Policy:
         )
         denied = any(d.verdict == "deny" for _, d in held)
         return [*out, self._unseen(why, "deny" if denied else "ask")]
+
+    def _git_prints(
+        self, argv: list[str], words: list[Word], at: Path, *, odd: bool, own: bool
+    ) -> list[Decision]:
+        """The secret-looking files in a patch or a ``git grep``, run in ``at``.
+        ``odd``: its paths are not read in the usual way. ``own``: it uses the
+        index of the repository that ``at`` is in."""
+        g = searches.read_git(
+            argv,
+            lambda name: os.path.lexists(at / name),
+            frozenset(w.value for w in words if w.dynamic),
+        )
+        if g is None:
+            return []
+        if odd:
+            g.whole = True
+        rule = _SEARCH_PRINTS if g.search else _GIT_PRINTS
+        named = [p for p, _, _ in g.paths if g.search and set(p) & set("*?[")]
+        out = [self.check_read(at / p) for p in named if is_forbidden(PurePath(p))]
+        top = next((p for p in (at, *at.parents) if os.path.lexists(p / ".git")), self.root)
+        limit = "name the files or folders to look at after `--`"
+        if argv[1] == "status":
+            limit = "leave out -v"
+        elif argv[1] in ("stash", "reflog"):
+            limit = "use --stat instead of the patch"
+        elif not g.search and argv[1] != "format-patch":
+            limit += ", or use --stat instead of the patch"
+        if (
+            self._index_moved
+            or ".git" in at.relative_to(top if top in at.parents else at).parts
+            or any(v in os.environ for v in _GIT_PLACES)
+        ):
+            own = False
+        try:
+            hits = searches.files_printed(
+                g, at, top, lambda: gitindex.tracked(top) if own else None
+            )
+        except searches.TooMany:
+            why = f"there are too many files to look for secret ones: {limit}"
+            return [*out, self._unseen(why, rule=rule)]
+        held = [(p, d) for p in hits if not (d := self.check_read(p)).allowed]
+        if not held:
+            return out
+        seen = [self._view(p) or p for p, _ in held]
+        more = f" and {len(seen) - 3} more" if len(seen) > 3 else ""
+        if g.search:
+            here = at.relative_to(top)
+            without = (searches.git_without(p.relative_to(top), here) for p, _ in held)
+            limit = "leave them out with " + " ".join(dict.fromkeys(without))
+        why = (
+            f"git {argv[1]} would print {', '.join(str(p) for p in seen[:3])}{more} "
+            f"(secret-looking); {limit}"
+        )
+        denied = any(d.verdict == "deny" for _, d in held)
+        return [*out, self._unseen(why, "deny" if denied else "ask", rule)]
 
     def _plain_cd(self, c: SimpleCommand, cwd: Path, new: Path) -> bool:
         """``cd FOLDER`` with a folder of the project that is there (else the shell
@@ -944,11 +1079,71 @@ def _unwrap(words: list[Word]) -> tuple[list[Word], str]:
     return words, "too many wrappers"
 
 
+def _value_of(values: Mapping[str, str], m: re.Match[str]) -> str:
+    return values.get(m[1] or m[2], m[0])
+
+
+def _with_values(c: SimpleCommand, known: Mapping[str, list[str]]) -> list[SimpleCommand] | None:
+    """``c`` with the known values in place of its variables, once for each choice
+    of them; ``[]`` = it uses none, ``None`` = there are too many. A value with
+    spaces is one word (``"$F"``) or several (``$F``): both are given."""
+
+    def names(value: str) -> list[str]:
+        found = (m[1] or m[2] for m in _VARIABLE.finditer(value))
+        return [n for n in found if n in known]
+
+    used = dict.fromkeys(n for w in c.words if w.dynamic for n in names(w.value))
+    if not used:
+        return []
+    if math.prod(len(known[n]) for n in used) > _MAX_VALUES or any(
+        len(v) > _MAX_VALUE for n in used for v in known[n]
+    ):
+        return None
+    out = []
+    for choice in itertools.product(*(known[n] for n in used)):
+        values = dict(zip(used, choice, strict=True))
+        whole, split = list[Word](), list[Word]()
+        for w in c.words:
+            if not w.dynamic or not names(w.value):
+                whole.append(w)
+                split.append(w)
+                continue
+            text = _VARIABLE.sub(partial(_value_of, values), w.value)
+            open_ = any(x in text for x in ("$", "`", "<(", ">(")) or w.value.startswith("~")
+            glob_ = w.glob or any(x in text for x in "*?[")
+            whole.append(Word(text, open_, glob_))
+            split += [Word(t, open_, glob_) for t in text.split()]
+        for words in (whole, split) if split != whole else (whole,):
+            out.append(SimpleCommand(words, piped=c.piped, nested=c.nested, after=c.after))
+    return out
+
+
+def _learn(c: SimpleCommand, known: dict[str, list[str]]) -> None:
+    """Adds the variables that ``c`` sets for what follows it. All values a line
+    gives to one are kept: which of them holds may depend on how a command ends."""
+    sets = list(c.assigns) if not c.words else []
+    if c.words and c.words[0].value in _SETS_VARS:
+        sets = [w.value for w in c.words[1:]]
+    for a in sets:
+        if not shellparse._is_assignment(a):
+            continue
+        name, _, value = a.partition("=")
+        # The value may use variables itself.
+        one = _with_values(SimpleCommand([Word(value, dynamic=True)]), known)
+        values = [w.words[0].value for w in one if w.words] if one else [value]
+        if one is None:  # nor are there fewer when it is used
+            values = ["x" * (_MAX_VALUE + 1)]
+        had = known.setdefault(name, [])
+        had += [v for v in dict.fromkeys(values) if v not in had]
+
+
 def _git_normalise(
     argv: list[str], words: list[Word], policy: Policy, cwd: Path
-) -> tuple[list[str], str]:
-    """``git -C dir --no-pager log`` → ``git log``; unsafe globals ask."""
+) -> tuple[list[str], str, Path]:
+    """``git -C dir --no-pager log`` → ``git log`` (and the folder it runs in);
+    unsafe globals ask."""
     out = ["git"]
+    at = cwd
     i = 1
     while i < len(argv):
         a = argv[i]
@@ -957,18 +1152,19 @@ def _git_normalise(
             continue
         if a == "-C":
             if i + 1 >= len(argv) or words[i + 1].dynamic:
-                return argv, "git -C with an unknown folder"
-            if not policy.inside(policy.resolve(argv[i + 1], cwd)):
-                return argv, f"git -C {argv[i + 1]} is outside the project"
+                return argv, "git -C with an unknown folder", cwd
+            at = policy.resolve(argv[i + 1], at)  # each one starts from the last
+            if not policy.inside(policy.resolve(argv[i + 1], cwd)) or not policy.inside(at):
+                return argv, f"git -C {argv[i + 1]} is outside the project", cwd
             i += 2
             continue
         if a.startswith(_GIT_UNSAFE) or a.startswith("--"):
             if a.startswith(_GIT_UNSAFE):
-                return argv, f"git {a} can change what git runs"
+                return argv, f"git {a} can change what git runs", cwd
             i += 1
             continue
         break
-    return out + argv[i:], ""
+    return out + argv[i:], "", at
 
 
 def _guarded(argv: list[str]) -> bool:

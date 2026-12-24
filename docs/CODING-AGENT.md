@@ -162,6 +162,24 @@ Built in:
   At most 50 000 entries are looked at, more asks. `node_modules`, `site-packages` and
   `.git` below the searched folder are not looked into, nor does `rg` count as reading
   hidden files unless it is told to (§10);
+* the same holds for git when it prints files nobody named: a patch (`git diff`,
+  `git show REV`, `git log -p`, `git stash show -p`, `git format-patch --stdout`,
+  `git status -v`) of the whole repository, and `git grep` (also with `-l` or `-c`, like
+  `grep`) in the folder it runs in. It asks when a secret-shaped file lies in what the
+  command covers; a pathspec that covers none (`git diff -- src tests`) and the
+  forms without content (`--stat`, `--name-only`, `--name-status`, `--shortstat`,
+  `--numstat`, `--no-patch`, `--quiet`, …) run as before. The refusal says so. Only
+  files git tracks count, as its index lists them (it is read, git is not run), so an
+  ignored `.env` is no reason to ask. All files of the working tree count instead for
+  the forms that print others too (`git grep --untracked` or `--no-index`,
+  `git diff --no-index`, `git stash show -u`) and when the index does not tell: a split
+  or sparse one, one above 32 MB, a repository with submodules, `GIT_…=` variables, or a
+  git command earlier in the line that may change it (`git add … && git diff --cached`).
+  A tracked source file called `secrets.py` counts too; when it may be read, a `read`
+  rule for it (`--allow 'read:src/secrets.py'`) also lifts this;
+* variables that the same line sets to plain text are put in before paths are checked:
+  `F=.env; cat $F` asks like `cat .env`. This only adds checks: a command that asks
+  because of a variable still does;
 * `sudo`, `su`, `doas`, `pkexec` are denied; a download piped into an
   interpreter (`curl … | sh`) is denied;
 * a command that changes files (`rm`, `mv`, `cp`, `touch`, `tee`, `ln`,
@@ -551,9 +569,15 @@ the MCP tools `local_generate`, `local_fix` and `local_prepare` (off until
 * The command reader is conservative by design: perfectly good shell that it
   cannot read (loops, here-documents) asks. Put such work into a script and
   allow the script.
-* The check of what a command would print (§3) reads names, not contents. It does not see
-  a secret file in `git log -p`, `git diff`, `git show REV` or `git grep` without a path,
-  one named by an object id (`git show 1a2b3c`) or by a variable (`F=.env; cat $F`), a
-  recursive `diff`, or a program or test that opens it.
+* The check of what a command would print (§3) reads names, not contents. For
+  git these are the names in its index and in the command. It does not see a secret file
+  that is in `HEAD`, in an older commit or in a stash but no longer in the index (deleted
+  since, or after `git rm --cached .env`, also when it still lies in the working tree):
+  `git log -p`, `git diff REV`, `git show REV` and `git grep PATTERN REV` print it. Nor one
+  named by an object id (`git show 1a2b3c`) when the index has none; one that a program
+  adds to the index earlier in the same line; one named through a variable or a
+  substitution that is not plain text set in the line (`cat $(echo .e)nv`, `${F:-.env}`,
+  `${F%x}`, `$PWD/.env`, `.env$UNSET`); a recursive `diff`; or a program or test that
+  opens it.
 * Permission rules hold for what the agent asks to run; an allowed test runner
   or build tool runs the project's own code with your rights.

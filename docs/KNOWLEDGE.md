@@ -22,7 +22,7 @@ local ones. See [PRIVACY.md](PRIVACY.md) for every door and its rule.
 
 **Secrets are never indexed.** `.ssh`, `.gnupg`, `*.env`, `secrets.env`,
 `*.pem`, `*.key`, kubeconfigs, `~/.config`, browser profiles, credential stores
-and similar are hard-excluded (`knowledge/secrets.py`, not configurable), and
+and similar are hard-excluded (`knowledge/secrets/`, not configurable), and
 token-shaped strings in indexed text (API keys, GitHub and cloud tokens,
 `KEY=value` lines) are replaced by `[REDACTED]` *before* storage.
 

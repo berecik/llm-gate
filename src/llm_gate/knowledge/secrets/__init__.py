@@ -9,6 +9,9 @@ Two layers:
 * :func:`redact` — token-shaped strings inside text that *is* indexed are
   replaced by ``[REDACTED]``; only the redacted text is stored, so no later step
   (search result, prompt, cloud call) can ever see the secret.
+
+This is a package, not a file ``secrets.py``: that name is itself one of the
+forbidden ones, and the coding agent could then not read a diff of this project.
 """
 
 from __future__ import annotations

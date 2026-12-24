@@ -163,7 +163,8 @@ def v(pol: Policy, cmd: str) -> str:
         "ls -la",
         "git status",
         "git -C . --no-pager log --oneline",
-        "git diff HEAD~1",
+        "git diff HEAD~1 -- src",  # the project has a .env
+        "git diff --stat HEAD~1",
         "git branch",
         "git branch -a",
         "git branch --list 'feat*'",
