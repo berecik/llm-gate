@@ -264,13 +264,16 @@ def _run_local(
         "rounds": r["rounds"],
         "final": r["final"],
         "refused": r["refused"],
+        "refused_by_rule": r["refused_by_rule"],
         "tokens": r["tokens"],
         "wall_s": r["wall_s"],
     }
 
 
 def _default_cascade(repo: Path, cfg: CascadeConfig, **kw: Any) -> Cascade:
-    return Cascade(repo, cfg, worker=LocalWorker(knowledge_private=False), local_only=True, **kw)
+    worker = LocalWorker(knowledge_private=False)
+    # The caller asked for exactly this work: a failing test is often the task.
+    return Cascade(repo, cfg, worker=worker, local_only=True, fix_baseline=True, **kw)
 
 
 def _prepare(

@@ -10,7 +10,8 @@
 * :func:`tune` measures MRR@10 / hit@5 over the stored questions for a small
   grid of fusion weights and keeps the best in ``<rag>/tuning.json`` only when
   it beats the current setting (plus a cosine floor that passes 90 % of the
-  correct hits, bounded). ``llm-gate-rag tune`` runs it.
+  correct hits, bounded). ``llm-gate-rag tune`` runs it. When a question gets
+  no vector (no embedding worker answered), nothing is measured or changed.
 
 ``llm-gate-rag code-eval --rebuild`` writes code questions built locally from
 doc comments, in the same format.
@@ -109,7 +110,9 @@ def tune(
 ) -> dict[str, Any]:
     """Measure MRR@10 / hit@5 on the stored questions for each fusion weighting;
     keep the best (and a cosine floor that passes 90 % of correct hits) only
-    when it beats the current setting."""
+    when it beats the current setting. Without a vector for every question
+    nothing is measured: a search on the words alone says nothing about the
+    weights, and the stored ones stay as they are."""
     qs = _jsonl(knowledge.root / "eval" / "questions.jsonl")
     if len(qs) < 10:
         return {"questions": len(qs), "note": "too few test questions (at least 10)"}
@@ -119,6 +122,14 @@ def tune(
             vecs.append(knowledge.embedder.embed_query(str(q["question"])))
         except Exception:  # noqa: BLE001
             vecs.append(None)
+    if missing := sum(v is None for v in vecs):
+        return {
+            "questions": len(qs),
+            "without_vector": missing,
+            "tuned": None,
+            "note": f"skipped: {missing} of {len(qs)} questions could not be embedded; "
+            "the stored weights are unchanged",
+        }
     cur = knowledge.search_params()
 
     def evaluate(w_vec: float, w_fts: float) -> tuple[float, float, list[float]]:
@@ -149,6 +160,7 @@ def tune(
     _m, _h, coss = evaluate(best[1], best[2])
     out: dict[str, Any] = {
         "questions": len(qs),
+        "without_vector": 0,
         "mrr_before": round(base_mrr, 4),
         "hit5_before": round(base_hit5, 4),
         "grid": results,

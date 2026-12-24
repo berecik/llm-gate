@@ -96,8 +96,9 @@ worktree:
 #   write: path globs (edits and new files)
 # Built in on top of these rules (in code): reads inside the project and edits
 # inside it are free; writes outside the project are denied; reads outside it
-# ask; secret-shaped paths ask; a command that cannot be read with confidence
-# asks; sudo/su/doas are denied; a download piped into a shell is denied.
+# ask; secret-shaped paths ask; folders of worktree.link are read-only; a leading
+# `cd` into the project and `sed -n 'A,Bp'` are free; a command that cannot be read
+# with confidence asks; sudo/su/doas are denied; a download piped into a shell is denied.
 # The per-user file (~/.config/llm-gate/permissions.yaml) can lift what is
 # denied here; a project's .llm-gate/permissions.yaml cannot.
 permissions:

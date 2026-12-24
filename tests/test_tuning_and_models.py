@@ -108,9 +108,50 @@ def test_tune_needs_ten_questions_and_reports_the_grid(tmp_path: Path) -> None:
     qpath.parent.mkdir(parents=True, exist_ok=True)
     qpath.write_text("".join(json.dumps(r) + "\n" for r in rows))
     out = tune(k)
-    assert out["questions"] == len(TOPICS)
+    assert out["questions"] == len(TOPICS) and out["without_vector"] == 0
     assert out["mrr_before"] > 0.5 and len(out["grid"]) == 6
     assert "mrr_after" in out
+
+
+@pytest.mark.parametrize("failing", [1, len(TOPICS)])
+@pytest.mark.parametrize("how", ["raises", "none"])
+def test_tune_is_skipped_when_a_question_has_no_vector(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: int, how: str
+) -> None:
+    k = _knowledge(tmp_path)
+    qpath = k.root / "eval" / "questions.jsonl"
+    qpath.parent.mkdir(parents=True, exist_ok=True)
+    rows = [{"question": f"opis {t}", "path": f"{t}.md", "start": 0, "end": 9} for t in TOPICS]
+    qpath.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    stored = k.root / "tuning.json"
+    stored.write_text('{"w_vec": 1.5, "w_fts": 1.0}')
+    bad = {f"opis {t}" for t in TOPICS[:failing]}
+    embed = k.embedder.embed_query
+
+    def flaky(text: str) -> Any:
+        if text not in bad:
+            return embed(text)
+        if how == "raises":
+            raise TimeoutError("no embedding worker answered")
+        return None
+
+    monkeypatch.setattr(k.embedder, "embed_query", flaky)
+    out = tune(k)
+    assert out["questions"] == len(TOPICS) and out["without_vector"] == failing
+    assert out["tuned"] is None and "grid" not in out
+    assert f"skipped: {failing} of {len(TOPICS)}" in out["note"]
+    assert stored.read_text() == '{"w_vec": 1.5, "w_fts": 1.0}'
+
+
+@pytest.mark.parametrize(("out", "code"), [({"without_vector": 2}, 75), ({"questions": 3}, 0)])
+def test_the_tune_command_says_not_now(
+    monkeypatch: pytest.MonkeyPatch, out: dict[str, int], code: int
+) -> None:
+    from llm_gate.knowledge import cli
+
+    monkeypatch.setattr(cli, "Knowledge", lambda: None)
+    monkeypatch.setattr("llm_gate.knowledge.tuning.tune", lambda _k: out)
+    assert cli.main(["tune"]) == code
 
 
 def test_served_model_names_come_from_config() -> None:

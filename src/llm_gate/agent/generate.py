@@ -61,7 +61,7 @@ from llm_gate.agent.checks import (
 )
 from llm_gate.agent.headless import SetupError
 from llm_gate.agent.ladder import Ladder, LadderConfig
-from llm_gate.agent.permissions import Policy
+from llm_gate.agent.permissions import Policy, merge_by_rule
 from llm_gate.agent.settings import Settings, user_permissions_file
 from llm_gate.agent.setup_run import (
     INSTALLERS,
@@ -636,6 +636,7 @@ class Generator:
         self.notices: list[str] = []
         self.refused: list[dict[str, Any]] = []
         self.refused_installs: list[str] = []
+        self.by_rule: list[dict[str, Any]] = []
         self.privacy = ("private", "not decided yet")
         self.links: list[str] = []
 
@@ -712,6 +713,7 @@ class Generator:
                 "stages": [vars(s) for s in self.stages],
                 "supervisor_calls": self.cfg.max_supervisor_calls - self.calls_left,
                 "refused": self.refused,
+                "refused_by_rule": self.by_rule,
                 "refused_installs": self.refused_installs,
                 "notices": self.notices,
                 "wall_s": round(time.monotonic() - self.started, 2),
@@ -772,7 +774,8 @@ class Generator:
         self.account(res, stage, task)
         return res
 
-    def ladder(self, job: str, stage: Stage) -> dict[str, Any]:
+    def ladder(self, job: str, stage: Stage, *, red: bool = False) -> dict[str, Any]:
+        """``red``: the checks fail now, and making them pass is the job."""
         if not discover(self.root)[0]:
             raise StageError("the project has no checks, so nothing could judge the work")
         c = self.ladder_cfg
@@ -791,6 +794,7 @@ class Generator:
                 supervisors=self.supervisors,
                 worktree_link=self.links,
                 protected=protected_paths(self.spec),
+                fix_baseline=red,
             )
             .run(job)
             .data
@@ -811,6 +815,7 @@ class Generator:
         stage.add(res)
         self.calls_left -= int(res["supervisor_calls"])
         self.notices += [n for n in res["notices"] if n not in self.notices]
+        self.by_rule = merge_by_rule([*self.by_rule, *res["refused_by_rule"]])
         for r in res["refused"]:
             self.refuse(stage, r, task)
             target = str(r.get("target") or "")
@@ -1019,7 +1024,7 @@ class Generator:
                     raise StageError(f"the acceptance tests fail:\n{problem}")
                 left -= 1
                 stage.status, stage.detail = "ok", ""
-                res = self.ladder(accept_job(self.spec), stage)
+                res = self.ladder(accept_job(self.spec), stage, red=True)
                 if res["status"] not in _USABLE:
                     raise StageError(f"the acceptance tests fail; {self.why(res)}")
                 self.take(res)

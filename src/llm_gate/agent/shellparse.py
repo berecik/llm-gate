@@ -86,13 +86,17 @@ class Redirect:
 class SimpleCommand:
     """One command the line would run. ``piped`` = its standard input comes
     from the previous command through ``|``. ``nested`` = it runs inside a
-    subshell, a group or a command substitution."""
+    subshell, a group or a command substitution. ``after`` = the connector that
+    ends it (``""`` = the line's end). ``braced`` = the line has a ``{ … }``
+    group or a ``!`` before its end, which are read through."""
 
     words: list[Word] = field(default_factory=list)
     assigns: list[str] = field(default_factory=list)
     redirects: list[Redirect] = field(default_factory=list)
     piped: bool = False
     nested: bool = False
+    after: str = ""
+    braced: bool = False
 
     @property
     def argv(self) -> list[str]:
@@ -131,6 +135,7 @@ class _Parser:
         self.glob = False
         self.pending_redirect: tuple[str, str] | None = None
         self.piped_next = False
+        self.braced = False
         self.group = False
 
     # -- words -------------------------------------------------------------------------
@@ -155,12 +160,14 @@ class _Parser:
         if not self.cur.words and w.value in _KEYWORDS and not w.dynamic:
             raise ParseError(f"shell keyword {w.value!r} is not read")
         if not self.cur.words and w.value in ("{", "}", "!") and not w.dynamic:
+            self.braced = True
             return  # group braces and negation don't change what runs
         if w.value == "}" and not w.dynamic:
+            self.braced = True
             return
         self.cur.words.append(w)
 
-    def _end_command(self, *, piped_next: bool = False) -> None:
+    def _end_command(self, *, piped_next: bool = False, op: str = "") -> None:
         self._end_word()
         if self.pending_redirect is not None:
             raise ParseError("a redirection has no target")
@@ -169,7 +176,7 @@ class _Parser:
         self.out.extend(self.nested)
         self.nested = []
         if c.words or c.redirects or c.assigns:
-            c.piped = self.piped_next
+            c.piped, c.after, c.braced = self.piped_next, op, self.braced
             self.out.append(c)
         elif piped_next and not self.group:
             raise ParseError("a pipe has nothing before it")
@@ -281,7 +288,7 @@ class _Parser:
                 self._end_word()
                 self.i += 1
             elif c == "\n":
-                self._end_command()
+                self._end_command(op=c)
                 self.i += 1
             elif c == "#" and not self.in_word:
                 j = s.find("\n", self.i)
@@ -338,7 +345,7 @@ class _Parser:
             elif (op := _op_at(s, self.i)) is not None:
                 if op == ";;":
                     raise ParseError("case clauses are not read")
-                self._end_command(piped_next=op in ("|", "|&"))
+                self._end_command(piped_next=op in ("|", "|&"), op=op)
                 self.i += len(op)
             elif c == "~" and not self.in_word:
                 self._start()

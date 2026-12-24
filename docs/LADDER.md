@@ -17,6 +17,14 @@ llm-gate code --ladder --tasks tasks.json --branch night/work --deadline 06:00  
 llm-gate code trace                             # the last ladder and its tasks
 ```
 
+**Checks that fail before any work stop the ladder** at once: no split, no model,
+no Claude. The status is `failed` (exit code 1), `stop_reason` and
+`chain_end.cut.kind` are `baseline_failed`, and `baseline` in the result has each
+check with the end of its output. A check that the rules do not allow, or that
+takes too long, counts as failing; its output names the `--allow` it needs. This
+holds for a planned ladder and for `--tasks`. When making the checks pass *is* the
+job, add `--fix-baseline`.
+
 `--allow`, `--deny`, `--keep-worktree` and `-C` work as for `--cascade`.
 `--plan` / `--no-plan` do not apply: a ladder always plans, unless you bring
 the tasks yourself (§8). Your working tree
@@ -59,9 +67,11 @@ fast one, with writing and commands denied. When that gives no usable list
 either, the whole job is one task. `planned_by` in the result says who planned,
 and why not somebody higher.
 
-**Checks that fail before any work.** A task passes only when *all* checks
+**Checks that fail before any work** (with `--fix-baseline`; without it the ladder
+has ended by now). A task passes only when *all* checks
 pass, so the planner is told to put everything that makes them pass into the
-first task, and every other task is made to wait for it.
+first task, and every other task is made to wait for it (its `depends_on` in the
+result says so). Your own tasks (§8) get no such dependency.
 
 ## 3. Running and integrating
 
@@ -75,7 +85,8 @@ current state that collects the finished tasks.
 3. A change that does not apply, or fails the checks together with the others,
    is taken back out, and its task is done again from the current state with
    the reason in its prompt (`ladder.max_repairs`). Nothing is dropped silently.
-4. A failed task stops the tasks that depend on it. The others go on.
+4. A failed task stops the tasks whose `depends_on` names it, and those that wait
+   for them. The others go on.
 5. After the tasks the full checks run on the integration worktree, with any
    checks a task added. If they fail, that becomes one more task.
 6. The whole change is reviewed at level 3 when a trigger fires. The changes
@@ -175,15 +186,18 @@ shows the ladder, then its cascades (`--json`: the ladder's records only).
 * `chain_end`, `privacy`, `checks`, `checks_before`, `checks_source`,
   `review`, `replans`, `rounds`, `supervisor_calls`, `notices`, `trail`,
   `applied`;
+* `baseline`: the checks before any work, `[{name, status, output_tail}]` (at most
+  2000 characters each), also when they passed;
 * `branch` (§8): `null` without `--branch`;
 * `refused`: each refused tool call also names its `task` (empty: the local
-  planner's).
+  planner's); `refused_by_rule` counts them ([CODING-AGENT.md](CODING-AGENT.md) §7):
+  read it after the first night to choose your `--allow` options.
 
 **Stable for a program that reads it** — these keep their name and meaning
 until `schema` changes: `schema`, `kind`, `status`, `exit_code`, `error`,
 `diff`, `files_changed`, `applied`; of each task `id`, `title`, `status`, `error`,
 `files_changed`; `chain_end.cut` with `kind`, `why` and, for `kind: "time"`
-and `interrupted`, `not_started` and `dropped`; of each check `name` and `status`; `review`; and
+and `interrupted`, `not_started` and `dropped`; of each check `name` and `status`; `baseline`; `review`; and
 all of `branch`. New fields and new values of `cut.kind` may appear without a
 new version. Everything else may change. A usage error (exit 2) has only
 `version`, `schema`, `kind`, `status: "error"`, `stop_reason: "usage"`,
@@ -220,7 +234,7 @@ of tasks in the planner's shape (§2):
 | `instruction` | needed | what to do; the worker reads this |
 | `id` | default `t1`, `t2`, … | unique, at most 40 characters, not `replan-…` |
 | `title` | default: the first line of `instruction` | cut at 120 characters; the subject of the commit |
-| `files` | default `[]` | a hint to the worker, not a limit |
+| `files` | default `[]` | a hint to the worker, not a limit; a task without it never runs beside another one |
 | `depends_on` | default `[]` | ids of tasks that must be done first |
 | `size` | `small`, `medium` (default), `large` | `large` starts at level 1b |
 | `risk` | `low` (default), `medium`, `high` | `high` makes the review certain |
@@ -229,9 +243,15 @@ No other names are accepted. An empty list, more than `ladder.max_tasks` tasks,
 an unknown field or value, a cycle or an unknown dependency is a usage error
 (exit 2) before any work. No planner is called and `planned_by.level` is
 `caller`; everything after the split is as in §3. `-p` is then optional: the
-overall intent, for the review and as context for the workers. When the checks
-fail before any work, every other task waits for the first one here too, so put
-the repair first.
+overall intent, for the review and as context for the workers.
+
+Only a dependency you declare makes a task wait for another or be skipped with
+it. Tasks run in the order of the file (dependencies first), each from the
+integration worktree as it then is; when one fails, the next one runs all the
+same. Only tasks that all name their `files` run at once, up to
+`ladder.parallel`. When the checks fail before any work and you gave
+`--fix-baseline`, put the repair first:
+the first task then runs alone, whatever it names.
 
 **`--branch NAME`** leaves the result as a branch of the project: one commit
 per task that was integrated, with the task's title as the subject and its id,

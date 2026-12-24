@@ -1005,6 +1005,30 @@ def test_the_small_steps(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     assert ran[0][1:] == ("llm_gate.knowledge", "index", "--refresh", "nightly")
 
 
+def test_a_skipped_tuning_is_tried_again_the_next_night(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    codes, ran = [75, 1, 0], []
+
+    def run(_night: Night, argv: Any, what: str, **_kw: Any) -> Ended:
+        ran.append(what)
+        return Ended(codes.pop(0))
+
+    monkeypatch.setattr(Night, "run", run)
+    over: dict[str, Any] = {
+        "steps": {"index": "off", "tune": True, "usage": False},
+        "retrain": {"enabled": False},
+    }
+    doc = _night(world, **over)
+    assert doc["ok"] and doc["steps"]["tune"] == {"status": "not now", "reason": "tune_no_vectors"}
+    assert "**tune**: not now: skipped" in report.render(doc) and "next night" in report.render(doc)
+    doc = _night(world, **over)  # a real failure stays one
+    assert not doc["ok"] and doc["steps"]["tune"]["exit"] == 1
+    assert _night(world, **over)["steps"]["tune"] == {"status": "ok"}
+    _night(world, **over)
+    assert ran == ["tune"] * 3
+
+
 # -- the command -------------------------------------------------------------------------------------
 
 

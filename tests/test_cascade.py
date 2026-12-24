@@ -97,6 +97,7 @@ def cascade(
     tmp_path: Path,
     *,
     sups: dict[str, list[Any]] | None = None,
+    fix_baseline: bool = True,  # many of these projects start red on purpose
     **cfg_kw: Any,
 ) -> Cascade:
     cfg = CascadeConfig(**{"checks_baseline": False, "review_sample_rate": 0.0, **cfg_kw})
@@ -113,6 +114,7 @@ def cascade(
         settings=s,
         supervisors=sups or {},
         worktree_link=[],
+        fix_baseline=fix_baseline,
     )
 
 

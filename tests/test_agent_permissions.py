@@ -6,6 +6,7 @@ must be allowed, what cannot be read asks, the shipped defaults, the layers
 from __future__ import annotations
 
 import os
+import shlex
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ from llm_gate.agent import shellparse
 from llm_gate.agent.permissions import (
     Policy,
     RuleSet,
+    allow_options,
     command_matches,
     parse_rule,
     path_matches,
@@ -395,3 +397,182 @@ def test_the_agent_cannot_rewrite_its_permissions(pol: Policy, cmd: str) -> None
 
 def test_writing_the_user_permissions_file_never_runs_unasked(pol: Policy) -> None:
     assert v(pol, "echo x >> ~/.config/llm-gate/permissions.yaml") != "allow"
+
+
+# -- linked folders, virtual environments, cd and sed ------------------------------------------
+
+
+def _venv(folder: Path) -> Path:
+    (folder / "bin").mkdir(parents=True)
+    (folder / "bin" / "python").symlink_to("/usr/bin/env")  # any program outside the project
+    (folder / "bin" / "pytest").write_text("#!/bin/sh\n")
+    (folder / "lib.py").write_text("x = 1\n")
+    (folder / ".env").write_text("A=1\n")
+    return folder
+
+
+@pytest.fixture(params=[".cache", "plain"])
+def linked(request: pytest.FixtureRequest, tmp_path: Path) -> Policy:
+    """A worktree, and the real project beside it, below ``.cache`` or not."""
+    base = tmp_path / request.param
+    root = base / "worktrees" / "one"
+    (root / "sub").mkdir(parents=True)
+    (root / "a.py").write_text("x = 1\n")
+    real = _venv(base / "proj" / ".venv")
+    (root / ".venv").symlink_to(real)
+    (base / "other.txt").write_text("x\n")
+    rules = RuleSet.of(agent_config()["permissions"])
+    return Policy(root, base=rules, links={".venv": real})
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        ".venv/bin/python -m pytest tests/unit/test_x.py -q",
+        "cd sub && ../.venv/bin/python -m pytest tests/unit/x.py -q",
+        "cd sub && ../.venv/bin/pytest -q",
+        "grep -rn pattern . --exclude-dir=.venv",
+        "ls -la .venv",
+        "cat .venv/lib.py",
+        "cd sub; ls",
+        "cd sub",
+        "sed -n '1,40p' a.py",
+        "sed -n '5p; 7,$p' a.py | head -3",
+    ],
+)
+def test_what_a_worktree_with_a_linked_environment_allows(linked: Policy, cmd: str) -> None:
+    d = linked.check_bash(cmd)
+    assert d.verdict == "allow", d.reason
+
+
+@pytest.mark.parametrize(
+    ("cmd", "verdict"),
+    [
+        ("cat .venv/.env", "ask"),
+        ("cat .venv/../other.txt", "ask"),
+        ("echo x > .venv/lib.py", "deny"),
+        ("touch .venv/new", "deny"),
+        ("rm -rf .venv/bin", "deny"),
+        ("pytest --basetemp=.venv/lib", "ask"),  # it would empty that folder
+        ("pytest --junitxml=.venv/new.xml", "ask"),
+        ("ruff check --fix .venv", "ask"),
+        ("cd sub && uniq x.txt ../.venv/lib.py", "ask"),
+        ("find .venv -delete", "ask"),
+        (".venv/bin/python script.py", "ask"),
+        (".venv/bin/python -m pip install x", "deny"),
+        ("./pytest", "ask"),  # a file of that name is not the program
+        ("cd .venv && ls", "ask"),
+        ("cd .. && ls", "ask"),
+        ("cd nosuch; cat ../a.py", "ask"),
+        ("false && cd sub; cat ../../x", "ask"),
+        ("cd sub & cat ../a.py", "ask"),
+        ("cd sub && ls & cat ../a.py", "ask"),
+        ("{ cd sub; } | cat ../a.py", "ask"),
+        ("(cd sub); cat ../a.py", "ask"),
+        ("cd sub | cat ../a.py", "ask"),
+        ("ls; cd sub", "ask"),
+        ("CDPATH=/ cd etc", "ask"),
+        ("CDPATH=/; cd sub", "ask"),
+        ("cd -P sub", "ask"),
+        ("cd s*", "ask"),
+        ("cd $X", "ask"),
+        ("sed '1,40p' a.py", "ask"),
+        ("sed -n -i '1p' a.py", "ask"),
+        ("sed -n '1p' a.py -i", "ask"),
+        ("sed -n '1p' *", "ask"),
+        ("sed -n '1w out' a.py", "ask"),
+        ("sed -n '1e touch x' a.py", "ask"),
+        ("sed -n '/x/p' a.py", "ask"),
+        ("sed -n '1r /etc/passwd' a.py", "ask"),
+        ("sed -n '1p' /etc/passwd", "ask"),
+        ("sed -n '1p' .venv/.env", "ask"),
+        ("env | grep X", "ask"),
+        ("env", "ask"),
+        ("printenv", "ask"),
+    ],
+)
+def test_what_it_does_not_allow(linked: Policy, cmd: str, verdict: str) -> None:
+    d = linked.check_bash(cmd)
+    assert d.verdict == verdict, (cmd, d.reason)
+
+
+def test_reads_and_writes_through_a_link(linked: Policy) -> None:
+    assert linked.check_read(".venv/lib.py").allowed
+    assert linked.check_read(".venv/.env").reason == ".venv/.env looks like a secret file"
+    assert linked.check_write(".venv/lib.py").verdict == "deny"
+    linked.grant("write", ".venv/**")  # a rule for the project's own files
+    assert linked.check_write(".venv/lib.py").verdict == "deny"
+    linked.forbid("read", ".venv/lib.py")
+    assert linked.check_read(".venv/lib.py").verdict == "deny"
+
+
+def test_an_allowed_editor_does_not_write_through_a_link(linked: Policy) -> None:
+    linked.grant("bash", "sed")
+    assert v(linked, "sed -i s/1/2/ a.py") == "allow"
+    assert v(linked, "sed -i s/1/2/ .venv/lib.py") == "ask"
+    assert v(linked, "sed -n 1p .venv/lib.py") == "allow"
+
+
+def test_a_link_nobody_declared_stays_outside(linked: Policy) -> None:
+    pol = Policy(linked.root, base=linked.base)
+    d = pol.check_bash("ls -la .venv")
+    assert d.verdict == "ask" and "outside the project" in d.reason
+    assert "secret" not in d.reason  # living under .cache makes no neighbour a secret
+    assert v(pol, ".venv/bin/python -m pytest") == "ask"
+    # one made later, by a task: links are what the worktree was made with
+    (linked.root / "mine").symlink_to("/etc")
+    assert linked.check_read("mine/hosts").verdict == "ask"
+
+
+def test_neighbours_that_are_secret_are_still_called_so(tmp_path: Path) -> None:
+    root = tmp_path / ".cache" / "proj"
+    root.mkdir(parents=True)
+    assert "secret" in Policy(root).check_read(tmp_path / ".ssh" / "config").reason
+    assert "secret" in Policy(root).check_read("../.env").reason
+
+
+@pytest.mark.parametrize("below", [".cache", "plain"])
+def test_an_unlinked_environment_whose_python_is_the_systems(tmp_path: Path, below: str) -> None:
+    root = tmp_path / below / "proj"
+    _venv(root / ".venv")
+    (root / "sub").mkdir()
+    (root / "a.py").write_text("x = 1\n")
+    pol = Policy(root, base=RuleSet.of(agent_config()["permissions"]))
+    for cmd in (
+        ".venv/bin/python -m pytest -q",
+        "cd sub && ../.venv/bin/python -m pytest -q",
+        "cat a.py",
+        "grep -rn x . --exclude-dir=.venv",
+    ):
+        assert v(pol, cmd) == "allow", cmd
+    assert v(pol, ".venv/bin/python a.py") == "ask"
+
+
+def test_a_rule_holds_for_a_program_as_it_is_written(linked: Policy) -> None:
+    linked.grant("bash", ".venv/bin/python tools/gen.py")
+    assert v(linked, ".venv/bin/python tools/gen.py --all") == "allow"
+    assert v(linked, "cd sub && ../.venv/bin/python tools/gen.py") == "allow"
+    linked.forbid("bash", ".venv/bin/python -m pytest")
+    assert v(linked, "cd sub && ../.venv/bin/python -m pytest") == "deny"
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    ["awk 1 x", "make deploy 'a b' && awk '[x]' y*", "cat /etc/hosts", "echo x > .git/info"],
+)
+def test_the_options_a_refusal_names_would_have_allowed_it(linked: Policy, cmd: str) -> None:
+    d = linked.check_bash(cmd)
+    assert d.verdict == "ask"
+    words = shlex.split(allow_options(d.needs))
+    assert words[::2] == ["--allow"] * (len(words) // 2)
+    for rule in words[1::2]:
+        linked.grant(*parse_rule(rule))
+    assert v(linked, cmd) == "allow"
+
+
+@pytest.mark.parametrize(
+    "cmd", ["env", "printenv X", "cat .venv/.env", "cat <<E\nx\nE", "cat /proc/self/environ"]
+)
+def test_some_refusals_name_no_option(linked: Policy, cmd: str) -> None:
+    d = linked.check_bash(cmd)
+    assert d.verdict == "ask" and allow_options(d.needs) == ""

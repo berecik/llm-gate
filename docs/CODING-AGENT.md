@@ -63,7 +63,8 @@ leaves.
 
 `/cascade TASK` runs the [cascade](CASCADE.md) on the session's project, in a
 separate git worktree, with the session's settings and its `/permissions`
-rules (an allowed write outside the project is not passed on). It prints the
+rules (an allowed write outside the project is not passed on). It also works on a
+project whose checks fail already (`--fix-baseline` on the command line). It prints the
 diff and the short summary, and when the checks pass asks before applying the
 diff to your working tree; without a yes, or when standard input is not a
 terminal, nothing is applied. **Ctrl-C** stops the whole cascade. The
@@ -86,7 +87,7 @@ Options:
 | `--allow KIND:PATTERN`, `--deny KIND:PATTERN` | session rules from the command line (repeatable) |
 | `-v, --verbose` | headless: progress on standard error |
 | `--show-reasoning` | show the model's reasoning text |
-| `--cascade` | with `-p`: run the task through the cascade ([CASCADE.md](CASCADE.md)); also `--apply`, `--plan` / `--no-plan`, `--local-only`, `--deep-model NAME` (`-m` sets level 1) |
+| `--cascade` | with `-p`: run the task through the cascade ([CASCADE.md](CASCADE.md)); also `--apply`, `--fix-baseline`, `--plan` / `--no-plan`, `--local-only`, `--deep-model NAME` (`-m` sets level 1) |
 
 `llm-gate code cost [--days N] [--json]` and `llm-gate code trace [ID] [--list]
 [--json]` summarise what the cascade used.
@@ -144,7 +145,15 @@ Built in:
   rule or answer lets it remove a file outside the project, in `.git` or in
   `.llm-gate`. `rm` in `bash` stays a command that asks, so headless agents
   remove files with `delete`;
-* commands ask, unless a rule allows them;
+* commands ask, unless a rule allows them. Two forms need no rule: `cd FOLDER` as
+  the first command of a line, into a folder of the project that exists (`cd api &&
+  pytest`; not in a subshell, a pipe or the background), and `sed -n 'A,Bp' FILE`
+  with line numbers or `$` only. `env` and `printenv` ask: they print the environment;
+* folders linked into a worktree (`worktree.link`, §7) can be read and their
+  programs run, like the project's own; secret-shaped files in them ask, and
+  **writing through the link is denied**. Only plain readers (`ls`, `cat`, `grep`,
+  `find`, `diff`, …) get a path there; another program (`ruff check --fix .venv`,
+  `pytest --basetemp=.venv/x`) might write to it, so that asks;
 * `sudo`, `su`, `doas`, `pkexec` are denied; a download piped into an
   interpreter (`curl … | sh`) is denied;
 * a command that changes files (`rm`, `mv`, `cp`, `touch`, `tee`, `ln`,
@@ -160,7 +169,8 @@ must be allowed**; the worst verdict wins. Wrappers are looked through
 (`time`, `env A=1`, `nice`, `timeout 60`, `command`, `exec`); git's global
 options are normalised (`git -C . --no-pager push` is `git push`); a program
 given by path in a system bin folder or in the project's `.venv/bin` /
-`node_modules/.bin` is matched by its name. Anything it cannot read with
+`node_modules/.bin` is matched by its name, linked or not. A rule may also spell
+the program as it is typed, or by its path from the project's root. Anything it cannot read with
 confidence **asks** — here-documents, `if`/`for`/`case`, arithmetic, an
 unbalanced quote, `eval`, `source`, `xargs`, a program name or a path that
 is only known when the shell runs (`$CMD`, `~/x`, `$HOME`), assignments that
@@ -245,6 +255,25 @@ run the agent in it: an allowed test runner runs the repository's code.
 
 Note that a list in a site `agent.yaml` *replaces* the shipped list (lists are
 not merged); add to the allow list in the per-user file instead.
+
+### Pytest on chosen files, with a linked virtual environment
+
+A cascade or a ladder works in a worktree, where `.venv` is there only when
+`worktree.link: [.venv]` says so. Then these run without any `--allow`, because
+`python -m pytest` is on the shipped list:
+
+```sh
+.venv/bin/python -m pytest tests/unit/test_x.py -q
+cd sub && ../.venv/bin/python -m pytest tests/unit/test_x.py -q
+```
+
+With a list of your own in `agent.yaml`, or for another program, give the prefix once,
+as seen from the project's root; it holds from every folder:
+
+```sh
+llm-gate code --ladder --tasks t.json \
+  --allow 'bash:.venv/bin/python -m pytest' --allow 'bash:.venv/bin/python tools/gen.py'
+```
 
 ## 4. Project instructions
 
@@ -335,10 +364,12 @@ llm-gate code -p "add a --verbose flag to the CLI and test it" --output json
 llm-gate code -p - --worktree --output json < task.txt
 ```
 
-Nothing can be asked: an action that would ask is **refused** and listed (in a
-project of `llm-gate new` the answer to such a command also names the commands
-that the project's and the run's rules allow);
-the model is told not to try it another way.
+Nothing can be asked: an action that would ask is **refused** and listed; the
+model is told not to try it another way. The answer to a refused command names the
+nearest commands that are allowed, and the `--allow` options that would have allowed
+exactly this one. No option is named for a secret-shaped file, for the environment,
+or for a line that cannot be read with confidence: there is none, or it is yours to
+decide.
 
 **Exit codes**
 
@@ -373,7 +404,9 @@ the model is told not to try it another way.
   "diff": "diff --git a/calc.py b/calc.py\n…",   // unified, `git apply`-able
   "commands": [{"command": "python -m pytest -q", "exit_code": 0, "seconds": 0.8}],
   "refused": [{"tool": "bash", "target": "git push", "verdict": "refused",
-               "reason": "base deny rule 'git push'"}],
+               "reason": "base deny rule 'git push'", "needs": [{"rule": "…", "allow": ""}]}],
+  "refused_by_rule": [{"rule": "no allow rule for awk", "count": 3,
+                       "example": "awk 1 x", "allow": ["bash:awk 1 x"]}],
   "todos": [{"text": "…", "status": "done"}],
   "steps": 6,
   "tokens": {"prompt": 18234, "completion": 912, "total": 19146, "cached": 15000,
@@ -388,6 +421,12 @@ A usage error (exit 2) prints `{"version": 1, "status": "error",
 "stop_reason": "usage", "exit_code": 2, "error": "…"}`. With `--output text`
 the final answer goes to standard output and a one-line summary (stop reason,
 steps, tokens, time, files, refusals) to standard error.
+
+**`refused_by_rule`** groups the refused calls, the most frequent first; a call that
+broke several rules counts under each. `allow` lists what `--allow` would need (at most
+20 rules, each for exactly one command; shorten one to a prefix yourself). It is empty
+when no rule helps or none is suggested. The cascade, the ladder and `llm-gate new`
+have the same field.
 
 **The diff.** In a git repository the whole working tree (tracked and
 untracked files, minus `.gitignore` and Python caches) is written into a

@@ -74,6 +74,7 @@ def _run(
     max_usd: float | None = None,
     slot: str | None = None,
     slot_wait: float | None = None,
+    fix_baseline: bool = False,
     out: TextIO,
     cascade: Cascade | None = None,
 ) -> int:
@@ -99,6 +100,7 @@ def _run(
                 keep_worktree=keep_worktree,
                 slot=held,
                 result_on_interrupt=True,
+                fix_baseline=fix_baseline,
             )
         with cascade.slot or nullcontext():
             result = cascade.run(task).data

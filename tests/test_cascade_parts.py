@@ -344,6 +344,7 @@ def _factories(url: str, tmp_path: Path) -> tuple[Any, Any]:
             settings=settings_for(url),
             local_only=True,
             worktree_link=[],
+            fix_baseline=True,  # as the tools' own factory does
             **kw,
         )
 

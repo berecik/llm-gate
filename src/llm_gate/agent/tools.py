@@ -520,6 +520,7 @@ def is_secret_var(name: str) -> bool:
 
 def child_env() -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not is_secret_var(k)}
+    env.pop("CDPATH", None)  # `cd x` means the folder x here, as the rules read it
     env.update({"PAGER": "cat", "GIT_PAGER": "cat", "GIT_TERMINAL_PROMPT": "0"})
     return env
 

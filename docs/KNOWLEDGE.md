@@ -150,6 +150,10 @@ missing tool leaves its section out. The headings are Polish.
   `<rag>/eval/questions.jsonl` for a small grid of fusion weights; the best is
   kept in `<rag>/tuning.json` only if it beats the current setting, with a
   cosine floor that passes 90 % of correct hits (within fixed bounds).
+  When any question cannot be embedded (no worker answered), the tuning is
+  skipped and the stored weights stay: `note` says why, `without_vector` how
+  many questions had none, and the command ends with 75 ("not now"). The nightly
+  loop then tries again the next night ([LOOP.md](LOOP.md) §1).
   Questions come from `llm_gate.knowledge.tuning.sample_test_chunks` +
   `save_questions` (a model writes a question per sampled shareable chunk) or
   from `llm-gate-rag code-eval --rebuild` (built locally from doc comments).

@@ -464,3 +464,19 @@ def test_a_delete_in_the_project_brings_nothing_private(tmp_path: Path) -> None:
     assert stays_inside("delete", {"path": "a.py"}, policy)
     assert not stays_inside("delete", {"path": "../a.py"}, policy)
     assert not stays_inside("delete", {"path": ".env"}, policy)
+
+
+def test_a_linked_folder_is_read_but_not_the_projects_own(tmp_path: Path) -> None:
+    """Allowed, and still the end of the cloud fallback."""
+    root, real = tmp_path / "wt", tmp_path / "proj" / ".venv"
+    (real / "bin").mkdir(parents=True)
+    (real / "bin" / "pytest").write_text("")
+    root.mkdir()
+    (root / ".venv").symlink_to(real)
+    policy = Policy(root, links={".venv": real})
+    policy.grant("bash", "pytest")
+    for command in ("ls .venv", ".venv/bin/pytest -q"):
+        assert not bash_stays_inside(command, policy)
+    assert policy.check_bash(".venv/bin/pytest -q").allowed
+    assert policy.check_read(".venv/bin/pytest").allowed
+    assert not stays_inside("read", {"path": ".venv/bin/pytest"}, policy)

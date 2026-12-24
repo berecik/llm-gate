@@ -35,7 +35,9 @@ going. Code: `src/llm_gate/loop/`; tests: `tests/test_loop.py`,
    it; `off`.
 2. **Usage** (`steps.usage`): requests, failures, tokens and tool calls per model in
    the last seven days, when `llm.yaml gateway.usage_log` is on ([PRIVACY.md](PRIVACY.md) §2).
-3. **Tune** (`steps.tune`): `llm-gate-rag tune`, every `tune_every_days`.
+3. **Tune** (`steps.tune`): `llm-gate-rag tune`, every `tune_every_days`. When it ends
+   with 75 (not every test question could be embedded) the step is `not now`, neither
+   ok nor failed: the report says that it was skipped, and it runs again the next night.
 4. **Retrain** (`retrain.enabled`): a *cycle*, which may take several nights (§2).
 
 A step that fails does not stop the others.

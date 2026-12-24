@@ -45,7 +45,7 @@ from typing import Any
 
 import yaml
 
-from llm_gate.agent.permissions import Policy
+from llm_gate.agent.permissions import Policy, allow_options
 from llm_gate.agent.procgroup import start_group
 from llm_gate.agent.tools import _cap, _kill, _shell, child_env
 from llm_gate.limits import amount
@@ -194,12 +194,16 @@ def run_check(
     """Run one check in ``root`` if the policy allows it without asking."""
     d = policy.check_bash(check.command, root)
     if d.verdict != "allow":
-        why = "denied" if d.verdict == "deny" else "needs permission"
+        if d.verdict == "deny":
+            why, rules = "denied", f"--allow 'bash:{check.command}'"
+        else:
+            why, rules = "needs permission", allow_options(d.needs)
+        hint = f"allow it with {rules}" if rules else "no --allow rule can allow it"
         return CheckResult(
             check.name,
             check.command,
             "refused",
-            output=f"not run: {why} ({d.reason}); allow it with --allow 'bash:{check.command}'",
+            output=f"not run: {why} ({d.reason}); {hint}",
         )
     timeout = check.timeout_s
     if deadline is not None:
@@ -262,6 +266,24 @@ def all_pass(results: list[CheckResult]) -> bool:
     return all(r.ok for r in results)
 
 
+def baseline_report(results: list[CheckResult], chars: int = 2000) -> list[dict[str, str]]:
+    """The checks before any work, for the result: name, status, end of the output."""
+    return [{"name": r.name, "status": r.status, "output_tail": r.output[-chars:]} for r in results]
+
+
+#: The stop reason, and the kind of the cut, of a run that began with red checks.
+BASELINE_FAILED = "baseline_failed"
+
+
+def baseline_cut(results: list[CheckResult]) -> dict[str, str]:
+    bad = ", ".join(f"{r.name} ({r.status})" for r in results if not r.ok)
+    return {
+        "kind": BASELINE_FAILED,
+        "why": f"these checks do not pass before any work: {bad}; mend them first, or give "
+        "--fix-baseline when that is the task",
+    }
+
+
 def failure_report(results: list[CheckResult], max_chars: int = 8000) -> str:
     """The failing checks with their output, for the next fix round."""
     parts = []
@@ -276,11 +298,14 @@ def failure_report(results: list[CheckResult], max_chars: int = 8000) -> str:
 
 
 __all__ = [
+    "BASELINE_FAILED",
     "CHECKS_FILE",
     "Check",
     "CheckResult",
     "ChecksError",
     "all_pass",
+    "baseline_cut",
+    "baseline_report",
     "discover",
     "failure_report",
     "run_check",

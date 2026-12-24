@@ -293,8 +293,9 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "tune":
         from llm_gate.knowledge.tuning import tune
 
-        print(json.dumps(tune(k), ensure_ascii=False, indent=1))
-        return 0
+        out = tune(k)
+        print(json.dumps(out, ensure_ascii=False, indent=1))
+        return 75 if out.get("without_vector") else 0  # EX_TEMPFAIL: not now
     if a.cmd == "collect":
         for src in k.sources:
             _collector(k)(src)

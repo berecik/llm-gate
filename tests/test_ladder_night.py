@@ -16,12 +16,17 @@ from typing import Any
 
 import pytest
 from agent_fake import FakeModel, Reply, text, tools
-from test_cascade import GOOD, _env, make_repo  # noqa: F401 — _env is an autouse fixture
+from test_cascade import (  # noqa: F401 — _env is an autouse fixture
+    FIX,
+    GOOD,
+    _env,
+    make_repo,
+)
 from test_ladder import RISKY, ladder, rules, split, statuses, sup, task, worktrees, write
 
 from llm_gate.agent import cli
 from llm_gate.agent.headless import SetupError
-from llm_gate.agent.ladder import Ladder, _only_adds, _plain, read_tasks
+from llm_gate.agent.ladder import Ladder, Task, _only_adds, _plain, _Run, read_tasks
 from llm_gate.agent.ladder_cli import parse_deadline, run_ladder
 from llm_gate.agent.supervisor import ClaudeCli, Verdict
 
@@ -69,6 +74,46 @@ def test_one_task_of_the_caller_keeps_its_own_words(tmp_path: Path) -> None:
         res = go(ladder(fake, repo, tmp_path), tmp_path, [task("a")], "INTENT")
     assert res["status"] == "ok" and res["tasks"][0]["id"] == "a"
     assert str(fake.bodies[0]["messages"][-1]["content"]).startswith("DO-a")
+
+
+@pytest.mark.parametrize("green", [False, True])
+@pytest.mark.parametrize("parallel", [1, 2])
+def test_a_failed_task_does_not_skip_an_independent_one(
+    tmp_path: Path, green: bool, parallel: int
+) -> None:
+    """Both name no dependency and no files, whatever the checks said before."""
+    repo = make_repo(tmp_path / "proj", *([GOOD] if green else []))
+    bad = tools(("edit", {"path": "calc.py", "old_string": "return a", "new_string": "return 0*a"}))
+    good = write("b.txt", "b\n") if green else tools(FIX)
+    with FakeModel(rules(("DO-p1", bad), ("DO-p2", good))) as fake:
+        lad = ladder(fake, repo, tmp_path, cascade={"max_rounds": 1}, parallel=parallel)
+        tasks = [task(t, depends_on=[], files=[]) for t in ("p1", "p2")]
+        res = go(lad, tmp_path, tasks, branch="n")
+    assert statuses(res) == {"p1": "failed", "p2": "ok"}
+    assert [t["depends_on"] for t in res["tasks"]] == [[], []]
+    assert res["status"] == "failed" and res["checks"][0]["status"] == "pass"
+    assert res["branch"]["tasks"] == ["p2"]
+
+
+@pytest.mark.parametrize("named", [True, False])
+def test_only_tasks_that_name_their_files_run_at_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, named: bool
+) -> None:
+    repo = make_repo(tmp_path / "proj", GOOD)
+    waves: list[list[str]] = []
+    plain = _Run.next_wave
+
+    def seen(self: _Run, pending: list[Task]) -> list[Task]:
+        wave = plain(self, pending)
+        waves.append([t.id for t in wave])
+        return wave
+
+    monkeypatch.setattr(_Run, "next_wave", seen)
+    with FakeModel(rules(*AB)) as fake:
+        lad = ladder(fake, repo, tmp_path, parallel=2)
+        files = {"files": ["a.txt"]} if named else {}
+        res = go(lad, tmp_path, [task("a", **files), task("b", files=["b.txt"])])
+    assert res["status"] == "ok" and waves == ([["a", "b"]] if named else [["a"], ["b"]])
 
 
 @pytest.mark.parametrize(

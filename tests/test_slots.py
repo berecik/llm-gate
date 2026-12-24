@@ -515,12 +515,16 @@ def test_a_run_holds_the_slot_and_says_it_is_a_job(
     out = io.StringIO()
     with FakeModel(answer) as f:
         _agent_config(monkeypatch, f.url)
-        run_cascade(repo, "fix", output="json", local_only=True, slot="gpu", out=out)
+        run_cascade(
+            repo, "fix", output="json", local_only=True, slot="gpu", fix_baseline=True, out=out
+        )
         assert seen and set(seen) == {"llm-gate-cascade"}
         assert {h.get(HEADER) for h in f.headers} == {"batch"}
         assert Slots().words("gpu") == "free"
         f.headers.clear()
-        run_cascade(repo, "fix", output="json", local_only=True, out=io.StringIO())
+        run_cascade(
+            repo, "fix", output="json", local_only=True, fix_baseline=True, out=io.StringIO()
+        )
         assert f.headers and all(HEADER not in h for h in f.headers)
 
 

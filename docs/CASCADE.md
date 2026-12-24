@@ -69,7 +69,7 @@ check's output is kept trimmed (`cascade.checks.output_chars`, head and tail).
 
 | Rule | Default (`agent.yaml`) | |
 |---|---|---|
-| Baseline checks | `cascade.checks.baseline: true` | run once before any work, reported as `checks_before` |
+| Baseline checks | `cascade.checks.baseline: true` | run once before any work, reported as `baseline` (name, status, end of the output) and `checks_before`. When one does not pass, the cascade ends there: `failed` (exit code 1), `stop_reason` and `cut.kind` `baseline_failed`, no model and no Claude call. `--fix-baseline` works on it anyway. With `false` nothing is run and nothing is stopped |
 | Plan first | `plan.enabled: true`, `plan.task_chars: 2000` | a task text this long (or `--plan`) is planned at level 3; the steps go into the worker's prompt |
 | Stop at a local level | — | the checks pass and no review trigger fires |
 | Escalate | `escalate_after: 2` | after this many failed rounds at a level: 1 → 1b → 2 (a level whose model does not answer is skipped) |
@@ -312,7 +312,7 @@ advertised only when `cascade.mcp.roots` lists at least one folder.
 
 | Tool | Input | Returns |
 |---|---|---|
-| `local_generate` | `repo`, `spec`, optional `files`, `max_steps`, `max_time_s` | `status`, `diff`, `files_changed`, `checks` (name, command, status, exit code, output), `chain_end`, `review_wanted`, `levels`, `rounds`, `final`, `refused`, `tokens`, `wall_s` |
+| `local_generate` | `repo`, `spec`, optional `files`, `max_steps`, `max_time_s` | `status`, `diff`, `files_changed`, `checks` (name, command, status, exit code, output), `chain_end`, `review_wanted`, `levels`, `rounds`, `final`, `refused`, `refused_by_rule`, `tokens`, `wall_s` |
 | `local_fix` | `repo`, `failure` (the failing output), optional `check` (the command, run again after the fix), `files`, limits | the same |
 | `local_prepare` | `repo`, `question`, optional `max_files` (1–30), limits | `files` (path, why), `symbols`, `notes`, `passages` (shareable knowledge-base passages), `tokens`, `wall_s` |
 
@@ -323,6 +323,8 @@ advertised only when `cascade.mcp.roots` lists at least one folder.
 * The work happens in a throw-away worktree; **nothing is applied** — the
   caller reviews the diff and runs `git apply` itself. `local_prepare` is
   read-only (writes and commands are denied).
+* They work on a repository whose checks fail already (as with `--fix-baseline`):
+  the caller asked for exactly this work, and a failing test is often the task.
 * Steps and time are capped by `mcp.max_steps` / `mcp.max_time_s`; one job runs
   at a time (a second call gets an error saying so).
 * The local workers inside the gateway reach the gate like any client: through
@@ -342,10 +344,10 @@ route; `llm-gate code trace [ID] [--json] [--list]` shows one cascade.
 `--output json` prints the headless result ([CODING-AGENT.md](CODING-AGENT.md)
 §7: `version`, `session`, `status`, `stop_reason`, `exit_code`, `error`,
 `final`, `model`, `project`, `worktree`, `files_changed`, `diff`, `commands`,
-`refused`, `steps`, `tokens`, `tool_calls`, `tool_errors`, `wall_s`) with
+`refused`, `refused_by_rule`, `steps`, `tokens`, `tool_calls`, `tool_errors`, `wall_s`) with
 `kind: "cascade"` and the cascade's own fields: `cascade` (the trace id),
 `levels` (every hop), `by_level` (hops, tokens and dollars per level),
-`chain_end`, `privacy`, `checks`, `checks_before`, `checks_source`, `plan`,
+`chain_end`, `privacy`, `checks`, `baseline`, `checks_before`, `checks_source`, `plan`,
 `review` (`wanted` triggers, `done`), `rounds`, `supervisor_calls`, `cost`
 (`usd`, `usd_notional`), `cost_by_route` (`subscription`: `calls`,
 `usd_notional`; `api`: `calls`, `usd` and `usd_unsettled`, the part of `usd`

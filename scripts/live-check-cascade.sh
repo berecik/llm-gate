@@ -97,7 +97,8 @@ run() {  # run NAME TASK [extra args…] → the JSON result file
   local dir="$base/$name"
   local out="$base/$name.result.json"
   set +e
-  llm-gate code --cascade -p "$task" -C "$dir" --output json ${model_args[@]+"${model_args[@]}"} "$@" > "$out"
+  # some of these projects start with a failing test on purpose
+  llm-gate code --cascade --fix-baseline -p "$task" -C "$dir" --output json ${model_args[@]+"${model_args[@]}"} "$@" > "$out"
   local code=$?
   set -e
   echo "[$name] exit $code; result $out" >&2

@@ -241,6 +241,8 @@ and `error`).
   with `tool`, `target`, `reason`, `stage` and `task`. `task` is the id of the
   ladder's task (empty for its split) or the part of the judge. A refused setup
   command is there with `tool: "setup"`. What Claude was refused is not listed;
+* `refused_by_rule`: the refused calls counted by rule
+  ([CODING-AGENT.md](CODING-AGENT.md) §7);
 * `refused_installs`: the packages among them, each once.
 
 **Stable for a program that reads it**, until `schema` changes: `schema`, `kind`,

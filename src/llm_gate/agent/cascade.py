@@ -60,10 +60,13 @@ from llm_gate.agent.allowance import (
     start_call,
 )
 from llm_gate.agent.checks import (
+    BASELINE_FAILED,
     Check,
     CheckResult,
     ChecksError,
     all_pass,
+    baseline_cut,
+    baseline_report,
     discover,
     failure_report,
     run_checks,
@@ -77,7 +80,7 @@ from llm_gate.agent.headless import (
     build,
     load_settings,
 )
-from llm_gate.agent.permissions import Policy, parse_rule
+from llm_gate.agent.permissions import Policy, parse_rule, refused_by_rule
 from llm_gate.agent.settings import Settings, user_permissions_file
 from llm_gate.agent.supervisor import (
     ApiSupervisor,
@@ -538,6 +541,7 @@ class LocalWorker:
     stop_on_interrupt: bool = False
     wait_until: float = math.inf  # the job's end (monotonic): no gate is waited for after it
     slot: Held | None = None  # the round is stopped when this slot is lost
+    links: Mapping[str, Path] = field(default_factory=dict)  # the worktree's linked folders
 
     def bound_wait(self, s: Settings) -> None:
         """Keep the wait for a gate that is away within the job's own time."""
@@ -568,6 +572,7 @@ class LocalWorker:
             allow=self.allow,
             deny=self.deny,
             resume=resume,
+            links=self.links,
         )
         started = time.monotonic()
         try:
@@ -788,6 +793,8 @@ class Cascade:
     slot: Held | None = None  # the GPU slot the local rounds run under
     #: Ctrl-C ends the run with a result (status ``interrupted``), not an exception.
     result_on_interrupt: bool = False
+    #: Work although the checks fail before any work: making them pass is the task.
+    fix_baseline: bool = False
 
     def __post_init__(self) -> None:
         self.spend = RunSpend(self.cfg.api_max_usd)  # one Cascade = one run
@@ -843,9 +850,9 @@ class Cascade:
             if not self.keep_worktree:
                 wt.remove()
 
-    def _policy(self, root: Path, s: Settings) -> Policy:
+    def _policy(self, wt: Worktree, s: Settings) -> Policy:
         try:
-            policy = Policy.load(root, s.permissions, user_permissions_file())
+            policy = Policy.load(wt.path, s.permissions, user_permissions_file(), links=wt.targets)
         except ValueError as exc:
             raise SetupError(f"permissions: {exc}") from exc
         for verdict, rules in (("allow", self.worker.allow), ("deny", self.worker.deny)):
@@ -859,7 +866,7 @@ class Cascade:
     ) -> CascadeResult:
         cfg = self.cfg
         root = wt.path
-        policy = self._policy(root, s)
+        policy = self._policy(wt, s)
         parent = self.parent
         try:
             checks, checks_source = (
@@ -894,7 +901,7 @@ class Cascade:
         deadline = time.monotonic() + cfg.max_time_s
         worker = self.worker
         if isinstance(worker, LocalWorker):
-            worker = replace(worker, wait_until=deadline, slot=self.slot)
+            worker = replace(worker, wait_until=deadline, slot=self.slot, links=wt.targets)
 
         def checks_now(role: str = "checks") -> list[CheckResult]:
             t0 = time.monotonic()
@@ -1029,6 +1036,12 @@ class Cascade:
             # level 0 before anything: what fails already
             if checks and cfg.checks_baseline and not gate_away:
                 st.before = checks_now("baseline")
+                if not all_pass(st.before) and not self.fix_baseline:
+                    st.last_checks = st.before  # the state of the result
+                    if time.monotonic() >= deadline:  # no word about the checks
+                        why = {"kind": "time", "why": f"max_time_s {cfg.max_time_s:g} reached"}
+                        raise _End("0", "time limit", why)
+                    raise _End("0", BASELINE_FAILED, baseline_cut(st.before))
 
             # level 3 plan for a large task
             want_plan = (
@@ -1230,7 +1243,8 @@ class Cascade:
         diff, files = wt.diff()
         final_checks = st.last_checks or results
         error = ""
-        if end.cut is not None and (st.gate_lost or end.cut["kind"] in ("slot", "interrupted")):
+        stopped = ("slot", "interrupted", BASELINE_FAILED)
+        if end.cut is not None and (st.gate_lost or end.cut["kind"] in stopped):
             ok, error = False, f"{end.reason}: {end.cut['why']}"
         elif not st.worked and not st.fixed_by_supervisor:
             # nothing ran: never a success, whatever the (unchanged) checks say
@@ -1305,6 +1319,7 @@ class Cascade:
             "diff": diff,
             "commands": st.commands,
             "refused": st.refused,
+            "refused_by_rule": refused_by_rule(st.refused),
             "todos": [],
             "steps": st.steps_total,
             "tokens": {
@@ -1326,6 +1341,7 @@ class Cascade:
                 "private_weights": tuned,
             },
             "checks": [r.as_dict() for r in final_checks],
+            "baseline": baseline_report(st.before),
             "checks_before": [r.as_dict() for r in st.before],
             "checks_source": checks_source,
             "plan": st.steps,

@@ -39,6 +39,7 @@ RESULT_KEYS = {
     "diff",
     "commands",
     "refused",
+    "refused_by_rule",
     "todos",
     "steps",
     "tokens",

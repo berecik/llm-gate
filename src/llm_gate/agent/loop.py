@@ -48,7 +48,7 @@ from llm_gate.agent.client import (
     ToolCall,
 )
 from llm_gate.agent.cloud import stays_inside
-from llm_gate.agent.permissions import Decision
+from llm_gate.agent.permissions import Decision, allow_options
 from llm_gate.agent.session import Session, close_open_calls
 from llm_gate.agent.settings import Settings
 from llm_gate.agent.spec import SPEC_FILE
@@ -117,6 +117,7 @@ class Events:
 
 
 _CANNOT_ASK = "needs permission, and headless mode cannot ask"
+_NAMED = 25  # allowed commands a refusal names at most
 
 
 @dataclass(slots=True)
@@ -342,22 +343,36 @@ class Agent:
 
     # -- tools -------------------------------------------------------------------------
     def _instead(self, d: Decision) -> str:
-        """In a project of ``llm-gate new``: the commands its rules allow, for
-        the answer to a command that headless mode could not ask about. A deny
-        rule names nothing."""
+        """What to do after a refusal that headless mode could not ask about: the
+        nearest commands that are allowed here, and for whoever reads the log the
+        options that would have allowed this one. A deny rule names nothing."""
+        if self.interactive or not d.reason.startswith(_CANNOT_ASK):
+            return ""
+        options = allow_options(d.needs)
+        owner = f" (To allow it, the next run needs: {options})" if options else ""
+        if d.kind != "bash":
+            return owner
         policy = self.ctx.policy
-        if self.interactive or d.kind != "bash" or not d.reason.startswith(_CANNOT_ASK):
-            return ""
-        if not (policy.root / SPEC_FILE).is_file():
-            return ""
-        rules = [r for x in (policy.session, policy.project) for r in x.patterns("allow", "bash")]
+        rules = [
+            r
+            for x in (policy.session, policy.project, policy.user)
+            for r in x.patterns("allow", "bash")
+        ]
+        if not (policy.root / SPEC_FILE).is_file():  # a new project's own rules say it all
+            programs = {p.split(" ")[0] for p in d.parts}
+            rules += [
+                r for r in policy.base.patterns("allow", "bash") if r.split(" ")[0] in programs
+            ]
+            if "sed" in programs:
+                rules.append("sed -n 1,40p")
         names = [r for r in dict.fromkeys(rules) if policy.check_bash(r, policy.root).allowed]
         if not names:
-            return ""
+            return " Use the read, glob and grep tools to look at files." + owner
         return (
             " Commands you may run here: "
-            + ", ".join(f"`{n}`" for n in names)
+            + ", ".join(f"`{n}`" for n in names[:_NAMED])
             + " (python3 counts as python; every command of a line must be allowed)."
+            + owner
         )
 
     def _decide(self, tool: Tool, args: dict[str, Any]) -> Decision:
@@ -375,6 +390,7 @@ class Agent:
                     d.parts,
                     d.kind,
                     d.target,
+                    d.needs,
                 )
             answer = self.events.ask(d, tool.name, args)
             if answer == "always":
@@ -427,6 +443,7 @@ class Agent:
                                 "target": decision.target or _target(args),
                                 "verdict": "refused",
                                 "reason": decision.reason,
+                                "needs": [{"rule": r, "allow": a} for r, a in decision.needs],
                             }
                         )
                         result = ToolResult(

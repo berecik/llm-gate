@@ -166,6 +166,11 @@ class Worktree:
     base_tree: str
     linked: list[str]
 
+    @property
+    def targets(self) -> dict[str, Path]:
+        """The linked folders: name → where the project's own one really is."""
+        return {e: Path(os.path.realpath(self.project / e)) for e in self.linked}
+
     @classmethod
     def create(cls, project: Path, name: str, link: list[str] | None = None) -> Worktree:
         if not is_repo(project):

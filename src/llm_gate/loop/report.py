@@ -32,6 +32,10 @@ REASONS = {
     "trainer_saved": "the trainer saved its state and goes on next time",
     "server_not_now": "the model server said: not now",
     "eval_paused": "the measurement was paused and goes on next time",
+    "tune_no_vectors": (
+        "skipped: not every test question could be embedded; the weights are unchanged, "
+        "and it is tried again the next night"
+    ),
     "not_due": "no training is due",
     # the end of a cycle
     "nothing_new": "too few new examples to train on",

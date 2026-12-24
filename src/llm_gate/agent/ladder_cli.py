@@ -72,6 +72,7 @@ def _run(
     max_usd: float | None = None,
     slot: str | None = None,
     slot_wait: float | None = None,
+    fix_baseline: bool = False,
     out: TextIO,
     ladder: Ladder | None = None,
 ) -> int:
@@ -97,6 +98,7 @@ def _run(
                 keep_worktree=keep_worktree,
                 slot=held,
                 result_on_interrupt=True,
+                fix_baseline=fix_baseline,
             )
         if tasks is not None:
             ladder = replace(ladder, tasks=load_tasks(tasks, ladder.cfg.max_tasks))

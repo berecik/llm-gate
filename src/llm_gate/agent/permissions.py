@@ -27,18 +27,23 @@ and the worst verdict of its parts wins):
 5. an ask rule (any layer) → **ask**;
 6. an allow rule (any layer) → **allow**;
 7. the built-in verdict: reads and edits inside the project are free, reads
-   outside it ask, commands ask.
+   outside it ask, commands ask, except a leading ``cd`` into the project and
+   ``sed -n`` that prints lines by number.
+
+Folders a worktree links from the real project (``worktree.link``) can be read
+and their programs run; writing through the link stays a write outside.
 """
 
 from __future__ import annotations
 
 import fnmatch
+import glob
 import os
 import re
 import shlex
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any, Literal
 
 import yaml
@@ -74,6 +79,33 @@ WRITERS = frozenset(
         "patch",
     }
 )
+# Commands that only read the paths they are given (while no GUARDS option is used):
+# others may write there, so for them a linked folder stays outside the project.
+LINK_READERS = frozenset(
+    [
+        "ls",
+        "cat",
+        "head",
+        "tail",
+        "wc",
+        "stat",
+        "du",
+        "tree",
+        "grep",
+        "egrep",
+        "fgrep",
+        "rg",
+        "diff",
+        "cmp",
+        "cut",
+        "find",
+        "jq",
+        "basename",
+        "dirname",
+        "realpath",
+        "cd",
+    ]
+)
 DOWNLOADERS = frozenset({"curl", "wget", "fetch", "aria2c"})
 INTERPRETERS = frozenset(
     {"sh", "bash", "zsh", "dash", "ksh", "fish", "python", "perl", "ruby", "node", "php"}
@@ -85,6 +117,7 @@ WRAPPERS = frozenset({"time", "nohup", "command", "exec", "builtin"})
 DANGEROUS_VARS = frozenset(
     {
         "PATH",
+        "CDPATH",
         "LD_PRELOAD",
         "LD_LIBRARY_PATH",
         "LD_AUDIT",
@@ -171,6 +204,9 @@ class Decision:
     parts: list[str] = field(default_factory=list)
     kind: str = ""
     target: str = ""
+    #: For each thing it asks about: the rule that made it ask (a short name to
+    #: count by) and the ``--allow`` rule that would let it run, "" = none does.
+    needs: list[tuple[str, str]] = field(default_factory=list)
 
     @property
     def allowed(self) -> bool:
@@ -187,7 +223,59 @@ def worst(decisions: Iterable[Decision], *, kind: str = "", target: str = "") ->
     parts: list[str] = []
     for d in ds:
         parts.extend(p for p in d.parts if p not in parts)
-    return Decision(verdict, "; ".join(dict.fromkeys(reasons)), parts, kind, target)
+    needs = [n for d in ds if d.verdict == verdict for n in d.needs]
+    reason = "; ".join(dict.fromkeys(reasons))
+    return Decision(verdict, reason, parts, kind, target, list(dict.fromkeys(needs)))
+
+
+# -- what would have allowed it --------------------------------------------------------
+
+#: Rules that no ``--allow`` changes, by the name they are counted under.
+UNREADABLE = "a command that cannot be checked"
+#: Never suggested: they print the environment.
+_PRINT_ENV = frozenset({"env", "printenv", "set", "export", "declare", "typeset"})
+
+
+def _bash_rule(words: list[str]) -> str:
+    """The rule for exactly this command (and what follows it)."""
+    if words[0] in _PRINT_ENV or words[0].startswith("<"):
+        return ""
+    return "bash:" + " ".join(_quote(glob.escape(w)) for w in words)
+
+
+def allow_options(needs: Iterable[tuple[str, str]]) -> str:
+    """The options that allow all of ``needs``; ``""`` when one cannot be allowed."""
+    rules = [r for _, r in needs]
+    return "" if not all(rules) else " ".join(f"--allow {shlex.quote(r)}" for r in rules)
+
+
+def refused_by_rule(refused: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Refused calls counted by rule, the most frequent first. A call that broke
+    several rules counts under each. ``allow``: the ``--allow`` rules that would
+    have let them run (at most 20); none = no rule does, or none is suggested."""
+    rows = []
+    for r in refused:
+        needs = r.get("needs") or [{"rule": str(r.get("reason") or ""), "allow": ""}]
+        rules = dict.fromkeys(str(n["rule"]) for n in needs)
+        rows += [
+            {
+                "rule": rule,
+                "count": 1,
+                "example": str(r.get("target") or ""),
+                "allow": [n["allow"] for n in needs if n["rule"] == rule and n["allow"]],
+            }
+            for rule in rules
+        ]
+    return merge_by_rule(rows)
+
+
+def merge_by_rule(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        to = out.setdefault(r["rule"], {**r, "count": 0, "allow": []})
+        to["count"] += r["count"]
+        to["allow"] = list(dict.fromkeys([*to["allow"], *r["allow"]]))[:20]
+    return sorted(out.values(), key=lambda x: -x["count"])
 
 
 # -- rules ---------------------------------------------------------------------------
@@ -324,6 +412,8 @@ class _Part:
     hard: Decision | None  # a verdict that rules other than deny don't change
     builtin_deny: str = ""  # a built-in deny reason
     guarded: bool = False  # base allow rules don't hold (a guard option is used)
+    spellings: list[list[str]] = field(default_factory=list)  # as typed; from the project's root
+    free: str = ""  # why the built-in verdict is to allow it
 
 
 class Policy:
@@ -336,20 +426,32 @@ class Policy:
         base: RuleSet | None = None,
         user: RuleSet | None = None,
         project: RuleSet | None = None,
+        links: Mapping[str, Path] | None = None,
     ) -> None:
+        """``links``: folders linked into ``root`` (name → the real folder), as
+        the worktree was made; never read from ``root``, where a task can write."""
         self.root = Path(os.path.realpath(root))
         self.base = base or RuleSet({}, "base")
         self.user = user or RuleSet({}, "user")
         self.project = project or RuleSet({}, "project")
         self.session = RuleSet({}, "session")
+        self.links = {n: Path(os.path.realpath(p)) for n, p in (links or {}).items()}
 
     @classmethod
-    def load(cls, root: Path, base: Mapping[str, Any], user_file: Path) -> Policy:
+    def load(
+        cls,
+        root: Path,
+        base: Mapping[str, Any],
+        user_file: Path,
+        *,
+        links: Mapping[str, Path] | None = None,
+    ) -> Policy:
         return cls(
             root,
             base=RuleSet.of(base, "agent.yaml permissions"),
             user=RuleSet.from_file(user_file),
             project=RuleSet.from_file(Path(root) / ".llm-gate" / "permissions.yaml"),
+            links=links,
         )
 
     # -- session -----------------------------------------------------------------------
@@ -377,6 +479,21 @@ class Policy:
     def inside(self, path: Path) -> bool:
         return path == self.root or self.root in path.parents
 
+    def _view(self, path: Path) -> PurePath | None:
+        """A resolved path as the project sees it: relative to the root, or to
+        the name of the link it is reached through; ``None`` = outside."""
+        if self.inside(path):
+            return path.relative_to(self.root)
+        for name, target in self.links.items():
+            if path == target or target in path.parents:
+                return PurePath(name) / path.relative_to(target)
+        return None
+
+    def _secret_outside(self, path: Path) -> bool:
+        """Judged below the folder it shares with the project: a project that
+        lives under ``~/.cache`` does not make its neighbours secret."""
+        return is_forbidden(path.relative_to(os.path.commonpath([path, self.root])))
+
     def _layers(self, verdict: str, kind: str) -> dict[str, list[str]]:
         return {
             "session": self.session.patterns(verdict, kind),
@@ -396,6 +513,7 @@ class Policy:
         hard: Decision | None = None,
         base_allow_ok: bool = True,
         shown: str = "",
+        needs: tuple[str, str] = ("", ""),
     ) -> Decision:
         def hit(verdict: str, layers: Iterable[str]) -> str:
             lay = self._layers(verdict, kind)
@@ -407,52 +525,66 @@ class Policy:
 
         parts = [shown] if shown else []
         if why := hit("deny", ("session", "user", "project")):
-            return Decision("deny", why, parts, kind, shown)
+            return Decision("deny", why, parts, kind, shown, [(why, "")])
         lifted = ""
         deny_why = builtin_deny or hit("deny", ("base",))
         if deny_why:
             lifted = hit("allow", ("session", "user"))
             if not lifted:
-                return Decision("deny", deny_why, parts, kind, shown)
+                rule = "a write outside the project" if kind == "write" and builtin_deny else ""
+                return Decision("deny", deny_why, parts, kind, shown, [(rule or deny_why, "")])
         if hard is not None:
-            return Decision(hard.verdict, hard.reason, parts, kind, shown)
+            return Decision(hard.verdict, hard.reason, parts, kind, shown, [(UNREADABLE, "")])
         if lifted:
             return Decision("allow", lifted, parts, kind, shown)
         if why := hit("allow", ("session",)):
             return Decision("allow", why, parts, kind, shown)
         if why := hit("ask", ("user", "project", "base")):
-            return Decision("ask", why, parts, kind, shown)
+            return Decision("ask", why, parts, kind, shown, [(why, needs[1])])
         if why := hit("allow", ("user", "project")):
             return Decision("allow", why, parts, kind, shown)
         if base_allow_ok and (why := hit("allow", ("base",))):
             return Decision("allow", why, parts, kind, shown)
-        return Decision(builtin, reason, parts, kind, shown)
+        asks = [needs] if builtin == "ask" else []
+        return Decision(builtin, reason, parts, kind, shown, asks)
 
-    def check_read(self, path: str | Path, cwd: Path | None = None) -> Decision:
+    def check_read(
+        self, path: str | Path, cwd: Path | None = None, *, may_write: bool = False
+    ) -> Decision:
+        """``may_write``: it is given to a program that could write there too."""
         p = self.resolve(path, cwd)
-        if self.inside(p):
-            rel = p.relative_to(self.root)
-            if rel.parts and is_forbidden(rel):
-                builtin: Verdict = "ask"
-                reason = f"{rel} looks like a secret file"
-            else:
-                builtin, reason = "allow", "inside the project"
-        else:
-            builtin = "ask"
+        rel = self._view(p)
+        seen = p if rel is None else self.root / rel
+        secret = self._secret_outside(p) if rel is None else is_forbidden(rel)
+        builtin: Verdict = "ask"
+        if rel is None:
+            rule = "a read outside the project"
             reason = f"{p} is outside the project" + (
-                " and looks like a secret file" if is_forbidden(p) else ""
+                " and looks like a secret file" if secret else ""
             )
+        elif secret:
+            rule, reason = "a read of a secret file", f"{rel} looks like a secret file"
+        elif may_write and not self.inside(p):
+            rule = "a linked folder given to a program that may write"
+            reason = f"{rel} is in a linked folder, which is for reading, and this may write there"
+        else:
+            builtin, rule, reason = "allow", "", "inside the project"
+        name = str(p) if rel is None else rel.as_posix()
+        # Nobody is told how to open a secret file or a process's environment.
+        plain = not secret and not name.startswith("/proc") and not set(name) & set("*?")
         return self._decide(
             "read",
-            lambda pat: path_matches(pat, p, self.root),
+            lambda pat: path_matches(pat, p, self.root) or path_matches(pat, seen, self.root),
             builtin=builtin,
             reason=reason,
             shown=str(p),
+            needs=(rule, f"read:{name}" if plain else ""),
         )
 
     def check_write(self, path: str | Path, cwd: Path | None = None) -> Decision:
         p = self.resolve(path, cwd)
         inside = self.inside(p)
+        name = p.relative_to(self.root).as_posix() if inside else str(p)
         return self._decide(
             "write",
             lambda pat: path_matches(pat, p, self.root),
@@ -460,6 +592,7 @@ class Policy:
             reason="inside the project" if inside else f"{p} is outside the project",
             builtin_deny="" if inside else f"{p} is outside the project",
             shown=str(p),
+            needs=("", "" if set(name) & set("*?") else f"write:{name}"),
         )
 
     # -- commands ----------------------------------------------------------------------
@@ -470,13 +603,14 @@ class Policy:
         decisions = [
             self._decide(
                 "bash",
-                lambda pat, w=part.words: command_matches(pat, w),
-                builtin="ask",
-                reason="commands ask unless a rule allows them",
+                lambda pat, p=part: any(command_matches(pat, w) for w in (p.words, *p.spellings)),
+                builtin="allow" if part.free else "ask",
+                reason=part.free or "commands ask unless a rule allows them",
                 builtin_deny=part.builtin_deny,
                 hard=part.hard,
                 base_allow_ok=not part.guarded,
                 shown=part.shown,
+                needs=(f"no allow rule for {part.words[0]}", _bash_rule(part.words)),
             )
             for part in parts
         ]
@@ -493,9 +627,15 @@ class Policy:
         parts: list[_Part] = []
         extra: list[Decision] = []
         prev: list[str] = []
-        for c in cmds:
+        # Where the rest of the line runs is certain only after a `cd` that comes
+        # first, in this shell, and always runs.
+        leads = not any(c.after == "&" or c.braced for c in cmds)
+        for n, c in enumerate(cmds):
+            start = cwd
             got, cwd = self._part(c, cwd, depth, prev_words=prev, extra=extra, parts=parts)
             if got is not None:
+                if n == 0 and leads and self._plain_cd(c, start, cwd):
+                    got.free = "a folder of the project"
                 parts.append(got)
                 prev = got.words
         return parts, extra
@@ -549,6 +689,11 @@ class Policy:
         if name.dynamic:
             ask(f"the program name {name.value!r} is not known before the shell runs")
         argv = [w.value for w in words]
+        spellings = [list(argv)]
+        folder, slash, base = argv[0].rpartition("/")
+        if slash and (at := self._view(self.resolve(folder or "/", cwd))) is not None:
+            # `../x` from a folder of the project; never a bare name, which is another program
+            spellings.append([f"{at}/{base}" if at.parts else f"./{base}", *argv[1:]])
         argv[0] = self._program(argv[0], cwd)
         prog = argv[0]
         # sh -c "…": the string is a command line of its own.
@@ -577,6 +722,8 @@ class Policy:
             builtin_deny = "a download piped into an interpreter"
         # Arguments that are paths outside the project.
         writer = prog in WRITERS
+        lines = prog == "sed" and _prints_lines(words)
+        may_write = not lines and (prog not in LINK_READERS or _guarded(argv))
         for w in words[1:]:
             for cand in _path_candidates(w):
                 if cand.dynamic:
@@ -585,27 +732,50 @@ class Policy:
                     continue
                 if cand.value in DEVICES:
                     continue
-                if not _looks_like_path(cand.value, writer) and not (
-                    cand.value and os.path.lexists(cwd / cand.value)
+                p = self.resolve(cand.value, cwd)
+                linked = not self.inside(p) and self._view(p) is not None
+                if (
+                    not _looks_like_path(cand.value, writer)
+                    and not (cand.value and os.path.lexists(cwd / cand.value))
+                    and not linked
                 ):
                     continue
-                p = self.resolve(cand.value, cwd)
                 if writer:
                     extra.append(self.check_write(p))
-                elif not self.inside(p) or is_forbidden(p.relative_to(self.root)):
-                    extra.append(self.check_read(p))
+                elif linked or (rel := self._view(p)) is None or is_forbidden(rel):
+                    extra.append(self.check_read(p, may_write=may_write))
         if prog == "cd":
             target = words[1] if len(words) > 1 else None
             if target is None or target.dynamic or target.value == "-":
                 ask("cd to a folder not known before the shell runs")
             else:
                 new = self.resolve(target.value, cwd)
-                if not self.inside(new):
+                if self._view(new) is None:
                     extra.append(self.check_read(new))
                 cwd = new
         guarded = _guarded(argv)
         shown = " ".join(_quote(a) for a in argv)
-        return _Part(argv, shown, hard, builtin_deny, guarded), cwd
+        free = "prints lines by number" if lines else ""
+        return _Part(argv, shown, hard, builtin_deny, guarded, spellings, free), cwd
+
+    def _plain_cd(self, c: SimpleCommand, cwd: Path, new: Path) -> bool:
+        """``cd FOLDER`` with a folder of the project that is there (else the shell
+        stays where it is, and the paths after it mean something else)."""
+        if len(c.words) != 2 or c.nested or c.piped or c.redirects or c.assigns:
+            return False
+        to = c.words[1]
+        if to.dynamic or to.glob or not to.value or to.value.startswith("-"):
+            return False
+        # The shell takes `link/..` for the link's own folder, resolve() does not.
+        lexical = self.resolve(os.path.normpath(cwd / to.value))
+        return (
+            c.words[0].value == "cd"
+            and c.after in ("", "&&", ";", "\n")
+            and self.inside(new)
+            and lexical == new
+            and new.is_dir()
+            and os.access(new, os.X_OK)
+        )
 
     def _program(self, name: str, cwd: Path) -> str:
         """A program given by path is matched by its bare name when it lives in
@@ -614,11 +784,11 @@ class Policy:
             return name
         if name.startswith(SYSTEM_BIN):
             return os.path.basename(name)
-        p = self.resolve(name, cwd)
-        if self.inside(p):
-            rel = p.relative_to(self.root).as_posix()
-            if any(rel.startswith(b) and "/" not in rel[len(b) :] for b in PROJECT_BIN):
-                return os.path.basename(rel)
+        folder, _, base = name.rpartition("/")
+        # Not the program's own link: a virtualenv's python is one to the system's.
+        rel = self._view(self.resolve(folder or "/", cwd))
+        if rel is not None and f"{rel}/" in PROJECT_BIN and base not in ("", ".", ".."):
+            return base
         return name
 
     def describe(self) -> dict[str, Any]:
@@ -633,6 +803,20 @@ class Policy:
 
 def _quote(s: str) -> str:
     return s if s and re.fullmatch(r"[\w@%+=:,./*?\[\]{}^~-]+", s) else shlex.quote(s)
+
+
+_SED_LINES = re.compile(r"\s*(\d+|\$)(\s*,\s*(\d+|\$))?\s*p\s*")
+
+
+def _prints_lines(words: list[Word]) -> bool:
+    """``sed -n 'A,Bp' FILE…`` with line numbers (or ``$``) only. Other scripts can
+    write files and run commands, and so can options, which a glob may bring in."""
+    if len(words) < 3 or words[1].value != "-n" or any(w.dynamic or w.glob for w in words):
+        return False
+    script, files = words[2].value, words[3:]
+    return all(_SED_LINES.fullmatch(s) for s in script.split(";")) and not any(
+        w.value.startswith("-") for w in files
+    )
 
 
 def _unwrap(words: list[Word]) -> tuple[list[Word], str]:
@@ -768,8 +952,11 @@ __all__ = [
     "Policy",
     "RuleSet",
     "Verdict",
+    "allow_options",
     "command_matches",
+    "merge_by_rule",
     "parse_rule",
     "path_matches",
+    "refused_by_rule",
     "worst",
 ]

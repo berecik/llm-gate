@@ -95,6 +95,7 @@ def ladder(
     link: list[str] | None = None,
     local_only: bool = False,
     allow: tuple[str, ...] = (),
+    fix_baseline: bool = True,  # many of these projects start red on purpose
     **cfg: Any,
 ) -> Ladder:
     return Ladder(
@@ -112,6 +113,7 @@ def ladder(
         supervisors={"2": [FakeSup(fix or [])], "3": [FakeSup(top or [])]},
         worktree_link=link or [],
         local_only=local_only,
+        fix_baseline=fix_baseline,
     )
 
 

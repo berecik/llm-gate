@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from llm_gate.agent import shellparse
-from llm_gate.agent.permissions import DANGEROUS_VARS, DEVICES, Policy, _unwrap
+from llm_gate.agent.permissions import DANGEROUS_VARS, DEVICES, SYSTEM_BIN, Policy, _unwrap
 from llm_gate.knowledge.secrets import is_forbidden
 
 
@@ -338,6 +338,10 @@ def bash_stays_inside(command: str, policy: Policy) -> bool:
             return False
         if not words:
             continue
+        prog = words[0].value
+        own = "/" in prog and not prog.startswith(SYSTEM_BIN)
+        if own and not policy.inside(policy.resolve(prog, cwd)):
+            return False  # by a link out of the project: its name says too little here
         argv = [policy._program(words[0].value, cwd), *(w.value for w in words[1:])]
         values = _known(argv)
         if values is None or not all(_clean_word(w, policy, cwd, moved) for w in words[1:]):

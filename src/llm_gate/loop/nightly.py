@@ -14,7 +14,7 @@ from typing import Any
 
 from llm_gate.loop import report
 from llm_gate.loop.cycle import CLOCK_SLACK, Retrain
-from llm_gate.loop.night import Failed, Night, NotNow
+from llm_gate.loop.night import NOT_NOW, Failed, Night, NotNow
 from llm_gate.loop.settings import LoopConfig, clock
 from llm_gate.loop.store import Store, StoreError, read_json, write_json
 
@@ -114,7 +114,12 @@ class Nightly:
             soon = timedelta(days=self.cfg.tune_every_days) - timedelta(hours=12)
             if -CLOCK_SLACK <= age < soon:
                 return {"status": "ok"}
-        self._own("tune", "llm_gate.knowledge", "tune")
+        try:
+            self._own("tune", "llm_gate.knowledge", "tune")
+        except Failed as exc:
+            if exc.exit != NOT_NOW:
+                raise
+            raise NotNow("tune_no_vectors") from exc  # not recorded: tried again next night
         write_json(path, {**done, "tune": self.now().isoformat(timespec="seconds")})
         return {"status": "ok"}
 

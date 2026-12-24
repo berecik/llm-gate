@@ -37,6 +37,7 @@ import time
 from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
+from itertools import takewhile
 from pathlib import Path
 from typing import Any
 
@@ -64,9 +65,12 @@ from llm_gate.agent.cascade import (
     served_models,
 )
 from llm_gate.agent.checks import (
+    BASELINE_FAILED,
     CheckResult,
     ChecksError,
     all_pass,
+    baseline_cut,
+    baseline_report,
     discover,
     failure_report,
     run_checks,
@@ -78,7 +82,7 @@ from llm_gate.agent.headless import (
     client_options,
     load_settings,
 )
-from llm_gate.agent.permissions import path_matches
+from llm_gate.agent.permissions import path_matches, refused_by_rule
 from llm_gate.agent.procgroup import all_stopped, run_group
 from llm_gate.agent.settings import NoGateError, Settings
 from llm_gate.agent.supervisor import (
@@ -664,6 +668,8 @@ class Ladder:
     deadline: float | None = None  # Unix time; the earlier of it and max_time_s counts
     #: Ctrl-C ends the run with a result (status ``interrupted``), not an exception.
     result_on_interrupt: bool = False
+    #: Work although the checks fail before any work: making them pass is the job.
+    fix_baseline: bool = False
 
     def run(self, job: str) -> LadderResult:
         """``job`` may be empty when the caller brings the ``tasks``."""
@@ -755,7 +761,7 @@ class _Run:
             settings=s,
             supervisors=ladder.supervisors,
         )
-        self.policy = self.base._policy(wt.path, s)
+        self.policy = self.base._policy(wt, s)
         try:
             self.checks, self.checks_source = discover(wt.path)
         except ChecksError as exc:
@@ -885,11 +891,9 @@ class _Run:
 
     # -- split ---------------------------------------------------------------------------
     def split(self) -> list[Task]:
-        if self.ladder.tasks is not None:
+        if self.ladder.tasks is not None:  # their dependencies are the caller's word
             self.planned_by = {"level": "caller", "model": "", "route": "", "why": ""}
-            return self.mend_first(
-                [replace(t, depends_on=list(t.depends_on)) for t in self.ladder.tasks]
-            )
+            return [replace(t, depends_on=list(t.depends_on)) for t in self.ladder.tasks]
         if self.meter.remaining() <= 0:
             self.planned_by = {"level": "none", "model": "", "route": "", "why": self.meter.reason}
             return [single_task(self.job)]
@@ -913,6 +917,7 @@ class _Run:
         return self.mend_first(tasks)
 
     def mend_first(self, tasks: list[Task]) -> list[Task]:
+        """A planner is told to put the repair of red checks into its first task."""
         if not all_pass(self.before):  # nothing else can pass its checks before this one
             for t in tasks[1:]:
                 if tasks[0].id not in t.depends_on:
@@ -949,6 +954,7 @@ class _Run:
             allow=(),
             deny=(*self.worker.deny, "write:**", "bash:*"),
             knowledge_private=False,
+            links=self.wt.targets,
         )
         levels = [("1b", self.ccfg.deep_model), ("1", self.ccfg.fast_model)]
         problem = "no local model answers"
@@ -1018,8 +1024,7 @@ class _Run:
                     status[t.id] = "skipped"
                     self.settle(_Outcome(t, "skipped", f"needs {', '.join(bad)}"))
                     pending.remove(t)
-            waiting = {t.id for t in pending}
-            wave = [t for t in pending if waiting.isdisjoint(t.depends_on)][: self.cfg.parallel]
+            wave = self.next_wave(pending)
             if self.meter.remaining() <= 0:
                 for t in pending:
                     self.not_started.append(t.id)
@@ -1045,6 +1050,19 @@ class _Run:
                 moved = moved or outcome.status == "ok"
                 self.settle(outcome)
                 pending.remove(t)
+
+    def next_wave(self, pending: list[Task]) -> list[Task]:
+        """The tasks to run now. Of the caller's own, one that names no files
+        runs alone (nobody said that it keeps out of the others' way), and so
+        does the first one while the checks are red (it may be the repair)."""
+        waiting = {t.id for t in pending}
+        ready = [t for t in pending if waiting.isdisjoint(t.depends_on)]
+        if self.ladder.tasks is not None:
+            mending = pending[0] is self.tasks[0] and not all_pass(self.before)
+            if mending or not ready[0].files:
+                return ready[:1]
+            ready = list(takewhile(lambda t: t.files, ready))
+        return ready[: self.cfg.parallel]
 
     def halt(self, reason: str) -> None:
         """Every limit of the run is reached now."""
@@ -1336,6 +1354,13 @@ class _Run:
             if self.gate_away is not None:
                 raise self.gate_away
             self.before = self.run_checks("baseline")
+            red = not all_pass(self.before) and self.meter.remaining() > 0
+            if red and not self.ladder.fix_baseline:
+                failed = baseline_cut(self.before)
+                self.planned_by["why"] = "the checks fail before any work"
+                self.last, self.final_checks = self.before, "fail"
+                error = f"{BASELINE_FAILED}: {failed['why']}"
+                return self.result("failed", BASELINE_FAILED, error, failed, self.write_branch())
             self.tasks = self.split()
         except GateAway as exc:  # before any task: nothing to do without a local model
             reason, why = "the gate did not answer", str(exc)[:400]
@@ -1606,6 +1631,9 @@ class _Run:
                     for c in r["refused"]
                 ),
             ],
+            "refused_by_rule": refused_by_rule(
+                [*self.refused, *(c for r in results for c in r["refused"])]
+            ),
             "todos": [],
             "steps": sum(r["steps"] for r in results),
             "tokens": {
@@ -1629,6 +1657,7 @@ class _Run:
                 "private_weights": self.tuned,
             },
             "checks": [r.as_dict() for r in self.last],
+            "baseline": baseline_report(self.before),
             "checks_before": [r.as_dict() for r in self.before],
             "checks_source": self.checks_source,
             "review": {"wanted": self.wanted, "done": self.reviewed},

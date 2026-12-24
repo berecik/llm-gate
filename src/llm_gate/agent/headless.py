@@ -18,14 +18,15 @@ from __future__ import annotations
 import json
 import sys
 import time
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, TextIO
 
 from llm_gate.agent.client import ChatClient, Completion, GateAway
 from llm_gate.agent.cloud import fallback_allowed
 from llm_gate.agent.loop import Agent, Events, RunResult
-from llm_gate.agent.permissions import Decision, Policy, parse_rule
+from llm_gate.agent.permissions import Decision, Policy, parse_rule, refused_by_rule
 from llm_gate.agent.prompt import system_prompt
 from llm_gate.agent.session import Session, list_sessions
 from llm_gate.agent.settings import (
@@ -77,6 +78,7 @@ class Options:
     resume: str | None = None  # a session id, "" = the last one here
     worktree: bool = False
     keep_worktree: bool = False
+    links: Mapping[str, Path] = field(default_factory=dict)  # Worktree.targets
 
 
 @dataclass
@@ -123,7 +125,7 @@ def build(
             raise SetupError(str(exc)) from exc
         client = ChatClient(s.url, s.token, **client_options(s))
     try:
-        policy = Policy.load(root, s.permissions, user_permissions_file())
+        policy = Policy.load(root, s.permissions, user_permissions_file(), links=opts.links)
     except ValueError as exc:
         raise SetupError(f"permissions: {exc}") from exc
     for verdict, rules in (("allow", opts.allow), ("deny", opts.deny)):
@@ -251,7 +253,7 @@ def run_headless(
             from llm_gate.agent.session import new_id
 
             wt = Worktree.create(project, f"wt-{new_id()}", s.worktree_link)
-            root = wt.path
+            root, opts = wt.path, replace(opts, links=wt.targets)
         else:
             root = project
         built = build(
@@ -322,6 +324,7 @@ def result_json(
         "diff": diff,
         "commands": list(built.ctx.commands),
         "refused": list(agent.refused),
+        "refused_by_rule": refused_by_rule(agent.refused),
         "todos": list(built.ctx.todos),
         "steps": result.steps,
         "tokens": agent.totals.as_dict(),

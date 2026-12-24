@@ -363,6 +363,7 @@ class Repl:
                 settings=s,
                 local_only=local_only,
                 plan=plan or None,
+                fix_baseline=True,  # a person asked for exactly this work
             )
             .run(task)
             .data
