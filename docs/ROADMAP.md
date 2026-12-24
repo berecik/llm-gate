@@ -31,8 +31,9 @@ test. What it does not do yet:
   §8) judges what `llm-gate new` builds from five synthetic specifications by
   hidden checks. It is built and unit-tested with fakes; no live run has been
   made. Five cases are a start, and a Rust case is missing.
-* **No schedule.** Runs are started by hand; the continuous loop (§4) is
-  where it would run nightly as a gate.
+* **No gate on a schedule.** An example timer starts a weekly run
+  ([OPERATIONS.md](OPERATIONS.md) §2); nothing acts on its result. The continuous
+  loop (§4) is where it would run nightly as a gate.
 
 ## 2. Training dataset — built
 
@@ -82,6 +83,9 @@ sessions that come in through the gateway's Anthropic door.
 ## 6. Operations
 
 Built: `llm-gate health`, a second token without private access, token rotation,
-reservations in the spend ledger, refusal of web pages on the tokenless port.
-Open: systemd units and timers shipped as
-examples, a restore-from-scratch guide, and an outside security review.
+reservations in the spend ledger, refusal of web pages on the tokenless port,
+hardened systemd units and timers as examples, and a guide to installing, exposure,
+restoring from scratch and upgrading ([OPERATIONS.md](OPERATIONS.md)).
+Open: a first run of the shipped units under systemd, a rehearsed restore, more in
+`llm-gate health` (failed timed jobs, addresses that could not be bound, a ledger
+that cannot be read), and an outside security review.

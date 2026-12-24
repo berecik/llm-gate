@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# In the default embed.night window (23-07). Not made up for later: after 07:00
+# the unit's --until would end the run before it began.
+[Unit]
+Description=llm-gate nightly index
+
+[Timer]
+OnCalendar=*-*-* 23:15:00
+Persistent=false
+
+[Install]
+WantedBy=timers.target

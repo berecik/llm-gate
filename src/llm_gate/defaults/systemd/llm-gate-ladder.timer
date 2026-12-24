@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Not made up for later: a late run would take the next day's 06:00 as its deadline.
+# Sunday night belongs to the evaluation.
+[Unit]
+Description=llm-gate nightly ladder
+
+[Timer]
+OnCalendar=Mon..Sat *-*-* 00:30:00
+Persistent=false
+
+[Install]
+WantedBy=timers.target

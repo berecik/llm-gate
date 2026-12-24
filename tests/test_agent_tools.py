@@ -328,3 +328,24 @@ def test_bash_never_outlives_the_task(ctx: ToolContext) -> None:
     ctx.deadline = time.monotonic() + 1
     r = run(ctx, "bash", command="sleep 20", timeout=600)
     assert not r.ok and "timed out after 1 s" in r.text
+
+
+def test_a_command_never_sees_the_gateways_other_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
+    from llm_gate.agent.tools import child_env
+
+    hidden = (
+        "LLM_GATE_TOKEN",
+        "LLM_GATE_TOKEN_PREVIOUS",
+        "LLM_GATE_TOKEN_SHAREABLE",
+        "LLM_GATE_SOME_FUTURE_SECRET",
+        "BLAZEN_GATEWAY_TOKEN",
+        "ANTHROPIC_API_KEY",
+    )
+    for name in hidden:
+        monkeypatch.setenv(name, "x")
+    monkeypatch.setenv("LLM_GATE_STATE_DIR", "/somewhere")
+    monkeypatch.setenv("MY_APP_KEY", "the project's own")
+    env = child_env()
+    assert not [n for n in hidden if n in env]
+    assert env["LLM_GATE_STATE_DIR"] == "/somewhere"
+    assert env["MY_APP_KEY"] == "the project's own"

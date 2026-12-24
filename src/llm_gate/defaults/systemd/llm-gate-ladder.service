@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# An unattended ladder over your own task file, in a GPU slot, with a deadline
+# and a budget line. Change the project, the task file, the slot and the purpose.
+# See docs/LADDER.md §8-11 and docs/OPERATIONS.md.
+[Unit]
+Description=llm-gate nightly ladder
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/projects/my-app
+# Every run gets a branch of its own, named after the run's id in the journal; the
+# result file says which. The purpose needs an allowance (docs/CASCADE.md §3).
+# --deadline ends the run, not the service manager; --max-time bounds it as well.
+ExecStart=%h/.local/bin/llm-gate code --ladder --tasks %h/.config/llm-gate/night-tasks.json --branch night/${INVOCATION_ID} --deadline 06:00 --max-time 19800 --slot gpu-box --slot-wait 3600 --purpose nightly --output json
+StandardOutput=truncate:%h/.local/share/llm-gate/last-ladder.json
+# 3 = done but not reviewed, 4 = nothing to change.
+SuccessExitStatus=3 4
+# agent.env holds LLM_GATE_TOKEN and nothing else, mode 0600: commands of the
+# agents run here, and they must not find the gateway's other tokens and keys.
+EnvironmentFile=-%h/.config/llm-gate/site.env
+EnvironmentFile=%h/.config/llm-gate/agent.env
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+
+# A stop from outside loses the result (docs/LADDER.md §11). Checks, commands and
+# claude run in sessions of their own: the whole control group is stopped.
+KillMode=control-group
+TimeoutStopSec=30
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+# The state directory and the project (its .git gets the worktrees and the branch).
+ReadWritePaths=%h/.local/share/llm-gate
+ReadWritePaths=%h/projects/my-app
+# What `claude -p` and the project's checks keep under your home.
+ReadWritePaths=-%h/.claude -%h/.claude.json -%h/.cache
+InaccessiblePaths=-%h/.config/llm-gate/gate.env -%h/.config/llm-gate/agent.env
+InaccessiblePaths=-%h/.ssh -%h/.gnupg
+RuntimeDirectory=llm-gate
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+ReadWritePaths=%t/llm-gate
+PrivateTmp=yes
+LimitCORE=0
+# Left out on purpose, because your project's checks run here: UMask, a system call
+# filter, and ProtectKernelTunables and RestrictNamespaces, which break bubblewrap.
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native

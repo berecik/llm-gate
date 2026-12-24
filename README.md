@@ -84,9 +84,10 @@ Polish is the first language of the built-in sentences; English is included.
 | Claude Code launcher `llm-gate code --claude` | built; unsupported by Anthropic's docs, checked with Claude Code 2.1.357 |
 | Cascade `llm-gate code --cascade` and the MCP worker tools | built; unit-tested with a fake model server and a fake `claude`, not yet run live |
 | Ladder `llm-gate code --ladder` | built; unit-tested with a fake model server and scripted supervisors, not yet run live |
-| Evaluation harness `llm-gate-eval` (held-out lock, mined tasks, sandboxed tests) | built; runners for Python, Rust, Go and JavaScript/TypeScript commits, function and question tasks Python only, cloud reference arm and the benchmark of generated projects (`generate`) built but not yet run, no schedule |
+| Evaluation harness `llm-gate-eval` (held-out lock, mined tasks, sandboxed tests) | built; runners for Python, Rust, Go and JavaScript/TypeScript commits, function and question tasks Python only, cloud reference arm and the benchmark of generated projects (`generate`) built but not yet run; an example timer |
 | New projects `llm-gate new` | built; unit-tested with a fake model server on two tiny specifications, not yet run live |
 | Training datasets `llm-gate-dataset` (commits, functions, checked questions, session logs) | built; it trains nothing, names of people are not detected |
+| systemd units and timers (examples), operations guide | built; checked with `systemd-analyze verify`, not yet run as shipped |
 | Fine-tune experiment | planned |
 | Continuous nightly loop | planned |
 
@@ -142,7 +143,8 @@ llm-gate-rag search "how is the token checked"
 
 Run `llm-gate` and timed `llm-gate-rag index` runs under systemd or another
 supervisor; the token and API keys belong in an environment file only you can
-read.
+read. Hardened example units, backup and upgrades:
+[docs/OPERATIONS.md](docs/OPERATIONS.md).
 
 ## Documentation
 
@@ -156,6 +158,7 @@ read.
 * [docs/EVAL.md](docs/EVAL.md) — `llm-gate-eval`: held-out lock, tasks, the fixed loop, result files
 * [docs/DATASET.md](docs/DATASET.md) — `llm-gate-dataset`: what may be trained on, example types, format, the held-out and secret gates
 * [docs/SLOTS.md](docs/SLOTS.md) — `llm-gate slot`: one big job at a time on a GPU
+* [docs/OPERATIONS.md](docs/OPERATIONS.md) — installing, systemd units, who can reach what, backup and restore, upgrades, token rotation
 * [docs/PRIVACY.md](docs/PRIVACY.md) — what may go where
 * [docs/OWNER-NOTICES.md](docs/OWNER-NOTICES.md) — notices, questions and the spool interface
 * [docs/MIGRATING.md](docs/MIGRATING.md) — compatibility with the earlier embedded version

@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Once a week, in the night without a ladder.
+[Unit]
+Description=llm-gate weekly evaluation
+
+[Timer]
+OnCalendar=Sun *-*-* 00:30:00
+Persistent=false
+
+[Install]
+WantedBy=timers.target

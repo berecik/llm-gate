@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# By day only: at night the nightly run covers the same sources.
+[Unit]
+Description=llm-gate hourly index, by day
+
+[Timer]
+OnCalendar=*-*-* 08..22:05:00
+Persistent=false
+
+[Install]
+WantedBy=timers.target

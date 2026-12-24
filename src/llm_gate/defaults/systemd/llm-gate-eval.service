@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# One evaluation run in a GPU slot. Change the slot, the task set and the model.
+# See docs/EVAL.md §5 and docs/OPERATIONS.md.
+[Unit]
+Description=llm-gate evaluation run
+
+[Service]
+Type=oneshot
+# Exit 75 = the slot was not free in time, 3 = a game was running, 4 = stopped early.
+ExecStart=%h/.local/bin/llm-gate slot run gpu-box --owner eval --purpose weekly --wait 3600 -- %h/.local/bin/llm-gate-eval run --taskset v1 --model gate-code-fast --subset full --repeats 1
+# agent.env holds LLM_GATE_TOKEN and nothing else, mode 0600.
+EnvironmentFile=-%h/.config/llm-gate/site.env
+EnvironmentFile=%h/.config/llm-gate/agent.env
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+
+# `slot run` passes SIGTERM on, waits for the run and gives the slot back. The
+# result file is written after every task; the sandbox dies with its parent.
+KillMode=mixed
+TimeoutStopSec=30
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+# The state directory (also LLM_GATE_EVAL_DIR and LLM_GATE_EVAL_WORK when they are
+# elsewhere). It must exist.
+ReadWritePaths=%h/.local/share/llm-gate
+InaccessiblePaths=-%h/.config/llm-gate/gate.env -%h/.ssh -%h/.gnupg
+RuntimeDirectory=llm-gate
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+ReadWritePaths=%t/llm-gate
+PrivateTmp=yes
+UMask=0077
+LimitCORE=0
+# Left out because the tests run in bubblewrap, which needs namespaces, mounts and
+# an uncovered /proc: ProtectKernelTunables, RestrictNamespaces, SystemCallFilter.
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native

@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# The sources with `refresh: hourly`. Started by llm-gate-index-hourly.timer.
+# See docs/OPERATIONS.md.
+[Unit]
+Description=llm-gate knowledge base, hourly index
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/llm-gate-rag index --refresh hourly
+# The index needs no token and no paid key.
+EnvironmentFile=-%h/.config/llm-gate/site.env
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+
+# SIGTERM ends the run cleanly after the file or the embedding batch it is at; a
+# batch may take 120 s. Only the main process gets it, not the git it asked.
+KillMode=mixed
+TimeoutStopSec=180
+Nice=10
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+# The sources are read, never written.
+ProtectHome=read-only
+# The state directory (also rag.yaml store, and the first path of a source with
+# collect: system, when they are elsewhere). It must exist.
+ReadWritePaths=%h/.local/share/llm-gate
+RuntimeDirectory=llm-gate
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+ReadWritePaths=%t/llm-gate
+PrivateTmp=yes
+UMask=0077
+LimitCORE=0
+# No PrivateDevices: nvidia-smi says whether the GPU is busy (when: idle, night).
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM

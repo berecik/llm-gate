@@ -65,7 +65,7 @@ spelling (see [MIGRATING.md](MIGRATING.md)).
 | `OPENAI_API_KEY` (or `CHAT_GPT_KEY`), `OPENAI_MODEL` | ChatGPT |
 
 Keep keys and the token in a file readable only by you (e.g. a systemd
-`EnvironmentFile=` with mode 600), never in the YAML.
+`EnvironmentFile=` with mode 600, [OPERATIONS.md](OPERATIONS.md) §1), never in the YAML.
 
 ## 3. `llm.yaml`
 

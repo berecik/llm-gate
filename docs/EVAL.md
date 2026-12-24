@@ -19,8 +19,8 @@ uses neither the held-out lock nor the mined tasks.
 **What it is not (yet).** Commit tasks exist for Python, Rust, Go, JavaScript
 and TypeScript (§3); other languages are counted and dropped, and function and
 question tasks are Python only. A run refuses any model name not listed in
-`agent.yaml eval.models` or `eval.cloud.models`. Nothing runs on a schedule; you
-start every run.
+`agent.yaml eval.models` or `eval.cloud.models`. Nothing runs on a schedule
+unless you enable the example timer ([OPERATIONS.md](OPERATIONS.md) §2).
 
 ## 1. Requirements
 

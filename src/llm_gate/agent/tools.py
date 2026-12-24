@@ -505,8 +505,21 @@ def _check_delete(args: dict[str, Any], ctx: ToolContext) -> Decision:
 # -- bash ------------------------------------------------------------------------------
 
 
+_OWN_PREFIXES = ("LLM_GATE_", "BLAZEN_")
+_SECRET_WORDS = ("TOKEN", "KEY", "SECRET", "PASSWORD")
+
+
+def is_secret_var(name: str) -> bool:
+    """A variable a command run by an agent must not see: the listed credentials
+    and every credential of the gateway itself (``LLM_GATE_TOKEN_PREVIOUS``,
+    ``LLM_GATE_TOKEN_SHAREABLE``, … — whatever is added later)."""
+    if name in SECRET_ENV:
+        return True
+    return name.startswith(_OWN_PREFIXES) and any(w in name for w in _SECRET_WORDS)
+
+
 def child_env() -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if k not in SECRET_ENV}
+    env = {k: v for k, v in os.environ.items() if not is_secret_var(k)}
     env.update({"PAGER": "cat", "GIT_PAGER": "cat", "GIT_TERMINAL_PROMPT": "0"})
     return env
 

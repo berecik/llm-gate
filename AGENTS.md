@@ -32,7 +32,7 @@ directories and must not need a network, a GPU or a running gateway.
 
 ## 3. Conventions
 
-- Python 3.11+, standard library plus the dependencies in `pyproject.toml`;
+- Python 3.12+, standard library plus the dependencies in `pyproject.toml`;
   a new dependency needs the maintainer's word.
 - Every source file starts with the SPDX line (`AGPL-3.0-or-later`).
 - Settings are read through `llm_gate.env` (`LLM_GATE_*`) and the YAML

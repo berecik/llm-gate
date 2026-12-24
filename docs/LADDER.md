@@ -303,6 +303,9 @@ The rules hold for ladders. A plain `--cascade` does not read them.
 
 ## 11. Running it from a timer
 
+A hardened example of both units ships with the package
+([OPERATIONS.md](OPERATIONS.md) §2). The shortest form:
+
 ```ini
 # ladder-night.service
 [Service]

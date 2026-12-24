@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# The gateway, as a user service. Copy it to ~/.config/systemd/user/ and read
+# docs/OPERATIONS.md first: the folders and files named here must exist.
+[Unit]
+Description=llm-gate gateway
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/llm-gate
+# site.env: settings without secrets, for every unit (optional). gate.env: the
+# token and the paid keys, mode 0600, for this unit only.
+EnvironmentFile=-%h/.config/llm-gate/site.env
+EnvironmentFile=%h/.config/llm-gate/gate.env
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+
+# Exit 2 = no token or a bad configuration: trying again does not help.
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=2
+# The gateway ends at once on SIGTERM. The commands of the MCP worker tools run in
+# sessions of their own, so the whole control group is stopped.
+KillMode=control-group
+TimeoutStopSec=15
+
+# Everything is read-only but the state and the runtime directory.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+# The state directory (LLM_GATE_STATE_DIR when you moved it, also budget.ledger
+# and rag.yaml store). It must exist. With cascade.mcp.roots add those folders:
+# the worker tools add git worktrees to the projects.
+ReadWritePaths=%h/.local/share/llm-gate
+# GPU slots, the notice spool. Shared with the other units, so never removed.
+RuntimeDirectory=llm-gate
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+ReadWritePaths=%t/llm-gate
+PrivateTmp=yes
+UMask=0077
+LimitCORE=0
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=default.target
