@@ -59,6 +59,8 @@ answers with at most `ladder.max_tasks` tasks:
 * A list with unknown or circular dependencies, repeated ids or too many tasks
   is sent back once with the reason.
 * One task means the job is small: it runs as a plain cascade on your own words.
+  What the planner wrote about it goes into the prompt below them, marked as a
+  planner's view that may be wrong (`planner_note` in the result).
 
 Claude is asked first, on the subscription and then through the API backup if
 you enabled it. When it may not or cannot answer (privacy, `--local-only`,
@@ -71,7 +73,8 @@ and why not somebody higher.
 has ended by now). A task passes only when *all* checks
 pass, so the planner is told to put everything that makes them pass into the
 first task, and every other task is made to wait for it (its `depends_on` in the
-result says so). Your own tasks (§8) get no such dependency.
+result says so). Your own tasks (§8) get no such dependency. The first task's
+prompt carries the output of the failing checks.
 
 ## 3. Running and integrating
 
@@ -179,8 +182,11 @@ shows the ladder, then its cascades (`--json`: the ladder's records only).
   level is `caller` when the tasks were yours);
 * `tasks`: the planner's fields plus `status` (`ok`, `no_change`, `failed`,
   `dropped`: stopped by the time limit, `skipped`: never started), `error`, `started_at_level`, `chain_end`, `attempts`,
-  `cascades`, `rounds`, `by_level`, `files_changed`, `final`, and for a failed
-  or dropped task its `diff`;
+  `cascades`, `rounds`, `by_level`, `files_changed`, `planner_note` (§2), `final` and
+  `final_from` (the worker's last reply and the round it is from,
+  [CASCADE.md](CASCADE.md) §7), `checks` (as they last ran in the task's own worktree,
+  in the shape of `baseline`; the ladder's `checks` do not see a failed task's
+  change), and for a failed or dropped task its `diff`;
 * `levels` (the ladder's own hops), `by_level`, `cost` and `cost_by_route`
   ([CASCADE.md](CASCADE.md) §7), all with every task's; `purpose`;
 * `chain_end`, `privacy`, `checks`, `checks_before`, `checks_source`,

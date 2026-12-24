@@ -117,6 +117,7 @@ DONE = ("ok", "no_change")
 #: Characters of the split prompt for a local planner (a smaller window).
 _LOCAL_SPLIT_CHARS = 24000
 _JOB_CONTEXT_CHARS = 2000
+_PLANNER_NOTE_CHARS = 4000
 #: Files that decide what the checks check.
 _JUDGE = re.compile(
     r"(^|/)(Makefile|pyproject\.toml|package\.json|Cargo\.toml|go\.mod|setup\.cfg|tox\.ini|"
@@ -171,6 +172,7 @@ class Task:
     size: str = "medium"  # small | medium | large
     risk: str = "low"  # low | medium | high
     start_level: str = ""  # "" = by the size
+    planner_note: str = ""  # the planner's own words, when the instruction is the job's
 
 
 def _texts(v: Any) -> list[str]:
@@ -259,9 +261,18 @@ def read_tasks(raw: Any, max_tasks: int) -> list[Task]:
     return parse_tasks(raw, max_tasks)
 
 
-def single_task(job: str, size: str = "medium", risk: str = "low") -> Task:
-    """The whole job as one task: a plain cascade."""
-    return Task("t1", job.strip().splitlines()[0][:120], job.strip(), size=size, risk=risk)
+def single_task(job: str, planned: Task | None = None) -> Task:
+    """The whole job as one task: a plain cascade. ``planned`` is the planner's
+    one task: its words go along with the job, not instead of it."""
+    t = Task("t1", job.strip().splitlines()[0][:120], job.strip())
+    if planned is None:
+        return t
+    note = planned.instruction
+    if not note.startswith(planned.title):
+        note = f"{planned.title}\n{note}"
+    if planned.instruction == t.instruction:
+        note = ""
+    return replace(t, size=planned.size, risk=planned.risk, planner_note=note[:_PLANNER_NOTE_CHARS])
 
 
 def task_prompt(task: Task, tasks: list[Task], job: str, done: list[Task], note: str = "") -> str:
@@ -273,6 +284,11 @@ def task_prompt(task: Task, tasks: list[Task], job: str, done: list[Task], note:
         )
         if done:
             out.append("Already done here:\n" + "\n".join(f"- {t.title}" for t in done))
+    if task.planner_note:
+        out.append(
+            "A planner has read the project and says this about the job. It may be wrong; what "
+            f"is asked for is above:\n{task.planner_note}"
+        )
     if task.files:
         out.append("Files expected to change: " + ", ".join(task.files))
     if note:
@@ -670,6 +686,7 @@ class Ladder:
     result_on_interrupt: bool = False
     #: Work although the checks fail before any work: making them pass is the job.
     fix_baseline: bool = False
+    climb_unchanged: bool = False  # for every task, as in Cascade
 
     def run(self, job: str) -> LadderResult:
         """``job`` may be empty when the caller brings the ``tasks``."""
@@ -720,6 +737,9 @@ class _Outcome:
             "by_level": _merge_levels(r["by_level"] for r in self.results),
             "files_changed": self.files,
             "final": last.get("final", ""),
+            "final_from": last.get("final_from"),
+            # in the task's own worktree; the ladder's are those of the whole result
+            "checks": baseline_report([CheckResult(**c) for c in last.get("checks", [])]),
             # a change that is part of the result is in the ladder's own diff
             "diff": self.diff if self.status in ("failed", "dropped") else "",
         }
@@ -913,7 +933,7 @@ class _Run:
             self.planned_by = {"level": "none", "model": "", "route": "", "why": why}
             tasks = [single_task(self.job)]
         elif len(tasks) == 1:  # small: the job as it was given
-            tasks = [single_task(self.job, tasks[0].size, tasks[0].risk)]
+            tasks = [single_task(self.job, tasks[0])]
         return self.mend_first(tasks)
 
     def mend_first(self, tasks: list[Task]) -> list[Task]:
@@ -1129,6 +1149,9 @@ class _Run:
             "1b" if self.cfg.large_starts_deep and task.size == "large" else "1"
         )
         worker = self.worker
+        if task is self.tasks[0] and not all_pass(self.before):  # it is the repair
+            red = f"These checks fail before any work:\n\n{failure_report(self.before)}"
+            note = f"{red}\n\n{note}" if note else red
         if grow := self.rules.append_only:
             keep = (
                 "To these files you may only add: new files and new lines. Do not delete one, and "
@@ -1167,6 +1190,7 @@ class _Run:
             start_level=level,
             clock=self.clock,
             slot=self.ladder.slot,
+            climb_unchanged=self.ladder.climb_unchanged,
         )
         res: dict[str, Any] | None = None
         error = ""

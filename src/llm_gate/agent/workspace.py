@@ -204,9 +204,12 @@ class Worktree:
                 linked.append(entry)
         return cls(project, Path(os.path.realpath(path)), tree, linked)
 
+    def tree(self) -> str:
+        """The state now, as a tree object."""
+        return snapshot(self.path, exclude=self.linked)
+
     def diff(self) -> tuple[str, list[dict[str, str]]]:
-        after = snapshot(self.path, exclude=self.linked)
-        return tree_diff(self.path, self.base_tree, after)
+        return tree_diff(self.path, self.base_tree, self.tree())
 
     def remove(self) -> None:
         r = git(self.project, "worktree", "remove", "--force", str(self.path), check=False)

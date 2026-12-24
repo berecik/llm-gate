@@ -258,6 +258,44 @@ def test_one_task_is_a_plain_cascade_of_the_job(tmp_path: Path) -> None:
     assert "larger job" not in fake.bodies[0]["messages"][-1]["content"]
 
 
+def test_one_task_keeps_what_the_planner_found(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj")
+    found = task("only", title="The operator is wrong", instruction="See calc.py, line 2.")
+    same = task("only", title="MY JOB", instruction="MY JOB")
+    for planned, note in ((found, "The operator is wrong\nSee calc.py, line 2."), (same, "")):
+        with FakeModel(rules(("MY JOB", tools(FIX)))) as fake:
+            res = ladder(fake, repo, tmp_path, top=[split(planned)]).run("MY JOB").data
+            prompt = fake.bodies[0]["messages"][-1]["content"]
+        assert res["tasks"][0]["planner_note"] == note
+        assert prompt.startswith("MY JOB") and ("A planner has read" in prompt) == bool(note)
+        assert note in prompt
+
+
+def test_the_repair_sees_the_failing_output_from_the_start(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj", checks="cat missing.txt")
+    steps = rules(("DO-a", write("missing.txt", "x\n")), ("DO-b", write("b.txt", "b\n")))
+    with FakeModel(steps) as fake:
+        lad = ladder(fake, repo, tmp_path, top=[split(task("a"), task("b"))])
+        res = lad.run("job").data
+        asked = [str(b["messages"][-1]["content"]) for b in fake.bodies]
+    assert res["status"] == "ok", res
+    (first,), (second,) = ([a for a in asked if k in a] for k in ("DO-a", "DO-b"))
+    assert "These checks fail before any work" in first and "$ cat missing.txt\ncat:" in first
+    assert "before any work" not in second
+
+
+def test_a_failed_task_says_which_checks_fail_and_who_spoke_last(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj", checks="cat missing.txt")
+    with FakeModel(rules(default="The check is wrong.")) as fake:
+        res = ladder(fake, repo, tmp_path, top=[split(task("a"))]).run("job").data
+    (t,) = res["tasks"]
+    assert t["status"] == "failed" and t["final"] == "The check is wrong."
+    assert (t["final_from"]["level"], t["final_from"]["changed"]) == ("1", False)
+    (check,) = t["checks"]
+    assert (check["name"], check["status"]) == ("adds", "fail")
+    assert "missing.txt" in check["output_tail"]
+
+
 def test_red_baseline_is_shown_and_fixed_first(tmp_path: Path) -> None:
     repo = make_repo(tmp_path / "proj")  # the check fails before any work
     with FakeModel(rules(("DO-a", tools(FIX)), ("DO-b", write("b.txt", "b\n")))) as fake:

@@ -795,6 +795,9 @@ class Cascade:
     result_on_interrupt: bool = False
     #: Work although the checks fail before any work: making them pass is the task.
     fix_baseline: bool = False
+    #: A level whose worker says "done" and changed nothing is not asked again: the
+    #: same files fail the same checks. The chain climbs at once.
+    climb_unchanged: bool = False
 
     def __post_init__(self) -> None:
         self.spend = RunSpend(self.cfg.api_max_usd)  # one Cascade = one run
@@ -1088,6 +1091,7 @@ class Cascade:
                     later = [i for i in alive if i > st.level_idx]
                     st.level_idx = later[0] if later else alive[0]
                 level, model = local_levels[st.level_idx]
+                tree = wt.tree()
                 try:
                     with gpu_round(self.slot, deadline):
                         if self.clock() - started > cfg.max_time_s:  # it waited too long
@@ -1108,6 +1112,15 @@ class Cascade:
                     raise _End(level, "the GPU slot was not free", why) from exc
                 st.rounds += 1
                 st.add(wr)
+                # Nothing done in this round, or all of the work taken back.
+                idle = wr.stop_reason == "done" and wt.tree() in (tree, wt.base_tree)
+                if wr.final:
+                    st.final_from = {
+                        "round": st.rounds,
+                        "level": level,
+                        "model": wr.model,
+                        "changed": not idle,
+                    }
                 tuned = tuned or wr.private_weights
                 trace.hop(
                     level=level,
@@ -1165,14 +1178,14 @@ class Cascade:
                     failing = ", ".join(r.name for r in results if not r.ok) or wr.stop_reason
                     st.trail.append(
                         f"round {st.rounds}, level {level} ({wr.model}): {wr.stop_reason}; "
-                        f"failing: {failing}"
+                        f"failing: {failing}" + ("; it changed nothing" if idle else "")
                     )
                     st.prompt = (
                         fix_prompt(results)
                         if checks
                         else "You did not finish the task. Continue it and finish with a summary."
                     )
-                    if st.fails < cfg.escalate_after:
+                    if st.fails < cfg.escalate_after and not (idle and self.climb_unchanged):
                         continue
                     if nxt:
                         st.level_idx, st.fails = nxt[0], 0
@@ -1312,6 +1325,7 @@ class Cascade:
             "exit_code": code,
             "error": error,
             "final": st.final,
+            "final_from": st.final_from,
             "model": st.model,
             "project": str(project),
             "worktree": {"path": str(root), "kept": self.keep_worktree},
@@ -1464,6 +1478,7 @@ class _State:
     gate_lost: bool = False  # the run ended because the gate stayed away
     last_stop: str = ""
     final: str = ""
+    final_from: dict[str, Any] | None = None  # the round that ``final`` is from
     model: str = ""
     tokens_in: int = 0
     tokens_out: int = 0

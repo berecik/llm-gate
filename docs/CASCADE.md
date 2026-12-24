@@ -346,6 +346,9 @@ route; `llm-gate code trace [ID] [--json] [--list]` shows one cascade.
 `final`, `model`, `project`, `worktree`, `files_changed`, `diff`, `commands`,
 `refused`, `refused_by_rule`, `steps`, `tokens`, `tool_calls`, `tool_errors`, `wall_s`) with
 `kind: "cascade"` and the cascade's own fields: `cascade` (the trace id),
+`final_from` (the round that `final` is from: `round`, `level`, `model`, and `changed`:
+`false` when the worker said it was done and that round left the files as they were, or
+as they were before any work; `null` when no worker gave a last reply),
 `levels` (every hop), `by_level` (hops, tokens and dollars per level),
 `chain_end`, `privacy`, `checks`, `baseline`, `checks_before`, `checks_source`, `plan`,
 `review` (`wanted` triggers, `done`), `rounds`, `supervisor_calls`, `cost`

@@ -42,7 +42,7 @@ from llm_gate.agent.generate import (
 )
 from llm_gate.agent.interview import Interview, InterviewError, find_object
 from llm_gate.agent.ladder import LadderConfig
-from llm_gate.agent.new_cli import main, not_reviewed
+from llm_gate.agent.new_cli import main, not_reviewed, summary
 from llm_gate.agent.permissions import Policy, RuleSet
 from llm_gate.agent.settings import agent_config
 from llm_gate.agent.spec import ProjectSpec, SetupStep, load_spec
@@ -452,6 +452,7 @@ def test_the_judge_is_split_in_order() -> None:
         for n, (step, head) in enumerate(zip(steps, want, strict=True), 1):
             assert f"This is part {n} of {len(want)}. Write only this:\n{head}" in step
             assert JUDGE in step and "Do NOT build the features" in step
+        assert ["case-insensitive" in s for s in steps] == [False] * (len(want) - 1) + [True]
 
 
 def test_a_judge_part_that_touches_the_rules_is_done_again(tmp_path: Path) -> None:
@@ -872,6 +873,45 @@ def test_red_acceptance_gets_one_repair(tmp_path: Path) -> None:
     with FakeModel(steps) as fake:
         r = go(fake, tmp_path, spec_of("cli-tool"))
     assert r["error"] == "" and len(r["stages"][4]["runs"]) == 1
+
+
+def test_a_wrong_acceptance_test_is_reported_with_the_workers_words(tmp_path: Path) -> None:
+    wrong = CLI_ACCEPTANCE.replace('"no such file", r.stderr', '"no such file", r.stderr.upper()')
+    judge = {**CLI_JUDGE, "acceptance/test_acceptance.py": wrong}
+    token = "ghp_" + "a1B2" * 9
+    said = f"{'x' * 3000} {token} test_acceptance.py, line 15: upper() must go."
+    built = files(**{"wordtool.py": CLI_BUILT})
+    with FakeModel(script(files(**judge), built, (REPAIR, text(said)))) as fake:
+        gen = generator(fake, tmp_path, spec_of("cli-tool"))
+        gen.cascade_cfg.escalate_after = 2
+        r = gen.run().data
+        asked = [str(b["messages"][-1]["content"]) for b in fake.bodies]
+        first = next(a for a in asked if REPAIR in a and SPLIT not in a)
+    assert by_stage(r)["accept"] == "failed" and r["exit_code"] == 1
+    assert "These checks fail before any work" in first and "AssertionError" in first
+    error = r["error"]
+    assert "changed nothing and says: …" in error and "line 15: upper() must go." in error
+    assert "the tests may be wrong" in error
+    assert "still failing: acceptance (fail)" in error and "FAILED (failures=1)" in error
+    assert "still failing: check" not in error
+    (row,) = r["stages"][4]["tasks"]
+    assert row["rounds"] == 1  # the same level is not asked the same again
+    assert row["final"].endswith("upper() must go.") and len(row["final"]) <= 1501
+    assert row["final_from"]["changed"] is False
+    assert [c["name"] for c in row["failing"]] == ["acceptance"]
+    assert token not in json.dumps(r)
+    lines: list[str] = []
+    summary({**r, "resume": "x"}, lines.append, gen.cascade_cfg)
+    assert "upper() must go." in "\n".join(lines)
+
+
+def test_a_failed_build_is_reported_too(tmp_path: Path) -> None:
+    broken = files(**{"wordtool.py": "import nothing_there\n"})
+    with FakeModel(script(files(**CLI_JUDGE), broken)) as fake:
+        r = go(fake, tmp_path, spec_of("cli-tool"))
+    assert by_stage(r)["build"] == "failed"
+    assert "round 1) says: Done." in r["error"] and "may be wrong" not in r["error"]
+    assert "still failing: check (fail)" in r["error"] and "nothing_there" in r["error"]
 
 
 def test_still_red_fails_and_keeps_the_checks_of_the_build(tmp_path: Path) -> None:

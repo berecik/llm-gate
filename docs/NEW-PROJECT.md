@@ -118,6 +118,18 @@ budget (`cascade.worker.max_steps`), and a review looks at one part at a time.
 A later round mends the whole in one cascade. The gate looks at everything
 together, after each round.
 
+**Wrong acceptance tests** are not found by this gate: a test that fails because a
+helper of its own is wrong is as red as one that fails because nothing is built. The
+judge is told to compare HTTP header names without regard to case, and to add one
+test of its HTTP helpers alone that passes from the start. Nothing checks that it did.
+
+**When `accept` (or `build`) fails**, `error` has the last reply of the worker and
+the end of the output of every check that still fails. A worker that says it is done
+and has changed nothing is named as such (*the worker … changed nothing and says: …*):
+then the tests may be wrong, not the code, and no agent may change them. Read them,
+mend them yourself and use `--resume`. In `accept`, the level of such a worker is not
+asked a second time; the next level still is.
+
 **A formatter's complaint** needs no model. When a red `make check` is the only
 thing the gate finds wrong and the `Makefile` has a target `format`, llm-gate
 runs `make format` itself, once in the stage, and then the whole gate again. It
@@ -268,8 +280,12 @@ SIGHUP; the JSON then has only `version`, `schema`, `kind`, `status`, `stop_reas
   `highest_level` (`0` checks, `1`, `1b`, `2`, `3`; empty when no agent ran),
   `tokens` (`prompt`, `completion`, `total`, of all levels), `tasks` and `runs`.
   `tasks` are those of the stage's ladders: `id`, `title`, `status`
-  ([LADDER.md](LADDER.md) §6), `error`, `rounds`, `highest_level` and `ladder`
-  (the run's id);
+  ([LADDER.md](LADDER.md) §6), `error`, `rounds`, `highest_level`, `ladder`
+  (the run's id), `final` (the end of the worker's last reply), `final_from` (the
+  round it is from; `changed: false` = that worker changed nothing,
+  [CASCADE.md](CASCADE.md) §7) and `failing` (the checks that did not pass at the
+  task's end: `name`, `status`, `output_tail`). Both texts are the last 1500
+  characters, with secrets redacted;
 * `refused`: every tool call of a local agent that the permission rules refused,
   with `tool`, `target`, `reason`, `stage` and `task`. `task` is the id of the
   ladder's task (empty for its split) or the part of the judge. A refused setup

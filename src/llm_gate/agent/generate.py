@@ -94,6 +94,7 @@ from llm_gate.agent.workspace import (
     snapshot,
     tree_diff,
 )
+from llm_gate.knowledge.secrets import redact
 from llm_gate.limits import amount, count
 
 STAGES = ("init", "setup", "judge", "build", "accept", "docs")
@@ -105,6 +106,8 @@ _CHECK_TIMEOUT_S = 900
 #: Characters of a test run that are read for its counts.
 _GATE_OUTPUT = 200_000
 _USABLE = ("ok", "unreviewed")
+#: Characters of a worker's last reply, and of each failing check, in the result.
+_FOUND_CHARS = 1500
 
 LOCKFILES = (
     ("uv.lock", "poetry.lock", "Pipfile.lock", "pdm.lock", "requirements.lock")
@@ -350,7 +353,10 @@ check`. They look at the project from outside: they start the real program or se
 free port, use only commands and requests, and stop them again. They must not import the \
 project's code, so that they can load now. Cover every line of `acceptance` in the \
 specification. Every test's name holds the id of its feature ({ids}), for example \
-`test_{spec.features[0].id}_...`. They must run and FAIL now, because nothing is built.""",
+`test_{spec.features[0].id}_...`. They must run and FAIL now, because nothing is built. \
+HTTP header names are case-insensitive: compare them that way. If the tests read HTTP answers \
+through helpers, add one more test, of the helpers alone, that passes now: it starts a tiny \
+server of its own and gets the status, a header and the body back through them.""",
         ),
     ]
     return [p for p in parts if contracts or p[0] != "the contracts"]
@@ -541,6 +547,47 @@ def only_layout(name: str, before: Path, after: Path) -> bool:
         return False
 
 
+# -- what the workers found ------------------------------------------------------------------
+
+
+def _end_of(text: str) -> str:
+    text = redact(text).strip()
+    return text if len(text) <= _FOUND_CHARS else f"…{text[-_FOUND_CHARS:]}"
+
+
+def _failing(checks: list[dict[str, Any]]) -> list[dict[str, str]]:
+    return [
+        {
+            "name": c["name"],
+            "status": c["status"],
+            "output_tail": _end_of(c.get("output_tail") or c.get("output") or ""),
+        }
+        for c in checks
+        if c["status"] != "pass"
+    ]
+
+
+def findings(res: Mapping[str, Any]) -> str:
+    """What a failed ladder leaves for the person: its worker's last reply and
+    the checks that still fail."""
+    tasks = [t for t in res["tasks"] if t["final"] or t["checks"]]
+    bad = next((t for t in tasks if t["status"] in ("failed", "dropped")), None)
+    task = bad or next((t for t in reversed(tasks) if t["final"]), None)
+    failing = _failing(bad["checks"] if bad else res["checks"])
+    out = []
+    if task and task["final"]:
+        by = task["final_from"]
+        did = "says" if by["changed"] else "changed nothing and says"
+        out.append(
+            f"the worker (task {task['id']}, level {by['level']}, round {by['round']}) {did}: "
+            f"{_end_of(task['final'])}"
+        )
+        if failing and not by["changed"]:
+            out.append("So the tests may be wrong, not the code: read what it says first.")
+    out += [f"still failing: {c['name']} ({c['status']})\n{c['output_tail']}" for c in failing]
+    return "\n".join(out)
+
+
 # -- the generator ---------------------------------------------------------------------------
 
 
@@ -582,6 +629,9 @@ class Stage:
                 "rounds": t["rounds"],
                 "highest_level": highest_level(t["by_level"]),
                 "ladder": res["ladder"],
+                "final": _end_of(t["final"]),
+                "final_from": t["final_from"],
+                "failing": _failing(t["checks"]),
             }
             for t in res.get("tasks") or []
         ]
@@ -851,6 +901,7 @@ class Generator:
                 worktree_link=self.links,
                 protected=protected_paths(self.spec),
                 fix_baseline=red,
+                climb_unchanged=red,
             )
             .run(job)
             .data
@@ -1152,7 +1203,7 @@ class Generator:
                 + ", ".join(self.refused_installs[:5])
                 + " (install them in the project yourself, then use --resume)"
             )
-        return out
+        return f"{out}\n{findings(res)}".rstrip()
 
     def stage_accept(self, stage: Stage) -> None:
         checks_file = self.root / CHECKS_FILE

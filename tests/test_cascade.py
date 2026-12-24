@@ -202,6 +202,38 @@ def test_planted_bug_climbs_1_1b_2_and_stops_at_2(tmp_path: Path) -> None:
     assert res["by_level"]["2"]["hops"] == 1
 
 
+@pytest.mark.parametrize("climb", [False, True])
+def test_a_worker_that_changes_nothing_is_not_asked_twice(tmp_path: Path, climb: bool) -> None:
+    repo = make_repo(tmp_path / "proj")
+    said = "The check is wrong."
+    replies = {"gate_code_fast": [text("no")] * 2, "gate_code": [text(said)] * 2}
+    with FakeModel(by_model(**replies)) as fake:
+        c = cascade(fake, repo, tmp_path)
+        c.climb_unchanged = climb
+        res = c.run("fix add").data
+    levels = ["1", "1b"] if climb else ["1", "1", "1b", "1b"]
+    assert [h["level"] for h in hops(res, "worker")] == levels
+    assert res["status"] == "failed" and res["final"] == said
+    want = {"round": len(levels), "level": "1b", "model": "gate-code", "changed": False}
+    assert res["final_from"] == want
+    # what a supervisor may read says that nothing changed, not what the worker said
+    assert all("it changed nothing" in t and said not in t for t in res["trail"])
+
+
+def test_a_worker_that_changes_something_is_asked_again(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj")
+    wrong = ("edit", {"path": "calc.py", "old_string": "a - b", "new_string": "a * b"})
+    back = ("edit", {"path": "calc.py", "old_string": "a * b", "new_string": "a - b"})
+    fast = [tools(wrong), text("Try this."), tools(back), text("Taken back.")]
+    with FakeModel(by_model(gate_code_fast=fast)) as fake:
+        c = cascade(fake, repo, tmp_path, deep_model="", escalate_after=3)
+        c.climb_unchanged = True
+        res = c.run("fix add").data
+    assert res["rounds"] == 2 and res["diff"] == ""  # all of it undone is nothing, too
+    assert ["it changed nothing" in t for t in res["trail"]] == [False, True]
+    assert res["final_from"]["changed"] is False
+
+
 def test_level_2_changes_go_back_down_to_level_1(tmp_path: Path) -> None:
     repo = make_repo(tmp_path / "proj")
     l2 = FakeSup([Verdict("changes", changes=["calc.py: use + instead of -"])])
