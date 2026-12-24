@@ -335,7 +335,9 @@ llm-gate code -p "add a --verbose flag to the CLI and test it" --output json
 llm-gate code -p - --worktree --output json < task.txt
 ```
 
-Nothing can be asked: an action that would ask is **refused** and listed;
+Nothing can be asked: an action that would ask is **refused** and listed (in a
+project of `llm-gate new` the answer to such a command also names the commands
+that the project's and the run's rules allow);
 the model is told not to try it another way.
 
 **Exit codes**

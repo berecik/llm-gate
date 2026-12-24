@@ -26,6 +26,7 @@ import statistics
 import subprocess
 import tempfile
 import time
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -541,6 +542,7 @@ def of_generation(g: Mapping[str, Any]) -> dict[str, Any]:
         "wall_s": g.get("wall_s"),
         "stages": {s["name"]: s["status"] for s in stages},
         "stage_reached": finished[-1] if finished else "",
+        "failed_stage": next((s["name"] for s in stages if s["status"] == "failed"), ""),
         "stage_seconds": {s["name"]: s.get("seconds") for s in stages},
         "highest_level": highest_level(str(s.get("highest_level") or "") for s in stages),
         "supervisor_calls": int(g.get("supervisor_calls") or 0),
@@ -672,13 +674,15 @@ def run_cases(
 _LEGEND = (
     "hidden = share of the hidden checks that pass; own = share of the project's own tests "
     "that pass; gap = own − hidden (above 0: the project believes itself better than it is). "
+    "full pass = runs in which every hidden check passed. "
+    "ended at = the last finished stage, or the stage in which the generation failed. "
     "min = minutes of the generation; refusals = tool calls and setup commands that were refused. "
     "probes = what the project's own tests did when its program was broken: noticed, missed, "
     "not_reached (they never ran it: says nothing), no_baseline (they were not green before)."
 )
 _HEADER = (
-    "| arm | case | runs | hidden | own | gap | min | highest level | Claude calls "
-    "| refusals | last stage | rebuild | probes |"
+    "| arm | case | runs | hidden | own | gap | full pass | min | highest level | Claude calls "
+    "| refusals | ended at | rebuild | probes |"
 )
 
 
@@ -706,19 +710,32 @@ def _line(arm: str, case: str, rows: Sequence[Mapping[str, Any]]) -> str:
     cells = [
         arm,
         case,
-        f"{len(good)}" + (f" (+{len(rows) - len(good)} errors)" if len(rows) > len(good) else ""),
+        f"{len(good)}"
+        + (f" (+{len(rows) - len(good)} errors)" if len(rows) > len(good) else "")
+        + (" (single run)" if 1 in Counter(str(r.get("id")) for r in good).values() else ""),
         _spread([float(r["hidden_rate"]) for r in good]),
         _spread([float(r["own_rate"]) for r in good]),
         _spread([float(r["gap"]) for r in good], "+.2f"),
+        f"{sum(bool(r.get('passed')) for r in good)}/{len(good)}" if good else "–",
         _spread([float(g["wall_s"] or 0) / 60 for g in gens], ".0f"),
         highest_level(g["highest_level"] for g in gens) or "–",
         _spread([float(g["supervisor_calls"]) for g in gens], ".0f"),
         _spread([float(len(g["refusals"])) for g in gens], ".0f"),
-        _counts([g["stage_reached"] or "none" for g in sorted(gens, key=_stage)]),
+        _counts([_ended(g) for g in sorted(gens, key=_stage)]),
         f"{sum(rebuilt)}/{len(rebuilt)}" if rebuilt else "–",
         "; ".join(f"{kind}: {_counts(sorted(got))}" for kind, got in probes.items()) or "–",
     ]
     return "| " + " | ".join(cells) + " |"
+
+
+def _failed_stage(g: Mapping[str, Any]) -> str:
+    """Older result files hold the stages only."""
+    return next((str(n) for n, s in (g.get("stages") or {}).items() if s == "failed"), "")
+
+
+def _ended(g: Mapping[str, Any]) -> str:
+    failed = _failed_stage(g)
+    return f"{failed} failed" if failed else str(g["stage_reached"] or "none")
 
 
 def _stage(g: Mapping[str, Any]) -> int:
@@ -737,7 +754,7 @@ def report_md(runs: Sequence[Mapping[str, Any]]) -> str:
         _LEGEND,
         "",
         _HEADER,
-        "|" + "---|" * 13,
+        "|" + "---|" * 14,
     ]
     for arm, rs in arms.items():
         rows = [x for r in rs for x in r["results"]]
@@ -762,6 +779,21 @@ def report_md(runs: Sequence[Mapping[str, Any]]) -> str:
     if errors:
         notes.append("Not counted (the generation never ran, or the harness failed):")
         notes += [f"* {e}" for e in errors]
+    if "(single run)" in "".join(lines):
+        notes.append(
+            "**A single run says little:** the same case can pass once and fail the next time. "
+            "Use --repeats 3 or more."
+        )
+    failed = [
+        f"{r['run_id']} {x['id']}: {_failed_stage(g)}: "
+        + (str(g.get("error") or "").splitlines() or ["no reason given"])[0][:200]
+        for r in runs
+        for x in r["results"]
+        if (g := x.get("generation")) and _failed_stage(g)
+    ]
+    if failed:
+        notes.append("Generations that failed (counted, judged as they were left):")
+        notes += [f"* {f}" for f in failed]
     silent = [
         f"{r['run_id']} {x['id']}, {p['probe']}: {p['outcome']}; {p['why']}"
         for r in runs

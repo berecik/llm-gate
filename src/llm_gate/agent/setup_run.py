@@ -22,8 +22,8 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass, field
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -226,6 +226,29 @@ def run_step(step: SetupStep, root: Path, cfg: SetupConfig, deadline: float) -> 
     return _execute(step, cwd, [*_shell(), step.command], child_env(), cfg, deadline)
 
 
+def run_offline(
+    command: str, root: Path, cfg: SetupConfig, deadline: float, *, ro: Iterable[Path] = ()
+) -> SetupResult:
+    """One command in bubblewrap **without** the network, whatever
+    ``cfg.sandbox`` says. Only ``root`` is writable (not its ``.git`` and
+    ``.llm-gate``); ``ro`` are more folders it may read. ``refused`` when there
+    is no bubblewrap."""
+    step = SetupStep(command)
+    if sandbox_backend() != "bwrap":
+        return SetupResult(command, step.cwd, "refused", output="bubblewrap is not there")
+    root, cache, cfg = root.resolve(), _cache(), replace(cfg, sandbox=True)
+    env = {**_sandbox_env(cache, cfg), "XDG_CACHE_HOME": "/tmp/cache"}
+    argv = sandbox.argv(
+        root, ["/bin/bash", "-c", command], ro=[*cfg.dirs(), cache, *ro], env=env, cwd=root
+    )
+    more: list[str] = []
+    for own in (root / ".git", root / ".llm-gate"):
+        if own.exists():
+            more += ["--ro-bind", str(own), str(own)]
+    at = argv.index("--")
+    return _execute(step, root, [*argv[:at], *more, *argv[at:]], None, cfg, deadline)
+
+
 def _execute(
     step: SetupStep,
     cwd: Path,
@@ -374,6 +397,7 @@ __all__ = [
     "drop_nested_repos",
     "missing_programs",
     "refusal",
+    "run_offline",
     "run_setup",
     "run_step",
     "sandbox_argv",

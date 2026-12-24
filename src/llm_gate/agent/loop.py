@@ -49,6 +49,7 @@ from llm_gate.agent.cloud import stays_inside
 from llm_gate.agent.permissions import Decision
 from llm_gate.agent.session import Session, close_open_calls
 from llm_gate.agent.settings import Settings
+from llm_gate.agent.spec import SPEC_FILE
 from llm_gate.agent.tools import (
     Tool,
     ToolContext,
@@ -110,6 +111,9 @@ class Events:
     def ask(self, decision: Decision, tool: str, args: dict[str, Any]) -> str:
         """``"yes"`` (this once), ``"always"`` (this session) or ``"no"``."""
         return "no"
+
+
+_CANNOT_ASK = "needs permission, and headless mode cannot ask"
 
 
 @dataclass(slots=True)
@@ -329,6 +333,25 @@ class Agent:
                 raise _Stop("upstream_error", str(exc)) from exc
 
     # -- tools -------------------------------------------------------------------------
+    def _instead(self, d: Decision) -> str:
+        """In a project of ``llm-gate new``: the commands its rules allow, for
+        the answer to a command that headless mode could not ask about. A deny
+        rule names nothing."""
+        policy = self.ctx.policy
+        if self.interactive or d.kind != "bash" or not d.reason.startswith(_CANNOT_ASK):
+            return ""
+        if not (policy.root / SPEC_FILE).is_file():
+            return ""
+        rules = [r for x in (policy.session, policy.project) for r in x.patterns("allow", "bash")]
+        names = [r for r in dict.fromkeys(rules) if policy.check_bash(r, policy.root).allowed]
+        if not names:
+            return ""
+        return (
+            " Commands you may run here: "
+            + ", ".join(f"`{n}`" for n in names)
+            + " (python3 counts as python; every command of a line must be allowed)."
+        )
+
     def _decide(self, tool: Tool, args: dict[str, Any]) -> Decision:
         if tool.check is None:
             return Decision("allow", "", kind=tool.name)
@@ -340,7 +363,7 @@ class Agent:
             if not self.interactive:
                 return Decision(
                     "deny",
-                    f"needs permission, and headless mode cannot ask: {d.reason}",
+                    f"{_CANNOT_ASK}: {d.reason}",
                     d.parts,
                     d.kind,
                     d.target,
@@ -401,7 +424,7 @@ class Agent:
                         result = ToolResult(
                             f"Error: not permitted — {decision.reason}. Do not try the same "
                             "thing another way; continue without it, or say in your final "
-                            "reply what you could not do.",
+                            "reply what you could not do." + self._instead(decision),
                             ok=False,
                         )
                     else:

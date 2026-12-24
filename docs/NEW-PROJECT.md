@@ -117,6 +117,29 @@ budget (`cascade.worker.max_steps`), and a review looks at one part at a time.
 A later round mends the whole in one cascade. The gate looks at everything
 together, after each round.
 
+**A formatter's complaint** needs no model. When a red `make check` is the only
+thing the gate finds wrong and the `Makefile` has a target `format`, llm-gate
+runs `make format` itself, once in the stage, and then the whole gate again. It
+runs on a copy, in bubblewrap without the network. Without bubblewrap (also on
+macOS) it is skipped, and a notice says so. An agent wrote that target, so its
+result is taken only when every changed file still says the same: Python by its
+syntax tree and comments, YAML and JSON by their data, other languages by their
+tokens without commas, semicolons and parentheses (the weakest of the three). A
+new or deleted file, a changed `Makefile` or anything in `.llm-gate/` discards
+all of it. The stage's `format` and a notice say what happened.
+
+**What agents may run.** `llm-gate new` writes `.llm-gate/permissions.yaml` into
+the project. Besides the shipped rules ([CODING-AGENT.md](CODING-AGENT.md) §3) it
+allows `make smoke`, `make acceptance`, `make format`, `make format-check`,
+`python --version`, `--version` of ruff, black, mypy, flake8 and pytest as `python
+-m …`, `python -m ruff check`, `python -m ruff format` with `--check` or `--diff`,
+and `python -m black` with `--check` or `--diff`. Other `make` targets ask, which
+an unattended agent cannot. The rules stay in the finished project; projects
+made before keep theirs. **`make` targets run code the agent wrote, with your
+rights and outside any sandbox**, as `make check` always did. These rules are
+prefixes (`make format SHELL=…` is allowed too): they keep an agent on its path,
+they do not contain it.
+
 **Leftovers.** After the build, files whose name asks to be removed
 (`…-remove-me…`, `.orig`) and a folder that is there twice (`api/pkg` and
 `api/src/pkg`) are listed under `notices`. Nothing is deleted.
@@ -205,6 +228,8 @@ Exit codes: 0 `ok`, 1 `failed` (also when the gate stays away for `gate_wait_s`,
   `notices`, `wall_s`, `resume`;
 * `stages`, each with `name`, `status` (`ok`, `unreviewed`, `failed`, `done` = in
   an earlier run), `detail`, `seconds` (wall time), `commit`, `rounds`,
+  `format` (the judge's `make format`, above: `{}` when it was not needed, else
+  `ran`, `changed` with the file names, `detail`),
   `highest_level` (`0` checks, `1`, `1b`, `2`, `3`; empty when no agent ran),
   `tokens` (`prompt`, `completion`, `total`, of all levels), `tasks` and `runs`.
   `tasks` are those of the stage's ladders: `id`, `title`, `status`

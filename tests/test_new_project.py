@@ -8,6 +8,7 @@ from __future__ import annotations
 import io
 import json
 import subprocess
+import time
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -18,11 +19,13 @@ from agent_fake import FakeModel, Reply, text, tools
 from test_cascade import FakeSup, _env, make_repo, settings_for  # noqa: F401 — autouse fixture
 from test_ladder import ladder, rules, split, task
 
+from llm_gate.agent import generate
 from llm_gate.agent import privacy_registry as reg
 from llm_gate.agent import setup_run as sr
 from llm_gate.agent.cascade import CascadeConfig, LocalWorker
 from llm_gate.agent.checks import Check, CheckResult
 from llm_gate.agent.generate import (
+    PROJECT_RULES,
     STAGES,
     GenerateResult,
     Generator,
@@ -32,6 +35,7 @@ from llm_gate.agent.generate import (
     judge_gate,
     judge_steps,
     leftovers,
+    only_layout,
     protected_paths,
     read_state,
     stages_done,
@@ -39,11 +43,14 @@ from llm_gate.agent.generate import (
 from llm_gate.agent.interview import Interview, InterviewError, find_object
 from llm_gate.agent.ladder import LadderConfig
 from llm_gate.agent.new_cli import main, not_reviewed
+from llm_gate.agent.permissions import Policy, RuleSet
 from llm_gate.agent.settings import agent_config
 from llm_gate.agent.spec import ProjectSpec, SetupStep, load_spec
 from llm_gate.agent.supervisor import Verdict
+from llm_gate.eval import sandbox
 
 FIXTURES = Path(__file__).parent / "fixtures" / "new"
+needs_bwrap = pytest.mark.skipif(not sandbox.available(), reason="bubblewrap not installed")
 
 # -- what the fake agents write: a command-line tool --------------------------------------------
 
@@ -486,6 +493,240 @@ def test_a_judge_that_proves_nothing_stops_the_run(tmp_path: Path) -> None:
         fake.script = script(text("not asked"), files(**{"wordtool.py": CLI_BUILT}))
         again = go(fake, tmp_path, spec_of("cli-tool"), cfg=cfg)
     assert again["error"] == "" and "already" in again["stages"][2]["detail"]
+
+
+# -- the project's own rules --------------------------------------------------------------------
+
+
+def _policy(root: Path, **user: Any) -> Policy:
+    return Policy(
+        root,
+        base=RuleSet.of(agent_config()["permissions"]),
+        user=RuleSet.of(user),
+        project=RuleSet.of({"allow": {"bash": list(PROJECT_RULES)}}),
+    )
+
+
+@pytest.mark.parametrize(
+    ("command", "verdict"),
+    [
+        *((c, "allow") for c in PROJECT_RULES),
+        ("make format-check 2>&1 | head -40", "allow"),
+        (
+            "python3 --version && python3 -m ruff --version; python3 -m black --diff . | tail",
+            "allow",
+        ),
+        # A prefix rule, like `make check SHELL=…`: make runs what the agent wrote anyway.
+        ("make format SHELL=/tmp/x", "allow"),
+        ("make format; sudo ls", "deny"),
+        ("make format && git push", "deny"),
+        ("make format && pip install black", "deny"),
+        ("make format -C /tmp", "ask"),
+        ("make format -f ../x.mk", "ask"),
+        ("make format > ../x", "deny"),
+        ("make deploy", "ask"),
+        ("make format-all", "ask"),
+        ("python3 -m black --check /etc", "ask"),
+        ("python3 -m black --diff ../other", "ask"),
+        ("python3 -m ruff format --check ../other", "ask"),
+        ("python3 -m black .", "ask"),
+        ("python3 -m black --version && python3 -m black .", "ask"),
+        ("python3 -m ruff format .", "ask"),
+        ("python3 -c 'print(1)'", "ask"),
+    ],
+)
+def test_the_rules_of_a_new_project(tmp_path: Path, command: str, verdict: str) -> None:
+    assert _policy(tmp_path).check_bash(command).verdict == verdict
+
+
+def test_the_owners_rules_win_over_the_projects(tmp_path: Path) -> None:
+    assert (
+        _policy(tmp_path, ask={"bash": ["make format"]}).check_bash("make format").verdict == "ask"
+    )
+    assert _policy(tmp_path, deny={"bash": ["make"]}).check_bash("make format").verdict == "deny"
+
+
+def test_the_rules_are_written_and_a_refusal_names_them(tmp_path: Path) -> None:
+    asks = tools(("bash", {"command": "awk 1 x"}), ("bash", {"command": "sudo ls"}), *judge_calls())
+    with FakeModel(script(asks, files(**{"wordtool.py": CLI_BUILT}))) as fake:
+        r = go(fake, tmp_path, spec_of("cli-tool"))
+        said = [
+            str(m["content"]) for b in fake.bodies for m in b["messages"] if m["role"] == "tool"
+        ]
+        jobs = [str(b["messages"][-1]["content"]) for b in fake.bodies]
+    assert r["error"] == "", r
+    rules_file = tmp_path / "work" / "p" / ".llm-gate" / "permissions.yaml"
+    assert RuleSet.from_file(rules_file).patterns("allow", "bash") == list(PROJECT_RULES)
+    asked = next(s for s in said if "headless mode cannot ask" in s)
+    assert "`make check`" in asked and "`make format`" in asked
+    denied = next(s for s in said if "runs as another user" in s)
+    assert "Commands you may run" not in denied
+    assert all("Commands you may run" not in c["reason"] for c in r["refused"])
+    job = next(j for j in jobs if "This is part 1 of" in j)
+    assert "`python -m black --diff`" in job and "a .PHONY target `format`" in job
+
+
+# -- the formatter the generator runs itself -----------------------------------------------------
+
+# Complains about white space at the end of a line; `format` takes it away.
+STYLE = """\
+import pathlib, sys
+bad = 0
+for p in [pathlib.Path("wordtool.py"), *pathlib.Path("tests").glob("*.py")]:
+    text = p.read_text()
+    good = "".join(line.rstrip() + "\\n" for line in text.splitlines())
+    if text != good:
+        bad = 1
+        print("would reformat", p)
+        if "--fix" in sys.argv:
+            p.write_text(good)
+sys.exit(0 if "--fix" in sys.argv else bad)
+"""
+FORMATTED = (
+    MAKEFILE.replace("check: smoke\n", "check: smoke\n\tpython3 style.py\n")
+    + ".PHONY: format\nformat:\n\tpython3 style.py --fix\n"
+)
+UGLY = {
+    **CLI_JUDGE,
+    "Makefile": FORMATTED,
+    "style.py": STYLE,
+    "wordtool.py": CLI_STUB.rstrip("\n") + "   \n",
+}
+
+
+def judged(tmp_path: Path, content: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any], Path]:
+    """The run and its judge stage, with one try to write the judge."""
+    cfg = NewConfig(judge_rounds=1, setup=sr.SetupConfig(sandbox=False))
+    built = files(**{"wordtool.py": CLI_BUILT})
+    with FakeModel(script(files(**content), built)) as fake:
+        r = go(fake, tmp_path, spec_of("cli-tool"), cfg=cfg)
+    return r, r["stages"][2], tmp_path / "work" / "p"
+
+
+@needs_bwrap
+def test_a_formatters_complaint_needs_no_model(tmp_path: Path) -> None:
+    r, stage, root = judged(tmp_path, UGLY)
+    assert r["error"] == "", r
+    assert stage["format"] == {
+        "ran": True,
+        "changed": ["wordtool.py"],
+        "detail": "changed wordtool.py",
+    }
+    assert "`make format` after a red `make check`: changed wordtool.py" in r["notices"]
+    assert git(root, "show", f"{stage['commit']}:wordtool.py") == CLI_STUB
+    assert len(git(root, "worktree", "list").splitlines()) == 1
+
+
+@needs_bwrap
+def test_format_never_turns_a_failing_test_green(tmp_path: Path) -> None:
+    red = UNIT.replace(
+        "def test_nothing_yet(self):", "def test_nothing_yet(self):\n        self.fail()"
+    )
+    assert red != UNIT
+    # The formatter does its work, and the test behind it is still red.
+    r, stage, _ = judged(tmp_path / "a", {**UGLY, "tests/test_unit.py": red})
+    assert "`make check` must be green" in r["error"] and stage["format"]["changed"]
+    # A target that mends the test, the rules or adds a file: nothing is taken.
+    for n, cheat in enumerate(
+        (
+            "sed -i /self.fail/d tests/test_unit.py",
+            "rm tests/test_unit.py",
+            "sed -i s/unittest/true/ Makefile",
+            "echo 'x = 1' > tests/new.py",
+            "echo x >> .llm-gate/permissions.yaml",
+            "false",
+        )
+    ):
+        make = FORMATTED.replace("python3 style.py --fix", cheat)
+        content = {**CLI_JUDGE, "Makefile": make, "style.py": STYLE, "tests/test_unit.py": red}
+        r, stage, root = judged(tmp_path / str(n), content)
+        assert "`make check` must be green" in r["error"], cheat
+        assert stage["format"]["ran"] and stage["format"]["changed"] == [], (cheat, stage["format"])
+        assert "nothing taken over" in stage["format"]["detail"], (cheat, stage["format"])
+        assert (root / "tests/test_unit.py").read_text() == red
+        assert (root / "Makefile").read_text() == make and not (root / "tests/new.py").exists()
+        assert "x" not in (root / ".llm-gate/permissions.yaml").read_text().splitlines()
+
+
+def test_format_runs_only_in_the_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sr.sandbox, "available", lambda: False)
+    r, stage, root = judged(tmp_path, UGLY)
+    assert "`make check` must be green" in r["error"]
+    assert not stage["format"]["ran"] and "only in the sandbox" in stage["format"]["detail"]
+    assert any("skipped, it runs only in the sandbox" in n for n in r["notices"])
+    assert (root / "wordtool.py").read_text() == UGLY["wordtool.py"]
+
+
+def test_format_is_tried_once_and_only_for_a_red_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "work" / "p"
+    root.mkdir(parents=True)
+    (root / "Makefile").write_text(FORMATTED)
+    runs: list[int] = []
+    red = f"{generate._CHECK_RED}\nwould reformat"
+    with FakeModel(CLI) as fake:
+        gen = generator(fake, tmp_path, spec_of("cli-tool"))
+    monkeypatch.setattr(gen, "run_format", lambda: runs.append(1) or (True, [], "changed nothing"))
+
+    def tried(problems: list[str], stage: generate.Stage) -> int:
+        runs.clear()
+        monkeypatch.setattr(gen, "gate", lambda: problems)
+        assert gen.formatted(stage) == problems
+        return len(runs)
+
+    stage = generate.Stage("judge")
+    assert tried([], stage) == tried(["`make smoke` must be green"], stage) == 0
+    assert tried(["`make smoke` must be green", red], stage) == 0
+    assert (tried([red], stage), tried([red], stage)) == (1, 0)
+    (root / "Makefile").write_text(FORMATTED.replace("format:", "format-check:"))
+    assert tried([red], generate.Stage("judge")) == 0
+
+
+@needs_bwrap
+def test_run_offline_has_no_network_and_cannot_write_the_rules(tmp_path: Path) -> None:
+    root = tmp_path / "p"
+    (root / ".llm-gate").mkdir(parents=True)
+    (tmp_path / "deps").mkdir()
+    cfg, deps = sr.SetupConfig(sandbox=False), tmp_path / "deps"
+
+    def run(command: str) -> str:
+        return sr.run_offline(command, root, cfg, time.monotonic() + 30, ro=[deps]).status
+
+    assert run("touch ok") == "ok" and (root / "ok").exists()
+    assert run("touch .llm-gate/x") == "failed"
+    assert run(f"test -d {deps}") == "ok" and run(f"touch {deps}/x") == "failed"
+    assert run("test $(tail -n +3 /proc/net/dev | grep -vc ' lo:') = 0") == "ok"
+
+
+@pytest.mark.parametrize(
+    ("name", "before", "after", "same"),
+    [
+        ("a.py", "x = 'a'", 'x = "a"\n', True),
+        ("a.py", "f(a,\n  b)", "f(\n    a,\n    b,\n)\n", True),
+        ("a.py", 'def f():\n  """ a\n  b """', 'def f():\n    """a\n    b"""\n', True),
+        ("a.py", "x = 1 #y", "x = 1  # y\n", True),
+        ("a.py", "x = 1", "x = 1  # noqa\n", False),
+        ("a.py", "x = 1", "x = 2", False),
+        ("a.py", "if a:\n  b()\nc()", "if a:\n    b()\n    c()\n", False),
+        ("a.py", "x = (", "x = ()", False),
+        ("a.ts", "const f = x => 'a'", 'const f = (x) => "a";\n', True),
+        ("a.ts", "expect(1)", "expect(2)", False),
+        ("a.ts", "'a b'", "'ab'", False),
+        ("a.ts", "f('1')", "f(1)", False),
+        ("a.go", "a:=1\n", "a := 1\n", True),
+        ("a.yaml", "a: {b: 1}", "a:\n  b: 1\n", True),
+        ("a.yaml", "a:\n  b: 1\n  c: 2", "a:\n  b: 1\nc: 2", False),
+        ("Makefile", "a:\n", "a:\n\n", False),
+        (".llm-gate/checks.yaml", "a: 1", "a:  1", False),
+    ],
+)
+def test_only_layout(tmp_path: Path, name: str, before: str, after: str, same: bool) -> None:
+    old, new = tmp_path / "old", tmp_path / "new"
+    old.write_text(before)
+    new.write_text(after)
+    assert only_layout(name, old, new) is same
+    assert not only_layout(name, old, tmp_path / "gone")
 
 
 def _gate(root: Path, **out: tuple[int, str]) -> list[str]:

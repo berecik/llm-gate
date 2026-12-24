@@ -331,6 +331,7 @@ def test_a_failed_generation_is_judged_as_it_is(tmp_path: Path) -> None:
     fake = FakeNew({"x.txt": ""}, status="failed", error="setup: no", stages=stages)
     r = one(tmp_path, fake, probes=True)
     assert (r["hidden_rate"], r["own_rate"], r["error"]) == (0.0, 0.0, "")
+    assert r["generation"]["failed_stage"] == "setup"
     assert r["generation"]["stage_reached"] == "init" and r["rebuild"]["ok"] is None
     assert set(probes(r).values()) == {"no_baseline"}
     assert "was green before" in r["probes"][0]["why"]
@@ -647,6 +648,31 @@ def test_result_file_and_report(
     text = generate.report_md(docs)
     assert "differ in cases" in text and "Incomplete runs" in text and "harness: x" in text
     assert "1 (+1 errors)" in text
+
+
+def test_the_report_shows_failures_and_single_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    docs = rows(tmp_path, monkeypatch)
+    names = {"init": "ok", "setup": "ok", "judge": "failed"}
+    failed = generate.of_generation(
+        {
+            "error": "judge: not good enough\nmore",
+            "stages": [{"name": n, "status": s} for n, s in names.items()],
+        }
+    )
+    assert (failed["stage_reached"], failed["failed_stage"]) == ("setup", "judge")
+    del failed["failed_stage"]  # a result file of before
+    docs[0]["results"][0]["generation"] = failed
+    docs[1]["results"][0]["passed"] = True
+    text = generate.report_md(docs)
+    (line,) = [x for x in text.splitlines() if x.startswith("| fast")]
+    assert "| echo | 2 | 0.75 [0.50–1.00] | 1.00 | +0.50 | 1/2 |" in line
+    assert "| init, judge failed |" in line.replace(" ×1", "") and "single run" not in text
+    assert f"{docs[0]['run_id']} echo: judge: judge: not good enough" in text and "more" not in text
+    text = generate.report_md(docs[:1])
+    assert "| echo | 1 (single run) |" in text and "| 0/1 |" in text and "| judge failed |" in text
+    assert "A single run says little" in text
 
 
 def test_a_crash_and_a_stop_keep_the_finished_cases(

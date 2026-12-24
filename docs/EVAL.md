@@ -456,13 +456,16 @@ without a network, each step on a restored copy of the finished project:
    program (`go run .`) gets a wrapper that is broken for the arguments of the
    command only.
 
-**Result files** are those of §6, one per arm and repeat, with `set: generate`
-and without a `lock_id`. `taskset_sha` is a hash of the cases; `report` warns when
+**Result files** are those of §6, one per arm and repeat, with `set: generate` and
+without a `lock_id`. `taskset_sha` is a hash of the cases; `report` warns when
 runs differ in it, in the privacy class or in the limits. Each result adds
 `hidden`, `own`, `gap`, `rebuild`, `probes` and `generation` (status, stages and
-their seconds, `stage_reached`, `highest_level`, `supervisor_calls`, `refusals`,
-`wall_s`). The table shows the outcomes of each kind of probe, and under it why
-a probe said nothing. A generation that never started, or a failure of the harness, is an
+their seconds, `stage_reached` (the last finished one), `failed_stage`,
+`highest_level`, `supervisor_calls`, `refusals`, `wall_s`). The table shows how
+many runs passed every hidden check (`full pass`), the stage in which a generation
+failed (`ended at`, with the reason under the table), a mark on a case with a
+single run, the outcomes of each kind of probe, and under it why a probe said
+nothing. A generation that never started, or a failure of the harness, is an
 `error` and is left out of the means.
 
 ### A case
@@ -511,6 +514,8 @@ running state, so a check must make the data it looks at.
   which need packages from the network, have not been run by the benchmark.
 * **Five tiny cases prove little.** They can show that something is broken, not
   that generated projects are good. With three repeats, look at the [min–max].
+  A single run proves less still: `csv-sum` passed everything once and failed
+  in the judge stage the next time.
 * Hidden checks cover only what the specification fixes: behaviour from outside.
   Code quality, security, the look of the page and what its script does in a
   browser are not judged. Loading compares words, so whether the text really says

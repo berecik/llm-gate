@@ -22,12 +22,16 @@ repository (never pushed); ``--resume`` goes on after the last one:
 
 from __future__ import annotations
 
+import ast
+import io
 import itertools
 import json
 import os
 import re
+import secrets
 import subprocess
 import time
+import tokenize
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -65,6 +69,7 @@ from llm_gate.agent.setup_run import (
     SetupConfig,
     dependency_dirs,
     drop_nested_repos,
+    run_offline,
     run_setup,
     run_step,
     stale_sources,
@@ -72,7 +77,14 @@ from llm_gate.agent.setup_run import (
 from llm_gate.agent.spec import SPEC_FILE, ProjectSpec
 from llm_gate.agent.supervisor import Supervisor
 from llm_gate.agent.trace import LEVELS
-from llm_gate.agent.workspace import _GIT_ID, WorkspaceError, git, snapshot, tree_diff
+from llm_gate.agent.workspace import (
+    _GIT_ID,
+    WorkspaceError,
+    Worktree,
+    git,
+    snapshot,
+    tree_diff,
+)
 
 STAGES = ("init", "setup", "judge", "build", "accept", "docs")
 RESULT_VERSION = 1
@@ -174,6 +186,24 @@ def count_tests(output: str) -> tuple[int, int]:
 SMOKE = Check("smoke", "make smoke", _CHECK_TIMEOUT_S)
 CHECK = Check("check", "make check", _CHECK_TIMEOUT_S)
 ACCEPTANCE = Check("acceptance", "make acceptance", _CHECK_TIMEOUT_S)
+FORMAT = "make format"
+_FORMAT_TIMEOUT_S = 300.0
+_CHECK_RED = "`make check` must be green before the features are built:"
+#: What a generated project's own rules allow: prefixes, like every rule. They
+#: lift no deny. No ``make *``: later targets (a deployment) are not meant.
+PROJECT_RULES = (
+    SMOKE.command,
+    ACCEPTANCE.command,
+    FORMAT,
+    "make format-check",
+    "python --version",
+    *(f"python -m {tool} --version" for tool in ("ruff", "black", "mypy", "flake8", "pytest")),
+    "python -m ruff check",
+    "python -m ruff format --check",
+    "python -m ruff format --diff",
+    "python -m black --check",
+    "python -m black --diff",
+)
 
 
 def judge_gate(
@@ -225,9 +255,7 @@ def judge_gate(
             "service), and the test runner's own summary must be in the output"
         )
     if not check.ok:
-        out.append(
-            f"`make check` must be green before the features are built:\n{check.output[-3000:]}"
-        )
+        out.append(f"{_CHECK_RED}\n{check.output[-3000:]}")
     passed, failed = count_tests(acceptance.output)
     if acceptance.ok:
         out.append(
@@ -261,7 +289,12 @@ _INSTALLED = (
     "something that is not there, do without it or say so in your final reply.\n"
     ".venv and node_modules may be links to a shared folder: never change what is in them, and "
     "use the tools in them directly (`.venv/bin/python -m pytest`, `npm test`), not commands "
-    "that synchronise first (`uv run` needs --no-sync)."
+    "that synchronise first (`uv run` needs --no-sync).\n"
+    "Nobody can be asked for permission. Besides tools that only read (`ls`, `cat`, `grep`, "
+    "`git diff`), these commands run: "
+    + ", ".join(f"`{c}`" for c in (CHECK.command, *PROJECT_RULES))
+    + ". python3 counts as python. Every command of a line must be allowed; `| head` and "
+    "`| tail` are."
 )
 
 
@@ -276,7 +309,10 @@ def _judge_parts(spec: ProjectSpec) -> list[tuple[str, str]]:
 A root Makefile with the targets `check` (formatters in check mode, linters, type checkers, \
 the unit tests and the smoke tests of every service), `smoke` and `acceptance`, all three \
 declared .PHONY (folders have the same names). No target may hide an exit code or cut a test \
-runner's summary.""",
+runner's summary. Put into `check` only tools that are installed: see which with their \
+`--version`. If it has a formatter in check mode, add a .PHONY target `format` that lets the \
+same formatter rewrite the same files and does nothing else; both leave .llm-gate/ out. Run \
+`make format` when the formatter complains.""",
         ),
         (
             "the smoke tests",
@@ -421,6 +457,56 @@ def leftovers(names: list[str]) -> list[str]:
     return out
 
 
+# -- did a formatter only format? ------------------------------------------------------------
+
+_TOKEN = re.compile(
+    r""""(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`|\w+|[^\w\s]""", re.DOTALL
+)
+_DOCUMENTED = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+def _python_meaning(text: str) -> tuple[str, list[str]]:
+    """The syntax tree (white space in docstrings does not count) and the comments."""
+    tree = ast.parse(text)
+    for node in ast.walk(tree):
+        if isinstance(node, _DOCUMENTED) and node.body and isinstance(node.body[0], ast.Expr):
+            doc = node.body[0].value
+            if isinstance(doc, ast.Constant) and isinstance(doc.value, str):
+                doc.value = " ".join(doc.value.split())
+    found = tokenize.generate_tokens(io.StringIO(text).readline)
+    comments = [t.string.lstrip("# ").rstrip() for t in found if t.type == tokenize.COMMENT]
+    return ast.dump(tree), comments
+
+
+def _meaning(name: str, text: str) -> Any:
+    suffix = Path(name).suffix
+    if suffix in (".py", ".pyi"):
+        return _python_meaning(text)
+    if suffix in (".yaml", ".yml", ".json"):
+        return repr(list(yaml.safe_load_all(text)))
+    # Any other language: its tokens, without what formatters add and drop.
+    tokens = (t for t in _TOKEN.findall(text) if t not in (",", ";", "(", ")"))
+    return [
+        ("text", t[1:-1].replace("\\", "")) if t[0] in "\"'`" and len(t) > 1 else t for t in tokens
+    ]
+
+
+def only_layout(name: str, before: Path, after: Path) -> bool:
+    """Whether a changed file says the same as before. The project's `format`
+    target is written by an agent, so it could just as well mend a test."""
+    if Path(name).name in ("Makefile", "GNUmakefile", "makefile") or name.startswith(".llm-gate/"):
+        return False
+    if not all(p.is_file() and not p.is_symlink() for p in (before, after)):
+        return False
+    if before.stat().st_mode != after.stat().st_mode:
+        return False
+    try:
+        old, new = (p.read_text(encoding="utf-8") for p in (before, after))
+        return bool(_meaning(name, old) == _meaning(name, new))
+    except (ValueError, SyntaxError, tokenize.TokenError, yaml.YAMLError, RecursionError):
+        return False
+
+
 # -- the generator ---------------------------------------------------------------------------
 
 
@@ -442,6 +528,8 @@ class Stage:
     )
     tasks: list[dict[str, Any]] = field(default_factory=list)  # of its ladders
     runs: list[dict[str, Any]] = field(default_factory=list)
+    # The judge's `make format`: {} = not tried, else ran, changed, detail.
+    format: dict[str, Any] = field(default_factory=dict)
 
     def add(self, res: Mapping[str, Any]) -> None:
         """Count one cascade or ladder."""
@@ -761,7 +849,7 @@ class Generator:
         write_state(self.root, {"approved": self.approved, "ran": []})
         (self.root / ".gitignore").write_text(GITIGNORE, encoding="utf-8")
         (self.root / SPEC_FILE).write_text(self.spec.to_yaml(), encoding="utf-8")
-        rules = {"allow": {"bash": [SMOKE.command, ACCEPTANCE.command]}}
+        rules = {"allow": {"bash": list(PROJECT_RULES)}}
         (own / "permissions.yaml").write_text(yaml.safe_dump(rules), encoding="utf-8")
 
     def stage_setup(self, stage: Stage) -> None:
@@ -808,7 +896,7 @@ class Generator:
             self.notices.append("setup left no lock file: the dependencies' versions are not fixed")
 
     def stage_judge(self, stage: Stage) -> None:
-        problems = [] if not (self.root / "Makefile").is_file() else self.gate()
+        problems = [] if not (self.root / "Makefile").is_file() else self.formatted(stage)
         if (self.root / "Makefile").is_file() and not problems:
             stage.detail = "the judge was there already"
         else:
@@ -817,6 +905,52 @@ class Generator:
 
     def gate(self) -> list[str]:
         return judge_gate(self.root, self.spec, self.checks)
+
+    def formatted(self, stage: Stage) -> list[str]:
+        """The gate. When a red `make check` is all that is wrong and the
+        project has a `format` target, that runs once and the gate looks again:
+        no model is needed to add a blank line."""
+        problems = self.gate()
+        text = (self.root / "Makefile").read_text(encoding="utf-8", errors="replace")
+        if (
+            stage.format
+            or len(problems) != 1
+            or not problems[0].startswith(_CHECK_RED)
+            or "format" not in _MAKE_TARGET.findall(text)
+        ):
+            return problems
+        try:
+            ran, changed, detail = self.run_format()
+        except (WorkspaceError, OSError, ValueError, subprocess.SubprocessError) as exc:
+            ran, changed, detail = False, [], f"failed: {exc}"
+        stage.format = {"ran": ran, "changed": changed, "detail": detail}
+        said = f"`{FORMAT}` after a red `make check`: {detail}"
+        self.notices.append(said)
+        self.say(f"      {said}")
+        return self.gate() if changed else problems
+
+    def run_format(self) -> tuple[bool, list[str], str]:
+        """(ran, files changed, what happened). It runs in a copy, in the
+        sandbox without a network; only pure layout changes are taken over."""
+        links = [(self.root / d).resolve() for d in self.links]
+        tree = Worktree.create(self.root, f"format-{secrets.token_hex(6)}", self.links)
+        try:
+            deadline = min(self.deadline, time.monotonic() + _FORMAT_TIMEOUT_S)
+            res = run_offline(FORMAT, tree.path, self.cfg.setup, deadline, ro=links)
+            if res.status == "refused":
+                return False, [], f"skipped, it runs only in the sandbox: {res.output}"
+            if res.status != "ok":
+                return True, [], f"{res.status}, nothing taken over: {res.output[-300:]}"
+            diff, files = tree.diff()
+            names = [f["path"] for f in files]
+            if other := [n for n in names if not only_layout(n, self.root / n, tree.path / n)]:
+                why = f"it changed more than the layout of {', '.join(other[:5])}"
+                return True, [], f"nothing taken over: {why}"
+            if err := apply_diff(self.root, diff):
+                return True, [], f"its change cannot be applied: {err}"
+            return True, names, f"changed {', '.join(names)}" if names else "changed nothing"
+        finally:
+            tree.remove()
 
     def write_judge(self, stage: Stage, problems: list[str]) -> None:
         """The first round writes the parts one by one; a later one mends the
@@ -845,7 +979,7 @@ class Generator:
                 steps = steps[1:]
             if refused:
                 continue
-            problems = self.gate()
+            problems = self.formatted(stage)
             if not problems:
                 return
         raise StageError(
@@ -930,6 +1064,7 @@ class Generator:
 
 __all__ = [
     "NEW_SCHEMA",
+    "PROJECT_RULES",
     "STAGES",
     "GenerateResult",
     "Generator",
@@ -939,6 +1074,7 @@ __all__ = [
     "docs_problems",
     "highest_level",
     "judge_gate",
+    "only_layout",
     "protected_paths",
     "read_state",
     "stages_done",
