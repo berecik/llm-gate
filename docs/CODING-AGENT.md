@@ -277,6 +277,7 @@ know it or none of its upstreams answers before the first byte (404, 408,
 429, 5xx, refused connection), the `fallback_models` (`gate-code`) in turn;
 the one that answered is kept for the session. A stream that breaks after it
 started is asked again (`stream_retries`); nothing of that turn has run.
+A gate that is away altogether is waited for first (`gate_wait_s`, §8).
 
 ## 6. Sessions
 
@@ -342,7 +343,7 @@ the model is told not to try it another way.
 | Code | Stop |
 |---|---|
 | 0 | done |
-| 1 | the gate or the model failed (`upstream_error`) |
+| 1 | the gate or the model failed (`upstream_error`), or the gate was away and did not come back (`gate_unreachable`, §8) |
 | 2 | bad options or configuration (no token, unknown session, `--worktree` outside git) |
 | 3 | done, but one or more actions were refused (the result may be incomplete) |
 | 4 | step limit (`max_steps`) |
@@ -358,7 +359,8 @@ the model is told not to try it another way.
   "session": "20261223-101204-3fa2c1",
   "status": "ok",                    // ok | incomplete (exit 3-6) | error
   "stop_reason": "done",             // done | max_steps | time_limit | context_full |
-                                     // upstream_error | empty_reply | interrupted | usage
+                                     // upstream_error | gate_unreachable | empty_reply |
+                                     // interrupted | usage
   "exit_code": 0,
   "error": "",
   "final": "Added divide() …",       // the model's last answer
@@ -411,6 +413,7 @@ file in `/etc/llm-gate/` or `~/.config/llm-gate/` overrides what it lists.
 | `gate_urls` | `[]` | tried in order (probed when more than one); `LLM_GATE_URL` wins; empty = `http://127.0.0.1:<llm.yaml gateway.port>` |
 | `token_file` | `""` | a `KEY=VALUE` file holding `LLM_GATE_TOKEN`, used when the variable is not set (read as data; `chmod 600`) |
 | `probe_timeout_s`, `check_timeout_s` | 3, 300 | per address probed; `--claude --check` |
+| `gate_wait_s` | 120 | how long a gate that is away is waited for, see below; 0 = not at all |
 | `claude.command`, `claude.models` | `claude`, `{}` | the Claude Code executable (launcher and cascade); the launcher's model roles |
 | `model`, `fallback_models` | `gate-code-fast`, `[gate-code]` | served model names |
 | `temperature` | `null` | the server's default |
@@ -429,6 +432,36 @@ Environment: `LLM_GATE_URL`, `LLM_GATE_TOKEN` (legacy `BLAZEN_GATEWAY_TOKEN`;
 the token is never read from a YAML file, only from the variable or the
 `token_file`), `LLM_GATE_PERMISSIONS` (the
 per-user rules file), `LLM_GATE_STATE_DIR`, `NO_COLOR`.
+
+**A gate that is away** (`gate_wait_s`). A restart of the gate does not end a
+run: the agent waits, asks with growing pauses (up to 5 s), and sends the
+request again. Standard error gets one line when the wait starts and one when
+the gate is back. "Away" is exactly this:
+
+* the connection is refused, there is no route to the host, or the connection
+  attempt gets no answer (`timeouts.connect_s`);
+* the connection is closed or reset before any byte of an answer;
+* a bare 502 or 503 of a proxy in front of the gate: no `X-LLM-Gate-*` header
+  and no JSON `error`, which the gate's own errors have.
+
+A slow model (`first_byte_s`, `idle_s`), a 504, an error the gate words itself, an
+unknown host name and a refused token are not this case and are handled as ever.
+
+* Every round tries the address in use, then the others of `gate_urls`; another
+  one is taken only if it lists the model. At the start, an address that
+  answers without the model is used when the others stay away for the whole time.
+* An answer that broke off **after it had begun** is never continued. The whole
+  turn is asked again (`limits.stream_retries`), nothing of the cut answer has
+  run or is kept; that new request waits for the gate like any other.
+* A request that Claude may answer for money is sent again only when the
+  connection was never made, so that nothing is paid twice.
+* A request that ends the connection every time is sent four times in all, then
+  it fails as `upstream_error`: that gate is not away.
+* The bound holds for each absence. The time waited does not count towards
+  `limits.max_wall_s` or `cascade.worker.max_time_s`.
+
+After the bound the run ends with `gate_unreachable` (exit code 1); no fallback
+model is tried, they are behind the same gate.
 
 ## 9. Using it from another program
 

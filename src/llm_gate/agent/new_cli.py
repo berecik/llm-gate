@@ -28,6 +28,7 @@ from llm_gate.agent.cascade import (
     file_class,
     served_models,
 )
+from llm_gate.agent.client import GateAway
 from llm_gate.agent.generate import (
     RESULT_VERSION,
     GenerateResult,
@@ -262,7 +263,7 @@ class NewCommand:
         """The deep local model, then the fast one; only what the gate serves."""
         c = self.cascade_cfg
         wanted = list(dict.fromkeys(m for m in (c.deep_model, c.fast_model) if m))
-        served = served_models(self.settings)
+        served = served_models(self.settings, models=wanted)
         got = [m for m in wanted if served is None or m in served]
         if not got:
             raise Usage(f"the gate serves none of the local models {', '.join(wanted)}")
@@ -450,6 +451,8 @@ def main(
         got = NewCommand(args, s, term, interactive, **parts).run()
     except (Usage, SpecError, InterviewError, SetupError, WorkspaceError, ValueError) as exc:
         return _usage(str(exc), args.output, out)
+    except GateAway as exc:
+        return _usage(str(exc), args.output, out, "failed")
     except Quit:
         term.say("Nothing was created." if not args.resume else "Nothing was changed.")
         return CASCADE_EXIT["failed"]
@@ -472,13 +475,13 @@ def main(
     return got.exit_code
 
 
-def _usage(message: str, output: str, out: TextIO) -> int:
-    code = CASCADE_EXIT["usage"]
+def _usage(message: str, output: str, out: TextIO, reason: str = "usage") -> int:
+    code = CASCADE_EXIT[reason]
     if output == "json":
         row = {
             "version": RESULT_VERSION,
             "kind": "new",
-            "status": "error",
+            "status": "error" if reason == "usage" else reason,
             "exit_code": code,
             "error": message,
         }

@@ -147,6 +147,13 @@ def gate_url(explicit: str | None = None) -> str:
     return urls[0] + "/v1"
 
 
+def gate_wait_s() -> float:
+    """``agent.yaml gate_wait_s``: how long a gate that is away is waited for."""
+    from llm_gate.agent import settings as agent_settings
+
+    return agent_settings.GateSettings.from_config(agent_settings.agent_config()).gate_wait_s
+
+
 def gate_token() -> str:
     """The gate token (``LLM_GATE_TOKEN``, legacy ``BLAZEN_GATEWAY_TOKEN``, or
     ``agent.yaml token_file``); ``GateConfigError`` when there is none."""
@@ -166,6 +173,7 @@ __all__ = [
     "eval_dir",
     "gate_token",
     "gate_url",
+    "gate_wait_s",
     "generate_config",
     "pause_on_gamemode",
     "rag_scratch",

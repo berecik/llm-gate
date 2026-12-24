@@ -77,6 +77,7 @@ check's output is kept trimmed (`cascade.checks.output_chars`, head and tail).
 | Round bound | `max_rounds: 6` | local rounds in all |
 | Supervisor bound | `max_supervisor_calls: 3` | plan, fix and review calls in all |
 | Time bound | `max_time_s: 3600`; per round `worker.max_time_s: 900`, `worker.max_steps: 40` | |
+| Gate away | `gate_wait_s: 120` (top level of `agent.yaml`) | a restart of the gate is waited for ([CODING-AGENT.md](CODING-AGENT.md) §8). If it stays away the cascade ends `failed` (exit code 1) with `cut.kind: gate`: no level is given up for it, and Claude is not asked |
 | Privacy cut | `privacy.local_only: [private, client]`, `privacy.allow_cloud: []` | §4 |
 | Budget cut | `supervisor.subscription_daily_calls: 40`; `api.daily_usd: 1.0` and the overall Claude budget | §5 |
 
@@ -97,7 +98,8 @@ or removed line matches one of `content`, or a removed line matches one of
 The result says how the chain ended: `chain_end = {level, reason, cut}`, with
 `cut = {kind, why}` when it stopped short — `privacy`, `budget`,
 `supervisor` (a plan limit, no login, a timeout, an unusable answer),
-`rounds`, `time`, `local` (no local model answered), `slot` (the GPU slot was
+`rounds`, `time`, `local` (no local model answered), `gate` (the gate itself was
+away and did not come back), `slot` (the GPU slot was
 given back to a person and not free again in time; Claude is not asked instead)
 or `local_only`.
 

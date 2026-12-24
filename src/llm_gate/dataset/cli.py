@@ -61,10 +61,12 @@ def cmd_build(a: argparse.Namespace) -> int:
 
         try:
             url, token = eval_settings.gate_url(a.gateway), eval_settings.gate_token()
+            gate_wait_s = eval_settings.gate_wait_s()
         except GateConfigError as e:
             _say(str(e))
             return 2
         gateway = LocalGateway(url, token=token, timeout_s=cfg.qa.timeout_s)
+        gateway.gate_wait_s = gate_wait_s
 
     def ask(model: str) -> LocalModel | None:
         def busy() -> str:

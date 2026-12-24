@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from llm_gate.agent.client import ChatClient, GateError
+from llm_gate.agent.client import ChatClient, GateAway, GateError
 from llm_gate.agent.headless import Built, Options, build
 from llm_gate.agent.loop import Events
 from llm_gate.agent.settings import Settings
@@ -185,6 +185,8 @@ class Interview:
             r = self._built.agent.run(prompt)
             if r.stop_reason == "interrupted":
                 raise KeyboardInterrupt
+            if r.stop_reason == "gate_unreachable":
+                raise GateAway(r.error)
             if r.stop_reason != "done":
                 raise InterviewError(f"the model did not answer: {r.error or r.stop_reason}")
             try:
@@ -289,7 +291,7 @@ class Interview:
             self._turn(CONVENTIONS.format(passages=passages))
             if missing(parse_spec(self.draft)):
                 self.draft = before
-        except InterviewError as exc:
+        except (InterviewError, GateAway) as exc:
             self.draft = before
             self.say(f"No conventions were taken from the knowledge base ({exc}).")
 

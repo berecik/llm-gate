@@ -12,6 +12,7 @@ Where the gate is and how its token is found — ``gate_urls`` tried in order,
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import stat
@@ -25,6 +26,7 @@ from typing import Any
 import yaml
 
 from llm_gate import env
+from llm_gate.agent.gate import find_waiting
 from llm_gate.config import PACKAGE_DEFAULTS, load
 
 DEFAULT_PORT = 18100
@@ -78,13 +80,14 @@ def local_gate_url() -> str:
 @dataclass
 class GateSettings:
     """``agent.yaml``: ``gate_urls``, ``token_file``, ``probe_timeout_s``,
-    ``check_timeout_s`` and ``claude.command`` / ``claude.models`` — shared by
+    ``check_timeout_s``, ``gate_wait_s`` and ``claude.command`` / ``claude.models`` — shared by
     the own agent and the Claude Code launcher."""
 
     gate_urls: list[str] = field(default_factory=list)
     token_file: Path | None = None
     probe_timeout_s: float = 3.0
     check_timeout_s: float = 300.0
+    gate_wait_s: float = 120.0  # for a gate that is away (a restart); 0 = do not wait
     command: str = "claude"
     models: dict[str, str] = field(default_factory=dict)
 
@@ -113,11 +116,15 @@ class GateSettings:
                 )
             if name:
                 models[str(role)] = str(name)
+        wait = float(cfg.get("gate_wait_s", cls.gate_wait_s))
+        if not 0 <= wait < math.inf:
+            raise GateConfigError("agent.yaml: gate_wait_s must be a number of seconds, 0 or more")
         return cls(
             gate_urls=urls,
             token_file=Path(str(token_file)).expanduser() if token_file else None,
             probe_timeout_s=float(cfg.get("probe_timeout_s", cls.probe_timeout_s)),
             check_timeout_s=float(cfg.get("check_timeout_s", cls.check_timeout_s)),
+            gate_wait_s=wait,
             command=str(claude.get("command") or cls.command),
             models=models,
         )
@@ -329,10 +336,23 @@ class Settings:
             url_source=source,
         )
 
-    def find_gate(self) -> str:
+    def find_gate(
+        self, *, wait_s: float | None = None, check: Callable[[], None] = lambda: None
+    ) -> str:
         """With more than one candidate address, the first that answers (and
-        make it :attr:`url`); with one, that one, unprobed."""
+        make it :attr:`url`); with one, that one, unprobed. While addresses are
+        away, one that serves :meth:`models` is waited for (``gate_wait_s``);
+        :class:`~.gate.GateAway` when all of them stay away."""
         if len(self.urls) > 1:
+            wait = self.gate.gate_wait_s if wait_s is None else wait_s
+            if wait > 0:
+                timeout = self.gate.probe_timeout_s
+                got = find_waiting(
+                    self.urls, self.token, timeout, self.models(), wait_s=wait, check=check
+                )
+                if hit := got.best or got.other:
+                    self.url = hit.url
+                    return self.url
             self.url, _ = probe_gates(
                 self.urls, self.url_source, self.token, self.gate.probe_timeout_s
             )

@@ -276,6 +276,7 @@ class Repl:
             "time_limit": "time limit reached",
             "context_full": "the conversation no longer fits the context; /compact or start anew",
             "upstream_error": "the model did not answer",
+            "gate_unreachable": "no answer from the gate",
             "empty_reply": "the model gave no answer",
         }.get(r.stop_reason, r.stop_reason)
         self._w(self.st.yellow(f"[{msg}{': ' + r.error if r.error else ''}]"))

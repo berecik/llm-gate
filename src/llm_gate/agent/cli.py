@@ -23,6 +23,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+from llm_gate.agent.client import GateAway
 from llm_gate.agent.headless import (
     EXIT_CODES,
     Options,
@@ -277,6 +278,9 @@ def _interactive(opts: Options, *, show_reasoning: bool) -> int:
     except SetupError as exc:
         print(f"llm-gate code: {exc}", file=sys.stderr)
         return EXIT_CODES["usage"]
+    except GateAway as exc:
+        print(f"llm-gate code: {exc}", file=sys.stderr)
+        return EXIT_CODES["gate_unreachable"]
     return Repl(built, events).loop()
 
 

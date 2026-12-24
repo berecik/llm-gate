@@ -5,7 +5,8 @@ One :meth:`Agent.run` is one task (a prompt). It stops when the model answers
 without calling a tool (``done``), or at a limit: ``max_steps`` model turns,
 ``max_wall_s`` seconds, a context that compaction can no longer bring under
 the budget (``context_full``), an upstream that keeps failing
-(``upstream_error``), a model that keeps answering nothing (``empty_reply``),
+(``upstream_error``), a gate that is away and does not come back within
+``gate_wait_s`` (``gate_unreachable``), a model that keeps answering nothing (``empty_reply``),
 or Ctrl-C (``interrupted``).
 
 * **Models.** ``agent.model`` first; when the gate does not know it or none of
@@ -36,7 +37,14 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from llm_gate.agent.client import ChatClient, Completion, GateError, StreamBroken, ToolCall
+from llm_gate.agent.client import (
+    ChatClient,
+    Completion,
+    GateAway,
+    GateError,
+    StreamBroken,
+    ToolCall,
+)
 from llm_gate.agent.cloud import stays_inside
 from llm_gate.agent.permissions import Decision
 from llm_gate.agent.session import Session, close_open_calls
@@ -59,6 +67,7 @@ STOP_REASONS = (
     "time_limit",
     "context_full",
     "upstream_error",
+    "gate_unreachable",
     "empty_reply",
     "interrupted",
 )
@@ -304,6 +313,8 @@ class Agent:
                 if broken > self.settings.limits.stream_retries:
                     raise _Stop("upstream_error", f"{self.model}: {exc}") from exc
                 self.events.notice(f"the answer broke off ({exc}); asking again")
+            except GateAway as exc:  # no other model of this gate can answer either
+                raise _Stop("gate_unreachable", str(exc)) from exc
             except GateError as exc:
                 if exc.failover and self.model_index + 1 < len(self.models):
                     self.model_index += 1
@@ -432,7 +443,10 @@ class Agent:
     # -- the task ----------------------------------------------------------------------
     def run(self, task: str) -> RunResult:
         started = self.clock()
-        self.ctx.deadline = time.monotonic() + self.settings.limits.max_wall_s
+        deadline = time.monotonic() + self.settings.limits.max_wall_s
+        self.ctx.deadline = deadline
+        # Time spent waiting for the gate to come back is not the task's.
+        waited = self.client.waited_s
         self._add({"role": "user", "content": task})
         steps = 0
         nudged = False
@@ -441,12 +455,14 @@ class Agent:
             while True:
                 if steps >= self.settings.limits.max_steps:
                     raise _Stop("max_steps")
-                if self.clock() - started > self.settings.limits.max_wall_s:
+                lost = self.client.waited_s - waited
+                if self.clock() - started - lost > self.settings.limits.max_wall_s:
                     raise _Stop("time_limit")
                 self._fit()
                 steps += 1
                 self.events.turn_start(steps, self.model)
                 comp = self._request()
+                self.ctx.deadline = deadline + self.client.waited_s - waited
                 self._account(comp)
                 self.events.turn_end(comp)
                 calls = comp.tool_calls

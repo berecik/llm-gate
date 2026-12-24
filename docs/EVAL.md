@@ -351,7 +351,14 @@ Claude rejects sampling fields, so temperature, top_p and seed do not apply
 
 The gate is found as for `llm-gate code`: `--gateway`, else `LLM_GATE_URL`,
 else the first of `gate_urls`, else `http://127.0.0.1:<gateway.port>` (not
-probed: the run fails per task if it does not answer).
+probed). A gate that is away, for example during a restart, is waited for up to
+`gate_wait_s` (120, top level of `agent.yaml`; [CODING-AGENT.md](CODING-AGENT.md)
+§8), always the same address; the wait does not count as the task's or the
+model's time. When it stays away the run stops: the task it was in is not scored,
+the file is marked `complete: false` with the reason in `stopped`, no further
+repeats start, and the exit code is 4. With 0 the run fails per task instead.
+`generate` waits at most 15 s for the gate before it starts; its agents wait as
+`llm-gate new` does.
 
 ## 6. Result files
 
@@ -364,7 +371,8 @@ interrupted run leaves a partial file with `complete: false`; `report` marks
 those. A commit task whose tests
 could not run at all says why in `tests_problem`. A cloud run also has
 `cloud: true`, `cloud_model`, `usd`, `usd_is_upper_bound`, `max_usd`, `estimate_usd`,
-`ignored_sampling`, `excluded_not_shareable` and `stopped`.
+`ignored_sampling`, `excluded_not_shareable` and `stopped`; a local run has
+`stopped` when the gate stayed away.
 
 ## 7. What a set can and cannot tell
 

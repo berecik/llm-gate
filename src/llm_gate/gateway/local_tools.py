@@ -274,6 +274,8 @@ def _prepare(
     )
     started = time.monotonic()
     wr = worker.run(repo, prompt, cfg.fast_model, resume=None, max_steps=steps, max_time=secs)
+    if wr.gate_away:
+        raise LocalToolError(503, wr.error[:300])
     if wr.unavailable or wr.stop_reason == "upstream_error":
         raise LocalToolError(
             503,

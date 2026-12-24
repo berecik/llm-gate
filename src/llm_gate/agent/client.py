@@ -11,6 +11,11 @@ chat-completions request with tools, read chunk by chunk.
 * An HTTP error, a refused connection or a timeout before the first byte
   raises :class:`GateError`; ``failover`` says whether the next model may be
   tried (unknown model, no upstream, busy, broken).
+* With ``gate_wait_s`` a gate that is not there (:mod:`.gate` says exactly
+  when) is waited for and the request sent again, to the first of ``urls`` that
+  answers; :class:`GateAway` when none does in time. Only a request without an
+  answer is sent again here, and one that Claude may answer for money only when
+  the gate cannot have seen it.
 * A server that ignores ``stream`` and answers with one JSON body is read too.
 """
 
@@ -20,23 +25,28 @@ import http.client
 import json
 import os
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
+from llm_gate.agent.gate import (
+    PROBE_TIMEOUT_S,
+    RESENDS,
+    GateAway,
+    GateError,
+    away_kind,
+    find,
+    pause_before,
+    probe,
+    proxy_away,
+    wait_for,
+)
 from llm_gate.slots import LEASE_ENV, PRIORITY_HEADER
 
 FAILOVER_STATUS = frozenset({404, 408, 429, 500, 502, 503, 504})
 CHAT_PATH = "/v1/chat/completions"
 CLOUD_HEADER = "X-LLM-Gate-Cloud"  # may the gate fall back to Claude? allow | never
-
-
-class GateError(Exception):
-    def __init__(self, message: str, *, status: int = 0, failover: bool = False) -> None:
-        super().__init__(message)
-        self.status = status
-        self.failover = failover
 
 
 class StreamBroken(Exception):
@@ -91,8 +101,15 @@ class ChatClient:
         connect_s: float = 5.0,
         first_byte_s: float = 600.0,
         idle_s: float = 300.0,
+        gate_wait_s: float = 0.0,
+        probe_s: float = PROBE_TIMEOUT_S,
+        urls: Sequence[str] = (),
     ) -> None:
         self.base_url = base_url.rstrip("/")
+        self.urls = list(dict.fromkeys([self.base_url, *(u.rstrip("/") for u in urls)]))
+        self.gate_wait_s = gate_wait_s
+        self.probe_s = probe_s
+        self.waited_s = 0.0  # in all, for the gate to come back
         self.token = token
         self.connect_s = connect_s
         self.first_byte_s = first_byte_s
@@ -117,19 +134,60 @@ class ChatClient:
             h[PRIORITY_HEADER] = "batch"
         return h
 
+    def check_time(self) -> None:
+        """Called while waiting for the gate; raises when there is no time left."""
+
+    def _riding[T](self, send: Callable[[], T], *, model: str = "", paid: bool = False) -> T:
+        """``send()``, again when the gate was away and has come back."""
+        for n in range(RESENDS + 1):
+            try:
+                return send()
+            except GateError as exc:
+                again = exc.away == "unsent" or (exc.away == "cut" and not paid)
+                if not again or self.gate_wait_s <= 0 or n == RESENDS:
+                    raise
+                began = time.monotonic()
+                try:
+                    self.base_url = wait_for(
+                        lambda: self._look(model),
+                        self.gate_wait_s,
+                        why=str(exc),
+                        pause=pause_before(n),
+                        check=self.check_time,
+                    )
+                finally:
+                    self.waited_s += time.monotonic() - began
+        raise AssertionError("unreachable")
+
+    def _look(self, model: str) -> str | None:
+        """The address to go on with: this one as soon as anything answers there,
+        else another that lists the model."""
+        if not probe(self.base_url, self.token, self.probe_s).away:
+            return self.base_url
+        others = [u for u in self.urls if u != self.base_url]
+        best = find(others, self.token, self.probe_s, [model] if model else []).best
+        return best.url if best and (best.names is not None or not model) else None
+
     def post_json(self, path: str, body: dict[str, Any], *, timeout: float = 30.0) -> Any:
         """A small non-streamed request (the knowledge search)."""
+        return self._riding(lambda: self._post_json(path, body, timeout))
+
+    def _post_json(self, path: str, body: dict[str, Any], timeout: float) -> Any:
         conn, prefix = self._connect(timeout)
         try:
             conn.request("POST", prefix + path, json.dumps(body).encode(), self.headers())
             resp = conn.getresponse()
             data = resp.read()
         except (OSError, http.client.HTTPException) as exc:
-            raise GateError(f"gate at {self.base_url} did not answer ({exc})") from exc
+            raise GateError(
+                f"gate at {self.base_url} did not answer ({exc})", away=away_kind(exc)
+            ) from exc
         finally:
             conn.close()
         if resp.status >= 400:
-            raise GateError(_error_text(resp.status, data), status=resp.status)
+            raise GateError(
+                _error_text(resp.status, data), status=resp.status, away=_proxy(resp, data)
+            )
         try:
             return json.loads(data)
         except ValueError as exc:
@@ -145,12 +203,28 @@ class ChatClient:
     ) -> Completion:
         """One streamed request. ``cloud``: the gate may fall back to Claude for
         it (it is told "never" otherwise). Raises :class:`GateError` / :class:`StreamBroken`."""
+        return self._riding(
+            lambda: self._chat(body, on_text=on_text, on_reasoning=on_reasoning, cloud=cloud),
+            model=str(body.get("model") or ""),
+            paid=cloud,
+        )
+
+    def _chat(
+        self,
+        body: dict[str, Any],
+        *,
+        on_text: TextSink | None,
+        on_reasoning: TextSink | None,
+        cloud: bool,
+    ) -> Completion:
         started = time.monotonic()
         body = {**body, "stream": True, "stream_options": {"include_usage": True}}
         conn, prefix = self._connect(self.connect_s)
+        connected = False
         try:
             try:
                 conn.connect()
+                connected = True
                 if conn.sock is not None:
                     conn.sock.settimeout(self.first_byte_s)
                 headers = {**self.headers(), CLOUD_HEADER: "allow" if cloud else "never"}
@@ -160,6 +234,11 @@ class ChatClient:
                 raise GateError(
                     f"gate at {self.base_url} did not answer ({type(exc).__name__}: {exc})",
                     failover=True,
+                    # No answer to the connection attempt: nobody is there. Later
+                    # on, a timeout is a slow model.
+                    away="unsent"
+                    if not connected and isinstance(exc, TimeoutError)
+                    else away_kind(exc),
                 ) from exc
             if resp.status >= 400:
                 data = resp.read()
@@ -167,6 +246,7 @@ class ChatClient:
                     _error_text(resp.status, data),
                     status=resp.status,
                     failover=resp.status in FAILOVER_STATUS,
+                    away=_proxy(resp, data),
                 )
             if conn.sock is not None:
                 conn.sock.settimeout(self.idle_s)
@@ -199,6 +279,10 @@ def _lines(resp: http.client.HTTPResponse) -> Iterator[bytes]:
         if not line:
             return
         yield line
+
+
+def _proxy(resp: http.client.HTTPResponse, data: bytes) -> str:
+    return "cut" if proxy_away(resp.status, dict(resp.getheaders()), data) else ""
 
 
 def _error_text(status: int, data: bytes) -> str:
@@ -343,6 +427,7 @@ __all__ = [
     "CLOUD_HEADER",
     "ChatClient",
     "Completion",
+    "GateAway",
     "GateError",
     "StreamBroken",
     "ToolCall",

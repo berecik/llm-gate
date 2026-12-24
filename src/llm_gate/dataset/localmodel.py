@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from llm_gate.dataset import private
-from llm_gate.eval.agent import Gateway, ModelError
+from llm_gate.eval.agent import GateGone, Gateway, ModelError
 
 _REFUSED = re.compile(r"HTTP 4(?:00|13|22)\b")  # about this prompt; the rest is about the gate
 
@@ -66,7 +66,8 @@ class LocalModel:
         self.cached = 0
 
     def _chat(self, body: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str]]:
-        """One request; a gate that is down (a restart) is waited for."""
+        """One request, asked again after a failure that is not about the prompt.
+        A gate that was away for ``gate_wait_s`` has been waited for already."""
         assert self.gateway is not None
         if getattr(self.gateway, "cloud_header", "never") != "never":
             raise ValueError("the dataset's gate client must not allow a cloud model")
@@ -74,6 +75,8 @@ class LocalModel:
         for pause in self.retry_s:
             try:
                 return self.gateway.chat(body)
+            except GateGone:
+                raise
             except ModelError as e:
                 if _REFUSED.match(str(e)):
                     raise

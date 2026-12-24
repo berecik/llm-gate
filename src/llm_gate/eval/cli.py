@@ -392,6 +392,7 @@ def cmd_run(a: argparse.Namespace) -> int:
     try:
         token = settings.gate_token()
         url = settings.gate_url(a.gateway)
+        gate_wait_s = settings.gate_wait_s()
     except GateConfigError as e:
         _say(str(e))
         return 2
@@ -461,6 +462,7 @@ def cmd_run(a: argparse.Namespace) -> int:
             if arm is None
             else cloud.CloudGateway(url, token, max_usd=arm.max_usd)
         )
+        gw.gate_wait_s = gate_wait_s
         if stop():
             _say(f"not starting: {stop()}")
             return 3
@@ -477,8 +479,10 @@ def cmd_run(a: argparse.Namespace) -> int:
         )
         paths.append(p)
         _say(f"run → {p}")
-        if arm is not None and not json.loads(p.read_text("utf-8"))["complete"]:
-            _say("the cloud run is incomplete; no further repeats")
+        doc = json.loads(p.read_text("utf-8"))
+        if not doc["complete"] and (arm is not None or doc.get("stopped")):
+            what = "the cloud run" if arm is not None else "the run"
+            _say(f"{what} is incomplete; no further repeats")
             return 4
     return 0
 
@@ -532,9 +536,13 @@ def _cloud_arm(
     return cloud.CloudArm(cap, usd, shareable), ""
 
 
+START_WAIT_S = 15.0
+
+
 def cmd_generate(a: argparse.Namespace) -> int:
     """The generation benchmark (docs/EVAL.md §8)."""
     from llm_gate.agent.cascade import cloud_allowed, config_from, served_models
+    from llm_gate.agent.client import GateAway
     from llm_gate.agent.generate import NewConfig
     from llm_gate.agent.headless import SetupError, load_settings
     from llm_gate.agent.settings import Settings
@@ -592,7 +600,12 @@ def cmd_generate(a: argparse.Namespace) -> int:
         if shutil.which(os.path.expanduser(command)) is None:
             why = f"the arm `claude` needs `{command}`, or cascade.api_backup"
     if not why:
-        served = served_models(s)
+        # Nothing has begun: long enough for a restart, not for a gate that is off.
+        s.gate.gate_wait_s = min(s.gate.gate_wait_s, START_WAIT_S)
+        try:
+            served = served_models(s)
+        except GateAway:
+            served = None
         if served is None:
             why = f"the gate at {s.url} does not answer"
         elif gone := [m for m in models if m not in served]:

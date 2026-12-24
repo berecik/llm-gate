@@ -19,6 +19,11 @@ gate_urls: []
 # itself never goes into this file.
 token_file: ""
 probe_timeout_s: 3            # per address (and per door question of the launcher)
+# A gate that is away for a moment (a restart: refused, reset before an answer,
+# a proxy's bare 502/503) is waited for this long, at every address above, and
+# the request is sent again. After that the run fails and says so; no model is
+# given up and Claude is not asked because of it. 0 = do not wait.
+gate_wait_s: 120
 check_timeout_s: 300          # `llm-gate code --claude --check`: a cold model may take this long
 
 # `llm-gate code --claude` (the launcher) and the cascade's `claude -p`.

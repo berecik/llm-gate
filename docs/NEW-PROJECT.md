@@ -183,7 +183,8 @@ base. For a class that may reach Claude they see shareable passages only.
 
 ## 6. Result and configuration
 
-Exit codes: 0 `ok`, 1 `failed`, 2 bad options or nothing created, 3
+Exit codes: 0 `ok`, 1 `failed` (also when the gate stays away for `gate_wait_s`,
+[CODING-AGENT.md](CODING-AGENT.md) §8), 2 bad options or nothing created, 3
 `unreviewed`, 130 interrupted. `--output json` prints `kind: "new"`, `status`,
 `error`, `project`, `privacy`, `stages` (each with `status`, `detail`,
 `seconds`, `commit` and its `runs`), `supervisor_calls`, `refused_installs`

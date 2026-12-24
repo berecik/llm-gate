@@ -396,7 +396,7 @@ def run_taskset(
         t0 = time.monotonic()
         try:
             r = RUNNERS[str(task["kind"])](task, spec, mdir, twork, gw, cfg)
-        except cloud.CloudStop as e:
+        except (cloud.CloudStop, agent.GateGone) as e:
             log.warning("run %s stopped in task %d: %s", run_id, i, e)
             if progress:
                 progress(f"[{cfg.arm} r{cfg.repeat}] stopped: {e}")
@@ -462,8 +462,9 @@ def run_taskset(
             "estimate_usd": cfg.cloud.estimate_usd,
             "ignored_sampling": list(cloud.IGNORED_SAMPLING),
             "excluded_not_shareable": selected - len(tasks),
-            "stopped": stopped,
         }
+    if stopped or cfg.cloud is not None:
+        doc["stopped"] = stopped
     path.write_text(json.dumps(doc, indent=1, ensure_ascii=False) + "\n", "utf-8")
     path.with_suffix(".md").write_text(summary_md([json.loads(path.read_text("utf-8"))]), "utf-8")
     return path

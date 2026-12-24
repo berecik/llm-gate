@@ -322,6 +322,13 @@ Persistent=false
   tomorrow's 06:00 as its deadline; `--max-time` bounds that case as well.
 * Read `status`, `branch.written`, `branch.checks` and `chain_end.cut`, not
   only the exit code: 1 is also a night in which seven of eight tasks were done.
+* A restart of the gate during the night does not end the run. Every request waits
+  up to `gate_wait_s` (120 s, top level of `agent.yaml`) for the gate to come back,
+  never past the deadline and its grace; standard error says when a wait starts
+  and ends, and the hop in the trace has `gate_wait_s`. Raise it if your restarts
+  take longer. When the gate stays away, the task fails with `cut.kind: gate` and
+  Claude is not asked because of it; the next independent task waits again. A gate
+  that is away before the split ends the ladder there, with no task.
 * Nobody is there to answer. What the permission rules would ask about is
   refused, a check included: allow the check commands before the first night.
 * Let the deadline end the run, not the service manager: a ladder that is

@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TextIO
 
-from llm_gate.agent.client import ChatClient, Completion
+from llm_gate.agent.client import ChatClient, Completion, GateAway
 from llm_gate.agent.cloud import fallback_allowed
 from llm_gate.agent.loop import Agent, Events, RunResult
 from llm_gate.agent.permissions import Decision, Policy, parse_rule
@@ -43,6 +43,7 @@ RESULT_SCHEMA_VERSION = 1
 EXIT_CODES: dict[str, int] = {
     "done": 0,
     "upstream_error": 1,
+    "gate_unreachable": 1,
     "usage": 2,
     "done_with_refusals": 3,
     "max_steps": 4,
@@ -101,7 +102,8 @@ def build(
     cloud: bool = True,
 ) -> Built:
     """``project``: whose privacy class counts, when ``root`` is a worktree of it.
-    ``cloud=False``: never let the gate fall back to Claude, whatever the class."""
+    ``cloud=False``: never let the gate fall back to Claude, whatever the class.
+    :class:`GateAway` when no gate came back in time (``gate_wait_s``)."""
     s = settings or load_settings()
     if opts.model:
         s.model = opts.model
@@ -119,9 +121,7 @@ def build(
             s.find_gate()
         except NoGateError as exc:
             raise SetupError(str(exc)) from exc
-        client = ChatClient(
-            s.url, s.token, connect_s=s.connect_s, first_byte_s=s.first_byte_s, idle_s=s.idle_s
-        )
+        client = ChatClient(s.url, s.token, **client_options(s))
     try:
         policy = Policy.load(root, s.permissions, user_permissions_file())
     except ValueError as exc:
@@ -153,6 +153,18 @@ def build(
     if resumed:
         agent.resume(session)
     return Built(agent, s, policy, ctx, session, resumed)
+
+
+def client_options(s: Settings) -> dict[str, Any]:
+    """The timeouts and addresses of a :class:`ChatClient`."""
+    return {
+        "connect_s": s.connect_s,
+        "first_byte_s": s.first_byte_s,
+        "idle_s": s.idle_s,
+        "gate_wait_s": s.gate.gate_wait_s,
+        "probe_s": s.gate.probe_timeout_s,
+        "urls": s.urls,
+    }
 
 
 def _cloud_allowed(project: Path, root: Path, s: Settings) -> bool:
@@ -259,6 +271,10 @@ def run_headless(
         if wt is not None:
             wt.remove()
         return _usage_error(str(exc), output, out)
+    except GateAway as exc:
+        if wt is not None:
+            wt.remove()
+        return _usage_error(str(exc), output, out, "gate_unreachable")
     try:
         result = built.agent.run(task)
         diff, files = wt.diff() if wt is not None else tracker.result(built.ctx.originals)
@@ -315,15 +331,15 @@ def result_json(
     }
 
 
-def _usage_error(message: str, output: str, out: TextIO) -> int:
-    code = EXIT_CODES["usage"]
+def _usage_error(message: str, output: str, out: TextIO, reason: str = "usage") -> int:
+    code = EXIT_CODES[reason]
     if output == "json":
         out.write(
             json.dumps(
                 {
                     "version": RESULT_SCHEMA_VERSION,
                     "status": "error",
-                    "stop_reason": "usage",
+                    "stop_reason": reason,
                     "exit_code": code,
                     "error": message,
                 }
@@ -363,6 +379,7 @@ __all__ = [
     "SetupError",
     "StderrEvents",
     "build",
+    "client_options",
     "exit_code",
     "load_settings",
     "result_json",

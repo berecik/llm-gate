@@ -180,6 +180,9 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   `http://127.0.0.1:<llm.yaml gateway.port>`; `LLM_GATE_URL` wins),
   `token_file` (a `KEY=VALUE` file holding `LLM_GATE_TOKEN`, read as data,
   used when the variable is not set), `probe_timeout_s` (3),
+  `gate_wait_s` (120: how long the own agent, the cascade, the ladder,
+  `llm-gate new`, the harness and the dataset builder wait for a gate that is
+  away, for example during a restart; 0 = not at all; CODING-AGENT.md §8),
   `check_timeout_s` (300, `--claude --check`), `claude.command` (`claude`)
   and `claude.models` (launcher: role → a name the door maps).
 * **The own agent:** `model` (`gate-code-fast`) and `fallback_models`

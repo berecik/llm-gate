@@ -43,7 +43,7 @@ import os
 import random
 import re
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -68,7 +68,8 @@ from llm_gate.agent.checks import (
     failure_report,
     run_checks,
 )
-from llm_gate.agent.client import ChatClient
+from llm_gate.agent.client import ChatClient, GateAway
+from llm_gate.agent.gate import find_waiting
 from llm_gate.agent.headless import (
     RESULT_SCHEMA_VERSION,
     Options,
@@ -470,6 +471,12 @@ class WorkerRun:
     refused: list[dict[str, Any]] = field(default_factory=list)
     tool_calls: dict[str, int] = field(default_factory=dict)
     tool_errors: dict[str, int] = field(default_factory=dict)
+    gate_wait_s: float = 0.0  # spent waiting for the gate to come back
+
+    @property
+    def gate_away(self) -> bool:
+        """The gate went away and stayed away: no word about the model."""
+        return self.stop_reason == "gate_unreachable"
 
     @property
     def unavailable(self) -> bool:
@@ -515,15 +522,22 @@ class LocalWorker:
             resume=resume,
         )
         started = time.monotonic()
-        built = build(
-            opts,
-            root,
-            interactive=False,
-            settings=s,
-            client=self.client,
-            session_dir=self.session_dir,
-            cloud=False,  # a local level (or MCP worker) is never silently Claude
-        )
+        try:
+            built = build(
+                opts,
+                root,
+                interactive=False,
+                settings=s,
+                client=self.client,
+                session_dir=self.session_dir,
+                cloud=False,  # a local level (or MCP worker) is never silently Claude
+            )
+        except GateAway as exc:
+            seconds = round(time.monotonic() - started, 2)
+            return WorkerRun(
+                model, "gate_unreachable", error=str(exc), seconds=seconds, gate_wait_s=seconds
+            )
+        waited = built.agent.client.waited_s
         if self.batch:
             built.agent.client.batch = True
         result = built.agent.run(task)
@@ -542,6 +556,7 @@ class LocalWorker:
             refused=list(built.agent.refused),
             tool_calls=dict(t.tool_calls),
             tool_errors=dict(t.tool_errors),
+            gate_wait_s=round(built.agent.client.waited_s - waited, 2),
         )
 
 
@@ -886,7 +901,16 @@ class Cascade:
 
         # Which local models does the gate serve? A level whose model it does not
         # list is recorded as unavailable without a round (when the list can be read).
-        served = served_models(s)
+        served: list[str] | None = None
+        gate_away = ""
+        try:
+            served = served_models(
+                s,
+                models=[m for _, m in local_levels],
+                wait_s=min(s.gate.gate_wait_s, cfg.max_time_s),
+            )
+        except GateAway as exc:
+            gate_away = str(exc)
         for lv, mdl in local_levels:
             if served is not None and mdl not in served:
                 st.dead.add(lv)
@@ -904,7 +928,7 @@ class Cascade:
             st.level_idx = 1
 
         # level 0 before anything: what fails already
-        if checks and cfg.checks_baseline:
+        if checks and cfg.checks_baseline and not gate_away:
             st.before = checks_now("baseline")
 
         # level 3 plan for a large task
@@ -913,7 +937,7 @@ class Cascade:
             if self.plan is not None
             else (cfg.plan_enabled and len(task) >= cfg.plan_task_chars)
         )
-        no_local = len(st.dead) == len(local_levels)
+        no_local = bool(gate_away) or len(st.dead) == len(local_levels)
         if want_plan and cloud and not no_local and st.supervisor_calls < cfg.max_supervisor_calls:
             v = supervise("3", Request("plan", task, root, model=cfg.level3_model))
             if v.outcome == "plan":
@@ -923,7 +947,15 @@ class Cascade:
 
         results: list[CheckResult] = []
         end: _End
+
+        def gate_gone(level: str, why: str) -> _End:
+            """A gate that is away is no failure of the work or of a model: no
+            level is given up for it and no supervisor is asked."""
+            return _End(level, "the gate did not answer", {"kind": "gate", "why": why[:400]})
+
         try:
+            if gate_away:
+                raise gate_gone(local_levels[st.level_idx][0], gate_away)
             while True:
                 if st.rounds >= cfg.max_rounds:
                     raise _End(
@@ -981,7 +1013,10 @@ class Cascade:
                         if wr.unavailable
                         else wr.error or wr.final[:200]
                     )[:400],
+                    **({"gate_wait_s": wr.gate_wait_s} if wr.gate_wait_s else {}),
                 )
+                if wr.gate_away:
+                    raise gate_gone(level, wr.error)
                 nxt = [
                     i
                     for i, (lv, _) in enumerate(local_levels)
@@ -1030,6 +1065,10 @@ class Cascade:
                         st.level_idx, st.fails = nxt[0], 0
                         continue
                 # level 2
+                if wr.gate_wait_s and time.monotonic() > deadline:
+                    # The checks had no time left because of the gate, not of the work.
+                    why = {"kind": "time", "why": f"max_time_s {cfg.max_time_s:g} reached"}
+                    raise _End(level, "time limit", why)
                 if not cloud:
                     raise _End(
                         level,
@@ -1086,7 +1125,7 @@ class Cascade:
         diff, files = wt.diff()
         final_checks = st.last_checks or results
         error = ""
-        if end.cut is not None and end.cut["kind"] == "slot":
+        if end.cut is not None and end.cut["kind"] in ("slot", "gate"):
             ok, error = False, f"{end.reason}: {end.cut['why']}"
         elif not st.worked and not st.fixed_by_supervisor:
             # nothing ran: never a success, whatever the (unchanged) checks say
@@ -1221,24 +1260,25 @@ def gpu_round(slot: Held | None, deadline: float) -> AbstractContextManager[None
     return nullcontext() if slot is None else slot.round(deadline - time.monotonic())
 
 
-def served_models(s: Settings, timeout: float = 10.0) -> list[str] | None:
+def served_models(
+    s: Settings,
+    timeout: float = 10.0,
+    *,
+    models: Collection[str] = (),
+    wait_s: float | None = None,
+) -> list[str] | None:
     """The model names the gate lists (``GET /v1/models``), or None when the
-    list cannot be read (then every level is simply tried)."""
-    import json
-    import urllib.error
-    import urllib.request
+    list cannot be read (then every level is simply tried).
 
-    req = urllib.request.Request(s.url.rstrip("/") + "/v1/models", method="GET")
-    req.add_header("Authorization", f"Bearer {s.token}")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # http(s) only
-            data = json.loads(resp.read())
-    except (OSError, ValueError):
-        return None
-    rows = data.get("data") if isinstance(data, dict) else None
-    if not isinstance(rows, list):
-        return None
-    return [str(r.get("id")) for r in rows if isinstance(r, dict) and r.get("id")]
+    A gate that is away is waited for (``gate_wait_s``, or ``wait_s``) at every
+    address; when it stays away: :class:`GateAway`. While an address is away,
+    another that answers counts only if it serves one of ``models``: a restart
+    must not look like a model that is not served."""
+    wait = s.gate.gate_wait_s if wait_s is None else wait_s
+    urls = list(dict.fromkeys([s.url, *s.urls])) if wait > 0 else [s.url]
+    found = find_waiting(urls, s.token, timeout, models, wait_s=wait)
+    hit = found.best or found.other
+    return hit.names if hit else None
 
 
 def _read_trace(trace: Trace) -> list[dict[str, Any]]:
@@ -1280,7 +1320,7 @@ class _State:
 
     def add(self, wr: WorkerRun) -> None:
         self.workers += 1
-        if wr.unavailable:
+        if wr.unavailable or (wr.gate_away and wr.steps <= 1):
             return
         self.worked += 1
         self.last_stop = wr.stop_reason

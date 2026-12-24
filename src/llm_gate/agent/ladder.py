@@ -68,8 +68,13 @@ from llm_gate.agent.checks import (
     failure_report,
     run_checks,
 )
-from llm_gate.agent.client import ChatClient, GateError
-from llm_gate.agent.headless import RESULT_SCHEMA_VERSION, SetupError, load_settings
+from llm_gate.agent.client import ChatClient, GateAway, GateError
+from llm_gate.agent.headless import (
+    RESULT_SCHEMA_VERSION,
+    SetupError,
+    client_options,
+    load_settings,
+)
 from llm_gate.agent.permissions import path_matches
 from llm_gate.agent.procgroup import run_group
 from llm_gate.agent.settings import NoGateError, Settings
@@ -486,6 +491,10 @@ class _Alarm:
     def left(self) -> float:
         return self.at - time.monotonic()
 
+    def check(self) -> None:
+        if self.left() <= 0:
+            raise GateError("the ladder's time is over")
+
     def start(self) -> None:
         self._timer.start()
 
@@ -514,9 +523,11 @@ class _TimedClient(ChatClient):
 
     alarm: _Alarm
 
+    def check_time(self) -> None:
+        self.alarm.check()
+
     def _connect(self, timeout: float) -> tuple[http.client.HTTPConnection, str]:
-        if self.alarm.left() <= 0:
-            raise GateError("the ladder's time is over")
+        self.alarm.check()
         conn, prefix = super()._connect(timeout)
         plain = conn.connect
 
@@ -551,18 +562,18 @@ class _TimedWorker(LocalWorker):
         )
         s = self.settings_factory()
         if s.token:  # without one the worker itself says what is missing
+            s.model, s.fallback_models = model, []
+            began = time.monotonic()
             try:
-                s.find_gate()
+                s.find_gate(check=self.alarm.check)
             except NoGateError:
                 pass
+            except GateError as exc:
+                gone = "gate_unreachable" if isinstance(exc, GateAway) else "upstream_error"
+                waited = round(time.monotonic() - began, 2)
+                return WorkerRun(model, gone, error=str(exc), seconds=waited, gate_wait_s=waited)
             else:
-                client = _TimedClient(
-                    s.url,
-                    s.token,
-                    connect_s=s.connect_s,
-                    first_byte_s=s.first_byte_s,
-                    idle_s=s.idle_s,
-                )
+                client = _TimedClient(s.url, s.token, **client_options(s))
                 client.alarm = self.alarm
                 worker.client = client
         return worker.run(
@@ -736,7 +747,16 @@ class _Run:
         )
         self.alarm = _Alarm(self.meter.stop_at)
         self.worker = _timed(ladder.worker, self.alarm)
-        self.served = served_models(s)
+        self.served: list[str] | None = None
+        self.gate_away: GateAway | None = None
+        try:
+            self.served = served_models(
+                s,
+                models=[m for m in (self.ccfg.deep_model, self.ccfg.fast_model) if m],
+                wait_s=min(s.gate.gate_wait_s, max(0.0, self.meter.remaining())),
+            )
+        except GateAway as exc:
+            self.gate_away = exc
         self.tasks: list[Task] = []
         self.before: list[CheckResult] = []
         self.last: list[CheckResult] = []
@@ -918,7 +938,10 @@ class _Run:
                     verdict="unavailable" if wr.unavailable else wr.stop_reason,
                     seconds=wr.seconds,
                     detail=(wr.error or wr.final)[:400],
+                    **({"gate_wait_s": wr.gate_wait_s} if wr.gate_wait_s else {}),
                 )
+                if wr.gate_away:
+                    raise GateAway(wr.error)
                 if wr.unavailable:
                     break
                 session = wr.session or session
@@ -1222,8 +1245,16 @@ class _Run:
                 "local_only": self.ladder.local_only,
             }
         )
-        self.before = self.run_checks("baseline")
-        self.tasks = self.split()
+        try:
+            if self.gate_away is not None:
+                raise self.gate_away
+            self.before = self.run_checks("baseline")
+            self.tasks = self.split()
+        except GateAway as exc:  # before any task: nothing to do without a local model
+            reason, why = "the gate did not answer", str(exc)[:400]
+            self.planned_by = {"level": "none", "model": "", "route": "", "why": why}
+            gone: dict[str, Any] = {"kind": "gate", "why": why}
+            return self.result("failed", reason, f"{reason}: {why}", gone, self.write_branch())
         self.trace.write(
             {
                 "type": "split",

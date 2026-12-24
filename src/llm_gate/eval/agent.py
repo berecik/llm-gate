@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from llm_gate import env
+from llm_gate.agent import gate
 from llm_gate.eval import score
 from llm_gate.eval.languages import CACHE_DIR, PYTHON
 from llm_gate.eval.repos import RepoSpec
@@ -65,6 +66,14 @@ class ModelError(Exception):
     the call cost, where that is known (0 when it was never sent)."""
 
     cost_usd: float | None = None
+    away: str = ""  # ``unsent`` or ``cut``: the gate was not there (agent/gate.py)
+
+
+class GateGone(ModelError):
+    """The gate went away and did not come back within ``gate_wait_s``. It says
+    nothing about the model, so it is no result of a task."""
+
+    cost_usd = 0.0
 
 
 @dataclass
@@ -92,6 +101,11 @@ class Gateway:
     cloud_header = "never"
     #: ``X-LLM-Gate-Max-USD``, sent when set: the gate refuses a dearer cloud call
     limit_usd: float | None = None
+    #: how long a gate that is away (a restart) is waited for; always the same
+    #: gate: another one could be another machine, and the run a mixture
+    gate_wait_s: float = 0.0
+    #: spent waiting so far
+    waited_s: float = 0.0
 
     def __init__(
         self, base_url: str = GATEWAY_URL, token: str | None = None, timeout_s: float = 600.0
@@ -103,6 +117,34 @@ class Gateway:
         self.timeout_s = timeout_s
 
     def _post(self, path: str, body: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, str]]:
+        """One request, sent again when the gate was away and has come back. One
+        that may cost money only when the gate cannot have seen it."""
+        for n in range(gate.RESENDS + 1):
+            try:
+                return self._post_once(path, body)
+            except ModelError as e:
+                again = e.away == "unsent" or (e.away == "cut" and self.cloud_header == "never")
+                if not again or self.gate_wait_s <= 0 or n == gate.RESENDS:
+                    raise
+                began = time.monotonic()
+                try:
+                    gate.wait_for(
+                        self._there, self.gate_wait_s, why=str(e), pause=gate.pause_before(n)
+                    )
+                except gate.GateAway as gone:
+                    raise GateGone(str(gone)) from e
+                finally:
+                    self.waited_s += time.monotonic() - began
+        raise AssertionError("unreachable")
+
+    def _there(self) -> bool | None:
+        url = self.base.removesuffix("/v1")
+        found = gate.probe(url, self.token, gate.PROBE_TIMEOUT_S, proxies=True)
+        return None if found.away else True
+
+    def _post_once(
+        self, path: str, body: Mapping[str, Any]
+    ) -> tuple[dict[str, Any], dict[str, str]]:
         req = urllib.request.Request(
             self.base + path,
             data=json.dumps(body).encode(),
@@ -120,8 +162,10 @@ class Gateway:
             with urllib.request.urlopen(req, timeout=self.timeout_s) as r:
                 return json.loads(r.read()), {k.lower(): v for k, v in r.headers.items()}
         except urllib.error.HTTPError as e:
-            detail = e.read()[:300].decode("utf-8", "replace")
-            err = ModelError(f"HTTP {e.code}: {detail}")
+            data = e.read()
+            err = ModelError(f"HTTP {e.code}: {data[:300].decode('utf-8', 'replace')}")
+            if gate.proxy_away(e.code, dict(e.headers.items()), data):
+                err.away = "cut"
             try:
                 err.cost_usd = float(e.headers["X-LLM-Gate-Cost-USD"])
             except (KeyError, TypeError, ValueError):
@@ -130,6 +174,7 @@ class Gateway:
             raise err from e
         except (urllib.error.URLError, TimeoutError, OSError) as e:
             err = ModelError(f"gateway unreachable: {e}")
+            err.away = gate.away_kind(e)
             if isinstance(getattr(e, "reason", e), ConnectionRefusedError):
                 err.cost_usd = 0.0
             raise err from e
@@ -423,18 +468,21 @@ def run_loop(
     t0 = time.monotonic()
     nudged = False
     final = ""
+    waited = gw.waited_s  # waiting for the gate is neither the task's nor the model's time
     for step in range(1, max_steps + 1):
-        if time.monotonic() - t0 > wall_s:
+        if time.monotonic() - t0 - (gw.waited_s - waited) > wall_s:
             return LoopResult(final, step - 1, "wall", usage)
         body: dict[str, Any] = {"model": model, "messages": messages, **sampling.to_json()}
         if tools:
             body["tools"] = list(tools)
-        t1 = time.monotonic()
+        t1, w1 = time.monotonic(), gw.waited_s
         try:
             resp, headers = gw.chat(body)
+        except GateGone:
+            raise
         except ModelError as e:
             return LoopResult(final, step - 1, "error", usage, str(e))
-        usage.model_seconds += time.monotonic() - t1
+        usage.model_seconds += time.monotonic() - t1 - (gw.waited_s - w1)
         usage.requests += 1
         u = resp.get("usage") or {}
         usage.prompt_tokens += int(u.get("prompt_tokens") or 0)
