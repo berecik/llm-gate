@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 from collections.abc import Mapping
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -709,3 +710,120 @@ def test_merge_joins_parts_and_assigns_smoke(
     assert doc["lock_id"] == lk.lock_id and len(doc["tasks"]) == 2
     assert all(t["smoke"] for t in doc["tasks"])
     assert cli.main(["merge", "a", "--name", "v1"]) == 1  # exists, no --overwrite
+
+
+# -- tool-call validity, a deadline, an unfinished run ------------------------------------------
+
+
+def test_invalid_calls_are_counted_by_form_not_by_result() -> None:
+    tools = [*agent.REPO_TOOLS, agent.FINISH_TOOL]
+    bad_json = _call("view_file", {}, 1)
+    bad_json["tool_calls"][0]["function"]["arguments"] = '{"path": '
+    a_list = _call("view_file", {}, 2)
+    a_list["tool_calls"][0]["function"]["arguments"] = "[1]"
+    gw = FakeGateway(
+        [
+            bad_json,
+            a_list,
+            _call("no_such_tool", {}, 3),
+            _call("edit_file", {"path": "a.py", "old_text": "x"}, 4),  # new_text is missing
+            _call("view_file", {"path": "no/such/file"}, 5),  # fails, but is well formed
+            _call("finish", {}, 6),
+        ]
+    )
+    done: list[str] = []
+    res = agent.run_loop(
+        gw,
+        "m",
+        [],
+        tools,
+        lambda name, _: done.append(name) or "error: whatever",
+        sampling=agent.Sampling(),
+        max_steps=9,
+        wall_s=60,
+        is_finished=lambda: "finish" in done,
+    )
+    assert res.stop == "finish" and res.calls_json() == {"calls": 6, "invalid_calls": 4}
+    summary = run.summarise([{"kind": "commit", "language": "python", **res.calls_json()}] * 2)
+    assert summary["all"]["calls"] == 12 and summary["all"]["invalid_calls"] == 8
+
+
+def test_a_request_never_outlasts_the_deadline() -> None:
+    gw = agent.Gateway("http://127.0.0.1:9/v1", token="")
+    gw.seconds_left = lambda: 0.0
+    with pytest.raises(agent.Stopped):
+        gw.chat({})
+    left = iter([5.0, 5.0, -1.0, -1.0])  # it ends while the request fails
+    gw.seconds_left = lambda: next(left)
+    with pytest.raises(agent.Stopped):
+        gw.chat({})
+
+
+def _fake_tasks(monkeypatch: pytest.MonkeyPatch, runner: Any) -> tuple[dict[str, Any], Any]:
+    monkeypatch.setattr(run, "mirror", lambda *_: None)
+    monkeypatch.setitem(run.RUNNERS, "question", runner)
+    spec = RepoSpec(id="dev:r", name="r", source="/nowhere")
+    tasks = [
+        {"id": f"q{i}", "kind": "question", "language": "python", "repo": "r"} for i in range(4)
+    ]
+    cfg = run.RunConfig("gate-code", False, 1, agent.Sampling(), subset="full")
+    return {"name": "t", "sha256": "s", "repos": [spec.to_json()], "tasks": tasks}, cfg
+
+
+def test_an_unfinished_run_goes_on_where_it_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[str] = []
+    end_in = {"q2"}
+
+    def runner(task: Mapping[str, Any], *_: Any) -> dict[str, Any]:
+        asked.append(task["id"])
+        if task["id"] in end_in:
+            raise agent.Stopped("the deadline is reached")
+        return {"passed": True, "score": 1.0}
+
+    ts, cfg = _fake_tasks(monkeypatch, runner)
+
+    def go(cfg: Any = cfg, ts: Any = ts, **kw: Any) -> tuple[Path, dict[str, Any]]:
+        p = run.run_taskset(
+            ts,
+            cfg,
+            mirrors=tmp_path,
+            work=tmp_path / "w",
+            gw=FakeGateway([]),
+            out_dir=tmp_path / "runs",
+            lock_id="L",
+            **kw,
+        )
+        return p, json.loads(p.read_text())
+
+    path, first = go()
+    assert not first["complete"] and [r["id"] for r in first["results"]] == ["q0", "q1"]
+    for other, why in (
+        ({"cfg": replace(cfg, model="gate-code-fast")}, "model"),
+        ({"cfg": replace(cfg, sampling=agent.Sampling(seed=2))}, "sampling"),
+        ({"cfg": replace(cfg, skip=frozenset({"q3"}))}, "skipped_tasks"),
+        ({"ts": {**ts, "sha256": "other"}}, "taskset_sha"),
+    ):
+        with pytest.raises(ValueError, match=why):
+            go(**other, resume=path)
+    assert json.loads(path.read_text()) == first
+    end_in.clear()
+    asked.clear()
+    again, doc = go(resume=path)
+    assert again == path and asked == ["q2", "q3"] and doc["complete"]
+    assert doc["run_id"] == first["run_id"] and doc["started"] == first["started"]
+    assert [r["id"] for r in doc["results"]] == ["q0", "q1", "q2", "q3"]
+    assert list((tmp_path / "runs").glob("*.json")) == [path]
+    with pytest.raises(ValueError, match="complete"):
+        go(resume=path)
+
+
+def test_until_is_the_next_time_the_clock_shows_it() -> None:
+    from llm_gate.eval.cli import until_epoch
+
+    now = datetime(2026, 1, 5, 23, 0)
+    assert until_epoch("23:30", now) - now.timestamp() == 1800
+    assert until_epoch("06:30", now) - now.timestamp() == 7.5 * 3600
+    with pytest.raises(ValueError, match="06:30"):
+        until_epoch("half six", now)

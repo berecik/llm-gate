@@ -166,6 +166,7 @@ def run_commit(
         "style_ok": score.style_ok(before_style, after_style) if touched_code else None,
         "touched": touched_code,
         "tool_calls": dict(tools.calls),
+        **res.calls_json(),
         "steps": res.steps,
         "stop": res.stop,
         "error": res.error,
@@ -255,6 +256,7 @@ def run_function(
         "steps": res.steps,
         "answer": code[-4000:],
         "tool_calls": dict(tools.calls),
+        **res.calls_json(),
         "stop": res.stop,
         "error": res.error,
         "usage": res.usage.to_json(),
@@ -334,6 +336,7 @@ def run_question(
         "metric": "facts",
         "steps": res.steps,
         "tool_calls": dict(tools.calls),
+        **res.calls_json(),
         "stop": res.stop,
         "error": res.error,
         "usage": res.usage.to_json(),
@@ -359,7 +362,10 @@ def run_taskset(
     lock_id: str,
     progress: Callable[[str], None] | None = None,
     should_stop: Callable[[], str] = lambda: "",
+    resume: Path | None = None,
 ) -> Path:
+    """One repeat of one arm. ``should_stop`` is asked before every task.
+    ``resume``: go on with the unfinished run in this file (:func:`resumable`)."""
     if cfg.cloud is None and cfg.model not in cfg.allowed_models:
         raise ValueError(
             f"{cfg.model!r} is not a local model this harness may run "
@@ -376,13 +382,22 @@ def run_taskset(
         mirror(specs[name], mirrors)  # clone once / fetch new commits
     started = datetime.now(UTC)
     run_id = f"{started:%Y%m%dT%H%M%SZ}-{cfg.arm.replace('+', '_')}-{cfg.subset}-r{cfg.repeat}"
+    before: dict[str, Any] = {}
+    if resume is not None:
+        before = json.loads(resume.read_text("utf-8"))
+        if why := resumable(before, cfg, taskset, lock_id):
+            raise ValueError(f"{resume.name} cannot be continued: {why}")
+        started, run_id = datetime.fromisoformat(before["started"]), str(before["run_id"])
     run_work = work / "runs" / run_id
-    results: list[dict[str, Any]] = []
+    results: list[dict[str, Any]] = list(before.get("results") or ())
+    have = {str(r["id"]) for r in results}
     out_dir.mkdir(parents=True, exist_ok=True)
-    path = out_dir / f"{run_id}.json"
-    t_run = time.monotonic()
+    path = resume or out_dir / f"{run_id}.json"
+    t_run = time.monotonic() - float(before.get("wall_s") or 0)
     stopped = ""
     for i, task in enumerate(tasks, 1):
+        if str(task["id"]) in have:
+            continue
         why = should_stop()
         if why:
             log.warning("run %s stopped before task %d: %s", run_id, i, why)
@@ -396,6 +411,11 @@ def run_taskset(
         t0 = time.monotonic()
         try:
             r = RUNNERS[str(task["kind"])](task, spec, mdir, twork, gw, cfg)
+        except agent.Stopped as e:  # as above, but in the middle of a task
+            log.warning("run %s stopped in task %d: %s", run_id, i, e)
+            if progress:
+                progress(f"[{cfg.arm} r{cfg.repeat}] stopped: {e}")
+            break
         except (cloud.CloudStop, agent.GateGone) as e:
             log.warning("run %s stopped in task %d: %s", run_id, i, e)
             if progress:
@@ -440,7 +460,7 @@ def run_taskset(
         )
         if cfg.cloud is not None:
             doc["cloud"] = True
-        path.write_text(json.dumps(doc, indent=1, ensure_ascii=False) + "\n", "utf-8")
+        _write(path, doc)
     shutil.rmtree(run_work, ignore_errors=True)
     doc = _doc(
         run_id,
@@ -465,9 +485,35 @@ def run_taskset(
         }
     if stopped or cfg.cloud is not None:
         doc["stopped"] = stopped
-    path.write_text(json.dumps(doc, indent=1, ensure_ascii=False) + "\n", "utf-8")
+    _write(path, doc)
     path.with_suffix(".md").write_text(summary_md([json.loads(path.read_text("utf-8"))]), "utf-8")
     return path
+
+
+def _write(path: Path, doc: Mapping[str, Any]) -> None:
+    """In one step: a run killed while it writes leaves the file as it was."""
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_text(json.dumps(doc, indent=1, ensure_ascii=False) + "\n", "utf-8")
+    tmp.replace(path)
+
+
+def resumable(
+    doc: Mapping[str, Any], cfg: RunConfig, taskset: Mapping[str, Any], lock_id: str
+) -> str:
+    """Why the run in ``doc`` cannot be continued under ``cfg``; ``""`` = it can."""
+    if cfg.cloud is not None or doc.get("cloud"):
+        return "a cloud run is never continued, its cap counts per run"
+    if doc.get("complete"):
+        return "it is complete"
+    now = _doc("", cfg, taskset, lock_id, datetime.now(UTC), 0.0, [], complete=False)
+    same = ("model", "rag", "repeat", "sampling", "max_steps", "subset", "kinds")
+    for k in (*same, "skipped_tasks", "taskset_sha", "lock_id"):
+        if doc.get(k) != now[k]:
+            return f"its {k} is another"
+    known = {str(t["id"]) for t in select(taskset["tasks"], cfg)}
+    if not {str(r["id"]) for r in doc.get("results") or ()} <= known:
+        return "it has other tasks"
+    return ""
 
 
 def _doc(
@@ -520,6 +566,8 @@ def summarise(results: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             "style_ok_rate": round(sum(style) / len(style), 3) if style else None,
             "errors": sum(1 for r in rs if r.get("error")),
             "seconds": round(sum(float(r.get("seconds") or 0) for r in rs), 1),
+            "calls": sum(int(r.get("calls") or 0) for r in rs),
+            "invalid_calls": sum(int(r.get("invalid_calls") or 0) for r in rs),
             "completion_tokens": sum(
                 int((r.get("usage") or {}).get("completion_tokens", 0)) for r in rs
             ),

@@ -287,6 +287,14 @@ them. In such older sets a getter and a setter also share one task id, so skippi
 it skips both; and runs from before masked the last of them for either task, so
 their results on these tasks are not comparable.
 
+### A night with an end
+
+`run --until 06:30` stops at that time: the task under way is not scored, the
+file is marked `complete: false`, and the exit code is 3. `run --resume RUN.json`
+goes on with an unfinished file, with the tasks it does not have yet. Give the same
+options as before: another model, repeat, sampling, selection, task set or lock is
+refused, and so is a cloud run. `--out-dir` writes the run files somewhere else.
+
 ### The cloud reference arm
 
 Claude on the same tasks, as a ceiling to compare with. Off by default. On the
@@ -366,7 +374,10 @@ A run file holds `run_id`, `model`, `rag`, `arm`, `repeat`, `sampling`,
 `max_steps`, `subset`, `kinds`, `skipped_tasks`, `taskset`, `taskset_sha`, `lock_id`,
 `started`, `wall_s`, `complete`, `summary` (per group: `n`, `passed`,
 `pass_rate`, `mean_score`, `style_ok_rate`, `errors`, `seconds`, token counts)
-and `results` (one object per task). It is rewritten after every task, so an
+and `results` (one object per task). Each has `calls`, the tool calls the model made,
+and `invalid_calls`: arguments that are no JSON object, a tool that does not exist, or
+a required argument left out (a well-formed call that fails is valid); the groups
+have their sums. The file is rewritten after every task, so an
 interrupted run leaves a partial file with `complete: false`; `report` marks
 those. A commit task whose tests
 could not run at all says why in `tests_problem`. A cloud run also has

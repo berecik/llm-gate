@@ -31,9 +31,10 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -438,10 +439,30 @@ def cmd_run(a: argparse.Namespace) -> int:
     scratch = settings.rag_scratch()
 
     def stop() -> str:
+        if left() <= 0:
+            return "the time of --until is reached"
         return gamemode_active() if any(a.model.startswith(p) for p in pause) else ""
 
+    until = None
+    try:
+        until = until_epoch(a.until) if a.until else None
+    except ValueError as e:
+        _say(str(e))
+        return 2
+
+    def left() -> float:
+        return float("inf") if until is None else until - time.time()
+
+    resume = Path(a.resume) if a.resume else None
+    first, repeats = a.start_repeat, a.repeats
+    if resume is not None:
+        try:
+            first, repeats = int(json.loads(resume.read_text("utf-8"))["repeat"]), 1
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            _say(f"{resume} is not a run file ({type(e).__name__})")
+            return 2
     paths = []
-    for rep in range(a.start_repeat, a.start_repeat + a.repeats):
+    for rep in range(first, first + repeats):
         cfg = run.RunConfig(
             model=a.model,
             rag=a.rag,
@@ -463,6 +484,12 @@ def cmd_run(a: argparse.Namespace) -> int:
             else cloud.CloudGateway(url, token, max_usd=arm.max_usd)
         )
         gw.gate_wait_s = gate_wait_s
+        gw.seconds_left = left
+        if resume is not None and (
+            why := run.resumable(json.loads(resume.read_text("utf-8")), cfg, ts, lk.lock_id)
+        ):
+            _say(f"{resume.name} cannot be continued: {why}")
+            return 2
         if stop():
             _say(f"not starting: {stop()}")
             return 3
@@ -472,10 +499,11 @@ def cmd_run(a: argparse.Namespace) -> int:
             mirrors=work_dir() / "mirrors",
             work=work_dir(),
             gw=gw,
-            out_dir=eval_dir() / "runs",
+            out_dir=Path(a.out_dir) if a.out_dir else eval_dir() / "runs",
             lock_id=lk.lock_id,
             progress=_say,
             should_stop=stop,
+            resume=resume,
         )
         paths.append(p)
         _say(f"run → {p}")
@@ -484,7 +512,21 @@ def cmd_run(a: argparse.Namespace) -> int:
             what = "the cloud run" if arm is not None else "the run"
             _say(f"{what} is incomplete; no further repeats")
             return 4
+        if not doc["complete"] and left() <= 0:
+            _say(f"stopped by --until; go on with --resume {p}")
+            return 3
     return 0
+
+
+def until_epoch(text: str, now: datetime | None = None) -> float:
+    """The next time the clock shows ``HH:MM``, as Unix time."""
+    try:
+        at = datetime.strptime(text, "%H:%M")
+    except ValueError:
+        raise ValueError(f"--until is a time like 06:30, not {text!r}") from None
+    now = now or datetime.now()
+    then = now.replace(hour=at.hour, minute=at.minute, second=0, microsecond=0)
+    return (then if then > now else then + timedelta(days=1)).timestamp()
 
 
 def _cloud_arm(
@@ -755,6 +797,9 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument(
         "--no-style", action="store_true", help="skip the ruff style check (style recorded as null)"
     )
+    s.add_argument("--out-dir", default="", help="default: <eval dir>/runs")
+    s.add_argument("--until", default="", metavar="HH:MM", help="stop at this time (exit 3)")
+    s.add_argument("--resume", default="", metavar="RUN.json", help="go on with an unfinished run")
     s.set_defaults(fn=cmd_run)
     s = sub.add_parser("report", help="markdown summary over run files")
     s.add_argument("runs", nargs="+")

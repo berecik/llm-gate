@@ -76,6 +76,13 @@ class GateGone(ModelError):
     cost_usd = 0.0
 
 
+class Stopped(ModelError):
+    """The run was asked to end in the middle of a task (:attr:`Gateway.seconds_left`).
+    The task has no result; a resumed run does it again."""
+
+    cost_usd = 0.0
+
+
 @dataclass
 class Usage:
     prompt_tokens: int = 0
@@ -106,6 +113,15 @@ class Gateway:
     gate_wait_s: float = 0.0
     #: spent waiting so far
     waited_s: float = 0.0
+    #: seconds left for the run, None = no limit: no request waits longer
+    seconds_left: Callable[[], float] | None = None
+
+    def _check(self) -> None:
+        if self._left() <= 0:
+            raise Stopped("the deadline is reached")
+
+    def _left(self) -> float:
+        return float("inf") if self.seconds_left is None else self.seconds_left()
 
     def __init__(
         self, base_url: str = GATEWAY_URL, token: str | None = None, timeout_s: float = 600.0
@@ -129,7 +145,11 @@ class Gateway:
                 began = time.monotonic()
                 try:
                     gate.wait_for(
-                        self._there, self.gate_wait_s, why=str(e), pause=gate.pause_before(n)
+                        self._there,
+                        self.gate_wait_s,
+                        why=str(e),
+                        pause=gate.pause_before(n),
+                        check=self._check,
                     )
                 except gate.GateAway as gone:
                     raise GateGone(str(gone)) from e
@@ -158,8 +178,11 @@ class Gateway:
                 **({"Authorization": f"Bearer {self.token}"} if self.token else {}),
             },
         )
+        self._check()
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_s) as r:
+            with urllib.request.urlopen(
+                req, timeout=max(0.1, min(self.timeout_s, self._left()))
+            ) as r:
                 return json.loads(r.read()), {k.lower(): v for k, v in r.headers.items()}
         except urllib.error.HTTPError as e:
             data = e.read()
@@ -173,6 +196,7 @@ class Gateway:
                 err.cost_usd = 0.0 if e.code < 500 else None
             raise err from e
         except (urllib.error.URLError, TimeoutError, OSError) as e:
+            self._check()
             err = ModelError(f"gateway unreachable: {e}")
             err.away = gate.away_kind(e)
             if isinstance(getattr(e, "reason", e), ConnectionRefusedError):
@@ -450,6 +474,26 @@ class LoopResult:
     stop: str  # finish | text | max_steps | wall | error
     usage: Usage
     error: str = ""
+    calls: int = 0  # tool calls the model made
+    invalid_calls: int = 0  # of those, the ones :func:`invalid_call` names
+
+    def calls_json(self) -> dict[str, int]:
+        return {"calls": self.calls, "invalid_calls": self.invalid_calls}
+
+
+def invalid_call(name: str, args: Any, tools: Sequence[Mapping[str, Any]]) -> str:
+    """What is wrong with the form of a tool call; ``""`` = nothing. ``args``:
+    the parsed arguments, None = they could not be parsed. A well-formed call that
+    fails (no such file) is valid."""
+    if not isinstance(args, Mapping):
+        return "arguments are not a JSON object"
+    for t in tools:
+        fn = t.get("function") or {}
+        if fn.get("name") == name:
+            required = (fn.get("parameters") or {}).get("required") or ()
+            missing = [str(r) for r in required if r not in args]
+            return f"missing: {', '.join(missing)}" if missing else ""
+    return "unknown tool"
 
 
 def run_loop(
@@ -465,23 +509,28 @@ def run_loop(
     is_finished: Callable[[], bool] = lambda: False,
 ) -> LoopResult:
     usage = Usage()
+    made = invalid = 0
+
+    def end(steps: int, stop: str, error: str = "") -> LoopResult:
+        return LoopResult(final, steps, stop, usage, error, made, invalid)
+
     t0 = time.monotonic()
     nudged = False
     final = ""
     waited = gw.waited_s  # waiting for the gate is neither the task's nor the model's time
     for step in range(1, max_steps + 1):
         if time.monotonic() - t0 - (gw.waited_s - waited) > wall_s:
-            return LoopResult(final, step - 1, "wall", usage)
+            return end(step - 1, "wall")
         body: dict[str, Any] = {"model": model, "messages": messages, **sampling.to_json()}
         if tools:
             body["tools"] = list(tools)
         t1, w1 = time.monotonic(), gw.waited_s
         try:
             resp, headers = gw.chat(body)
-        except GateGone:
+        except (GateGone, Stopped):
             raise
         except ModelError as e:
-            return LoopResult(final, step - 1, "error", usage, str(e))
+            return end(step - 1, "error", str(e))
         usage.model_seconds += time.monotonic() - t1 - (gw.waited_s - w1)
         usage.requests += 1
         u = resp.get("usage") or {}
@@ -505,7 +554,7 @@ def run_loop(
                 or nudged
                 or "finish" not in {str(t.get("function", {}).get("name")) for t in tools}
             ):
-                return LoopResult(final, step, "text", usage)
+                return end(step, "text")
             nudged = True
             messages.append(
                 {
@@ -516,18 +565,22 @@ def run_loop(
             continue
         for c in calls:
             fn = c.get("function") or {}
+            args = None
             try:
                 args = json.loads(fn.get("arguments") or "{}")
                 if not isinstance(args, dict):
                     raise ValueError("arguments must be an object")  # noqa: TRY004
             except ValueError as e:
+                args = None
                 result = f"error: arguments are not valid JSON: {e}"
             else:
                 result = impl(str(fn.get("name", "")), args)
+            made += 1
+            invalid += bool(invalid_call(str(fn.get("name", "")), args, tools))
             messages.append({"role": "tool", "tool_call_id": c.get("id", ""), "content": result})
         if is_finished():
-            return LoopResult(final, step, "finish", usage)
-    return LoopResult(final, max_steps, "max_steps", usage)
+            return end(step, "finish")
+    return end(max_steps, "max_steps")
 
 
 def extract_code(text: str) -> str:
