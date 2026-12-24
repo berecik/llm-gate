@@ -434,9 +434,11 @@ def test_crlf_change_is_exact_and_applies(tmp_path: Path) -> None:
     assert (repo / "dos.txt").read_bytes() == b"one\r\ntwo\r\nthree\r\n"
 
 
-def test_a_linked_folder_stays_out_of_nested_worktrees(tmp_path: Path) -> None:
+@pytest.mark.parametrize("rule", [".venv/", ".venv"])
+def test_a_linked_folder_stays_out_of_nested_worktrees(tmp_path: Path, rule: str) -> None:
+    # ``.venv`` also covers the link itself, which git then refuses to hear named.
     repo = make_repo(tmp_path / "proj", GOOD)
-    (repo / ".gitignore").write_text(".venv/\n")
+    (repo / ".gitignore").write_text(f"{rule}\n")
     (repo / ".venv").mkdir()
     (repo / ".venv" / "marker").write_text("x")
     outer = Worktree.create(repo, "outer", [".venv"])

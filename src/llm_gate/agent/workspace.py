@@ -90,6 +90,11 @@ def is_repo(root: Path) -> bool:
         return False
 
 
+def _ignored(root: Path, entry: str, env: dict[str, str]) -> bool:
+    """Does an ignore rule already keep this untracked path out of ``git add``?"""
+    return git(root, "check-ignore", "-q", "--", entry, env=env, check=False).returncode == 0
+
+
 def snapshot(root: Path, *, exclude: list[str] | None = None) -> str:
     """A tree object of the working tree as it is now (see the module doc),
     without Python caches."""
@@ -97,7 +102,10 @@ def snapshot(root: Path, *, exclude: list[str] | None = None) -> str:
         env = {"GIT_INDEX_FILE": str(Path(td) / "index")}
         if git(root, "rev-parse", "--verify", "-q", "HEAD", check=False).returncode == 0:
             git(root, "read-tree", "HEAD", env=env)
-        spec = ["--", ".", *CACHE_EXCLUDES, *[f":(exclude){e}" for e in exclude or []]]
+        # Git refuses a path it already ignores, even one named only to leave it
+        # out (``.venv`` in .gitignore covers a linked folder; ``.venv/`` does not).
+        left = [e for e in exclude or [] if not _ignored(root, e, env)]
+        spec = ["--", ".", *CACHE_EXCLUDES, *[f":(exclude){e}" for e in left]]
         git(root, "add", "-A", *spec, env=env)
         return git(root, "write-tree", env=env).stdout.strip()
 
