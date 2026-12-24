@@ -17,6 +17,9 @@ deep-merged on top, so an override lists only the keys it changes:
 replaces that list entirely; tests use it to stay hermetic. Lists are replaced,
 not merged.
 
+Every cap, limit and waiting time is a finite number of 0 or more. `nan`, `inf`,
+a negative number or no number at all is an error that names the key, never "no cap".
+
 **Embedding llm-gate in another program.** A program with a configuration
 stack of its own can make llm-gate read through it:
 `llm_gate.config.set_loader(loader)`, where `loader(name)` returns an object
@@ -88,7 +91,9 @@ The commented shipped file is the reference; the important parts:
   `night_reserve_usd` is kept aside during the day for a nightly batch job.
   When the allowance is spent, the chain skips Claude and the next backend
   answers. Running calls hold a reservation in `<ledger>.holds` (it expires
-  after 15 minutes if a process dies). A model without a known price is counted
+  after 15 minutes if a process dies). A line of the ledger that cannot be read
+  (a process died while it wrote) is reported once per process as an error in the
+  log and is not counted; the rows after it are. A model without a known price is counted
   at the dearest list price; `prices` sets it (rates you
   leave out keep their list value). OpenAI calls are recorded without
   a price and do not count. `daily_caps` caps further purposes per day, inside

@@ -219,7 +219,9 @@ base. For a class that may reach Claude they see shareable passages only.
 
 Exit codes: 0 `ok`, 1 `failed` (also when the gate stays away for `gate_wait_s`,
 [CODING-AGENT.md](CODING-AGENT.md) §8), 2 bad options or nothing created, 3
-`unreviewed` (§5: often the normal end), 130 interrupted.
+`unreviewed` (§5: often the normal end), 130 `interrupted` (Ctrl-C, SIGTERM or
+SIGHUP; the JSON then has only `version`, `schema`, `kind`, `status`, `exit_code`
+and `error`).
 
 `--output json` prints:
 

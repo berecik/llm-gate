@@ -40,6 +40,7 @@ from urllib.parse import urlsplit
 
 from llm_gate import env
 from llm_gate.config import default_roots, load
+from llm_gate.net import refuse_redirects
 from llm_gate.paths import state_root
 from llm_gate.slots import Slots, configured
 
@@ -63,7 +64,7 @@ def http_status(url: str, token: str = "", timeout: float = PROBE_TIMEOUT_S) -> 
     if token:
         req.add_header("Authorization", f"Bearer {token}")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(refuse_redirects(req), timeout=timeout) as resp:
             return int(resp.status)
     except urllib.error.HTTPError as exc:
         return int(exc.code)

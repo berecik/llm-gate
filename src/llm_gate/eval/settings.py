@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from llm_gate import env
+from llm_gate.limits import amount
 from llm_gate.paths import state_root
 
 DEFAULT_SMOKE = {"commit": 6, "function": 8, "question": 8}
@@ -92,7 +93,9 @@ def cloud_models(cfg: Mapping[str, Any] | None = None) -> tuple[frozenset[str], 
     cfg = eval_config() if cfg is None else cfg
     raw = cfg.get("cloud")
     c = raw if isinstance(raw, Mapping) else {}
-    return frozenset(_names(c.get("models"))), float(c.get("max_usd_per_run") or 0.0)
+    return frozenset(_names(c.get("models"))), amount(
+        c.get("max_usd_per_run") or 0.0, "eval.cloud.max_usd_per_run"
+    )
 
 
 def pause_on_gamemode(cfg: Mapping[str, Any] | None = None) -> tuple[str, ...]:

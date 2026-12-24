@@ -23,7 +23,9 @@ from __future__ import annotations
 
 import http.client
 import json
+import math
 import os
+import socket
 import time
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
@@ -51,6 +53,10 @@ CLOUD_HEADER = "X-LLM-Gate-Cloud"  # may the gate fall back to Claude? allow | n
 
 class StreamBroken(Exception):
     """The answer broke off after it had started."""
+
+
+class ClientStopped(Exception):
+    """:meth:`ChatClient.stop` ended the request; the message says why."""
 
 
 @dataclass(slots=True)
@@ -110,6 +116,9 @@ class ChatClient:
         self.gate_wait_s = gate_wait_s
         self.probe_s = probe_s
         self.waited_s = 0.0  # in all, for the gate to come back
+        self.wait_until = math.inf  # monotonic time after which nothing is waited for
+        self._stopped = ""
+        self._sock: socket.socket | None = None  # the open request's
         self.token = token
         self.connect_s = connect_s
         self.first_byte_s = first_byte_s
@@ -139,23 +148,54 @@ class ChatClient:
     def check_time(self) -> None:
         """Called while waiting for the gate; raises when there is no time left."""
 
+    def stop(self, why: str) -> None:
+        """End the open request, from another thread, and refuse every further
+        one with :class:`ClientStopped`, until :meth:`start`."""
+        self._stopped = why
+        sock = self._sock
+        if sock is not None:
+            try:
+                socket.socket.shutdown(sock, socket.SHUT_RDWR)
+            except OSError:  # it has just ended
+                pass
+
+    def start(self, wait_until: float = math.inf) -> None:
+        """A new job for this client, with its own end for waiting."""
+        self._stopped, self.wait_until = "", wait_until
+
+    def _check_stop(self) -> None:
+        self.check_time()
+        if self._stopped:
+            raise ClientStopped(self._stopped)
+
     def _riding[T](self, send: Callable[[], T], *, model: str = "", paid: bool = False) -> T:
         """``send()``, again when the gate was away and has come back."""
         for n in range(RESENDS + 1):
+            if self._stopped:
+                raise ClientStopped(self._stopped)
             try:
                 return send()
-            except GateError as exc:
+            except (GateError, StreamBroken) as exc:
+                if self._stopped:
+                    raise ClientStopped(self._stopped) from exc
+                if isinstance(exc, StreamBroken):
+                    raise
                 again = exc.away == "unsent" or (exc.away == "cut" and not paid)
+                wait_s = min(self.gate_wait_s, self.wait_until - time.monotonic())
                 if not again or self.gate_wait_s <= 0 or n == RESENDS:
                     raise
+                if wait_s <= 0:
+                    raise GateAway(
+                        f"no time left to wait for the gate ({exc})", away=exc.away
+                    ) from exc
                 began = time.monotonic()
                 try:
                     self.base_url = wait_for(
                         lambda: self._look(model),
-                        self.gate_wait_s,
+                        wait_s,
                         why=str(exc),
                         pause=pause_before(n),
-                        check=self.check_time,
+                        check=self._check_stop,
                     )
                 finally:
                     self.waited_s += time.monotonic() - began
@@ -186,7 +226,7 @@ class ChatClient:
             ) from exc
         finally:
             conn.close()
-        if resp.status >= 400:
+        if resp.status >= 300:  # a redirect is not followed: the token is for this address
             raise GateError(
                 _error_text(resp.status, data), status=resp.status, away=_proxy(resp, data)
             )
@@ -227,6 +267,9 @@ class ChatClient:
             try:
                 conn.connect()
                 connected = True
+                self._sock = conn.sock
+                if self._stopped:  # it came before there was a connection to end
+                    raise ClientStopped(self._stopped)
                 if conn.sock is not None:
                     conn.sock.settimeout(self.first_byte_s)
                 headers = {**self.headers(), CLOUD_HEADER: "allow" if cloud else "never"}
@@ -244,8 +287,16 @@ class ChatClient:
                 ) from exc
             if resp.getheader("X-LLM-Gate-Private-Weights"):
                 self.private_weights = True
-            if resp.status >= 400:
-                data = resp.read()
+            if resp.status >= 300:
+                try:
+                    data = resp.read()
+                except (OSError, http.client.HTTPException) as exc:
+                    raise GateError(
+                        f"gate answered {resp.status} and broke off ({type(exc).__name__})",
+                        status=resp.status,
+                        failover=resp.status in FAILOVER_STATUS,
+                        away=away_kind(exc),
+                    ) from exc
                 raise GateError(
                     _error_text(resp.status, data),
                     status=resp.status,
@@ -266,6 +317,7 @@ class ChatClient:
             else:
                 out = read_stream(_lines(resp), on_text=on_text, on_reasoning=on_reasoning)
         finally:
+            self._sock = None
             conn.close()
         out.seconds = time.monotonic() - started
         out.upstream = resp.getheader("X-LLM-Gate-Upstream") or ""
@@ -430,6 +482,7 @@ __all__ = [
     "CHAT_PATH",
     "CLOUD_HEADER",
     "ChatClient",
+    "ClientStopped",
     "Completion",
     "GateAway",
     "GateError",

@@ -35,6 +35,8 @@ from __future__ import annotations
 
 import fcntl
 import json
+import logging
+import math
 import os
 import secrets
 import time
@@ -45,7 +47,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from llm_gate.limits import amount
 from llm_gate.paths import state_root
+
+log = logging.getLogger("llm_gate.cloud_budget")
 
 # USD per million tokens, list prices (platform.claude.com/docs, Pricing, read
 # 2026-12-23; cache_write = the 5-minute cache). Batch requests are half price.
@@ -59,8 +64,10 @@ DEFAULT_PRICES: dict[str, dict[str, float]] = {
 # allowance may end early because of it, never late. Set `prices` to correct it.
 _FALLBACK_PRICE = {"input": 10.0, "output": 50.0, "cache_read": 1.0, "cache_write": 12.5}
 BATCH_FACTOR = 0.5
-# Characters per token for an upper estimate (code and Polish run 2.5-4).
-ESTIMATE_CHARS_PER_TOKEN = 2.5
+# An upper estimate of the input: a token stands for at least one byte of the text
+# (:func:`text_bytes`), whatever the script; ordinary text has 3-4 bytes per token.
+# On top, what the API adds around the text itself.
+ESTIMATE_OVERHEAD_TOKENS = 100
 HOLD_TTL_S = 900.0  # longer than any single call
 # Causes of an SDK connection error that mean the request was never sent.
 _NOT_SENT = frozenset({"ConnectError", "ConnectTimeout"})
@@ -75,6 +82,46 @@ DEFAULT_DAILY_CAPS: dict[str, float] = {"code": 1.0, "eval": 0.0}
 
 def default_ledger_path() -> Path:
     return state_root() / "cloud-spend.jsonl"
+
+
+def text_bytes(*texts: str) -> int:
+    """The length of ``texts`` in UTF-8 bytes, for :meth:`CloudBudget.estimate`."""
+    return sum(len(t.encode("utf-8", "surrogatepass")) for t in texts)
+
+
+def _countable(obj: Any) -> bool:
+    """Is this a ledger row whose dollars can be added up?"""
+    try:
+        return isinstance(obj, dict) and math.isfinite(float(obj.get("usd", 0.0)))
+    except (TypeError, ValueError):
+        return False
+
+
+def _parse(line: str) -> tuple[list[dict[str, Any]], bool]:
+    """The rows in one line of the ledger, and whether something in it could
+    not be read. A process that dies while it writes leaves a line without its
+    end; an older version then put the next row on the same line."""
+    dec = json.JSONDecoder()
+    rows: list[dict[str, Any]] = []
+    torn, i = False, 0
+    while line[i:].strip():
+        start = line.find("{", i)
+        if start < 0:
+            return rows, True
+        torn = torn or bool(line[i:start].strip())
+        try:
+            obj, i = dec.raw_decode(line, start)
+        except ValueError:
+            torn, i = True, start + 1
+            continue
+        if _countable(obj):
+            rows.append(obj)
+        else:
+            torn = True
+    return rows, torn
+
+
+_warned: set[Path] = set()  # ledgers whose damage this process has reported
 
 
 def not_billed(exc: BaseException) -> bool:
@@ -130,20 +177,31 @@ class CloudBudget:
 
             cfg = load("llm")
         b = (cfg.get("budget", {}) if hasattr(cfg, "get") else {}) or {}
-        daily = float(b.get("daily_avg_usd", 2.0))
+
+        def usd(key: str, default: float) -> float:
+            return amount(b.get(key, default), f"llm.yaml budget.{key}")
+
+        daily = usd("daily_avg_usd", 2.0)
+        for model, rates in (b.get("prices") or {}).items():
+            for kind, rate in (rates or {}).items():
+                if rate is not None:
+                    amount(rate, f"llm.yaml budget.prices.{model}.{kind}")
         return cls(
             path=Path(os.path.expanduser(str(b.get("ledger", ""))))
             if b.get("ledger")
             else (path or default_ledger_path()),
-            monthly_usd=float(b.get("monthly_usd", 31 * daily)),
+            monthly_usd=usd("monthly_usd", 31 * daily),
             daily_avg_usd=daily,
-            headroom_usd=float(b.get("headroom_usd", 2.0)),
-            night_reserve_usd=float(b.get("night_reserve_usd", 0.6)),
-            ide_daily_usd=float(b.get("ide_daily_usd", 1.0)),
+            headroom_usd=usd("headroom_usd", 2.0),
+            night_reserve_usd=usd("night_reserve_usd", 0.6),
+            ide_daily_usd=usd("ide_daily_usd", 1.0),
             prices=b.get("prices") or None,
             daily_caps={
                 **DEFAULT_DAILY_CAPS,
-                **{str(k): float(v) for k, v in (b.get("daily_caps") or {}).items()},
+                **{
+                    str(k): amount(v, f"llm.yaml budget.daily_caps.{k}")
+                    for k, v in (b.get("daily_caps") or {}).items()
+                },
             },
         )
 
@@ -182,9 +240,13 @@ class CloudBudget:
 
     def _append(self, row: Mapping[str, Any]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("a", encoding="utf-8") as f:
+        with self.path.open("a+b") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
-            f.write(json.dumps(row) + "\n")
+            if f.seek(0, os.SEEK_END):
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":  # a writer died in the middle of its row
+                    f.write(b"\n")
+            f.write(json.dumps(row).encode() + b"\n")
 
     def record_openai(self, model: str, usage: Any) -> None:
         """An OpenAI call: tokens only, outside Claude's allowance (``usd`` 0)."""
@@ -204,10 +266,14 @@ class CloudBudget:
         )
 
     # -- reservations ------------------------------------------------------------
-    def estimate(self, model: str, chars: int, max_tokens: int) -> float:
-        """The most one call can cost: ``chars`` of input, ``max_tokens`` out."""
+    def estimate(self, model: str, size: int, max_tokens: int) -> float:
+        """The most one call can cost: ``size`` UTF-8 bytes of input (one token
+        per byte, whatever the script), ``max_tokens`` out. It holds for
+        ``model`` without tools, images or cache writes. The API may add more
+        around the text than :data:`ESTIMATE_OVERHEAD_TOKENS`, or let a dearer
+        model answer after a refusal; what its ``usage`` says is recorded."""
         p = self.price(model)
-        tokens_in = chars / ESTIMATE_CHARS_PER_TOKEN
+        tokens_in = size + ESTIMATE_OVERHEAD_TOKENS
         return float(tokens_in * p["input"] + max_tokens * p["output"]) / 1e6
 
     @contextmanager
@@ -316,15 +382,26 @@ class CloudBudget:
     # -- reading ---------------------------------------------------------------
     def _rows(self) -> list[dict[str, Any]]:
         try:
-            lines = self.path.read_text(encoding="utf-8").splitlines()
+            # Rows are ASCII, so a torn one is still text. A file that is not raises
+            # here, and Claude is not called: its spend is unknown.
+            lines = self.path.read_text(encoding="utf-8").split("\n")
         except OSError:
             return []
         out = []
-        for ln in lines:
-            try:
-                out.append(json.loads(ln))
-            except ValueError:
-                continue
+        bad = []
+        for n, line in enumerate(lines, 1):
+            rows, torn = _parse(line)
+            out += rows
+            if torn:
+                bad.append(n)
+        if bad and self.path not in _warned:
+            _warned.add(self.path)
+            log.error(
+                "SPEND LEDGER DAMAGED: %s, line %s: what cannot be read there is NOT counted in "
+                "the spend. Compare with the provider's console and mend or remove the line.",
+                self.path,
+                ", ".join(map(str, bad[:10])) + (" …" if len(bad) > 10 else ""),
+            )
         return out
 
     def spent_since(self, since: datetime, *, purpose: str | None = None) -> float:
@@ -384,4 +461,13 @@ class CloudBudget:
         return self.left(purpose) > estimate_usd
 
 
-__all__ = ["DAY", "IDE", "NIGHT", "OPENAI", "CloudBudget", "default_ledger_path", "not_billed"]
+__all__ = [
+    "DAY",
+    "IDE",
+    "NIGHT",
+    "OPENAI",
+    "CloudBudget",
+    "default_ledger_path",
+    "not_billed",
+    "text_bytes",
+]

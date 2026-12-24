@@ -9,7 +9,9 @@
 * the connection is reset, aborted or closed before any byte of the answer
   (``cut``: the gate may have begun to work on it);
 * a 502 or 503 of a proxy in front of the gate: no ``X-LLM-Gate-*`` header and
-  no JSON ``error``, which every error of the gate itself has (``cut``).
+  no JSON ``error``, which every error of the gate itself has (``cut``);
+* what comes back is not HTTP, or a short answer (a model list, an error) ends
+  before its end (``cut``).
 
 Everything else is an answer, or a model that takes its time: a timeout after
 the connection was made, a 504, any error the gate words itself, a stream that
@@ -23,6 +25,7 @@ and once when the gate is back.
 from __future__ import annotations
 
 import errno
+import http.client
 import json
 import sys
 import time
@@ -30,6 +33,8 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
+
+from llm_gate.net import refuse_redirects
 
 #: How often one request is sent again because the gate went away under it. A
 #: request that ends the connection every time is not a gate that is away.
@@ -67,8 +72,10 @@ def away_kind(exc: BaseException) -> str:
         return "unsent"
     if isinstance(exc, OSError) and exc.errno in _NO_ROUTE:
         return "unsent"
-    # (http.client's RemoteDisconnected is a ConnectionResetError)
-    return "cut" if isinstance(exc, ConnectionError) else ""
+    if isinstance(exc, http.client.InvalidURL):
+        return ""  # nothing was asked
+    # HTTPException: not HTTP, or cut in the middle (IncompleteRead)
+    return "cut" if isinstance(exc, (ConnectionError, http.client.HTTPException)) else ""
 
 
 def proxy_away(status: int, headers: Mapping[str, str], body: bytes) -> bool:
@@ -98,12 +105,14 @@ def wait_for[T](
     ``wait_s``. ``check`` may end the waiting early by raising."""
     check()
     began = time.monotonic()
-    tell(f"gate not answering, waiting up to {wait_s:g} s")
+    tell(f"gate not answering, waiting up to {round(wait_s, 1):g} s")
     while True:
         check()
         left = began + wait_s - time.monotonic()
         if left <= 0:
-            raise GateAway(f"the gate was unreachable for {wait_s:g} s ({why})", away="unsent")
+            raise GateAway(
+                f"the gate was unreachable for {round(wait_s, 1):g} s ({why})", away="unsent"
+            )
         time.sleep(min(pause, left))
         pause = min(pause * 2, _MAX_PAUSE_S)
         if (found := look()) is not None:
@@ -132,26 +141,27 @@ class Probe:
 
 def probe(url: str, token: str, timeout: float, *, proxies: bool = False) -> Probe:
     """``GET /v1/models``. ``proxies``: through the environment's HTTP proxy,
-    for a caller whose requests go that way too (the agent's do not)."""
+    for a caller whose requests go that way too (the agent's do not). A redirect
+    is an answer that is not followed: the token is for this address only."""
     req = urllib.request.Request(url.rstrip("/") + "/v1/models", method="GET")
     if token:
         req.add_header("Authorization", f"Bearer {token}")
     opener = urllib.request.build_opener(*([] if proxies else [urllib.request.ProxyHandler({})]))
     try:
-        with opener.open(req, timeout=timeout) as resp:  # http(s) only
+        with opener.open(refuse_redirects(req), timeout=timeout) as resp:  # http(s) only
             status, body = resp.status, resp.read()
     except urllib.error.HTTPError as exc:
         with exc:
             try:
-                body = exc.read()
-            except OSError:
-                body = b"{}"
-            gone = proxy_away(exc.code, dict(exc.headers.items()), body)
+                gone = proxy_away(exc.code, dict(exc.headers.items()), exc.read())
+            except (OSError, http.client.HTTPException) as cut:
+                gone = bool(away_kind(cut)) or proxy_away(exc.code, dict(exc.headers.items()), b"")
         return Probe(url, exc.code, away=gone, why=f"HTTP {exc.code}")
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, http.client.HTTPException) as exc:
         # Wrapped = the connection was not made; bare = the gate is slow.
         no_connection = isinstance(getattr(exc, "reason", None), TimeoutError)
-        return Probe(url, away=no_connection or bool(away_kind(exc)), why=str(exc))
+        why = str(exc) or type(exc).__name__
+        return Probe(url, away=no_connection or bool(away_kind(exc)), why=why)
     try:
         data = json.loads(body)
     except ValueError:

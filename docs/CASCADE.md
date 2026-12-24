@@ -79,7 +79,7 @@ check's output is kept trimmed (`cascade.checks.output_chars`, head and tail).
 | Changes go down | `changes_to: fast` | a supervisor's `changes` become a new round at the lowest local level (`deep` to start at 1b) |
 | Round bound | `max_rounds: 6` | local rounds in all |
 | Supervisor bound | `max_supervisor_calls: 3` | plan, fix and review calls in all |
-| Time bound | `max_time_s: 3600`; per round `worker.max_time_s: 900`, `worker.max_steps: 40` | |
+| Time bound | `max_time_s: 3600`; per round `worker.max_time_s: 900`, `worker.max_steps: 40` | waiting for a gate that is away is part of `max_time_s`: when that ends the wait, `cut.kind` is `time` |
 | Gate away | `gate_wait_s: 120` (top level of `agent.yaml`) | a restart of the gate is waited for ([CODING-AGENT.md](CODING-AGENT.md) §8). If it stays away the cascade ends `failed` (exit code 1) with `cut.kind: gate`: no level is given up for it, and Claude is not asked |
 | Privacy cut | `privacy.local_only: [private, client]`, `privacy.allow_cloud: []` | §4 |
 | Budget cut | `supervisor.subscription_daily_calls: 40`; `api.daily_usd: 1.0` and the overall Claude budget | §5 |
@@ -103,8 +103,8 @@ The result says how the chain ended: `chain_end = {level, reason, cut}`, with
 `supervisor` (a plan limit, no login, a timeout, an unusable answer),
 `rounds`, `time`, `local` (no local model answered), `gate` (the gate itself was
 away and did not come back), `slot` (the GPU slot was
-given back to a person and not free again in time; Claude is not asked instead)
-or `local_only`.
+given back to a person and not free again in time; Claude is not asked instead),
+`interrupted` or `local_only`.
 
 | `status` | exit code | |
 |---|---|---|
@@ -114,6 +114,8 @@ or `local_only`.
 | `unreviewed` | 3 | the checks pass, a review was wanted but the chain was cut before it |
 | `no_change` | 4 | the checks pass but the project is unchanged (nothing was done) |
 | `busy` | 5 | the GPU slot (`--slot`) was not free in time: nothing was run and Claude was not called ([SLOTS.md](SLOTS.md)) |
+| `interrupted` | 130 | Ctrl-C, SIGTERM or SIGHUP: running commands and `claude` are stopped, the result has what was done so far and is never applied |
+| `error` | 1 | an error nobody expected: a short result with `error` (its class and one line), the traceback on standard error |
 
 **Nothing ran is never a success.** The models must be the names *your* gate
 serves: before the first round the cascade reads the gate's model list
@@ -193,6 +195,14 @@ it; after the call the tokens and dollars are recorded under that purpose. A
 call that failed but may have been billed (a timeout, a broken connection) is
 recorded at its upper estimate, marked `unsettled`.
 
+The **upper estimate** counts one input token for every UTF-8 byte of the text,
+which no script can exceed, a small allowance for what the API adds around it,
+and all of `api.max_tokens`. For ordinary text it is three to four times too high
+on the input side, so a small limit refuses calls that would have fitted. Two
+things are outside the bound: another, dearer model that the API lets answer after
+a refusal, and anything the API adds beyond the allowance. The provider's own count
+is what is recorded, also when it is higher than the estimate.
+
 **A budget line of the caller's own.** `--purpose NAME` (or `cascade.purpose`)
 books a cascade or ladder run apart from the others, so a nightly job and your
 own runs do not use up each other's allowance:
@@ -213,9 +223,20 @@ budget:                             cascade:
 
 `--max-usd USD` (or `api.max_usd_per_run`) bounds the API dollars of one run, a
 ladder with all its tasks: the upper estimate of a call must fit before it is
-made. 0 allows no API call. The days of the daily bounds are calendar days: a run
+made. 0 allows no API call. The days of the daily bounds, for calls and for
+dollars, are calendar days in the machine's local time: a run
 that passes midnight goes on with the next day's; `--max-usd` and
 `max_supervisor_calls` hold for all of it.
+
+**How subscription calls are counted.** A call is written to the trace before it
+is made, in one step with the look at the caps, so runs at the same time cannot
+share the last call. It counts for the day it began, also when the run is killed
+in the middle of it. A call that did no work is taken off again: a plan limit, no
+login, no `claude` to start. (A ladder that met the plan limit still counts it for
+itself, so that it does not go on asking.)
+
+A cap or a limit must be a finite number of 0 or more, in the files and on the
+command line; `nan`, `inf` or a negative number is a usage error (exit code 2).
 
 **Honest limits.**
 
@@ -226,6 +247,8 @@ that passes midnight goes on with the next day's; `--max-usd` and
   limits; `supervisor.subscription_daily_calls` caps how many the cascade may
   make in a day. `total_cost_usd` from Claude Code is recorded as
   `usd_notional` (what the same call would cost on the API), not as spend.
+* A run killed with **SIGKILL** cannot stop its `claude` or its commands: they go
+  on to their own end. The call is counted all the same.
 * Settings that Claude Code always loads (managed settings) still apply.
 * A level-2 run that edits the worktree also runs the project's checks, which
   run the project's code with your rights.
@@ -312,7 +335,8 @@ Every hop is one JSONL record under `<state>/agent/cascade/<id>.jsonl`
 `worker`, `plan`, `fix`, `review`), `model`, `route` (`local`, `subscription`,
 `api`), `tokens_in`, `tokens_out`, `usd` (money spent: the API route only),
 `usd_notional`, `verdict`, `seconds`, `detail`; plus a `start` and an `end`
-record. `llm-gate code cost [--days N] [--json]` sums them per level and
+record, and a `call` record before each subscription call (its hop has the same
+`call`). `llm-gate code cost [--days N] [--json]` sums them per level and
 route; `llm-gate code trace [ID] [--json] [--list]` shows one cascade.
 
 `--output json` prints the headless result ([CODING-AGENT.md](CODING-AGENT.md)

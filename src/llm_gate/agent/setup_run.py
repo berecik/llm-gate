@@ -32,10 +32,12 @@ import yaml
 from llm_gate import paths
 from llm_gate.agent import setup_macos, shellparse
 from llm_gate.agent.permissions import Policy, RuleSet
+from llm_gate.agent.procgroup import start_group
 from llm_gate.agent.spec import SetupStep
 from llm_gate.agent.tools import _cap, _kill, _shell, child_env
 from llm_gate.config import PACKAGE_DEFAULTS
 from llm_gate.eval import sandbox
+from llm_gate.limits import amount
 
 #: Package managers whose shipped deny rules an approved command lifts.
 INSTALLERS = (
@@ -60,7 +62,7 @@ class SetupConfig:
     def from_config(cls, cfg: Mapping[str, Any] | None) -> SetupConfig:
         c = dict(cfg or {})
         return cls(
-            timeout_s=float(c.get("timeout_s", cls.timeout_s)),
+            timeout_s=amount(c.get("timeout_s", cls.timeout_s), "new.setup.timeout_s"),
             sandbox=bool(c.get("sandbox", cls.sandbox)),
             tool_dirs=[str(x) for x in c.get("tool_dirs") or []],
         )
@@ -260,14 +262,13 @@ def _execute(
     timeout = max(1.0, min(cfg.timeout_s, deadline - time.monotonic()))
     started = time.monotonic()
     try:
-        proc = subprocess.Popen(
+        proc = start_group(
             argv,
             cwd=cwd,
             env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            start_new_session=True,
         )
     except OSError as exc:
         return SetupResult(step.command, step.cwd, "failed", output=str(exc))

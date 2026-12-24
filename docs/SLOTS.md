@@ -40,7 +40,8 @@ For a script that cannot be wrapped:
 
 Exit codes (`run` and `status` have more, above and in §4): 0 done, 1 busy, 2 bad options, 3 (`renew`) still yours but a person
 needs the GPU, 4 the lease is not yours any more. Slot names have up to 32 lowercase
-letters, digits and dashes; owner and purpose are one word each.
+letters, digits and dashes; owner and purpose are one word each. A time is a finite
+number of seconds, 0 or more.
 
 ## 2. A person goes first
 
@@ -102,6 +103,14 @@ ends as soon as a person needs the GPU.
 * **A free slot is not free memory.** Jobs hold slots, model servers do not: a
   server that loads on demand may keep its model for a while (Ollama: 30 minutes
   after embedding). A trainer should stop or unload it after taking the slot.
+* A lease lasts for twelve renewals of an llm-gate job (one every ten seconds). Its age is
+  taken from the clock that nobody can set, so moving the wall clock ends no
+  lease; that clock stands still while the machine sleeps, as the job does.
+* **A lease that is lost** all the same (the job was stopped for longer than that):
+  a cascade or ladder ends its open model call within ten seconds, and the
+  round (verdict `slot_lost`) is done again when the slot is free. A command that the model
+  is running at that moment goes on to its end. Under `slot run` only the
+  yield file says it.
 * A job that crashed or was killed frees its slot after the time to live (two
   minutes). When `slot run` itself is killed with SIGKILL, its command may go on
   without the slot.

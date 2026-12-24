@@ -55,6 +55,7 @@ from llm_gate.gateway.server import (
     models_from_config,
 )
 from llm_gate.i18n import msg
+from llm_gate.routing.cloud_budget import CloudBudget
 from llm_gate.routing.model_router import ModelRouter
 
 log = logging.getLogger("llm_gate.gateway")
@@ -86,6 +87,9 @@ def main(argv: list[str] | None = None) -> int:
     cfg = load("llm").get("gateway", {}) or {}
     try:
         served = models_from_config(cfg.get("models"))
+        # A cap that is no number would be no cap: say so now, not at the first call.
+        CloudBudget.from_config(load("llm"))
+        CloudRoute.from_config(cfg.get("cloud_fallback"), purpose=PURPOSE_CODE)
     except ValueError as exc:
         log.error("gateway: %s", exc)
         return 2
@@ -218,8 +222,6 @@ def _code_models(cfg: dict[str, Any], knowledge: Any, *, reserved: list[str]) ->
 def _cloud(cfg: dict[str, Any]) -> CloudCoder:
     """Claude for the coding models, metered by the ``budget`` block (without one
     it refuses every call)."""
-    from llm_gate.routing.cloud_budget import CloudBudget
-
     llm = load("llm")
     budget = CloudBudget.from_config(llm) if llm.get("budget") else None
     if budget is None:

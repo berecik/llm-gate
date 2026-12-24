@@ -6,6 +6,8 @@ Records (each with ``ts`` and ``type``):
 
 * ``start`` — the task (first 200 characters), project, privacy class, the
   checks found and where from;
+* ``call`` — a call on the subscription is about to be made: ``call`` (its id),
+  ``role``, ``purpose``. The ``hop`` with the same ``call`` settles it;
 * ``hop`` — one step of the chain: ``level`` (``0``, ``1``, ``1b``, ``2``,
   ``3``), ``role`` (checks, worker, plan, review, fix), ``model``, ``route``
   (local, subscription, api), ``tokens_in`` / ``tokens_out``, ``usd`` (money
@@ -26,11 +28,13 @@ read it.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import time
 from collections import defaultdict
 from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -39,6 +43,8 @@ from llm_gate import paths
 from llm_gate.agent.session import new_id, scrub
 
 LEVELS = ("0", "1", "1b", "2", "3")
+#: Outcomes of a call that did no work: Claude was not asked, or refused at once.
+NOT_A_CALL = ("limit", "auth", "budget", "unavailable")
 
 
 def trace_dir() -> Path:
@@ -85,7 +91,7 @@ class Trace:
 def read(path: Path) -> list[dict[str, Any]]:
     out = []
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return []
     for line in lines:
@@ -117,20 +123,51 @@ def hops_since(since: float, directory: Path | None = None) -> Iterator[dict[str
 
 
 def start_of_today() -> float:
+    """The last local midnight, as in the spend ledger."""
     now = datetime.now()
     return now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
 
 
 def subscription_calls_today(directory: Path | None = None, purpose: str | None = None) -> int:
-    """Calls made on the subscription today (a call skipped for the cap is not
-    one); with ``purpose``, only those made for it."""
-    return sum(
-        1
-        for h in hops_since(start_of_today(), directory)
-        if h.get("route") == "subscription"
-        and h.get("verdict") != "budget"
-        and (purpose is None or h.get("purpose", "") == purpose)
-    )
+    """Calls begun on the subscription today; with ``purpose``, only those made
+    for it. One that has no hop yet counts (it runs, or its process was killed),
+    one that did no work (:data:`NOT_A_CALL`) does not."""
+    since = start_of_today()
+    n = 0
+    for p in traces(directory):
+        if p.stat().st_mtime < since:
+            break
+        recs = read(p)
+        void = {r.get("call") for r in recs if r.get("verdict") in NOT_A_CALL}
+        for r in recs:
+            begun = r.get("type") == "call" and r.get("call") not in void
+            # a hop of its own: from a version without `call` records
+            alone = (
+                r.get("type") == "hop"
+                and r.get("route") == "subscription"
+                and "call" not in r
+                and r.get("verdict") not in NOT_A_CALL
+            )
+            n += (
+                (begun or alone)
+                and float(r.get("ts", 0)) >= since
+                and (purpose is None or r.get("purpose", "") == purpose)
+            )
+    return n
+
+
+@contextmanager
+def calls_locked(directory: Path | None = None) -> Iterator[None]:
+    """Only one process at a time compares the subscription calls with their
+    caps and records a new one."""
+    d = directory or trace_dir()
+    d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(d / "calls.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
 
 
 def find(cid: str, directory: Path | None = None) -> Path | None:
@@ -231,6 +268,7 @@ def render_summary(s: dict[str, Any]) -> str:
 
 def render_trace(records: list[dict[str, Any]]) -> str:
     out = []
+    settled = {r.get("call") for r in records if r.get("type") == "hop"}
     for r in records:
         t = r.get("type")
         if t == "start":
@@ -249,6 +287,8 @@ def render_trace(records: list[dict[str, Any]]) -> str:
                 f"{float(r.get('seconds', 0)):>8.1f}s{cost}{note}"
                 + (f"  {str(r.get('detail', ''))[:120]}" if r.get("detail") else "")
             )
+        elif t == "call" and r.get("call") not in settled:
+            out.append(f"  L{r.get('level', '?'):<3}{r.get('role', ''):<8}call without an outcome")
         elif t == "split":
             by = r.get("planned_by") or {}
             out.append(
@@ -275,12 +315,15 @@ def render_trace(records: list[dict[str, Any]]) -> str:
 
 __all__ = [
     "LEVELS",
+    "NOT_A_CALL",
     "Trace",
+    "calls_locked",
     "find",
     "hops_since",
     "read",
     "render_summary",
     "render_trace",
+    "start_of_today",
     "subscription_calls_today",
     "summary",
     "trace_dir",

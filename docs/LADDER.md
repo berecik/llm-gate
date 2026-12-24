@@ -103,7 +103,8 @@ limit, no login, no budget) does not use up the bound. Within a task the
 cascade's own bounds still apply. `--max-usd` bounds the API dollars of the whole
 ladder, and `--purpose` gives it daily allowances of its own; the
 API backup's daily cap and the Claude budget count every ladder and cascade
-together ([CASCADE.md](CASCADE.md) §3), as does `subscription_daily_calls`.
+together ([CASCADE.md](CASCADE.md) §3), as does `subscription_daily_calls`, which
+begins again at local midnight.
 
 With `--slot NAME` (or `cascade.slot`) the ladder holds a GPU slot from before
 the split to the end ([SLOTS.md](SLOTS.md)). It gives the slot back between two
@@ -124,6 +125,8 @@ the knowledge base, because the text of a task may later reach a supervisor.
 | `unreviewed` | 3 | the checks pass, a review was wanted but could not be had |
 | `no_change` | 4 | nothing was changed |
 | `busy` | 5 | the GPU slot (`--slot`) was not free in time: nothing was run and Claude was not called |
+| `interrupted` | 130 | stopped by Ctrl-C, SIGTERM or SIGHUP (§7) |
+| `error` | 1 | an error nobody expected; the fields of a usage error, the traceback on standard error |
 
 `--apply` applies `ok` and `unreviewed` results. A failed ladder is **never**
 applied; its result holds the partial diff of the tasks that were done.
@@ -179,13 +182,14 @@ shows the ladder, then its cascades (`--json`: the ladder's records only).
 **Stable for a program that reads it** — these keep their name and meaning
 until `schema` changes: `schema`, `kind`, `status`, `exit_code`, `error`,
 `diff`, `files_changed`, `applied`; of each task `id`, `title`, `status`, `error`,
-`files_changed`; `chain_end.cut` with `kind`, `why` and, for `kind: "time"`,
-`not_started` and `dropped`; of each check `name` and `status`; `review`; and
+`files_changed`; `chain_end.cut` with `kind`, `why` and, for `kind: "time"`
+and `interrupted`, `not_started` and `dropped`; of each check `name` and `status`; `review`; and
 all of `branch`. New fields and new values of `cut.kind` may appear without a
 new version. Everything else may change. A usage error (exit 2) has only
 `version`, `schema`, `kind`, `status: "error"`, `stop_reason: "usage"`,
 `exit_code` and `error`; so has a busy slot (exit 5), with `status: "busy"` and
-`stop_reason: "busy"`; `error` is a sentence for a person (who holds the slot),
+`stop_reason: "busy"`, and an unexpected error (exit 1, `stop_reason: "error"`);
+`error` is a sentence for a person (who holds the slot),
 not a word to match on.
 
 ## 7. Limits of this version
@@ -199,7 +203,10 @@ not a word to match on.
 * A wave waits for its slowest task before the next one starts.
 * `parallel` above 1 needs a model server that answers several requests at once.
 * A job that changes a file whose text is not UTF-8 fails.
-* An interrupted ladder cannot be resumed, and leaves no result and no branch.
+* An interrupted ladder cannot be resumed. Ctrl-C, SIGTERM and SIGHUP end it with
+  status `interrupted` (exit 130): the result and the branch have the tasks that were
+  integrated, `checks: "unknown"`; a signal before the first check leaves
+  only the short result of a usage error. SIGKILL leaves neither.
 * The ladder runs from the command line only; the MCP worker tools do not
   offer it.
 

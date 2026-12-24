@@ -43,6 +43,7 @@ from llm_gate.agent.generate import (
 from llm_gate.agent.headless import SetupError, load_settings
 from llm_gate.agent.interview import Interview, InterviewError
 from llm_gate.agent.ladder import LadderConfig
+from llm_gate.agent.procgroup import orderly_stop
 from llm_gate.agent.repl import TermEvents
 from llm_gate.agent.settings import Settings, user_permissions_file
 from llm_gate.agent.setup_run import PROBED, missing_programs, refusal, sandbox_problem
@@ -496,7 +497,8 @@ def main(
         s = fresh()
         worker = worker or LocalWorker(fresh, session_dir=session_dir, stop_on_interrupt=True)
         command = NewCommand(args, s, term, interactive, worker, session_dir, generator)
-        got = command.run()
+        with orderly_stop():
+            got = command.run()
     except (Usage, SpecError, InterviewError, SetupError, WorkspaceError, ValueError) as exc:
         return _usage(str(exc), args.output, out)
     except GateAway as exc:
@@ -504,9 +506,11 @@ def main(
     except Quit:
         term.say("Nothing was created." if not args.resume else "Nothing was changed.")
         return CASCADE_EXIT["failed"]
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as exc:
         begun = (Path(args.dir).expanduser() / SPEC_FILE).is_file()
         term.say("\ninterrupted" + (f"; go on with: {resume}" if begun else ""))
+        if args.output == "json":
+            _usage(str(exc) or "stopped by a signal", args.output, out, "interrupted")
         return 130
     if isinstance(got, ProjectSpec):
         if args.output == "json":

@@ -85,6 +85,7 @@ from llm_gate.agent.workspace import (
     snapshot,
     tree_diff,
 )
+from llm_gate.limits import amount, count
 
 STAGES = ("init", "setup", "judge", "build", "accept", "docs")
 RESULT_VERSION = 1
@@ -136,11 +137,13 @@ class NewConfig:
     def from_config(cls, cfg: Mapping[str, Any] | None) -> NewConfig:
         c = dict(cfg or {})
         return cls(
-            max_turns=max(1, int(c.get("max_turns", cls.max_turns))),
-            max_time_s=float(c.get("max_time_s", cls.max_time_s)),
-            max_supervisor_calls=int(c.get("max_supervisor_calls", cls.max_supervisor_calls)),
-            judge_rounds=max(1, int(c.get("judge_rounds", cls.judge_rounds))),
-            accept_repairs=max(0, int(c.get("accept_repairs", cls.accept_repairs))),
+            max_turns=max(1, count(c.get("max_turns", cls.max_turns), "new.max_turns")),
+            max_time_s=amount(c.get("max_time_s", cls.max_time_s), "new.max_time_s"),
+            max_supervisor_calls=count(
+                c.get("max_supervisor_calls", cls.max_supervisor_calls), "new.max_supervisor_calls"
+            ),
+            judge_rounds=max(1, count(c.get("judge_rounds", cls.judge_rounds), "new.judge_rounds")),
+            accept_repairs=count(c.get("accept_repairs", cls.accept_repairs), "new.accept_repairs"),
             setup=SetupConfig.from_config(c.get("setup")),
         )
 

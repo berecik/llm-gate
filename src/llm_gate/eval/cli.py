@@ -377,7 +377,11 @@ def cmd_run(a: argparse.Namespace) -> int:
         )
         return 2
     allowed = settings.allowed_models()
-    routes, cap = settings.cloud_models()
+    try:
+        routes, cap = settings.cloud_models()
+    except ValueError as e:
+        _say(str(e))
+        return 2
     if a.model not in allowed | routes:
         _say(
             f"{a.model}: only the local models in agent.yaml eval.models "
@@ -567,7 +571,10 @@ def _cloud_arm(
     llm = load("llm")
     routes = (llm.get("gateway") or {}).get("cloud_models") or {}
     model = CloudRoute.from_config(routes.get(a.model), purpose=PURPOSE_EVAL).model_id()
-    budget = CloudBudget.from_config(llm)
+    try:
+        budget = CloudBudget.from_config(llm)
+    except ValueError as e:
+        return None, str(e)
     usd = run.cloud_estimate(runs, budget.price(model))
     if usd > cap:
         return None, f"it would cost about ${usd:.2f}, over eval.cloud.max_usd_per_run ${cap:.2f}"
@@ -610,7 +617,11 @@ def cmd_generate(a: argparse.Namespace) -> int:
     except SetupError as e:
         _say(str(e))
         return 2
-    cascade, new = config_from(s), NewConfig.from_config(s.raw.get("new"))
+    try:
+        cascade, new = config_from(s), NewConfig.from_config(s.raw.get("new"))
+    except ValueError as e:
+        _say(str(e))
+        return 2
     opts = generate.Options(
         model=a.model or cascade.fast_model,
         deep_model=cascade.deep_model if a.deep_model is None else a.deep_model,

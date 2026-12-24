@@ -25,7 +25,7 @@ from typing import Any
 
 from llm_gate.agent.client import ChatClient, GateError
 from llm_gate.agent.permissions import Decision, Policy, path_matches
-from llm_gate.agent.procgroup import drain, stop_group
+from llm_gate.agent.procgroup import drain, start_group, stop_group
 from llm_gate.agent.settings import Settings
 from llm_gate.knowledge.secrets import is_forbidden
 
@@ -546,14 +546,13 @@ def _bash(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         timeout = max(1.0, min(timeout, ctx.deadline - time.monotonic()))
     cap = int(ctx.settings.tool("bash", "output_chars", 30000))
     started = time.monotonic()
-    proc = subprocess.Popen(
+    proc = start_group(
         [*_shell(), command],
         cwd=ctx.root,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         env=child_env(),
-        start_new_session=True,
     )
     timed_out = False
     try:

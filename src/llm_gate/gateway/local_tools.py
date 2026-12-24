@@ -20,6 +20,7 @@ cloud model. One job runs at a time.
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 import time
@@ -197,7 +198,7 @@ def _limits(args: dict[str, Any], cfg: CascadeConfig) -> tuple[int, float]:
     secs = args.get("max_time_s", cfg.mcp_max_time_s)
     if not isinstance(steps, int) or steps < 1:
         raise LocalToolError(400, "max_steps must be a positive integer")
-    if not isinstance(secs, (int, float)) or secs < 30:
+    if not isinstance(secs, (int, float)) or not 30 <= secs < math.inf:
         raise LocalToolError(400, "max_time_s must be at least 30")
     return min(steps, cfg.mcp_max_steps), min(float(secs), cfg.mcp_max_time_s)
 

@@ -35,6 +35,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Self
 
+from llm_gate.limits import amount
+
 log = logging.getLogger("llm_gate.slots")
 
 TTL_S = 120.0
@@ -112,10 +114,16 @@ class Slots:
     """The slots of one directory."""
 
     def __init__(
-        self, directory: Path | None = None, *, clock: Callable[[], float] = time.time
+        self,
+        directory: Path | None = None,
+        *,
+        clock: Callable[[], float] = time.time,
+        monotonic: Callable[[], float] | None = None,
     ) -> None:
         self.dir = directory or slots_dir()
         self.clock = clock
+        # A made-up wall clock and the machine's own monotonic one do not belong together.
+        self.monotonic = time.monotonic if monotonic is None and clock is time.time else monotonic
 
     # -- files -----------------------------------------------------------------------
     def _ready(self) -> None:
@@ -150,7 +158,12 @@ class Slots:
 
     def _read(self, name: str) -> dict[str, Any] | None:
         """The live lease, or ``None``. A file that cannot be understood counts
-        as a lease until it is old."""
+        as a lease until it is old.
+
+        The age is taken from the monotonic clock, which every process of the
+        machine shares and nobody can set: a wall clock that jumps ends no lease.
+        The wall clock counts for a lease without that time (an older version),
+        or with one that is still to come (the machine was started again)."""
         path = self.dir / f"{name}.json"
         now = self.clock()
         try:
@@ -166,8 +179,18 @@ class Slots:
             d = {"id": "", "owner": "unknown (unreadable file)", "purpose": "", "taken_at": at}
             beat, ttl = at, TTL_S
             d |= {"beat_at": beat, "ttl_s": ttl}
+        age = now - beat
+        mono = d.get("beat_mono")
+        if self.monotonic is not None and isinstance(mono, (int, float)):
+            since = self.monotonic() - mono
+            age = since if since >= 0 else age
+        d["left_s"] = ttl - age
         # A renewal far in the future: the clock was set back since.
-        return d if -ttl < now - beat < ttl else None
+        return d if -ttl < age < ttl else None
+
+    def _beat(self) -> dict[str, float]:
+        mono = {} if self.monotonic is None else {"beat_mono": self.monotonic()}
+        return {"beat_at": self.clock(), **mono}
 
     def _write(self, name: str, d: Mapping[str, Any]) -> None:
         tmp = self.dir / f"{name}.tmp"  # only ever written under the lock
@@ -190,7 +213,6 @@ class Slots:
         with self._locked(name):
             if self.wanted(name) or self._read(name) is not None:
                 return None
-            now = self.clock()
             lease = Lease(name, secrets.token_hex(8))
             self._write(
                 name,
@@ -198,8 +220,8 @@ class Slots:
                     "id": lease.id,
                     "owner": owner,
                     "purpose": purpose,
-                    "taken_at": now,
-                    "beat_at": now,
+                    "taken_at": self.clock(),
+                    **self._beat(),
                     "ttl_s": ttl_s,
                 },
             )
@@ -216,7 +238,7 @@ class Slots:
                 mine = False
             if not mine:
                 return "lost"
-            self._write(lease.slot, {**d, "beat_at": self.clock()})
+            self._write(lease.slot, {**d, **self._beat()})
         return "yield" if self.wanted(lease.slot) else "ok"
 
     def release(self, lease: Lease) -> bool:
@@ -289,7 +311,7 @@ class Slots:
                 "purpose": str(d.get("purpose") or ""),
                 "lease": d["id"],
                 "held_s": round(max(0.0, now - d["taken_at"])),
-                "expires_in_s": round(d["beat_at"] + d["ttl_s"] - now),
+                "expires_in_s": round(d["left_s"]),
             }
         return out
 
@@ -360,6 +382,7 @@ class Held:
         self.asked = ""  # yield | lost: what the last renewal said
         self._stop, self._sleep, self._mono = stop, sleep, monotonic
         self._gave_up = ""
+        self._watchers: list[Callable[[str], None]] = []
         self._active = 0
         self._cond = threading.Condition()
         self._done = threading.Event()
@@ -407,8 +430,36 @@ class Held:
             except OSError as exc:  # the lease lasts for some more renewals
                 log.warning("slot %s: not renewed (%s)", self.name, exc)
                 continue
-            if lease is self.lease:
+            with self._cond:
+                if lease is not self.lease:
+                    continue
                 self.asked = "" if state == "ok" else state
+                told = list(self._watchers) if state == "lost" else []
+            for stop in told:
+                stop(self._lost())
+
+    def _lost(self) -> str:
+        return f"slot {self.name!r} was lost: its lease ran out and another job may have the GPU"
+
+    @contextmanager
+    def on_lost(self, stop: Callable[[str], None]) -> Iterator[None]:
+        """Within the block ``stop(why)`` is called, from another thread, when a
+        renewal finds that the lease is lost: work under it should end now. (An
+        adopted lease is renewed, and watched, by ``slot run``.)"""
+        with self._cond:
+            self._watchers.append(stop)
+            late = self.asked == "lost"
+        try:
+            if late:
+                stop(self._lost())
+            yield
+        finally:
+            with self._cond:
+                self._watchers.remove(stop)
+
+    def give_up(self, why: str) -> None:
+        """The job is being stopped: wait for the slot no longer."""
+        self._gave_up, self._stop = why, lambda: True
 
     @contextmanager
     def round(self, max_wait: float = MAX_TTL_S) -> Iterator[None]:
@@ -504,6 +555,9 @@ def main(argv: list[str]) -> int:
     a = _parser().parse_args(argv)
     slots = Slots()
     try:
+        for option in ("wait", "timeout", "ttl"):
+            if hasattr(a, option):
+                amount(getattr(a, option), f"--{option}")
         if a.cmd == "status":
             return _status(slots, a.name, a.json)
         check_name(a.name)

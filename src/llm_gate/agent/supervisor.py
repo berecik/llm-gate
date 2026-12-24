@@ -525,8 +525,8 @@ class ClaudeCli:
                 seconds=round(time.monotonic() - started, 2),
                 detail=f"no answer in {self.timeout_s:.0f} s; stopped",
             )
-        except OSError as exc:
-            return Verdict("error", route=self.route, model=req.model, detail=str(exc))
+        except OSError as exc:  # it could not be started: Claude was not asked
+            return Verdict("unavailable", route=self.route, model=req.model, detail=str(exc))
         v = parse_cli_output(out, err, code, req.mode)
         v.route, v.model = self.route, v.model or req.model
         v.seconds = round(time.monotonic() - started, 2)
@@ -553,20 +553,17 @@ class ApiSupervisor:
     route: str = "api"
     run: RunSpend = field(default_factory=RunSpend)  # shared by a run's supervisors
 
-    def estimate(self, prompt: str) -> float:
-        """An upper estimate of one call's cost."""
-        p = self.budget.price(self.model)
-        return float((len(prompt) / 3.0 * p["input"] + self.max_tokens * p["output"]) / 1e6)
-
     def ask(self, req: Request) -> Verdict:
         from llm_gate.llm.anthropic_llm import BudgetError
-        from llm_gate.routing.cloud_budget import DAY
+        from llm_gate.routing.cloud_budget import DAY, text_bytes
 
         key = os.environ.get("ANTHROPIC_API_KEY", "") if self.api_key is None else self.api_key
         if not key and self.llm_factory is None:
             return Verdict("unavailable", route=self.route, detail="ANTHROPIC_API_KEY is not set")
         prompt = build_prompt(req)
-        est = self.estimate(prompt)
+        system = PROMPTS[req.mode].split("\n", 1)[0]
+        size = text_bytes(prompt, system)
+        est = self.budget.estimate(self.model, size, self.max_tokens)
         spent = self.budget.today_spent(self.purpose)
         if spent + est > self.daily_cap_usd:
             return Verdict(
@@ -596,9 +593,8 @@ class ApiSupervisor:
             charge_failed=True,
         )
         started = time.monotonic()
-        system = PROMPTS[req.mode].split("\n", 1)[0]
         model = str(getattr(llm, "model", self.model))
-        most = self.budget.estimate(model, len(prompt) + len(system), self.max_tokens)
+        most = self.budget.estimate(model, size, self.max_tokens)
         if not self.run.reserve(most):
             return Verdict(
                 "budget",
@@ -622,6 +618,9 @@ class ApiSupervisor:
                 seconds=round(time.monotonic() - started, 2),
                 detail=_cap(str(exc), 600),
             )
+        except KeyboardInterrupt as exc:
+            setattr(exc, "usd", most)  # noqa: B010 — what the ledger books for it, for the trace
+            raise
         finally:
             self.run.settle(most, spent)
         obj = find_verdict_json(text)

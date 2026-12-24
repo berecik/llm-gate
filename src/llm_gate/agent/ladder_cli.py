@@ -15,9 +15,11 @@ from typing import Any, TextIO
 
 from llm_gate.agent.allowance import for_caller
 from llm_gate.agent.cascade import CASCADE_EXIT, LocalWorker, apply_diff, config_from, slot_for
+from llm_gate.agent.cascade_cli import with_result
 from llm_gate.agent.checks import ChecksError
 from llm_gate.agent.headless import RESULT_SCHEMA_VERSION, SetupError, load_settings
 from llm_gate.agent.ladder import LADDER_SCHEMA, Ladder, LadderConfig, Task, read_tasks
+from llm_gate.agent.procgroup import signals_held
 from llm_gate.agent.workspace import WorkspaceError, find_root
 from llm_gate.slots import SlotBusy
 
@@ -40,7 +42,16 @@ def load_tasks(path: Path, max_tasks: int) -> list[Task]:
         raise SetupError(f"--tasks {path}: {exc}") from exc
 
 
-def run_ladder(
+def run_ladder(cwd: Path, job: str, *, output: str = "text", **options: Any) -> int:
+    """The command (:func:`_run` has the options); it always writes a result."""
+    out = options.pop("out", None) or sys.stdout
+    return with_result(
+        lambda: _run(cwd, job, output=output, out=out, **options),
+        lambda message, status: usage(message, output, out, status=status),
+    )
+
+
+def _run(
     cwd: Path,
     job: str,
     *,
@@ -61,10 +72,9 @@ def run_ladder(
     max_usd: float | None = None,
     slot: str | None = None,
     slot_wait: float | None = None,
-    out: TextIO | None = None,
+    out: TextIO,
     ladder: Ladder | None = None,
 ) -> int:
-    out = out or sys.stdout
     try:
         if ladder is None:
             s = load_settings()
@@ -79,11 +89,14 @@ def run_ladder(
                 cwd,
                 LadderConfig.from_config(s.raw.get("ladder")),
                 cfg,
-                worker=LocalWorker(allow=allow, deny=deny, batch=held is not None),
+                worker=LocalWorker(
+                    allow=allow, deny=deny, batch=held is not None, stop_on_interrupt=True
+                ),
                 settings=s,
                 local_only=local_only,
                 keep_worktree=keep_worktree,
                 slot=held,
+                result_on_interrupt=True,
             )
         if tasks is not None:
             ladder = replace(ladder, tasks=load_tasks(tasks, ladder.cfg.max_tasks))
@@ -99,36 +112,38 @@ def run_ladder(
         with ladder.slot or nullcontext():
             result = ladder.run(job).data
     except SlotBusy as exc:
-        return _usage(str(exc), output, out, status="busy")
+        return usage(str(exc), output, out, status="busy")
     except (SetupError, WorkspaceError, ChecksError, ValueError) as exc:
-        return _usage(str(exc), output, out)
-    applied = ""
-    result["applied"] = False
-    if apply and result["status"] in ("ok", "unreviewed") and result["diff"]:
-        err = apply_diff(find_root(cwd), result["diff"])
-        result["applied"] = not err
-        applied = err or "applied to the working tree"
-        if err:
-            result["apply_error"] = err
-    if output == "json":
-        out.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
-    else:
-        if result["diff"] and not result["applied"]:
-            out.write(result["diff"])
-        _summary(result, sys.stderr, applied)
-    out.flush()
+        return usage(str(exc), output, out)
+    with signals_held(drop=True):  # the result is there: it is applied and written whole
+        applied = ""
+        result["applied"] = False
+        if apply and result["status"] in ("ok", "unreviewed") and result["diff"]:
+            err = apply_diff(find_root(cwd), result["diff"])
+            result["applied"] = not err
+            applied = err or "applied to the working tree"
+            if err:
+                result["apply_error"] = err
+        if output == "json":
+            out.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+        else:
+            if result["diff"] and not result["applied"]:
+                out.write(result["diff"])
+            _summary(result, sys.stderr, applied)
+        out.flush()
     return int(result["exit_code"])
 
 
-def _usage(message: str, output: str, out: TextIO, *, status: str = "error") -> int:
-    reason = "usage" if status == "error" else status
+def usage(message: str, output: str, out: TextIO, *, status: str = "usage") -> int:
+    """A result without a run: ``status`` is the reason (a key of the exit codes)."""
+    reason = status
     code = CASCADE_EXIT[reason]
     if output == "json":
         report = {
             "version": RESULT_SCHEMA_VERSION,
             "kind": "ladder",
             "schema": LADDER_SCHEMA,
-            "status": status,
+            "status": "error" if status == "usage" else status,
             "stop_reason": reason,
             "exit_code": code,
             "error": message,
@@ -177,4 +192,4 @@ def _summary(r: dict[str, Any], err: TextIO, applied: str) -> None:
         err.write(f"  not applied{partial}\n")
 
 
-__all__ = ["load_tasks", "parse_deadline", "run_ladder"]
+__all__ = ["load_tasks", "parse_deadline", "run_ladder", "usage"]

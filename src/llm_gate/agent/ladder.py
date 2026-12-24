@@ -42,6 +42,7 @@ from typing import Any
 
 import yaml
 
+from llm_gate.agent import trace as traces
 from llm_gate.agent.allowance import NOT_A_CALL, purpose_refusal, routes
 from llm_gate.agent.cascade import (
     CASCADE_EXIT,
@@ -78,7 +79,7 @@ from llm_gate.agent.headless import (
     load_settings,
 )
 from llm_gate.agent.permissions import path_matches
-from llm_gate.agent.procgroup import run_group
+from llm_gate.agent.procgroup import all_stopped, run_group
 from llm_gate.agent.settings import NoGateError, Settings
 from llm_gate.agent.supervisor import (
     Request,
@@ -100,6 +101,7 @@ from llm_gate.agent.workspace import (
     snapshot,
     tree_diff,
 )
+from llm_gate.limits import amount, count
 from llm_gate.slots import Held, SlotBusy
 
 #: Version of the ladder's JSON result (docs/LADDER.md §6 lists its stable fields).
@@ -136,13 +138,17 @@ class LadderConfig:
         c = dict(cfg or {})
         d = cls()
         return cls(
-            max_tasks=max(1, int(c.get("max_tasks", d.max_tasks))),
-            parallel=max(1, int(c.get("parallel", d.parallel))),
-            max_replans=max(0, int(c.get("max_replans", d.max_replans))),
-            max_repairs=max(0, int(c.get("max_repairs", d.max_repairs))),
-            max_supervisor_calls=int(c.get("max_supervisor_calls", d.max_supervisor_calls)),
-            max_time_s=float(c.get("max_time_s", d.max_time_s)),
-            deadline_grace_s=max(0.0, float(c.get("deadline_grace_s", d.deadline_grace_s))),
+            max_tasks=max(1, count(c.get("max_tasks", d.max_tasks), "ladder.max_tasks")),
+            parallel=max(1, count(c.get("parallel", d.parallel), "ladder.parallel")),
+            max_replans=count(c.get("max_replans", d.max_replans), "ladder.max_replans"),
+            max_repairs=count(c.get("max_repairs", d.max_repairs), "ladder.max_repairs"),
+            max_supervisor_calls=count(
+                c.get("max_supervisor_calls", d.max_supervisor_calls), "ladder.max_supervisor_calls"
+            ),
+            max_time_s=amount(c.get("max_time_s", d.max_time_s), "ladder.max_time_s"),
+            deadline_grace_s=amount(
+                c.get("deadline_grace_s", d.deadline_grace_s), "ladder.deadline_grace_s"
+            ),
             outline_files=int(c.get("outline_files", d.outline_files)),
             large_starts_deep=bool(c.get("large_starts_deep", d.large_starts_deep)),
         )
@@ -389,7 +395,11 @@ class Meter:
     levels (thread-safe). One call is kept back for the review.
 
     At ``deadline`` nothing new starts; what runs then is stopped ``grace``
-    seconds later. ``reason`` says which limit it was."""
+    seconds later. ``reason`` says which limit it was.
+
+    The subscription calls of the day are counted from local midnight on. What
+    other runs do is not seen here: :func:`~.allowance.start_call` looks at
+    every trace before a call is made."""
 
     def __init__(
         self,
@@ -413,6 +423,7 @@ class Meter:
         self._subscription = today
         self.purpose, self.purpose_calls = purpose, purpose_calls
         self._for_purpose = purpose_today
+        self._day = traces.start_of_today()
         self._lock = threading.Lock()
 
     def remaining(self) -> float:
@@ -423,9 +434,16 @@ class Meter:
         """Until what still runs is stopped."""
         return self.stop_at - time.monotonic()
 
+    def stop(self, reason: str) -> None:
+        """Nothing new starts, and what runs has no time left."""
+        self.reason = reason
+        self.deadline = self.stop_at = min(self.deadline, time.monotonic())
+
     def take(self, route: str, mode: str) -> str:
         """Book one call; ``""``, or why it may not be made."""
         with self._lock:
+            if (day := traces.start_of_today()) != self._day:
+                self._day, self._subscription, self._for_purpose = day, 0, 0
             limit = self.max_calls - (0 if mode == "review" else 1)
             if self.used >= limit:
                 kept = "" if mode == "review" else ", one kept for the review"
@@ -445,9 +463,13 @@ class Meter:
             self.used += 1
             return ""
 
-    def give_back(self) -> None:
+    def give_back(self, route: str = "") -> None:
+        """A booked call did no work."""
         with self._lock:
             self.used -= 1
+            if route == "subscription":
+                self._subscription = max(0, self._subscription - 1)
+                self._for_purpose = max(0, self._for_purpose - 1)
 
 
 @dataclass
@@ -475,7 +497,9 @@ class Metered:
             sup = replace(sup, runner=run_group)
         v: Verdict = sup.ask(req)
         if v.outcome in NOT_A_CALL:
-            self.meter.give_back()
+            # The plan's limit is no call on the day's account, but it is reached:
+            # this ladder counts it, so that it does not ask on and on.
+            self.meter.give_back("" if v.outcome == "limit" else self.route)
         return v
 
 
@@ -502,6 +526,11 @@ class _Alarm:
 
     def cancel(self) -> None:
         self._timer.cancel()
+
+    def ring(self) -> None:
+        """End them now."""
+        self.at = min(self.at, time.monotonic())
+        self._ring()
 
     def watch(self, sock: socket.socket) -> None:
         with self._lock:
@@ -565,6 +594,7 @@ class _TimedWorker(LocalWorker):
         s = self.settings_factory()
         if s.token:  # without one the worker itself says what is missing
             s.model, s.fallback_models = model, []
+            self.bound_wait(s)
             began = time.monotonic()
             try:
                 s.find_gate(check=self.alarm.check)
@@ -632,6 +662,8 @@ class Ladder:
     branch: str = ""  # leave the result as this branch
     branch_force: bool = False
     deadline: float | None = None  # Unix time; the earlier of it and max_time_s counts
+    #: Ctrl-C ends the run with a result (status ``interrupted``), not an exception.
+    result_on_interrupt: bool = False
 
     def run(self, job: str) -> LadderResult:
         """``job`` may be empty when the caller brings the ``tasks``."""
@@ -764,7 +796,8 @@ class _Run:
         self.before: list[CheckResult] = []
         self.last: list[CheckResult] = []
         self.outcomes: list[_Outcome] = []
-        self.planned_by: dict[str, str] = {}
+        self.planned_by = {"level": "none", "model": "", "route": "", "why": ""}
+        self.running: list[Task] = []
         self.notices: list[str] = []
         self.trail: list[str] = []
         self.refused: list[dict[str, Any]] = []  # by the local planner
@@ -795,7 +828,6 @@ class _Run:
             "3",
             cfg=self.ccfg,
             trace=self.trace,
-            trace_dir=self.ladder.trace_dir,
             notices=self.notices,
         )
         return v
@@ -993,9 +1025,18 @@ class _Run:
                     self.not_started.append(t.id)
                     self.settle(_Outcome(t, "skipped", f"not started: {self.meter.reason}"))
                 return
+            self.running = wave
             if len(wave) > 1:
                 with ThreadPoolExecutor(len(wave)) as pool:
-                    results = list(pool.map(self.attempt, wave))
+                    futures = [pool.submit(self.attempt, t) for t in wave]
+                    try:
+                        results = [f.result() for f in futures]
+                    except BaseException as exc:
+                        # Ctrl-C reaches this thread only: end the work of the others.
+                        self.halt(f"stopped: {exc or type(exc).__name__}")
+                        with all_stopped():
+                            pool.shutdown(cancel_futures=True)
+                        raise
             else:
                 results = [self.attempt(t) for t in wave]
             moved = False
@@ -1004,6 +1045,35 @@ class _Run:
                 moved = moved or outcome.status == "ok"
                 self.settle(outcome)
                 pending.remove(t)
+
+    def halt(self, reason: str) -> None:
+        """Every limit of the run is reached now."""
+        self.meter.stop(reason)
+        self.alarm.ring()
+        if self.ladder.slot is not None:
+            self.ladder.slot.give_up(reason)
+
+    def interrupted(self, why: str) -> LadderResult:
+        """The result of a run that was stopped: what is integrated so far, not
+        checked as a whole."""
+        self.halt(why)
+        settled = {o.task.id for o in self.outcomes}
+        for t in self.tasks:
+            if t.id in settled:
+                continue
+            if t in self.running:
+                self.settle(_Outcome(t, "dropped", f"stopped: {why}"))
+            else:
+                self.not_started.append(t.id)
+                self.settle(_Outcome(t, "skipped", f"not started: {why}"))
+        self.final_checks = "unknown"
+        cut = {
+            "kind": "interrupted",
+            "why": why,
+            "not_started": self.not_started,
+            "dropped": self.dropped,
+        }
+        return self.result("interrupted", "interrupted", why, cut, self.write_branch())
 
     def settle(self, o: _Outcome) -> None:
         if o.status == "dropped":
@@ -1241,6 +1311,10 @@ class _Run:
         self.alarm.start()
         try:
             return self._run()
+        except KeyboardInterrupt as exc:
+            if not self.ladder.result_on_interrupt:
+                raise
+            return self.interrupted(str(exc) or "stopped by a signal")
         finally:
             self.alarm.cancel()
 

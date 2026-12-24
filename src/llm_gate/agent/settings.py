@@ -11,15 +11,15 @@ Where the gate is and how its token is found — ``gate_urls`` tried in order,
 
 from __future__ import annotations
 
+import http.client
 import json
-import math
 import os
 import re
 import stat
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +28,8 @@ import yaml
 from llm_gate import env
 from llm_gate.agent.gate import find_waiting
 from llm_gate.config import PACKAGE_DEFAULTS, load
+from llm_gate.limits import amount, count
+from llm_gate.net import refuse_redirects
 
 DEFAULT_PORT = 18100
 
@@ -116,14 +118,18 @@ class GateSettings:
                 )
             if name:
                 models[str(role)] = str(name)
-        wait = float(cfg.get("gate_wait_s", cls.gate_wait_s))
-        if not 0 <= wait < math.inf:
-            raise GateConfigError("agent.yaml: gate_wait_s must be a number of seconds, 0 or more")
+        try:
+            wait, probe, check = (
+                amount(cfg.get(k, getattr(cls, k)), f"agent.yaml: {k} (seconds)")
+                for k in ("gate_wait_s", "probe_timeout_s", "check_timeout_s")
+            )
+        except ValueError as exc:
+            raise GateConfigError(str(exc)) from exc
         return cls(
             gate_urls=urls,
             token_file=Path(str(token_file)).expanduser() if token_file else None,
-            probe_timeout_s=float(cfg.get("probe_timeout_s", cls.probe_timeout_s)),
-            check_timeout_s=float(cfg.get("check_timeout_s", cls.check_timeout_s)),
+            probe_timeout_s=probe,
+            check_timeout_s=check,
             gate_wait_s=wait,
             command=str(claude.get("command") or cls.command),
             models=models,
@@ -218,12 +224,12 @@ def probe_gates(
         req = urllib.request.Request(url + "/v1/models", method="GET")
         req.add_header("Authorization", f"Bearer {token}")
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:  # http(s) only
+            with urllib.request.urlopen(refuse_redirects(req), timeout=timeout) as resp:
                 status, body = resp.status, resp.read()
         except urllib.error.HTTPError as exc:
             with exc:
                 status, body = exc.code, b""
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, http.client.HTTPException) as exc:
             tried.append(f"{url}: {error_reason(exc)}")
             continue
         if status == 200:
@@ -270,6 +276,19 @@ class Limits:
     stream_retries: int = 1
 
 
+def _limits(cfg: Mapping[str, Any]) -> Limits:
+    """``agent.yaml limits``."""
+    out = Limits()
+    try:
+        for f in fields(Limits):
+            default = getattr(out, f.name)
+            read = count if isinstance(default, int) else amount
+            setattr(out, f.name, read(cfg.get(f.name, default), f"limits.{f.name}"))
+    except ValueError as exc:
+        raise GateConfigError(f"agent.yaml: {exc}") from exc
+    return out
+
+
 @dataclass(slots=True)
 class Settings:
     url: str
@@ -305,25 +324,26 @@ class Settings:
         to = c.get("timeouts") or {}
         ins = c.get("instructions") or {}
         temp = c.get("temperature")
-        defaults = Limits()
+        limits = _limits(lim)
+        try:
+            for key in ("timeout_s", "max_timeout_s"):  # read where they are used
+                amount(((c.get("tools") or {}).get("bash") or {}).get(key, 0), f"tools.bash.{key}")
+            connect_s, first_byte_s, idle_s = (
+                amount(to.get(k, d), f"timeouts.{k}")
+                for k, d in (("connect_s", 5), ("first_byte_s", 600), ("idle_s", 300))
+            )
+        except ValueError as exc:
+            raise GateConfigError(f"agent.yaml: {exc}") from exc
         return cls(
             url=urls[0],
             token=gate_token(gate, environ),
             model=str(c.get("model") or "gate-code-fast"),
             fallback_models=[str(m) for m in (c.get("fallback_models") or [])],
             temperature=None if temp is None else float(temp),
-            limits=Limits(
-                max_steps=int(lim.get("max_steps", defaults.max_steps)),
-                max_wall_s=float(lim.get("max_wall_s", defaults.max_wall_s)),
-                context_tokens=int(lim.get("context_tokens", defaults.context_tokens)),
-                compact_at=float(lim.get("compact_at", defaults.compact_at)),
-                keep_tool_results=int(lim.get("keep_tool_results", defaults.keep_tool_results)),
-                max_output_tokens=int(lim.get("max_output_tokens", defaults.max_output_tokens)),
-                stream_retries=int(lim.get("stream_retries", defaults.stream_retries)),
-            ),
-            connect_s=float(to.get("connect_s", 5)),
-            first_byte_s=float(to.get("first_byte_s", 600)),
-            idle_s=float(to.get("idle_s", 300)),
+            limits=limits,
+            connect_s=connect_s,
+            first_byte_s=first_byte_s,
+            idle_s=idle_s,
             instruction_files=[str(f) for f in (ins.get("files") or [])],
             instructions_max_chars=int(ins.get("max_chars", 12000)),
             tools={str(k): dict(v or {}) for k, v in (c.get("tools") or {}).items()},

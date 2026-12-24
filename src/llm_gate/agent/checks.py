@@ -46,7 +46,9 @@ from typing import Any
 import yaml
 
 from llm_gate.agent.permissions import Policy
+from llm_gate.agent.procgroup import start_group
 from llm_gate.agent.tools import _cap, _kill, _shell, child_env
+from llm_gate.limits import amount
 
 CHECKS_FILE = ".llm-gate/checks.yaml"
 DEFAULT_TIMEOUT_S = 600.0
@@ -99,11 +101,15 @@ def _from_file(path: Path) -> list[Check]:
     for i, it in enumerate(items):
         if not isinstance(it, dict) or not isinstance(it.get("command"), str):
             raise ChecksError(f"{CHECKS_FILE}: check {i + 1} needs a command")
+        try:
+            timeout = amount(it.get("timeout_s", DEFAULT_TIMEOUT_S), "timeout_s")
+        except ValueError as exc:
+            raise ChecksError(f"{CHECKS_FILE}: check {i + 1}: {exc}") from exc
         out.append(
             Check(
                 str(it.get("name") or it["command"].split()[0]),
                 it["command"].strip(),
-                float(it.get("timeout_s", DEFAULT_TIMEOUT_S)),
+                timeout,
             )
         )
     return out
@@ -200,14 +206,13 @@ def run_check(
         timeout = max(1.0, min(timeout, deadline - time.monotonic()))
     started = time.monotonic()
     try:
-        proc = subprocess.Popen(
+        proc = start_group(
             [*_shell(), check.command],
             cwd=root,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             env=child_env(),
-            start_new_session=True,
         )
     except OSError as exc:
         return CheckResult(check.name, check.command, "error", output=str(exc))

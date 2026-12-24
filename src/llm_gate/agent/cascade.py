@@ -45,7 +45,7 @@ import re
 import time
 from collections.abc import Callable, Collection, Iterable, Mapping
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -57,7 +57,7 @@ from llm_gate.agent.allowance import (
     check_purpose,
     purpose_calls,
     routes,
-    subscription_refusal,
+    start_call,
 )
 from llm_gate.agent.checks import (
     Check,
@@ -88,10 +88,20 @@ from llm_gate.agent.supervisor import (
 )
 from llm_gate.agent.trace import Trace
 from llm_gate.agent.workspace import Worktree, find_root
+from llm_gate.limits import amount, count
 from llm_gate.slots import Held, SlotBusy
 
 #: Exit codes of ``llm-gate code --cascade``.
-CASCADE_EXIT = {"ok": 0, "failed": 1, "usage": 2, "unreviewed": 3, "no_change": 4, "busy": 5}
+CASCADE_EXIT = {
+    "ok": 0,
+    "failed": 1,
+    "error": 1,
+    "usage": 2,
+    "unreviewed": 3,
+    "no_change": 4,
+    "busy": 5,
+    "interrupted": 130,
+}
 
 #: Risk areas: a change touching one of these (by path, or by a line it adds
 #: or removes) is reviewed at level 3 although its checks pass.
@@ -215,42 +225,66 @@ class CascadeConfig:
         return cls(
             fast_model=str(models.get("fast", d.fast_model) or ""),
             deep_model=str(models.get("deep", d.deep_model) or ""),
-            max_rounds=int(c.get("max_rounds", d.max_rounds)),
-            escalate_after=max(1, int(c.get("escalate_after", d.escalate_after))),
-            max_supervisor_calls=int(c.get("max_supervisor_calls", d.max_supervisor_calls)),
-            max_time_s=float(c.get("max_time_s", d.max_time_s)),
+            max_rounds=count(c.get("max_rounds", d.max_rounds), "cascade.max_rounds"),
+            escalate_after=max(
+                1, count(c.get("escalate_after", d.escalate_after), "cascade.escalate_after")
+            ),
+            max_supervisor_calls=count(
+                c.get("max_supervisor_calls", d.max_supervisor_calls),
+                "cascade.max_supervisor_calls",
+            ),
+            max_time_s=amount(c.get("max_time_s", d.max_time_s), "cascade.max_time_s"),
             changes_to=str(c.get("changes_to", d.changes_to)),
-            worker_max_steps=int(worker.get("max_steps", d.worker_max_steps)),
-            worker_max_time_s=float(worker.get("max_time_s", d.worker_max_time_s)),
+            worker_max_steps=count(
+                worker.get("max_steps", d.worker_max_steps), "cascade.worker.max_steps"
+            ),
+            worker_max_time_s=amount(
+                worker.get("max_time_s", d.worker_max_time_s), "cascade.worker.max_time_s"
+            ),
             checks_baseline=bool(checks.get("baseline", d.checks_baseline)),
-            checks_output_chars=int(checks.get("output_chars", d.checks_output_chars)),
+            checks_output_chars=count(
+                checks.get("output_chars", d.checks_output_chars), "cascade.checks.output_chars"
+            ),
             plan_enabled=bool(plan.get("enabled", d.plan_enabled)),
-            plan_task_chars=int(plan.get("task_chars", d.plan_task_chars)),
+            plan_task_chars=count(
+                plan.get("task_chars", d.plan_task_chars), "cascade.plan.task_chars"
+            ),
             review_enabled=bool(review.get("enabled", d.review_enabled)),
-            review_lines=int(review.get("lines", d.review_lines)),
-            review_files=int(review.get("files", d.review_files)),
-            review_sample_rate=float(review.get("sample_rate", d.review_sample_rate)),
+            review_lines=count(review.get("lines", d.review_lines), "cascade.review.lines"),
+            review_files=count(review.get("files", d.review_files), "cascade.review.files"),
+            review_sample_rate=amount(
+                review.get("sample_rate", d.review_sample_rate), "cascade.review.sample_rate"
+            ),
             risk=dict(risk) if isinstance(risk, Mapping) else dict(DEFAULT_RISK),
             level2_model=str(l2.get("model", d.level2_model) or ""),
             level2_edit=bool(l2.get("edit", d.level2_edit)),
-            level2_max_turns=int(l2.get("max_turns", d.level2_max_turns)),
-            level2_timeout_s=float(l2.get("timeout_s", d.level2_timeout_s)),
+            level2_max_turns=count(
+                l2.get("max_turns", d.level2_max_turns), "cascade.supervisor.level2.max_turns"
+            ),
+            level2_timeout_s=amount(
+                l2.get("timeout_s", d.level2_timeout_s), "cascade.supervisor.level2.timeout_s"
+            ),
             level3_model=str(l3.get("model", d.level3_model) or ""),
-            level3_max_turns=int(l3.get("max_turns", d.level3_max_turns)),
-            level3_timeout_s=float(l3.get("timeout_s", d.level3_timeout_s)),
-            subscription_daily_calls=int(
-                sup.get("subscription_daily_calls", d.subscription_daily_calls)
+            level3_max_turns=count(
+                l3.get("max_turns", d.level3_max_turns), "cascade.supervisor.level3.max_turns"
+            ),
+            level3_timeout_s=amount(
+                l3.get("timeout_s", d.level3_timeout_s), "cascade.supervisor.level3.timeout_s"
+            ),
+            subscription_daily_calls=count(
+                sup.get("subscription_daily_calls", d.subscription_daily_calls),
+                "cascade.supervisor.subscription_daily_calls",
             ),
             claude_extra_args=[str(a) for a in (sup.get("extra_args") or [])],
             api_backup=bool(c.get("api_backup", d.api_backup)),
             api_purpose=str(api.get("purpose", d.api_purpose)),
-            api_daily_usd=float(api.get("daily_usd", d.api_daily_usd)),
+            api_daily_usd=amount(api.get("daily_usd", d.api_daily_usd), "cascade.api.daily_usd"),
             api_max_usd=check_max_usd(api.get("max_usd_per_run")),
             purpose=check_purpose(str(c["purpose"])) if c.get("purpose") else "",
             purposes=purpose_calls(sub("purposes")),
             api_level2_model=str(api_models.get("level2", "") or ""),
             api_level3_model=str(api_models.get("level3", "") or ""),
-            api_max_tokens=int(api.get("max_tokens", d.api_max_tokens)),
+            api_max_tokens=count(api.get("max_tokens", d.api_max_tokens), "cascade.api.max_tokens"),
             privacy_manifest=str(privacy.get("manifest", "") or ""),
             privacy_local_only=[
                 str(x) for x in privacy.get("local_only", d.privacy_local_only) or []
@@ -258,8 +292,10 @@ class CascadeConfig:
             privacy_allow_cloud=[str(x) for x in privacy.get("allow_cloud") or []],
             privacy_projects={str(k): str(v) for k, v in (privacy.get("projects") or {}).items()},
             mcp_roots=[str(x) for x in mcp.get("roots") or []],
-            mcp_max_steps=int(mcp.get("max_steps", d.mcp_max_steps)),
-            mcp_max_time_s=float(mcp.get("max_time_s", d.mcp_max_time_s)),
+            mcp_max_steps=count(mcp.get("max_steps", d.mcp_max_steps), "cascade.mcp.max_steps"),
+            mcp_max_time_s=amount(
+                mcp.get("max_time_s", d.mcp_max_time_s), "cascade.mcp.max_time_s"
+            ),
         )
 
     @property
@@ -500,6 +536,14 @@ class LocalWorker:
     batch: bool = False  # part of a job that holds a GPU slot
     #: The agent turns Ctrl-C into a result. True = it ends the whole job, not only the round.
     stop_on_interrupt: bool = False
+    wait_until: float = math.inf  # the job's end (monotonic): no gate is waited for after it
+    slot: Held | None = None  # the round is stopped when this slot is lost
+
+    def bound_wait(self, s: Settings) -> None:
+        """Keep the wait for a gate that is away within the job's own time."""
+        if s.gate.gate_wait_s > 0:  # 0 = do not wait at all, which is another answer
+            left = max(0.001, self.wait_until - time.monotonic())
+            s.gate = replace(s.gate, gate_wait_s=min(s.gate.gate_wait_s, left))
 
     def run(
         self,
@@ -513,6 +557,7 @@ class LocalWorker:
     ) -> WorkerRun:
         s = self.settings_factory()
         s.fallback_models = []  # the level is the model: no silent fallback
+        self.bound_wait(s)
         if self.knowledge_private is not None:
             s.knowledge = {**s.knowledge, "include_private": self.knowledge_private}
         opts = Options(
@@ -540,10 +585,13 @@ class LocalWorker:
             return WorkerRun(
                 model, "gate_unreachable", error=str(exc), seconds=seconds, gate_wait_s=seconds
             )
-        waited = built.agent.client.waited_s
+        client = built.agent.client
+        client.start(self.wait_until)
+        waited = client.waited_s
         if self.batch:
-            built.agent.client.batch = True
-        result = built.agent.run(task)
+            client.batch = True
+        with nullcontext() if self.slot is None else self.slot.on_lost(client.stop):
+            result = built.agent.run(task)
         if self.stop_on_interrupt and result.stop_reason == "interrupted":
             raise KeyboardInterrupt
         t = built.agent.totals
@@ -561,8 +609,8 @@ class LocalWorker:
             refused=list(built.agent.refused),
             tool_calls=dict(t.tool_calls),
             tool_errors=dict(t.tool_errors),
-            gate_wait_s=round(built.agent.client.waited_s - waited, 2),
-            private_weights=built.agent.client.private_weights,
+            gate_wait_s=round(client.waited_s - waited, 2),
+            private_weights=client.private_weights,
         )
 
 
@@ -645,7 +693,6 @@ def consult(
     *,
     cfg: CascadeConfig,
     trace: Trace,
-    trace_dir: Path | None,
     notices: list[str],
 ) -> tuple[Verdict, int]:
     """The subscription first, then the API backup (when
@@ -654,18 +701,37 @@ def consult(
     last = Verdict("unavailable", detail="no supervisor configured")
     booked = {"purpose": cfg.purpose} if cfg.purpose else {}
     for sup in supervisors:
-        if sup.route == "subscription" and (why := subscription_refusal(cfg, trace_dir)):
-            last = Verdict("budget", route="subscription", detail=why)
+        more: dict[str, Any] = dict(booked)
+        if sup.route == "subscription":
+            call, why = start_call(cfg, trace, level=level, role=req.mode, **booked)
+            if not call:
+                last = Verdict("budget", route="subscription", detail=why)
+                trace.hop(
+                    level=level,
+                    role=req.mode,
+                    route="subscription",
+                    verdict="budget",
+                    detail=last.detail,
+                    **booked,
+                )
+                continue
+            more["call"] = call
+        try:
+            v = sup.ask(req)
+        except BaseException as exc:
+            usd = float(getattr(exc, "usd", 0.0))
             trace.hop(
                 level=level,
                 role=req.mode,
-                route="subscription",
-                verdict="budget",
-                detail=last.detail,
-                **booked,
+                model=req.model,
+                route=sup.route,
+                usd=usd,
+                verdict="interrupted" if isinstance(exc, KeyboardInterrupt) else "error",
+                detail=f"{type(exc).__name__}: {exc}"[:400],
+                **more,
+                **({"usd_unsettled": usd} if usd else {}),
             )
-            continue
-        v = sup.ask(req)
+            raise
         calls += 1
         trace.hop(
             level=level,
@@ -679,7 +745,7 @@ def consult(
             verdict=v.outcome,
             seconds=v.seconds,
             detail=("; ".join(x for x in (v.summary, v.detail) if x) or "; ".join(v.changes))[:400],
-            **booked,
+            **more,
             **({"usd_unsettled": v.usd_unsettled} if v.usd_unsettled else {}),
         )
         if v.outcome in ("limit", "auth"):
@@ -720,6 +786,8 @@ class Cascade:
     parent: Parent | None = None  # set by the ladder
     start_level: str = "1"  # "1b" = start on the deep model when it is served
     slot: Held | None = None  # the GPU slot the local rounds run under
+    #: Ctrl-C ends the run with a result (status ``interrupted``), not an exception.
+    result_on_interrupt: bool = False
 
     def __post_init__(self) -> None:
         self.spend = RunSpend(self.cfg.api_max_usd)  # one Cascade = one run
@@ -824,6 +892,9 @@ class Cascade:
         )
         st = _State(task=task)
         deadline = time.monotonic() + cfg.max_time_s
+        worker = self.worker
+        if isinstance(worker, LocalWorker):
+            worker = replace(worker, wait_until=deadline, slot=self.slot)
 
         def checks_now(role: str = "checks") -> list[CheckResult]:
             t0 = time.monotonic()
@@ -858,7 +929,6 @@ class Cascade:
                 level,
                 cfg=cfg,
                 trace=trace,
-                trace_dir=self.trace_dir,
                 notices=st.notices,
             )
             st.supervisor_calls += calls
@@ -914,67 +984,71 @@ class Cascade:
                 return
             raise _End(level, "checks pass; review wanted", unavailable_cut(v))
 
-        # Which local models does the gate serve? A level whose model it does not
-        # list is recorded as unavailable without a round (when the list can be read).
         served: list[str] | None = None
         gate_away = ""
-        try:
-            served = served_models(
-                s,
-                models=[m for _, m in local_levels],
-                wait_s=min(s.gate.gate_wait_s, cfg.max_time_s),
-            )
-        except GateAway as exc:
-            gate_away = str(exc)
-        tuned = tuned or private_among(served, [m for _, m in local_levels])
-        for lv, mdl in local_levels:
-            if served is not None and mdl not in served:
-                st.dead.add(lv)
-                st.trail.append(f"level {lv}: the gate does not serve {mdl!r}")
-                trace.hop(
-                    level=lv,
-                    role="worker",
-                    model=mdl,
-                    verdict="unavailable",
-                    detail=f"the gate does not serve {mdl!r} (it serves: "
-                    f"{', '.join(served) or 'nothing'})",
-                )
-
-        if self.start_level == "1b" and len(local_levels) > 1 and "1b" not in st.dead:
-            st.level_idx = 1
-
-        # level 0 before anything: what fails already
-        if checks and cfg.checks_baseline and not gate_away:
-            st.before = checks_now("baseline")
-
-        # level 3 plan for a large task
-        want_plan = (
-            self.plan
-            if self.plan is not None
-            else (cfg.plan_enabled and len(task) >= cfg.plan_task_chars)
-        )
-        no_local = bool(gate_away) or len(st.dead) == len(local_levels)
-        if (
-            want_plan
-            and may_ask()
-            and not no_local
-            and st.supervisor_calls < cfg.max_supervisor_calls
-        ):
-            v = supervise("3", Request("plan", task, root, model=cfg.level3_model))
-            if v.outcome == "plan":
-                st.steps = v.steps
-                st.trail.append(f"level 3 plan: {len(v.steps)} steps")
-        st.prompt = first_prompt(task, checks, st.steps)
-
         results: list[CheckResult] = []
         end: _End
 
         def gate_gone(level: str, why: str) -> _End:
             """A gate that is away is no failure of the work or of a model: no
             level is given up for it and no supervisor is asked."""
+            st.gate_lost = True
+            if time.monotonic() >= deadline:
+                why = f"max_time_s {cfg.max_time_s:g} reached while the gate was away: {why}"
+                return _End(level, "time limit", {"kind": "time", "why": why[:400]})
             return _End(level, "the gate did not answer", {"kind": "gate", "why": why[:400]})
 
         try:
+            # Which local models does the gate serve? A level whose model it does not
+            # list is recorded as unavailable without a round (when the list can be read).
+            try:
+                served = served_models(
+                    s,
+                    models=[m for _, m in local_levels],
+                    wait_s=min(s.gate.gate_wait_s, max(0.0, deadline - time.monotonic())),
+                )
+            except GateAway as exc:
+                gate_away = str(exc)
+            tuned = tuned or private_among(served, [m for _, m in local_levels])
+            for lv, mdl in local_levels:
+                if served is not None and mdl not in served:
+                    st.dead.add(lv)
+                    st.trail.append(f"level {lv}: the gate does not serve {mdl!r}")
+                    trace.hop(
+                        level=lv,
+                        role="worker",
+                        model=mdl,
+                        verdict="unavailable",
+                        detail=f"the gate does not serve {mdl!r} (it serves: "
+                        f"{', '.join(served) or 'nothing'})",
+                    )
+
+            if self.start_level == "1b" and len(local_levels) > 1 and "1b" not in st.dead:
+                st.level_idx = 1
+
+            # level 0 before anything: what fails already
+            if checks and cfg.checks_baseline and not gate_away:
+                st.before = checks_now("baseline")
+
+            # level 3 plan for a large task
+            want_plan = (
+                self.plan
+                if self.plan is not None
+                else (cfg.plan_enabled and len(task) >= cfg.plan_task_chars)
+            )
+            no_local = bool(gate_away) or len(st.dead) == len(local_levels)
+            if (
+                want_plan
+                and may_ask()
+                and not no_local
+                and st.supervisor_calls < cfg.max_supervisor_calls
+            ):
+                v = supervise("3", Request("plan", task, root, model=cfg.level3_model))
+                if v.outcome == "plan":
+                    st.steps = v.steps
+                    st.trail.append(f"level 3 plan: {len(v.steps)} steps")
+            st.prompt = first_prompt(task, checks, st.steps)
+
             if gate_away:
                 raise gate_gone(local_levels[st.level_idx][0], gate_away)
             while True:
@@ -1006,7 +1080,7 @@ class Cascade:
                         if self.clock() - started > cfg.max_time_s:  # it waited too long
                             why = {"kind": "time", "why": f"max_time_s {cfg.max_time_s:g} reached"}
                             raise _End(level, "time limit", why)
-                        wr = self.worker.run(
+                        wr = worker.run(
                             root,
                             st.prompt,
                             model,
@@ -1039,6 +1113,10 @@ class Cascade:
                 )
                 if wr.gate_away:
                     raise gate_gone(level, wr.error)
+                if wr.stop_reason == "slot_lost":  # the next round waits for the slot again
+                    st.session = wr.session or st.session
+                    st.trail.append(f"round {st.rounds}, level {level}: {wr.error}")
+                    continue
                 nxt = [
                     i
                     for i, (lv, _) in enumerate(local_levels)
@@ -1144,10 +1222,15 @@ class Cascade:
                 st.level_idx, st.fails = changes_idx, 0
         except _End as e:
             end = e
+        except KeyboardInterrupt as exc:
+            if not self.result_on_interrupt:
+                raise
+            why = {"kind": "interrupted", "why": str(exc) or "stopped by a signal"}
+            end = _End(local_levels[st.level_idx][0], "interrupted", why)
         diff, files = wt.diff()
         final_checks = st.last_checks or results
         error = ""
-        if end.cut is not None and end.cut["kind"] in ("slot", "gate"):
+        if end.cut is not None and (st.gate_lost or end.cut["kind"] in ("slot", "interrupted")):
             ok, error = False, f"{end.reason}: {end.cut['why']}"
         elif not st.worked and not st.fixed_by_supervisor:
             # nothing ran: never a success, whatever the (unchanged) checks say
@@ -1168,7 +1251,9 @@ class Cascade:
             )
         else:
             ok = bool(final_checks) and all_pass(final_checks) if checks else st.last_stop == "done"
-        if not ok:
+        if end.cut is not None and end.cut["kind"] == "interrupted":
+            status = "interrupted"
+        elif not ok:
             status = "failed"
             error = error or end.reason
         elif not diff.strip():
@@ -1274,11 +1359,13 @@ def slot_for(
     ``wait_s``, else ``cascade.slot`` and ``cascade.slot_wait_s``."""
     c = settings.raw.get("cascade") or {}
     name = str(c.get("slot") or "") if name is None else name
+    wait = (
+        amount(c.get("slot_wait_s", 600), "cascade.slot_wait_s")
+        if wait_s is None
+        else amount(wait_s, "--slot-wait")
+    )
     if not name:
         return None
-    wait = float(c.get("slot_wait_s", 600) if wait_s is None else wait_s)
-    if not 0 <= wait < math.inf:
-        raise ValueError("the time to wait for a slot is a number of seconds, 0 or more")
     return Held(name, owner, purpose=purpose, wait_s=wait)
 
 
@@ -1358,6 +1445,7 @@ class _State:
     workers: int = 0
     worked: int = 0  # worker runs whose model answered
     fixed_by_supervisor: bool = False
+    gate_lost: bool = False  # the run ended because the gate stayed away
     last_stop: str = ""
     final: str = ""
     model: str = ""

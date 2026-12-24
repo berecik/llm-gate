@@ -23,6 +23,7 @@ import urllib.request
 from collections.abc import Iterator, Sequence
 
 from llm_gate.llm.localllm import LlmError
+from llm_gate.net import refuse_redirects
 
 
 class MeshOpenAiError(LlmError):
@@ -63,7 +64,7 @@ class MeshOpenAiLlm:
             return False
         try:
             probe = urllib.request.Request(f"{self.url}/v1/models", headers=self._headers())
-            with urllib.request.urlopen(probe, timeout=3) as resp:
+            with urllib.request.urlopen(refuse_redirects(probe), timeout=3) as resp:
                 return bool(getattr(resp, "status", 200) == 200)
         except (urllib.error.URLError, OSError):
             return False
@@ -101,11 +102,12 @@ class MeshOpenAiLlm:
                 "stream": stream,
             }
         ).encode("utf-8")
-        return urllib.request.Request(
+        req = urllib.request.Request(
             f"{self.url}/v1/chat/completions",
             data=body,
             headers=self._headers({"Content-Type": "application/json"}),
         )
+        return refuse_redirects(req)
 
     def chat(
         self,

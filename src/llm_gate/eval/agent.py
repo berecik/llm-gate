@@ -34,6 +34,7 @@ from llm_gate.agent import gate
 from llm_gate.eval import score
 from llm_gate.eval.languages import CACHE_DIR, PYTHON
 from llm_gate.eval.repos import RepoSpec
+from llm_gate.net import refuse_redirects
 from llm_gate.slots import LEASE_ENV, PRIORITY_HEADER
 
 GATEWAY_URL = "http://127.0.0.1:18100/v1"  # the gate's default port
@@ -181,7 +182,7 @@ class Gateway:
         self._check()
         try:
             with urllib.request.urlopen(
-                req, timeout=max(0.1, min(self.timeout_s, self._left()))
+                refuse_redirects(req), timeout=max(0.1, min(self.timeout_s, self._left()))
             ) as r:
                 return json.loads(r.read()), {k.lower(): v for k, v in r.headers.items()}
         except urllib.error.HTTPError as e:

@@ -21,11 +21,13 @@ from typing import Any
 
 from llm_gate import env
 from llm_gate.llm.localllm import LlmError
-from llm_gate.routing.cloud_budget import _usage_dict, not_billed
+from llm_gate.routing.cloud_budget import _usage_dict, not_billed, text_bytes
 
 DEFAULT_MODEL = "claude-opus-5-5"
 # A conversation turn, not an essay — low effort keeps the latency down.
 DEFAULT_EFFORT = "low"
+# What a message costs besides its text, for the upper estimate.
+_MESSAGE_TOKENS = 16
 # A classifier refusal is retried server-side on the model Anthropic recommends.
 _FALLBACK_BETA = "server-side-fallback-2026-07-01"
 
@@ -118,10 +120,9 @@ class AnthropicLlm:
     # -- spend -------------------------------------------------------------------
     def _most(self, kwargs: dict[str, Any]) -> float:
         """The most a call can cost."""
-        chars = len(str(kwargs.get("system") or "")) + sum(
-            len(m["content"]) for m in kwargs["messages"]
-        )
-        return float(self.budget.estimate(self.model, chars, self.max_tokens))
+        texts = [str(kwargs.get("system") or ""), *(m["content"] for m in kwargs["messages"])]
+        size = text_bytes(*texts) + _MESSAGE_TOKENS * len(texts)
+        return float(self.budget.estimate(self.model, size, self.max_tokens))
 
     def _reserve(self, kwargs: dict[str, Any]) -> str:
         """Set the call's highest possible cost aside; no room, no call."""

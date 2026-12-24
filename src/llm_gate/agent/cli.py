@@ -32,8 +32,10 @@ from llm_gate.agent.headless import (
     run_headless,
     sessions_table,
 )
+from llm_gate.agent.procgroup import orderly_stop
 from llm_gate.agent.session import list_sessions
 from llm_gate.agent.workspace import find_root
+from llm_gate.limits import amount
 
 
 def parser() -> argparse.ArgumentParser:
@@ -144,32 +146,35 @@ def main(argv: list[str] | None = None) -> int:
     task = a.task
     if task == "-":
         task = sys.stdin.read()
+    wrong = ""
+    try:
+        for option in ("max_time", "max_usd", "slot_wait"):
+            if (value := getattr(a, option)) is not None:
+                amount(value, f"--{option.replace('_', '-')}")
+    except ValueError as exc:
+        wrong = str(exc)
     only = [("--tasks", a.tasks), ("--branch", a.branch), ("--deadline", a.deadline)]
     if not a.ladder and (
         given := [
             n for n, v in [*only, ("--branch-force", a.branch_force or None)] if v is not None
         ]
     ):
-        print(f"llm-gate code: {', '.join(given)} needs --ladder", file=sys.stderr)
-        return EXIT_CODES["usage"]
+        wrong = f"{', '.join(given)} needs --ladder"
     if a.ladder:
         from llm_gate.agent.ladder_cli import run_ladder
+        from llm_gate.agent.ladder_cli import usage as ladder_usage
 
-        problem = ""
+        problem = wrong
         if a.tasks is None and (task is None or not task.strip()):
             problem = "--ladder needs a job (-p JOB) or your own tasks (--tasks FILE)"
         elif empty := next((n for n, v in only if v is not None and not v.strip()), ""):
             problem = f"{empty} is empty"
         elif a.branch_force and a.branch is None:
             problem = "--branch-force needs --branch NAME"
-        elif not 0 <= a.max_time < float("inf"):
-            problem = "--max-time needs a number of seconds"
+        elif a.plan is not None:
+            problem = "--ladder always plans; drop --plan/--no-plan"
         if problem:
-            print(f"llm-gate code: {problem}", file=sys.stderr)
-            return EXIT_CODES["usage"]
-        if a.plan is not None:
-            print("llm-gate code: --ladder always plans; drop --plan/--no-plan", file=sys.stderr)
-            return EXIT_CODES["usage"]
+            return ladder_usage(problem, a.output, sys.stdout)
         return run_ladder(
             Path(a.cwd).resolve(),
             task or "",
@@ -193,10 +198,12 @@ def main(argv: list[str] | None = None) -> int:
         )
     if a.cascade:
         from llm_gate.agent.cascade_cli import run_cascade
+        from llm_gate.agent.cascade_cli import usage as cascade_usage
 
         if task is None or not task.strip():
-            print("llm-gate code: --cascade needs a task (-p TASK)", file=sys.stderr)
-            return EXIT_CODES["usage"]
+            wrong = "--cascade needs a task (-p TASK)"
+        if wrong:
+            return cascade_usage(wrong, a.output, sys.stdout)
         return run_cascade(
             Path(a.cwd).resolve(),
             task,
@@ -214,6 +221,9 @@ def main(argv: list[str] | None = None) -> int:
             slot=a.slot,
             slot_wait=a.slot_wait,
         )
+    if wrong:
+        print(f"llm-gate code: {wrong}", file=sys.stderr)
+        return EXIT_CODES["usage"]
     if a.purpose or any(x is not None for x in (a.max_usd, a.slot, a.slot_wait)):
         print(
             "llm-gate code: --purpose, --max-usd, --slot and --slot-wait need "
@@ -236,7 +246,8 @@ def main(argv: list[str] | None = None) -> int:
         if not task.strip():
             print("llm-gate code: the task is empty", file=sys.stderr)
             return EXIT_CODES["usage"]
-        return run_headless(opts, task, output=a.output, verbose=a.verbose)
+        with orderly_stop():
+            return run_headless(opts, task, output=a.output, verbose=a.verbose)
     if a.worktree:
         print("llm-gate code: --worktree works with -p only", file=sys.stderr)
         return EXIT_CODES["usage"]
@@ -281,7 +292,8 @@ def _interactive(opts: Options, *, show_reasoning: bool) -> int:
     except GateAway as exc:
         print(f"llm-gate code: {exc}", file=sys.stderr)
         return EXIT_CODES["gate_unreachable"]
-    return Repl(built, events).loop()
+    with orderly_stop(leave=True):  # Ctrl-C belongs to the prompt
+        return Repl(built, events).loop()
 
 
 def _has_session(root: Path) -> bool:

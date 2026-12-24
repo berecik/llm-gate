@@ -1291,6 +1291,10 @@ def test_cli_ctrl_c_in_a_local_agent_ends_the_run(
     with FakeModel([]) as fake:
         code, out = cli(fake, tmp_path, "--spec", str(FIXTURES / "cli-tool.yaml"))
     assert code == 130 and "go on with" in out
+    with FakeModel([]) as fake:
+        code, out = cli(fake, tmp_path, "--resume", "--output", "json")
+    res = json.loads(out)
+    assert code == res["exit_code"] == 130 and res["status"] == "interrupted"
 
 
 def test_main_asks_a_settings_function_again_for_each_round(tmp_path: Path) -> None:

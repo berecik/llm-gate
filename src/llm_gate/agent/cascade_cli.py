@@ -7,6 +7,8 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import traceback
+from collections.abc import Callable
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, TextIO
@@ -23,6 +25,7 @@ from llm_gate.agent.cascade import (
 )
 from llm_gate.agent.checks import ChecksError
 from llm_gate.agent.headless import SetupError, load_settings
+from llm_gate.agent.procgroup import orderly_stop, signals_held
 from llm_gate.agent.workspace import WorkspaceError, find_root
 from llm_gate.slots import SlotBusy
 
@@ -30,7 +33,31 @@ from llm_gate.slots import SlotBusy
 NOT_APPLIED = "not applied (--apply applies it when the checks pass)"
 
 
-def run_cascade(
+def with_result(run: Callable[[], int], usage: Callable[..., int]) -> int:
+    """``run()``; when it cannot give its own result, ``usage`` writes a short one:
+    after a signal, and after an error nobody expected (its traceback goes to
+    standard error)."""
+    try:
+        with orderly_stop():
+            return run()
+    except KeyboardInterrupt as exc:
+        return usage(str(exc) or "stopped by a signal", status="interrupted")
+    except Exception as exc:  # noqa: BLE001 — a caller needs a result, whatever broke
+        traceback.print_exc()
+        text = " ".join(str(exc).split())[:400]
+        return usage(f"{type(exc).__name__}: {text}", status="error")
+
+
+def run_cascade(cwd: Path, task: str, *, output: str = "text", **options: Any) -> int:
+    """The command (:func:`_run` has the options); it always writes a result."""
+    out = options.pop("out", None) or sys.stdout
+    return with_result(
+        lambda: _run(cwd, task, output=output, out=out, **options),
+        lambda message, status: usage(message, output, out, status=status),
+    )
+
+
+def _run(
     cwd: Path,
     task: str,
     *,
@@ -47,10 +74,9 @@ def run_cascade(
     max_usd: float | None = None,
     slot: str | None = None,
     slot_wait: float | None = None,
-    out: TextIO | None = None,
+    out: TextIO,
     cascade: Cascade | None = None,
 ) -> int:
-    out = out or sys.stdout
     try:
         if cascade is None:
             s = load_settings()
@@ -64,42 +90,47 @@ def run_cascade(
             cascade = Cascade(
                 cwd,
                 cfg,
-                worker=LocalWorker(allow=allow, deny=deny, batch=held is not None),
+                worker=LocalWorker(
+                    allow=allow, deny=deny, batch=held is not None, stop_on_interrupt=True
+                ),
                 settings=s,
                 local_only=local_only,
                 plan=plan,
                 keep_worktree=keep_worktree,
                 slot=held,
+                result_on_interrupt=True,
             )
         with cascade.slot or nullcontext():
             result = cascade.run(task).data
     except SlotBusy as exc:
-        return _usage(str(exc), output, out, status="busy")
+        return usage(str(exc), output, out, status="busy")
     except (SetupError, WorkspaceError, ChecksError, ValueError) as exc:
-        return _usage(str(exc), output, out)
-    applied = ""
-    if apply and result["status"] in ("ok", "unreviewed") and result["diff"]:
-        err = apply_diff(find_root(cwd), result["diff"])
-        result["applied"] = not err
-        applied = err or "applied to the working tree"
-        if err:
-            result["apply_error"] = err
-    else:
-        result["applied"] = False
-    if output == "json":
-        out.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
-    else:
-        if result["final"]:
-            out.write(result["final"].rstrip() + "\n")
-        if result["diff"] and not result["applied"]:
-            out.write("\n" + result["diff"])
-        print_summary(result, sys.stderr, applied or NOT_APPLIED)
-    out.flush()
+        return usage(str(exc), output, out)
+    with signals_held(drop=True):  # the result is there: it is applied and written whole
+        applied = ""
+        if apply and result["status"] in ("ok", "unreviewed") and result["diff"]:
+            err = apply_diff(find_root(cwd), result["diff"])
+            result["applied"] = not err
+            applied = err or "applied to the working tree"
+            if err:
+                result["apply_error"] = err
+        else:
+            result["applied"] = False
+        if output == "json":
+            out.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+        else:
+            if result["final"]:
+                out.write(result["final"].rstrip() + "\n")
+            if result["diff"] and not result["applied"]:
+                out.write("\n" + result["diff"])
+            print_summary(result, sys.stderr, applied or NOT_APPLIED)
+        out.flush()
     return int(result["exit_code"])
 
 
-def _usage(message: str, output: str, out: TextIO, *, status: str = "error") -> int:
-    reason = "usage" if status == "error" else status
+def usage(message: str, output: str, out: TextIO, *, status: str = "usage") -> int:
+    """A result without a run: ``status`` is the reason (a key of the exit codes)."""
+    reason = status
     code = CASCADE_EXIT[reason]
     if output == "json":
         out.write(
@@ -107,7 +138,7 @@ def _usage(message: str, output: str, out: TextIO, *, status: str = "error") -> 
                 {
                     "version": 1,
                     "kind": "cascade",
-                    "status": status,
+                    "status": "error" if status == "usage" else status,
                     "stop_reason": reason,
                     "exit_code": code,
                     "error": message,
@@ -182,4 +213,4 @@ def trace_main(argv: list[str]) -> int:
     return 0
 
 
-__all__ = ["cost_main", "print_summary", "run_cascade", "trace_main"]
+__all__ = ["cost_main", "print_summary", "run_cascade", "trace_main", "usage", "with_result"]

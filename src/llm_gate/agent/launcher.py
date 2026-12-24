@@ -68,6 +68,7 @@ from llm_gate.agent.settings import candidate_urls as _candidate_urls
 from llm_gate.agent.settings import find_token as _find_token
 from llm_gate.agent.settings import normalize_url as _normalize_url
 from llm_gate.agent.workspace import find_root
+from llm_gate.net import refuse_redirects
 
 PROG = "llm-gate code --claude"
 
@@ -288,7 +289,8 @@ def _request(method: str, url: str, token: str, *, body: Any = None, timeout: fl
         req.add_header("Content-Type", "application/json")
         req.add_header("anthropic-version", "2023-06-01")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # http(s) only (normalize_url)
+        # http(s) only (normalize_url)
+        with urllib.request.urlopen(refuse_redirects(req), timeout=timeout) as resp:
             return Reply(resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read())
     except urllib.error.HTTPError as exc:
         with exc:

@@ -37,6 +37,7 @@ from datetime import date
 from typing import Any
 
 from llm_gate import env
+from llm_gate.limits import count
 from llm_gate.routing.cloud_budget import DEFAULT_PRICES, CloudBudget, not_billed
 
 log = logging.getLogger("llm_gate.gateway")
@@ -111,7 +112,7 @@ class CloudRoute:
         c = dict(cfg or {})
         return cls(
             model=str(c.get("model") or ""),
-            max_tokens=int(c.get("max_tokens") or cls.max_tokens),
+            max_tokens=count(c.get("max_tokens") or cls.max_tokens, "max_tokens"),
             effort=str(c.get("effort") or cls.effort),
             purpose=purpose,
         )

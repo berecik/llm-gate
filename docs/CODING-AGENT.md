@@ -351,7 +351,7 @@ the model is told not to try it another way.
 | 4 | step limit (`max_steps`) |
 | 5 | time limit (`time_limit`) |
 | 6 | the model could not go on (`context_full`, `empty_reply`) |
-| 130 | interrupted (Ctrl-C) |
+| 130 | interrupted (Ctrl-C, SIGTERM or SIGHUP; a running command is stopped too) |
 
 **`--output json`** — one object (schema version 1):
 
@@ -362,7 +362,7 @@ the model is told not to try it another way.
   "status": "ok",                    // ok | incomplete (exit 3-6) | error
   "stop_reason": "done",             // done | max_steps | time_limit | context_full |
                                      // upstream_error | gate_unreachable | empty_reply |
-                                     // interrupted | usage
+                                     // slot_lost | interrupted | usage
   "exit_code": 0,
   "error": "",
   "final": "Added divide() …",       // the model's last answer
@@ -442,7 +442,9 @@ the gate is back. "Away" is exactly this:
 
 * the connection is refused, there is no route to the host, or the connection
   attempt gets no answer (`timeouts.connect_s`);
-* the connection is closed or reset before any byte of an answer;
+* the connection is closed or reset before any byte of an answer, or what comes
+  is not HTTP;
+* a model list or an error message breaks off in the middle;
 * a bare 502 or 503 of a proxy in front of the gate: no `X-LLM-Gate-*` header
   and no JSON `error`, which the gate's own errors have.
 
@@ -456,11 +458,15 @@ unknown host name and a refused token are not this case and are handled as ever.
   turn is asked again (`limits.stream_retries`), nothing of the cut answer has
   run or is kept; that new request waits for the gate like any other.
 * A request that Claude may answer for money is sent again only when the
-  connection was never made, so that nothing is paid twice.
+  connection was never made. When such an answer broke off after it had begun, the
+  turn is asked again **locally only** (`X-LLM-Gate-Cloud: never`). So nothing is
+  paid twice; the next turn may reach Claude again.
 * A request that ends the connection every time is sent four times in all, then
   it fails as `upstream_error`: that gate is not away.
 * The bound holds for each absence. The time waited does not count towards
-  `limits.max_wall_s` or `cascade.worker.max_time_s`.
+  `limits.max_wall_s` or `cascade.worker.max_time_s`. It does count towards
+  `cascade.max_time_s` and the ladder's limits, which end the wait.
+* The token is for the gate only: a redirect is an error and is not followed.
 
 After the bound the run ends with `gate_unreachable` (exit code 1); no fallback
 model is tried, they are behind the same gate.

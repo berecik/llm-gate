@@ -7,12 +7,13 @@ without calling a tool (``done``), or at a limit: ``max_steps`` model turns,
 the budget (``context_full``), an upstream that keeps failing
 (``upstream_error``), a gate that is away and does not come back within
 ``gate_wait_s`` (``gate_unreachable``), a model that keeps answering nothing (``empty_reply``),
-or Ctrl-C (``interrupted``).
+a GPU slot that another job took (``slot_lost``), or Ctrl-C (``interrupted``).
 
 * **Models.** ``agent.model`` first; when the gate does not know it or none of
   its upstreams answers before the first byte, the ``fallback_models`` in turn
   (the one that answered is kept for the rest of the session). A stream cut
   mid-way is asked again (``stream_retries``) — nothing of that turn has run yet.
+  When Claude may have written it for money, it is asked again locally only.
 * **Tool calls.** Several in one turn run one after another, in order. A call
   with arguments that are not JSON, an unknown tool or a missing argument gets
   an error result that says how to fix it. Tool calls written as
@@ -39,6 +40,7 @@ from typing import Any
 
 from llm_gate.agent.client import (
     ChatClient,
+    ClientStopped,
     Completion,
     GateAway,
     GateError,
@@ -70,6 +72,7 @@ STOP_REASONS = (
     "upstream_error",
     "gate_unreachable",
     "empty_reply",
+    "slot_lost",
     "interrupted",
 )
 _TEXT_CALL = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
@@ -303,20 +306,25 @@ class Agent:
     def _request(self) -> Completion:
         retried_context = False
         broken = 0
+        paid = False  # may an answer to this turn have been paid for already?
         while True:
+            last = self.model_index + 1 == len(self.models)
+            cloud = self.cloud and last and not self.private and not paid
             try:
-                last = self.model_index + 1 == len(self.models)
                 return self.client.chat(
                     self._body(),
                     on_text=self.events.text,
                     on_reasoning=self.events.reasoning,
-                    cloud=self.cloud and last and not self.private,
+                    cloud=cloud,
                 )
             except StreamBroken as exc:
                 broken += 1
+                paid = paid or cloud
                 if broken > self.settings.limits.stream_retries:
                     raise _Stop("upstream_error", f"{self.model}: {exc}") from exc
                 self.events.notice(f"the answer broke off ({exc}); asking again")
+            except ClientStopped as exc:
+                raise _Stop("slot_lost", str(exc)) from exc
             except GateAway as exc:  # no other model of this gate can answer either
                 raise _Stop("gate_unreachable", str(exc)) from exc
             except GateError as exc:

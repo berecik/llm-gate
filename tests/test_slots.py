@@ -733,3 +733,70 @@ def test_health_shows_slots_only_when_there_are_some(tmp_path: Path) -> None:
     assert names(_mesh("gpu"))["slots"] == "gpu free"
     Slots().take("gpu", "trainer")
     assert "held by trainer" in names(Mesh({}))["slots"]
+
+
+# -- the clock and a lease that is lost while work runs ---------------------------------------
+
+
+def test_setting_the_wall_clock_ends_no_live_lease(tmp_path: Path) -> None:
+    wall, mono = Clock(), Clock()
+    mono.now = 5000.0
+    slots = Slots(tmp_path / "s", clock=wall, monotonic=mono)
+    lease = slots.take("gpu", "a", ttl_s=100)
+    assert lease is not None
+    for jump in (-600.0, 7200.0):
+        wall.now += jump
+        assert slots.take("gpu", "b") is None and slots.holds(lease)
+        assert slots.status("gpu")["expires_in_s"] == 100
+    mono.now += 101  # the holder really is silent
+    assert slots.take("gpu", "b") is not None and slots.renew(lease) == "lost"
+
+
+def test_a_lease_from_before_a_reboot_goes_by_the_wall_clock(tmp_path: Path) -> None:
+    wall, mono = Clock(), Clock()
+    slots = Slots(tmp_path / "s", clock=wall, monotonic=mono)
+    assert slots.take("gpu", "a", ttl_s=100) is not None
+    mono.now = 10.0
+    assert slots.take("gpu", "b") is None
+    wall.now += 101
+    assert slots.take("gpu", "b") is not None
+
+
+def test_a_round_ends_when_its_slot_is_lost(tmp_path: Path) -> None:
+    repo, slots = make_repo(tmp_path / "proj"), Slots()
+    held = Held("gpu", "night", slots=slots, beat_s=0.05, wait_s=5)
+    slow = threading.Event()  # the first answer takes 10 s to begin
+
+    def pick(_body: dict[str, Any], idx: int) -> Reply:
+        if idx == 0:  # the lease is gone while the model writes
+            assert held.lease is not None
+            slots.release(held.lease)
+            return text("too late")
+        return tools(FIX) if idx == 1 else text("Fixed.")
+
+    with FakeModel(pick) as fake, held:
+        handler: Any = fake.server.RequestHandlerClass
+        send = handler.send_response
+
+        def late(self: Any, *a: Any) -> None:
+            if len(fake.bodies) == 1:
+                slow.wait(10)
+            send(self, *a)
+
+        handler.send_response = late
+        fake.server.handle_error = lambda *_a: None  # type: ignore[method-assign]
+        run = cascade(fake, repo, tmp_path)
+        run.slot = held
+        began = time.monotonic()
+        res = run.run("fix add").data
+        took = time.monotonic() - began
+        slow.set()
+    assert took < 8 and res["status"] == "ok" and res["chain_end"]["level"] == "1"
+    assert [h["verdict"] for h in hops(res, "worker")] == ["slot_lost", "done"]
+
+
+@pytest.mark.parametrize("bad", ["nan", "inf", "-1"])
+def test_a_time_on_the_slot_command_line_is_a_number(bad: str) -> None:
+    assert main(["run", "gpu", "--owner", "a", f"--wait={bad}", "--", "true"]) == 2
+    assert main(["take", "gpu", "--owner", "a", f"--ttl={bad}"]) == 2
+    assert main(["wait", "gpu", f"--timeout={bad}"]) == 2
