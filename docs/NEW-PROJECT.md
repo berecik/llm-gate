@@ -98,14 +98,15 @@ setup it goes on with the command that failed.
 | `setup` | your approved commands | every command succeeded |
 | `judge` | cascades write, one after the other, a root `Makefile` (`check`, `smoke`, `acceptance`), smoke tests, contracts and acceptance tests | the gate below |
 | `build` | a ladder ([LADDER.md](LADDER.md)) builds the features | its checks pass |
-| `accept` | the acceptance tests become checks; red ones get `new.accept_repairs` more ladders | all are green |
+| `accept` | the acceptance tests become checks; red ones get `new.accept_repairs` more ladders | all are green, the lock files fit |
 | `docs` | a cascade writes `README.md` and `AGENTS.md` | the make targets they name exist, all checks pass |
 
 **The gate for the judge.** Tests that pass without testing anything are worse
 than none. So the judge counts only when `make check` is green, `make smoke` is
 green and ran at least one test per service, `make acceptance` is *red* and at
 least one test per feature ran and failed, an acceptance test names every
-feature's id, and the contracts exist and can be read. The numbers come from
+feature's id, the contracts exist and can be read, and the lock files fit (below).
+The numbers come from
 the test runner's own summary (pytest, unittest, vitest, jest, cargo, `go test
 -v`, `node --test`); a runner that is not known counts as zero tests. The
 reasons go back to the model up to `new.judge_rounds` times in all. When it
@@ -148,6 +149,38 @@ they do not contain it.
 `acceptance/`, every lock file and `.llm-gate/`. Writing there is refused, and
 every task's change is compared afterwards, so a change made through a command
 is found too. Such a task is done once more, then it fails.
+
+**Compiled files** are no part of any stage after the setup. `make check` or an
+agent may build a program, and its name says nothing (Go names it after the
+module), so the content decides: ELF, Mach-O, Windows and WebAssembly programs,
+static libraries, Java classes. A new one is left out of the change and gets a
+line of its own in `.gitignore`; one that is already committed is not updated.
+A notice names each. Everything else in the change is judged as before: the
+documentation stage still refuses any other file that is not documentation.
+Output that is text (a bundle in a folder `.gitignore` does not name, such as
+`build/`) is not recognised.
+
+**Lock files must fit.** When a manifest changed after the setup, its lock file
+is looked at after `judge`, `build` and `accept`:
+
+* `uv.lock`: llm-gate runs `uv lock --offline` itself, on a copy, in bubblewrap
+  **without the network**, and takes over only the lock file. So a new
+  `[build-system]` or version is locked without a model. It is not taken when it
+  would hold a package or version that the setup did not lock.
+* `package-lock.json`, `npm-shrinkwrap.json`: compared with `package.json`; a
+  dependency that is new or has another range is a fault. Nothing is renewed.
+* `go.sum`: nothing extra. The go command refuses to build when it does not fit
+  `go.mod`, so `make check` is red.
+* Other lock files (poetry, pdm, Pipenv, pnpm, yarn, bun, Cargo, Bundler,
+  Composer, pub) are not checked; a notice says so when their manifest changed.
+
+What cannot be renewed goes back to the agents with the reason, in the judge's
+rounds or as one of the `new.accept_repairs`; they have to undo the change to the
+manifest. If it still does not fit, the stage fails. Without bubblewrap (also on
+macOS) or without `uv` in the sandbox, `uv.lock` is not checked, and a notice says so.
+With `new.setup.sandbox: false` the packages are not in llm-gate's cache, so a
+`uv.lock` that has to change cannot be renewed and goes back as well. No agent may
+run more than before, and nothing is installed or fetched.
 
 **Setup commands** are the only step that installs anything. An approved
 command is still held against the permission rules

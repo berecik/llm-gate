@@ -913,6 +913,158 @@ def test_time_is_one_budget(tmp_path: Path) -> None:
     assert "new.max_time_s" in r["error"] and r["stages"][0]["status"] == "failed"
 
 
+# -- what builds leave behind -------------------------------------------------------------------
+
+#: Like `go build` in a service: the program has no fixed name, and the commit is in it.
+STAMPED = MAKEFILE.replace(
+    "check: smoke\n",
+    "check: smoke\n\tprintf '\\177ELF' > prog && git rev-parse HEAD >> prog\n",
+)
+
+
+def test_a_compiled_program_is_no_part_of_any_stage(tmp_path: Path) -> None:
+    assert STAMPED != MAKEFILE
+    steps = script(files(**{**CLI_JUDGE, "Makefile": STAMPED}), files(**{"wordtool.py": CLI_BUILT}))
+    with FakeModel(steps) as fake:
+        r = go(fake, tmp_path, spec_of("cli-tool"))
+    root = tmp_path / "work" / "p"
+    assert r["error"] == "" and by_stage(r)["docs"] in ("ok", "unreviewed"), r
+    assert git(root, "log", "--all", "--format=%h", "--", "prog") == ""
+    assert "/prog\n!/prog/\n" in (root / ".gitignore").read_text()
+    assert "prog is a compiled file: left out of the project" in r["notices"]
+    assert git(root, "status", "--porcelain") == ""
+
+
+def test_a_program_first_built_for_the_docs_does_not_stop_them(tmp_path: Path) -> None:
+    """Only the program is let through: a source file beside it is still refused."""
+    docs = {"README.md": README, "AGENTS.md": README}
+    build = ("bash", {"command": "make smoke"})
+    # The program is built only once there is a README, so no earlier stage saw it.
+    make = MAKEFILE.replace(
+        "smoke:\n", "smoke:\n\ttest ! -f README.md || printf '\\177ELF' > prog\n"
+    )
+    for n, more in enumerate(({}, {"wordtool.py": CLI_BUILT + "# more\n"})):
+        writes = [("write", {"path": p, "content": c}) for p, c in {**docs, **more}.items()]
+        steps = rules(
+            (SPLIT, text("no")),
+            (JUDGE, files(**{**CLI_JUDGE, "Makefile": make})),
+            (BUILD, files(**{"wordtool.py": CLI_BUILT})),
+            (DOCS, tools(*writes, build)),
+        )
+        with FakeModel(steps) as fake:
+            r = go(fake, tmp_path / str(n), spec_of("cli-tool"))
+        root = tmp_path / str(n) / "work" / "p"
+        assert "prog is a compiled file: left out of the project" in r["notices"], r
+        if more:
+            assert r["error"] == "docs: only documentation may change, not wordtool.py"
+            assert (root / "wordtool.py").read_text() == CLI_BUILT
+        else:
+            assert r["error"] == "" and "prog" not in git(root, "ls-files").split(), r
+
+
+PYPROJECT = '[project]\nname = "todo-api"\nversion = "0.1.0"\ndependencies = ["fastapi"]\n'
+PACKAGED = '[build-system]\nrequires = ["hatchling"]\n\n' + PYPROJECT
+
+
+def uv_lock(source: str, *more: str) -> str:
+    rows = [("todo-api", source), *((n, 'registry = "https://pypi.example"') for n in more)]
+    return "version = 1\n" + "".join(
+        f'\n[[package]]\nname = "{n}"\nversion = "0.1.0"\nsource = {{ {s} }}\n' for n, s in rows
+    )
+
+
+VIRTUAL, EDITABLE = 'virtual = "."', 'editable = "."'
+
+
+def uv_setup(step: SetupStep, root: Path, cfg: sr.SetupConfig, deadline: float) -> sr.SetupResult:
+    res = fake_setup(step, root, cfg, deadline)
+    (root / step.cwd / "pyproject.toml").write_text(PYPROJECT)
+    (root / step.cwd / "uv.lock").write_text(uv_lock(VIRTUAL, "fastapi"))
+    return res
+
+
+def fake_uv(calls: list[str]) -> Any:
+    """`uv lock --offline`: renews the lock file, unless a new package is needed."""
+
+    def run(command: str, root: Path, *_a: Any, **_kw: Any) -> sr.SetupResult:
+        calls.append(command)
+        manifest = (root / "api/pyproject.toml").read_text()
+        if "httpx" in manifest:
+            return sr.SetupResult(command, ".", "failed", 1, output="httpx not in the cache")
+        source = EDITABLE if "[build-system]" in manifest else VIRTUAL
+        packages = ("fastapi", "cached") if "cached" in manifest else ("fastapi",)
+        (root / "api/uv.lock").write_text(uv_lock(source, *packages))
+        return sr.SetupResult(command, ".", "ok", 0)
+
+    return run
+
+
+def locked_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, judge: Any, build: Any, *more: Rule, **kw: Any
+) -> tuple[dict[str, Any], Path, list[str]]:
+    calls: list[str] = []
+    monkeypatch.setattr(generate, "run_offline", kw.pop("uv", None) or fake_uv(calls))
+    with FakeModel(script(judge, build, *more)) as fake:
+        r = go(fake, tmp_path, spec_of("todo-api"), setup_runner=uv_setup, **kw)
+    return r, tmp_path / "work" / "p", calls
+
+
+def test_a_stale_uv_lock_is_renewed_in_the_same_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    judge = files(**{**API_JUDGE, "api/pyproject.toml": PACKAGED})
+    build = files(**{"api/server.py": API_BUILT})
+    r, root, calls = locked_run(tmp_path, monkeypatch, judge, build)
+    assert r["error"] == "", r
+    at_judge = git(root, "show", f"{r['stages'][2]['commit']}:api/uv.lock")
+    assert at_judge == uv_lock(EDITABLE, "fastapi") == (root / "api/uv.lock").read_text()
+    assert calls and all("uv lock --offline" in c for c in calls)
+    assert sum("api/uv.lock renewed" in n for n in r["notices"]) == 1
+    assert len(git(root, "worktree", "list").splitlines()) == 1
+
+
+def test_an_untouched_manifest_is_not_locked_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    api = files(**API_JUDGE), files(**{"api/server.py": API_BUILT})
+    r, _, calls = locked_run(tmp_path, monkeypatch, *api)
+    assert r["error"] == "" and calls == [], r
+
+
+@pytest.mark.parametrize(
+    ("name", "why"),
+    [("httpx", "httpx not in the cache"), ("cached", "did not install: cached 0.1.0")],
+)
+def test_a_new_dependency_goes_back_to_the_agents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, why: str
+) -> None:
+    wanted = PYPROJECT.replace('"fastapi"', f'"fastapi", "{name}"')
+    build = files(**{"api/server.py": API_BUILT, "api/pyproject.toml": wanted})
+    mend = ("a lock file no longer fits", files(**{"api/pyproject.toml": PYPROJECT}))
+    r, root, _ = locked_run(tmp_path / "a", monkeypatch, files(**API_JUDGE), build, mend)
+    assert r["error"] == "" and len(r["stages"][4]["runs"]) == 1, r
+    assert (root / "api/pyproject.toml").read_text() == PYPROJECT
+    # Without a repair the run says so and does not end with that lock file.
+    cfg = NewConfig(accept_repairs=0, setup=sr.SetupConfig(sandbox=False))
+    r, root, _ = locked_run(tmp_path / "b", monkeypatch, files(**API_JUDGE), build, cfg=cfg)
+    assert r["error"].startswith("accept: a lock file is out of date:\napi/uv.lock does not fit")
+    assert why in r["error"], r["error"]
+
+
+def test_a_lock_file_that_cannot_be_checked_is_a_notice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    judge = files(**{**API_JUDGE, "api/pyproject.toml": PACKAGED})
+    build = files(**{"api/server.py": API_BUILT})
+
+    def none(command: str, *_a: Any, **_kw: Any) -> sr.SetupResult:
+        return sr.SetupResult(command, ".", "refused", output="bubblewrap is not there")
+
+    r, _, _ = locked_run(tmp_path, monkeypatch, judge, build, uv=none)
+    assert r["error"] == "", r
+    assert [n for n in r["notices"] if "was not checked: bubblewrap is not there" in n], r
+
+
 # -- the conversation ---------------------------------------------------------------------------
 
 

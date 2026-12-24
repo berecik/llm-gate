@@ -29,6 +29,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import subprocess
 import time
 import tokenize
@@ -40,6 +41,14 @@ from typing import Any
 import yaml
 
 from llm_gate.agent import privacy_registry
+from llm_gate.agent.artifacts import (
+    MANIFESTS,
+    UV_LOCK,
+    ignore_files,
+    npm_unlocked,
+    uv_packages,
+    without_compiled,
+)
 from llm_gate.agent.cascade import (
     CASCADE_EXIT,
     Cascade,
@@ -114,6 +123,14 @@ __pycache__/
 .ruff_cache/
 target/
 dist/
+.next/
+.nuxt/
+.svelte-kit/
+.gradle/
+*.egg-info/
+*.tsbuildinfo
+*.class
+*.o
 coverage/
 .coverage
 .env
@@ -408,6 +425,20 @@ The specification:
 {_INSTALLED}"""
 
 
+def lock_job(spec: ProjectSpec, problem: str) -> str:
+    return f"""\
+The features of this new project are built and its tests pass, but a lock file no longer fits \
+its manifest, so the project cannot be installed from it:
+{problem}
+
+Mend the manifest and what depends on it. The lock files, the tests in acceptance/, the \
+contracts and the root Makefile are given: do not change them.
+
+The specification:
+{describe(spec)}
+{_INSTALLED}"""
+
+
 def docs_job(spec: ProjectSpec) -> str:
     return f"""\
 Write the documentation of this new project; change nothing else. Read the code first and \
@@ -607,6 +638,12 @@ def stages_done(root: Path) -> list[str]:
     return [s for s in STAGES if s in found]
 
 
+def stage_commit(root: Path, name: str) -> str:
+    """The commit of a finished stage; ``""`` when there is none."""
+    r = git(root, "log", "-1", "--format=%H", f"--grep=^{_TRAILER}: {name}$", check=False)
+    return r.stdout.strip()
+
+
 @dataclass
 class Generator:
     """Builds ``spec`` in ``root``. ``approved`` are the setup commands the
@@ -772,6 +809,7 @@ class Generator:
             .data
         )
         self.account(res, stage, task)
+        self.drop_compiled(res)
         return res
 
     def ladder(self, job: str, stage: Stage, *, red: bool = False) -> dict[str, Any]:
@@ -800,6 +838,7 @@ class Generator:
             .data
         )
         self.account(res, stage)
+        self.drop_compiled(res)
         if res["status"] == "failed" and res["diff"]:
             kept = state_file(self.root).with_name(f"{stage.name}-failed.diff")
             kept.parent.mkdir(parents=True, exist_ok=True)
@@ -841,6 +880,89 @@ class Generator:
     def take(self, res: dict[str, Any]) -> None:
         if err := apply_diff(self.root, res["diff"]):
             raise StageError(f"the change cannot be applied: {err}")
+        ignore_files(self.root, res["compiled"])
+
+    def drop_compiled(self, res: dict[str, Any]) -> None:
+        """Take compiled files out of a change: `make check` or an agent built
+        them. Go stamps the commit into a program, so a committed one would
+        differ after every stage."""
+        res["diff"], res["files_changed"], added, changed = without_compiled(
+            self.root, res["diff"], res["files_changed"]
+        )
+        res["compiled"] = added
+        notes = [f"{n} is a compiled file: left out of the project" for n in added]
+        notes += [f"{n} is a compiled file in the repository: not updated" for n in changed]
+        self.notices += [n for n in notes if n not in self.notices]
+
+    def relock(self) -> list[str]:
+        """What is wrong with the lock files whose manifest (or which themselves)
+        changed after the setup. A ``uv.lock`` is renewed when that needs no
+        network and no new package; nothing else is installed or fetched."""
+        base = stage_commit(self.root, "setup")
+        diff = git(self.root, "diff", "--name-only", "-z", base, snapshot(self.root)).stdout
+        changed = [Path(n) for n in diff.split("\0") if n]
+        names = git(self.root, "ls-files", "-coz", "--exclude-standard").stdout.split("\0")
+        out = []
+        for lock in sorted({Path(n) for n in names if Path(n).name in MANIFESTS}):
+            manifest = MANIFESTS[lock.name]
+            touched = [p for p in changed if p.name == manifest and lock.parent in p.parents]
+            if not (self.root / lock).is_file() or not (touched or lock in changed):
+                continue
+            if lock.name == "uv.lock":
+                why = self.uv_lock(lock, base)
+            elif manifest == "package.json" and lock.suffix == ".json":
+                why = self.npm_lock(lock)
+            else:
+                note = f"{lock.parent / manifest} changed after the setup; whether {lock} still "
+                note += "fits it was not checked"
+                self.notices += [note] if note not in self.notices else []
+                continue
+            if why:
+                out.append(
+                    f"{lock} does not fit {lock.parent / manifest} any more: {why}\nNothing can "
+                    f"be installed now: undo what was changed in {manifest} about dependencies, "
+                    "the build system or the project's name and version"
+                )
+        return out
+
+    def npm_lock(self, lock: Path) -> str:
+        here = self.root / lock
+        try:
+            new = npm_unlocked(
+                here.with_name("package.json").read_text(encoding="utf-8"),
+                here.read_text(encoding="utf-8"),
+            )
+        except (OSError, ValueError, AttributeError) as exc:
+            return f"it cannot be read: {exc}"
+        return f"not in the lock file: {', '.join(new)}" if new else ""
+
+    def uv_lock(self, lock: Path, base: str) -> str:
+        """Renew it in a copy, in the sandbox without a network."""
+        links = [(self.root / d).resolve() for d in self.links]
+        tree = Worktree.create(self.root, f"lock-{secrets.token_hex(6)}", self.links)
+        try:
+            command = f"cd {shlex.quote(str(lock.parent))} && {{ {UV_LOCK}; }}"
+            res = run_offline(command, tree.path, self.cfg.setup, self.deadline, ro=links)
+            if res.status not in ("ok", "failed") or res.exit_code == 127:
+                note = f"whether {lock} still fits its pyproject.toml was not checked: "
+                note += res.output[-300:] or res.status
+                self.notices += [note] if note not in self.notices else []
+                return ""
+            if res.status == "failed":
+                return f"`uv lock --offline` fails\n{res.output[-1500:]}"
+            made = tree.path / lock
+            if made.is_symlink() or not made.is_file():
+                return "`uv lock` left no lock file"
+            text = made.read_text(encoding="utf-8")
+            first = git(self.root, "show", f"{base}:{lock.as_posix()}", check=False).stdout
+            if new := sorted(uv_packages(text) - uv_packages(first)):
+                return f"it would need packages that the setup did not install: {', '.join(new)}"
+            if text != (self.root / lock).read_text(encoding="utf-8"):
+                (self.root / lock).write_text(text, encoding="utf-8")
+                self.notices.append(f"{lock} renewed: its pyproject.toml changed after the setup")
+            return ""
+        finally:
+            tree.remove()
 
     def write_checks(self, checks: list[Check]) -> None:
         rows = [{"name": c.name, "command": c.command, "timeout_s": c.timeout_s} for c in checks]
@@ -912,7 +1034,7 @@ class Generator:
         self.write_checks([CHECK, SMOKE])
 
     def gate(self) -> list[str]:
-        return judge_gate(self.root, self.spec, self.checks)
+        return judge_gate(self.root, self.spec, self.checks) or self.relock()
 
     def formatted(self, stage: Stage) -> list[str]:
         """The gate. When a red `make check` is all that is wrong and the
@@ -1002,6 +1124,7 @@ class Generator:
         self.take(res)
         names = git(self.root, "ls-files", "-coz", "--exclude-standard").stdout.split("\0")
         self.notices += leftovers(sorted(n for n in names if (self.root / n).is_file()))[:10]
+        self.relock()  # what it cannot mend is the next stage's to repair
 
     def why(self, res: dict[str, Any]) -> str:
         out = str(res["error"] or res["stop_reason"])
@@ -1019,14 +1142,17 @@ class Generator:
         try:
             self.write_checks([CHECK, SMOKE, ACCEPTANCE])
             left = self.cfg.accept_repairs
-            while problem := self.not_accepted():
+            while (problem := self.not_accepted()) or (stale := "\n".join(self.relock())):
+                what = "the acceptance tests fail" if problem else "a lock file is out of date"
                 if left <= 0:
-                    raise StageError(f"the acceptance tests fail:\n{problem}")
+                    raise StageError(f"{what}:\n{problem or stale}")
                 left -= 1
                 stage.status, stage.detail = "ok", ""
-                res = self.ladder(accept_job(self.spec), stage, red=True)
+                job = accept_job(self.spec) if problem else lock_job(self.spec, stale)
+                res = self.ladder(job, stage, red=True)
                 if res["status"] not in _USABLE:
-                    raise StageError(f"the acceptance tests fail; {self.why(res)}")
+                    more = "" if problem else f"\n{stale}"
+                    raise StageError(f"{what}; {self.why(res)}{more}")
                 self.take(res)
         except BaseException:
             checks_file.write_text(before, encoding="utf-8")
