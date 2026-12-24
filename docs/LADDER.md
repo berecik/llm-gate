@@ -182,7 +182,9 @@ until `schema` changes: `schema`, `kind`, `status`, `exit_code`, `error`,
 all of `branch`. New fields and new values of `cut.kind` may appear without a
 new version. Everything else may change. A usage error (exit 2) has only
 `version`, `schema`, `kind`, `status: "error"`, `stop_reason: "usage"`,
-`exit_code` and `error`; so has a busy slot (exit 5), with `busy` for both.
+`exit_code` and `error`; so has a busy slot (exit 5), with `status: "busy"` and
+`stop_reason: "busy"`; `error` is a sentence for a person (who holds the slot),
+not a word to match on.
 
 ## 7. Limits of this version
 

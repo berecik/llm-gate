@@ -59,7 +59,10 @@ judged by the worker finishing its task.
 Checks go through the **same permission policy** as the agent's `bash` tool
 ([CODING-AGENT.md](CODING-AGENT.md) §3). Nobody is asked during a cascade, so a
 check the rules do not allow is *refused* — reported, not run — and counts as
-not passed. Allow it in your rules or with `--allow 'bash:COMMAND'`. Each
+not passed. Allow it in your rules or with `--allow 'bash:COMMAND'`; the rule
+is a prefix matched word by word, so it must spell the check's command exactly
+as `checks.yaml` does, options included (`bash:make check` does not cover
+`make --no-print-directory check`). Each
 check's output is kept trimmed (`cascade.checks.output_chars`, head and tail).
 
 ## 2. The policy
