@@ -178,8 +178,11 @@ Built in:
   A tracked source file called `secrets.py` counts too; when it may be read, a `read`
   rule for it (`--allow 'read:src/secrets.py'`) also lifts this;
 * variables that the same line sets to plain text are put in before paths are checked:
-  `F=.env; cat $F` asks like `cat .env`. This only adds checks: a command that asks
-  because of a variable still does;
+  `F=.env; cat $F` asks like `cat .env`. So are options and rules: `O=--output=f; git
+  diff $O` asks like `git diff --output=f`, `X=push; git $X` is denied like `git push`.
+  This only adds checks: a command that asks because of a variable still does. Neither
+  quotes around the variable nor a substitution in its value are told apart, so
+  `P='a -z'; rg "$P"` and `S=$(grep -lo x f); sort $S` ask, too;
 * `sudo`, `su`, `doas`, `pkexec` are denied; a download piped into an
   interpreter (`curl … | sh`) is denied;
 * a command that changes files (`rm`, `mv`, `cp`, `touch`, `tee`, `ln`,
@@ -200,10 +203,17 @@ the program as it is typed, or by its path from the project's root. Anything it 
 confidence **asks** — here-documents, `if`/`for`/`case`, arithmetic, an
 unbalanced quote, `eval`, `source`, `xargs`, a program name or a path that
 is only known when the shell runs (`$CMD`, `~/x`, `$HOME`), assignments that
-change what runs (`PATH=…`, `LD_PRELOAD=…`), and git options that run other
-programs (`-c`, `--exec-path`). Allow rules of the shipped list do not hold
-when an option turns a read-only command into a writer (`find -delete/-exec`,
-`sort -o`, `git branch -D`, `git diff --output`, `rg --pre`, …).
+change what runs (`PATH=…`, `LD_PRELOAD=…`, `GIT_EXTERNAL_DIFF=…`; `PAGER=…` and
+`GIT_PAGER=…` whatever the value, also `cat`: use `git --no-pager`), also in front of
+`sh -c '…'`, and git options that run other programs (`-c`, `--exec-path`). For git
+alone, so do assignments that give it another configuration, repository or index
+(`HOME=…`, `XDG_CONFIG_HOME=…`, `GIT_DIR=…`, `GIT_WORK_TREE=…`, `GIT_INDEX_FILE=…`, …)
+or a file to write a trace to (`GIT_TRACE=/x`; `GIT_TRACE=1` is fine). Others
+(`LC_ALL=C git log`, `TZ=UTC …`, `NO_COLOR=1 …`) change nothing. Allow rules of the
+shipped list do not hold when an option, shortened or not, turns a read-only command
+into one that writes or runs another program (`find -delete/-exec`, `sort -o`,
+`sort --compress-program`, `git branch -D`, `git diff --output`, `git blame --output`,
+`rg --pre`, …).
 
 ### Rules and files
 
@@ -579,5 +589,12 @@ the MCP tools `local_generate`, `local_fix` and `local_prepare` (off until
   substitution that is not plain text set in the line (`cat $(echo .e)nv`, `${F:-.env}`,
   `${F%x}`, `$PWD/.env`, `.env$UNSET`); a recursive `diff`; or a program or test that
   opens it.
+* An option that turns a reader into a writer (§3) is not seen when only the shell makes
+  it: from a substitution (`git diff $(echo --output=f)`), a variable changed on the way
+  (`${O%x}`, `${O:-…}`), a brace range (`{s..u}`) or a glob that matches a file of that
+  name. `uniq IN OUT`, which writes `OUT`, asks; another allowed reader that takes a
+  file to write to as a plain argument would not be seen.
+* Only the variables listed in the code count as changing what runs. Those that other
+  programs read for options (`PYTEST_ADDOPTS`, `MAKEFLAGS`, …) do not.
 * Permission rules hold for what the agent asks to run; an allowed test runner
   or build tool runs the project's own code with your rights.

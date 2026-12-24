@@ -400,6 +400,162 @@ def test_writing_the_user_permissions_file_never_runs_unasked(pol: Policy) -> No
     assert v(pol, "echo x >> ~/.config/llm-gate/permissions.yaml") != "allow"
 
 
+# -- git's environment, and options in variables ------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "assign",
+    [
+        "GIT_EXTERNAL_DIFF=./x",
+        "GIT_PAGER=./x",
+        "GIT_PAGER=cat",
+        "PAGER=./x",
+        "GIT_EDITOR=./x",
+        "GIT_SEQUENCE_EDITOR=./x",
+        "GIT_SSH=./x",
+        "GIT_SSH_COMMAND=./x",
+        "GIT_ASKPASS=./x",
+        "SSH_ASKPASS=./x",
+        "GIT_PROXY_COMMAND=./x",
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=diff.external GIT_CONFIG_VALUE_0=./x",
+        "GIT_CONFIG_KEY_0=diff.external",
+        "GIT_CONFIG_VALUE_0=./x",
+        "GIT_CONFIG_PARAMETERS=x",
+        "GIT_CONFIG_GLOBAL=./x",
+        "GIT_EXEC_PATH=./x",
+        "GIT_TEMPLATE_DIR=./x",
+        "GCONV_PATH=./x",
+        "HOME=./x",
+        "XDG_CONFIG_HOME=./x",
+        "GIT_DIR=./x",
+        "GIT_COMMON_DIR=./x",
+        "GIT_WORK_TREE=/etc",
+        "GIT_INDEX_FILE=./x",
+        "GIT_OBJECT_DIRECTORY=./x",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES=../x",
+        "GIT_TRACE=/tmp/x",
+        "GIT_TRACE=$F",
+        "GIT_TRACE2_EVENT=/tmp/x",
+    ],
+)
+def test_assignments_that_change_what_git_does(pol: Policy, assign: str) -> None:
+    pol.grant("bash", "export")
+    for line in (
+        f"{assign} git status",
+        f"env {assign} git status",
+        f"LC_ALL=C {assign} timeout 5 git -C src status",
+        f"{assign} sh -c 'git status'",
+        f"sh -c '{assign} git status'",
+        f"{assign}; git status",
+        f"export {assign}; git status",
+        f"ls && {assign} git status | head",
+    ):
+        d = pol.check_bash(line)
+        assert d.verdict == "ask" and "sets " in d.reason, (line, d.reason)
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "LC_ALL=C git log",
+        "TZ=UTC git log --date=local",
+        "NO_COLOR=1 git diff --stat",
+        "env LC_ALL=C git log",
+        "GIT_TRACE=1 git status",
+        "GIT_TRACE= git status",
+        "GIT_TRACE2=true git status",
+        "GIT_CONFIG_NOSYSTEM=1 git status",
+        "GIT_OPTIONAL_LOCKS=0 git status",
+        "HOME=/tmp/x pytest",
+        "HOME=/tmp/x make test && git status",
+        "LC_ALL=C sh -c 'git status'",
+        "sh -c 'ls' > out.txt",
+        "O=--stat; git diff $O -- src",
+        "O='--stat HEAD~1'; git diff $O -- src",
+        "R=$(git rev-parse HEAD); git log --oneline $R",
+        "git log --oneline $(git rev-parse main)..HEAD",
+        "D=src; find $D -name '*.{a,b}'",
+        "K=2; sort -k $K src/a.py",
+        "M='a b'; echo $M",
+        "git diff --text -- src",
+        "git grep --text x src",
+        "git log --output-indicator-new=x",
+        "git blame src/a.py",
+        "git stash list",
+        "git branch --contains HEAD --list",
+        "sort --unique src/a.py",
+    ],
+)
+def test_harmless_assignments_and_options_stay_allowed(pol: Policy, cmd: str) -> None:
+    d = pol.check_bash(cmd)
+    assert d.allowed, d.reason
+
+
+@pytest.mark.parametrize(
+    ("prog", "option"),
+    [
+        ("git diff --stat", "--output=f"),
+        ("git log", "--output=f"),
+        ("git show", "--ext-diff"),
+        ("git blame src/a.py", "--output=f"),
+        ("git stash list", "--output=f"),
+        ("git stash list -p", "--ext-diff"),
+        ("git grep x src", "-O./x"),
+        ("git grep x src", "--open=./x"),
+        ("git branch --list x", "-D"),
+        ("git branch", "--unset"),
+        ("sort src/a.py", "-of"),
+        ("sort src/a.py", "--out=f"),
+        ("sort src/a.py", "--compress-program=./x"),
+        ("find .", "-delete"),
+        ("find .", "-exec rm {} +"),
+        ("rg x src", "--pre=./x"),
+        ("tree", "-o f"),
+        ("date", "-s 2020-01-01"),
+    ],
+)
+def test_a_guarded_option_is_seen_in_a_variable(pol: Policy, prog: str, option: str) -> None:
+    for line in (
+        f"{prog} {option}",
+        f"O='{option}'; {prog} $O",
+        f"O='{option}'; {prog} \"${{O}}\" | head",
+        f"O='{option[:2]}'; {prog} ${{O}}{option[2:]}",
+        f"A='{option}'; B=$A; {prog} $B",
+        f"O=x; O='{option}'; {prog} $O",
+        f"O='{option}' sh -c '{prog} $O'",
+        f"O='{option}'; sh -c '{prog} $1' x $O",
+        f"sh -c '{prog} $@' x {option}",
+    ):
+        assert v(pol, line) == "ask", line
+
+
+def test_a_guarded_option_in_braces(pol: Policy) -> None:
+    assert v(pol, "git diff --stat --outpu{t,x}=f") == "ask"
+    assert v(pol, "sort {-o,f} src/a.py") == "ask"
+
+
+def test_rules_hold_for_what_a_variable_puts_in(pol: Policy) -> None:
+    line = "O=--output=f; git diff --stat $O"
+    pol.forbid("bash", "pytest --evil")
+    assert v(pol, "O=--evil; pytest $O") == "deny"
+    assert v(pol, "X=push; git $X") == "deny"
+    d = pol.check_bash(line)
+    assert d.parts == ["git diff --stat --output=f", "git diff --stat '$O'"]
+    pol.grant_decision(d)  # the owner's yes holds for the same line, and only for it
+    assert v(pol, line) == "allow"
+    assert v(pol, "O=--output=g; git diff --stat $O") == "ask"
+
+
+def test_what_is_set_or_redirected_for_a_shell_counts(pol: Policy) -> None:
+    for line in ("PATH=./x sh -c 'ls'", "LD_PRELOAD=./x bash -c ls", "sh -c 'ls' > $OUT"):
+        assert v(pol, line) == "ask", line
+    # and does not hide what is denied
+    assert v(pol, "env GIT_EXTERNAL_DIFF=./x sudo ls") == "deny"
+    assert v(pol, "env GIT_EDITOR=./x git push") == "deny"
+    assert v(pol, "env HOME=./x sh -c 'ls > ../f'") == "deny"
+    assert v(pol, "curl x | PATH=./x sh -c 'cat' | sh") == "deny"
+
+
 # -- linked folders, virtual environments, cd and sed ------------------------------------------
 
 
@@ -577,3 +733,23 @@ def test_the_options_a_refusal_names_would_have_allowed_it(linked: Policy, cmd: 
 def test_some_refusals_name_no_option(linked: Policy, cmd: str) -> None:
     d = linked.check_bash(cmd)
     assert d.verdict == "ask" and allow_options(d.needs) == ""
+
+
+@pytest.mark.parametrize(
+    ("cmd", "allowed"),
+    [
+        ("uniq a.txt", True),
+        ("uniq -c a.txt", True),
+        ("uniq -f 1 -s 2 -w 3 a.txt", True),
+        ("sort a.txt | uniq -c", True),
+        ("uniq a.txt out.txt", False),
+        ("uniq a.txt .llm-gate/permissions.yaml", False),
+        ("uniq -c -- a.txt out.txt", False),
+        ("uniq - out.txt", False),
+        ("O=out.txt; uniq a.txt $O", False),
+    ],
+)
+def test_uniq_with_a_second_file_writes_it(tmp_path: Path, cmd: str, allowed: bool) -> None:
+    (tmp_path / "a.txt").write_text("x\n")
+    pol = Policy(tmp_path, base=RuleSet.of(agent_config()["permissions"]))
+    assert pol.check_bash(cmd).allowed is allowed, pol.check_bash(cmd).reason

@@ -147,6 +147,27 @@ DANGEROUS_VARS = frozenset(
         "VISUAL",
     }
 )
+# These too; what `env` runs with them is still looked at (_unwrap stops at those above).
+_PROGRAM_VARS = frozenset(
+    {
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_EDITOR",
+        "GIT_SEQUENCE_EDITOR",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+        "GIT_PROXY_COMMAND",
+        "GCONV_PATH",
+    }
+)
+# Assignments that do so for git only: another configuration (which names programs),
+# repository or index, and a trace written to a file (GIT_TRACE=1 is harmless).
+_GIT_ASSIGNS = re.compile(
+    r"(?:HOME|XDG_CONFIG_HOME|GIT_(?:DIR|COMMON_DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY"
+    r"|ALTERNATE_OBJECT_DIRECTORIES|TEMPLATE_DIR|CONFIG_(?:KEY|VALUE)_\d+))=.*"
+    r"|GIT_TRACE\w*=(?!(?:\d|true|false)?\Z).*",
+    re.DOTALL,
+)
 # Harmless redirect targets.
 DEVICES = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"})
 # Bin folders whose programs are matched by their bare name.
@@ -166,12 +187,14 @@ GUARDS: dict[str, tuple[str, ...]] = {
         "-fprintf",
         "-fls",
     ),
-    "sort": ("-o", "--output"),
+    "sort": ("-o", "--output", "--compress-program"),
     "tree": ("-o",),
     "rg": ("--pre", "--hostname-bin", "--search-zip", "-z"),
     "git diff": ("--output", "--ext-diff", "--textconv"),
     "git log": ("--output", "--ext-diff", "--textconv"),
     "git show": ("--output", "--ext-diff", "--textconv"),
+    "git stash": ("--output", "--ext-diff", "--textconv"),
+    "git blame": ("--output",),
     "git grep": ("-O", "--open-files-in-pager", "--textconv"),
     "git branch": (
         "-d",
@@ -194,6 +217,8 @@ GUARDS: dict[str, tuple[str, ...]] = {
     ),
     "date": ("-s", "--set"),
 }
+# Whole options that are the beginning of a guarded one.
+_NOT_SHORTENED = frozenset({"--text"})
 # The rules that a command which would print a secret file is counted under.
 _SEARCH_PRINTS = "a search that would print a secret file"
 _GIT_PRINTS = "a git command that would print a secret file"
@@ -687,11 +712,19 @@ class Policy:
             start = cwd
             # With the values put in, a command is only checked more: what is not
             # known before the shell runs stays so, and none of it is allowed for this.
+            # It counts as a part of its own where it is held back for more than
+            # having no allow rule.
             tried = _with_values(c, known)
             if tried is None:
                 extra.append(self._unseen("its variables have too many values to look at each"))
             for one in tried or []:
-                self._part(one, start, depth, prev_words=prev, extra=extra, parts=[], known=known)
+                inner: list[_Part] = []
+                part, _ = self._part(
+                    one, start, depth, prev_words=prev, extra=extra, parts=inner, known=known
+                )
+                if part is not None:
+                    inner.append(part)
+                parts += [p for p in inner if self._held_back(p)]
             got, cwd = self._part(
                 c, cwd, depth, prev_words=prev, extra=extra, parts=parts, known=known
             )
@@ -702,6 +735,18 @@ class Policy:
                 parts.append(got)
                 prev = got.words
         return parts, extra
+
+    def _held_back(self, p: _Part) -> bool:
+        """Is there more against it than that no rule allows it?"""
+        if p.hard is not None or p.guarded or p.builtin_deny:
+            return True
+        return any(
+            command_matches(pat, w)
+            for verdict in ("deny", "ask")
+            for pats in self._layers(verdict, "bash").values()
+            for pat in pats
+            for w in (p.words, *p.spellings)
+        )
 
     def _part(
         self,
@@ -749,6 +794,11 @@ class Policy:
             ask(why)
         if not words:
             return _Part(["<empty>"], c.text(), hard or Decision("ask", "nothing to run")), cwd
+        before = c.words[: len(c.words) - len(words)]  # `env F=x sh -c …`
+        sets = [*c.assigns, *(w.value for w in before)]
+        for a in sets:
+            if a.partition("=")[0] in _PROGRAM_VARS:
+                ask(f"sets {a.partition('=')[0]}, which changes what runs")
         name = words[0]
         if name.dynamic:
             ask(f"the program name {name.value!r} is not known before the shell runs")
@@ -766,14 +816,15 @@ class Policy:
                 ask("shell inside shell nested too deeply")
             else:
                 inner = {k: list(v) for k, v in known.items()}
-                before = c.words[: len(c.words) - len(words)]  # `env F=x sh -c …`
-                _learn(SimpleCommand(assigns=[*c.assigns, *(w.value for w in before)]), inner)
+                _learn(SimpleCommand(assigns=sets), inner)
                 given = [w.value for w in words[3:]]
                 inner |= {str(i): [v] for i, v in enumerate(given)}
                 inner |= {k: [" ".join(given[1:])] for k in "@*"}
                 sub, sub_extra = self._parts(argv[2], cwd, depth + 1, inner)
                 parts.extend(sub)
                 extra.extend(sub_extra)
+                if hard is not None:  # what is set or redirected holds for all of it
+                    parts.append(_Part(argv, " ".join(_quote(a) for a in argv), hard))
                 return None, cwd
         if prog in ("eval", "source", "."):
             ask(f"{prog} runs text as commands")
@@ -784,6 +835,11 @@ class Policy:
             argv, why, at = _git_normalise(argv, words, self, cwd)
             if why:
                 ask(why)
+            # Set earlier in the line, it may be exported.
+            for a in (*sets, *(f"{k}={v}" for k, vs in known.items() for v in vs)):
+                var = a.partition("=")[0]
+                if var in DANGEROUS_VARS | _PROGRAM_VARS or _GIT_ASSIGNS.fullmatch(a):
+                    ask(f"sets {var}, which changes what git runs, reads or writes")
         if re.fullmatch(r"python[0-9.]*", prog):
             argv[0] = prog = "python"
         builtin_deny = ""
@@ -1175,6 +1231,8 @@ def _guarded(argv: list[str]) -> bool:
             return True
     if argv[:2] == ["git", "remote"] and argv[2:] not in ([], ["-v"], ["--verbose"]):
         return True
+    if argv[0] == "uniq" and _uniq_writes(argv[1:]):
+        return True
     keys = [argv[0]]
     if len(argv) > 1:
         keys.insert(0, f"{argv[0]} {argv[1]}")
@@ -1182,9 +1240,12 @@ def _guarded(argv: list[str]) -> bool:
         guard = GUARDS.get(key)
         if guard is None:
             continue
-        for a in argv[1:]:
+        for a in (x for w in argv[1:] for x in (w, *_braces(w))):
+            option = a.partition("=")[0]
             for g in guard:
-                if a == g or (g.startswith("--") and a.startswith(g + "=")):
+                # A long one also shortened, as GNU programs and some of git's take it.
+                long = g.startswith("--") and len(option) > 2 and option not in _NOT_SHORTENED
+                if a == g or (long and g.startswith(option)):
                     return True
                 # Short flags bundled or with a glued value: -o<file>, -dfx.
                 if len(g) == 2 and g[0] == "-" and a.startswith("-") and not a.startswith("--"):
@@ -1194,6 +1255,22 @@ def _guarded(argv: list[str]) -> bool:
                         return True
         return False
     return False
+
+
+def _uniq_writes(args: list[str]) -> bool:
+    """``uniq IN OUT`` writes OUT: a second file name. An option not known here
+    may take a value, which then counts as a name."""
+    names, i, plain = 0, 0, False
+    while i < len(args):
+        a = args[i]
+        if plain or a == "-" or not a.startswith("-"):
+            names += 1
+        elif a == "--":
+            plain = True
+        elif a in ("-f", "-s", "-w"):
+            i += 1
+        i += 1
+    return names > 1
 
 
 def _path_candidates(w: Word) -> list[Word]:
