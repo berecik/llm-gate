@@ -12,7 +12,8 @@
 # Attributes: url, fallback_urls (tried in order), model (the served alias),
 # token_env (the environment variable holding a bearer token), cloud: true
 # (refused as a coding upstream), when (embed: always | idle | night |
-# reachable), slot (a name for the GPU it runs on, the same for every server on
+# reachable; idle and night only for a worker on the machine that runs the index,
+# named by `self:` or known by its address), slot (a name for the GPU it runs on, the same for every server on
 # that GPU: big jobs take turns, docs/SLOTS.md).
 nodes:
   gpu-box:

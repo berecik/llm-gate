@@ -10,6 +10,9 @@ Workers come from the mesh registry (any category — ``embed`` for the RAG,
 * ``idle``      — any time the GPU isn't busy with something else (e.g. a
   desktop GPU that is also used for games: a game, vLLM or heavy foreign work
   pushes the RAG off it);
+
+  both judge the GPU of the machine llm-gate runs on, so a worker on another
+  machine with one of them is never used (``embed.busy_unless_here``);
 * ``reachable`` — whenever a short health probe answers (a laptop that sleeps
   and travels; future nodes).
 

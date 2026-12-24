@@ -166,6 +166,14 @@ server with `bge-m3`), each with a `when` policy:
 | `night` | inside the `embed.night` window (default 23–07) **and** idle |
 | `reachable` | whenever a 1.5 s health probe answers (a laptop that sleeps and travels); cached 60 s |
 
+**`idle` and `night` are for this machine's workers only.** They ask the local
+`nvidia-smi` and GameMode; Ollama cannot tell another machine's caller whether a
+game runs there. A worker with one of them on another machine is therefore never
+used, and `llm-gate health` warns about it: give it `reachable` or `always`, or run
+the index on that machine. "This machine" is the node in `self:` (or
+`LLM_GATE_NODE`); without either, a worker is here when it is marked `local: true` or
+its URL is an address of this machine.
+
 A worker's `fallback_urls` are tried in order when `url` doesn't answer (a
 direct cable first, then a VPN address); the choice is re-checked every minute
 (`llm-gate-rag status` shows the URL in use). A question's embedding prefers an

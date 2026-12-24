@@ -662,7 +662,8 @@ class _Base(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(data)
+        if self.command != "HEAD":
+            self.wfile.write(data)
 
     def _error(self, status: int, message: str) -> None:
         self.close_connection = True  # an unread body must not poison keep-alive
@@ -1053,6 +1054,8 @@ def make_ollama_handler(
             return True
 
         def do_HEAD(self) -> None:
+            if self._refused():
+                return
             self.send_response(200)
             self.send_header("Content-Length", "0")
             self.end_headers()

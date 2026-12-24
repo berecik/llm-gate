@@ -122,8 +122,8 @@ that is a stated limit, not a check.
   stops appearing, remove the previous one and restart.
 * The Ollama port has no token (Ollama clients can't send one); keep it on
   addresses only your machines reach and use `allow_from`. Because a browser on
-  one of those machines can be made to call it, requests from web pages are
-  refused: a foreign `Origin`, or a `Host` that is a public DNS name (DNS
+  one of those machines can be made to call it, requests from web pages (GET, HEAD
+  and POST) are refused: a foreign `Origin`, or a `Host` that is a public DNS name (DNS
   rebinding). `gateway.ollama.allow_hosts` lists names of your own that need it.
 * Coding-model upstreams marked `cloud: true` are refused: the pass-through
   path only reaches your own model servers. Claude is reached from it only

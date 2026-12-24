@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""``llm-gate health`` — is the whole stack all right, in about ten lines.
+"""``llm-gate health`` — is the whole stack all right, one line per part.
 
     llm-gate health              one line per part; exit 1 when something needs you
     llm-gate health --json       the same for a program
@@ -19,11 +19,15 @@ and which systemd user units must run.
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import os
 import shutil
+import socket
 import sqlite3
+import stat
 import subprocess
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterable, Mapping
@@ -34,7 +38,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from llm_gate.config import load
+from llm_gate import env
+from llm_gate.config import default_roots, load
 from llm_gate.paths import state_root
 from llm_gate.slots import Slots, configured
 
@@ -66,6 +71,15 @@ def http_status(url: str, token: str = "", timeout: float = PROBE_TIMEOUT_S) -> 
         return 0
 
 
+def tcp_open(host: str, port: int, timeout: float = PROBE_TIMEOUT_S) -> bool:
+    """Whether something accepts connections there; nothing is sent."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
 def _run(argv: list[str]) -> str:
     try:
         return subprocess.run(
@@ -92,10 +106,31 @@ def on_demand_ports(run: Callable[[list[str]], str] = _run) -> dict[int, str]:
     return out
 
 
+def _rows(raw: str) -> list[dict[str, Any]]:
+    """What ``systemctl --output=json`` printed; nothing when it printed no JSON."""
+    try:
+        rows = json.loads(raw or "[]")
+    except ValueError:
+        return []
+    return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+
 def _age(seconds: float) -> str:
     if seconds < 5400:
         return f"{seconds / 60:.0f} min ago"
     return f"{seconds / 3600:.0f} h ago" if seconds < 172800 else f"{seconds / 86400:.0f} days ago"
+
+
+def _is_loopback(host: str) -> bool:
+    try:
+        return host == "localhost" or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _existing(path: Path) -> Path:
+    """``path``, or the nearest folder above it that is there."""
+    return next((p for p in (path, *path.parents) if p.exists()), path)
 
 
 class Health:
@@ -106,10 +141,12 @@ class Health:
         *,
         llm: Any = None,
         rag: Any = None,
+        agent: Any = None,
         mesh: Any = None,
         state: Path | None = None,
         token: str = "",
         probe: Callable[..., int] = http_status,
+        connect: Callable[[str, int], bool] = tcp_open,
         run: Callable[[list[str]], str] = _run,
         now: Callable[[], datetime] = datetime.now,
         environ: Mapping[str, str] | None = None,
@@ -118,6 +155,11 @@ class Health:
     ) -> None:
         self.llm = load("llm") if llm is None else llm
         self.rag = load("rag") if rag is None else rag
+        if agent is None:
+            from llm_gate.agent.settings import agent_config
+
+            agent = agent_config()
+        self.agent = agent
         if mesh is None:
             from llm_gate.mesh import Mesh
 
@@ -125,6 +167,7 @@ class Health:
         self.mesh = mesh
         self.state = state or state_root()
         self.token, self.probe, self.run, self.now = token, probe, run, now
+        self.connect = connect
         self.environ = os.environ if environ is None else environ
         self.ismount, self.free_bytes = ismount, free_bytes
         self.cfg: dict[str, Any] = dict(self.llm.get("health", {}) or {})
@@ -133,21 +176,45 @@ class Health:
 
     # -- model servers ----------------------------------------------------------------
     def _server(self, category: str, name: str) -> tuple[str, str]:
-        """(state, words) of one mesh model server: ok, away, down or unknown."""
+        """(state, words) of one model server: ok, away, down, unknown, refused (it
+        wants another token) or untested (it wants one that is not known here)."""
         res = self.mesh.resource(category, name)
-        if res is None or not res.url:
-            return "unknown", "not in the mesh"
-        path = "/api/version" if res.kind == "ollama" else "/v1/models"
-        for url in (str(res.url), *(str(u) for u in res.attrs.get("fallback_urls") or ())):
+        attrs = {} if res is None else res.attrs
+        # The router's Ollama backend (model_router.py): the mesh, else the environment.
+        ollama = category == "llm" and name == "ollama-11b"
+        if res is not None and res.url:
+            urls = [str(res.url), *(str(u) for u in attrs.get("fallback_urls") or ())]
+        elif ollama and (own := self._ollama_url()):
+            urls = [own]
+        else:
+            return "unknown", "not in the mesh" + (
+                ", and LLM_GATE_OLLAMA_URL is not set" if ollama else ""
+            )
+        ollama = ollama or (res is not None and res.kind == "ollama")
+        path = "/api/version" if ollama else "/v1/models"
+        # The gateway sends a token to OpenAI-compatible model servers only.
+        token_env = "" if ollama or category != "llm" else str(attrs.get("token_env") or "")
+        token = self.environ.get(token_env, "") if token_env else ""
+        for url in urls:
             parts = urlsplit(url)
             if parts.hostname in _LOOPBACK and self._sockets and parts.port in self._sockets:
                 unit = self._sockets[parts.port]
                 state = self.run(["systemctl", "--user", "is-active", unit])
                 return "ok", "loaded" if state == "active" else "on demand"
-            if self.probe(url.rstrip("/") + path, timeout=PROBE_TIMEOUT_S) in (200, 401):
+            code = self.probe(url.rstrip("/") + path, token, timeout=PROBE_TIMEOUT_S)
+            if code == 200:
                 return "ok", "up"
+            if code in (401, 403):
+                if token_env and not token:
+                    return "untested", f"up, but wants a token and {token_env} is not set here"
+                if token:
+                    return "refused", "up, but refuses our token"
+                return "refused", "up, but wants a token and the gateway sends it none"
         # `reachable` = a machine that sleeps and travels.
-        return ("away", "away") if res.attrs.get("when") == "reachable" else ("down", "DOWN")
+        return ("away", "away") if attrs.get("when") == "reachable" else ("down", "DOWN")
+
+    def _ollama_url(self) -> str:
+        return env.get_str("OLLAMA_URL", legacy="BLAZEN_LLM_OLLAMA_URL", environ=self.environ)
 
     def _servers(self, name: str, category: str, names: Iterable[str]) -> Check:
         names = list(dict.fromkeys(names))
@@ -156,7 +223,8 @@ class Health:
         with ThreadPoolExecutor(max_workers=8) as ex:
             states = list(ex.map(lambda n: self._server(category, n), names))
         kinds = {s for s, _w in states}
-        status = FAIL if "ok" not in kinds else WARN if kinds & {"down", "unknown"} else OK
+        bad = kinds & {"down", "unknown", "refused", "untested"}
+        status = FAIL if not kinds & {"ok", "untested"} else WARN if bad else OK
         return Check(
             name, status, ", ".join(f"{n} {w}" for n, (_s, w) in zip(names, states, strict=True))
         )
@@ -189,7 +257,27 @@ class Health:
         if not self.rag.get("enabled"):
             return Check("embed", OFF, "the knowledge base is off")
         cat = str((self.rag.get("embed", {}) or {}).get("category", "embed"))
-        return self._servers("embed", cat, [r.name for r in self.mesh.resources(cat)])
+        got = self._servers("embed", cat, [r.name for r in self.mesh.resources(cat)])
+        if not (blind := self._blind_workers(cat)):
+            return got
+        return Check(
+            "embed",
+            FAIL if got.status == FAIL else WARN,
+            f"{got.text}; never used from here: {', '.join(blind)} (`when: idle` and `night` "
+            "look at this machine's GPU; use `reachable` or `always` for another machine's)",
+        )
+
+    def _blind_workers(self, category: str) -> list[str]:
+        """Workers on another machine whose ``when`` needs a look at their GPU."""
+        return [
+            r.name
+            for r in self.mesh.resources(category)
+            if r.url
+            and r.attrs.get("when") in ("idle", "night")
+            and not self.mesh.is_here(
+                r.node, (r.url, *(r.attrs.get("fallback_urls") or ())), local=r.local
+            )
+        ]
 
     # -- state ---------------------------------------------------------------------------
     def index(self) -> Check:
@@ -222,25 +310,74 @@ class Health:
         )
 
     def eval(self) -> Check:
-        root = Path(self.environ.get("LLM_GATE_EVAL_DIR") or self.state / "eval")
+        root = Path(self.environ.get("LLM_GATE_EVAL_DIR") or self.state / "eval").expanduser()
+        lock = self._lock_problem(root / "heldout.lock.json")
+        runs = False
         for path in sorted((root / "runs").glob("*.json"), reverse=True):
+            runs = True
             try:
                 d = json.loads(path.read_text(encoding="utf-8"))
+                if d.get("complete") is False:
+                    continue
                 s = d["summary"]["all"]
                 text = f"{d['arm']} passed {s['passed']} of {s['n']} on {d['started'][:10]}"
-            except (OSError, ValueError, KeyError, TypeError):
+                at = datetime.fromisoformat(d["started"])
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 continue
-            return Check("eval", OK, text)
+            if at.tzinfo:  # a run's own clock is UTC, ours is local
+                at = at.astimezone().replace(tzinfo=None)
+            age = (self.now() - at).total_seconds()
+            limit = float(self.cfg.get("eval_max_age_d", 30)) * 86400
+            old = 0 < limit < age
+            text += f" ({_age(age)}{', too old' if old else ''})"
+            return Check("eval", WARN if old or lock else OK, text + (f"; {lock}" if lock else ""))
+        if runs:
+            return Check("eval", WARN, "no complete run" + (f"; {lock}" if lock else ""))
+        if lock and ((root / "tasks").is_dir() or (root / "heldout.lock.json").exists()):
+            return Check("eval", WARN, f"no run yet; {lock}")
         return Check("eval", OFF, "no run yet")
+
+    @staticmethod
+    def _lock_problem(path: Path) -> str:
+        from llm_gate.eval.lock import load_lock
+
+        try:
+            load_lock(path)
+        except FileNotFoundError:
+            return "NO HELD-OUT LOCK"
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            return f"the held-out lock cannot be read ({type(exc).__name__})"
+        return ""
 
     def spend(self) -> Check:
         if not self.llm.get("budget"):
             return Check("spend", OFF, "no budget configured, nothing is metered")
-        from llm_gate.routing.cloud_budget import OPENAI, CloudBudget
+        from llm_gate.routing.cloud_budget import IDE, OPENAI, CloudBudget
 
         b = CloudBudget.from_config(self.llm, path=self.state / "cloud-spend.jsonl")
-        today, month = b.today_spent(), b.month_spent()
+        b.clock = self.now
+        if why := self._ledger_problem(b.path):
+            return Check("spend", FAIL, f"{why}: Claude is not called")
+        try:
+            held = self._reservations(b.path, b.hold_ttl_s)
+            today, month = b.today_spent(), b.month_spent()
+        except (OSError, UnicodeDecodeError) as exc:
+            return Check(
+                "spend",
+                FAIL,
+                f"the ledger cannot be read ({type(exc).__name__}): Claude is not called",
+            )
         text = f"${today:.2f} today, ${month:.2f} of ${b.monthly_usd:.0f} this month"
+        text += f" (${b.cap_to_date():.2f} allowed up to today)"
+        named = (self.llm.get("budget") or {}).get("daily_caps") or {}
+        for purpose, cap in {IDE: b.ide_daily_usd, **b.daily_caps}.items():
+            spent = b.today_spent(purpose)
+            if cap or spent or purpose in named:
+                text += f", {purpose} ${spent:.2f} of ${cap:.2f} today"
+        if held:
+            text += f", {len(held)} open reservation(s) of ${sum(held):.2f}"
+        if not b.path.exists():
+            text += ", no ledger yet"
         n = b.today_count(OPENAI)
         return Check(
             "spend",
@@ -248,8 +385,34 @@ class Health:
             text + (f", {n} OpenAI calls today (not priced)" if n else ""),
         )
 
+    @staticmethod
+    def _ledger_problem(path: Path) -> str:
+        """Why a call could not be written down, found without writing."""
+        for p in (path, path.with_name(path.name + ".holds")):
+            if p.exists():
+                if not p.is_file() or not os.access(p, os.R_OK | os.W_OK):
+                    return f"{p} cannot be read and written"
+            elif not os.access(_existing(p.parent), os.W_OK | os.X_OK):
+                return f"{p} cannot be made"
+        return ""
+
+    @staticmethod
+    def _reservations(ledger: Path, ttl_s: float) -> list[float]:
+        """The dollars of the calls running now. ``CloudBudget.held`` would tidy the
+        file up; this only reads it."""
+        try:
+            data = json.loads(ledger.with_name(ledger.name + ".holds").read_text("utf-8") or "{}")
+        except (FileNotFoundError, json.JSONDecodeError):  # the ledger takes both for none
+            return []
+        now = time.time()
+        return [
+            float(h.get("usd", 0.0))
+            for h in (data.values() if isinstance(data, dict) else ())
+            if isinstance(h, dict) and now - float(h.get("at", 0)) < ttl_s
+        ]
+
     def disk(self) -> Check:
-        gb = self.free_bytes(self.state) / 1e9
+        gb = self.free_bytes(_existing(self.state)) / 1e9
         gone = [str(m) for m in self.cfg.get("mounts") or [] if not self.ismount(str(m))]
         low = gb < float(self.cfg.get("min_free_gb", 20))
         text = f"{gb:.0f} GB free" + (f", NOT MOUNTED: {', '.join(gone)}" if gone else "")
@@ -257,14 +420,49 @@ class Health:
 
     def units(self) -> Check:
         names = [str(u) for u in self.cfg.get("units") or []]
-        if not names:
+        failed, late, seen = self._own_units(names)
+        if not names and not seen:
             return Check("units", OFF, "none listed (llm.yaml health.units)")
-        states = self.run(["systemctl", "--user", "is-active", *names]).splitlines()
+        states = (
+            [] if not names else self.run(["systemctl", "--user", "is-active", *names]).splitlines()
+        )
         states += ["unknown"] * (len(names) - len(states))
         bad = [f"{n} {s}" for n, s in zip(names, states, strict=False) if s != "active"]
+        bad += [f"{n} failed" for n in failed if f"{n} failed" not in bad]
+        if bad or late:
+            return Check("units", FAIL if bad else WARN, ", ".join([*bad, *late]))
+        fine = [f"{len(names)} running"] if names else []
         return Check(
-            "units", FAIL if bad else OK, ", ".join(bad) if bad else f"{len(names)} running"
+            "units", OK, ", ".join([*fine, *([f"{seen} llm-gate units fine"] * bool(seen))])
         )
+
+    def _own_units(self, names: list[str]) -> tuple[list[str], list[str], int]:
+        """(failed units, timers that do not fire, units seen) among the user units
+        ``llm-gate*`` and the listed ones. Without systemd: nothing."""
+
+        def ask(verb: str, *more: str) -> list[dict[str, Any]]:
+            argv = ["systemctl", "--user", verb, *more, "--output=json", "--no-pager"]
+            return _rows(self.run([*argv, "llm-gate*", *names]))
+
+        units = {str(r.get("unit")): r for r in ask("list-units", "--all")}
+        files = {str(r.get("unit_file")): r.get("state") for r in ask("list-unit-files")}
+        failed = [n for n, r in units.items() if r.get("active") == "failed"]
+        late = [
+            f"{n} is enabled but stopped"
+            for n, state in files.items()
+            if n.endswith(".timer")
+            and state == "enabled"
+            and n not in names  # listed: reported as not active
+            and units.get(n, {}).get("active", "inactive") == "inactive"
+        ]
+        now = self.now().timestamp()
+        for r in ask("list-timers"):
+            n, due = str(r.get("unit")), r.get("next")
+            # systemd fires within a minute (AccuracySec); while its job runs, a timer waits.
+            busy = units.get(n, {}).get("sub") == "running"
+            if isinstance(due, int) and 0 < due / 1e6 < now - 300 and not busy:
+                late.append(f"{n} was due {_age(now - due / 1e6)} and has not fired")
+        return failed, late, sum(n.startswith("llm-gate") for n in {*units, *files})
 
     def notices(self) -> Check:
         from llm_gate.owner import notify
@@ -280,6 +478,103 @@ class Health:
             except (OSError, ValueError, KeyError, TypeError):
                 continue
         return Check("notices", OK, f"on, {n} question(s) waiting for you" if n else "on")
+
+    # -- exposure and secrets ------------------------------------------------------------
+    def listen(self) -> Check:
+        """Every configured address: does it listen, and who may use it?"""
+        g = self.gateway
+        addrs = [str(a) for a in g.get("listen") or ["127.0.0.1"]]
+        allow = list(g.get("allow_from") or [])
+        who = f"only callers in allow_from ({len(allow)})" if allow else "allow_from is empty"
+        ollama = dict(g.get("ollama") or {})
+        doors = [("gate", int(g.get("port", 18100)), "a token is needed")]
+        if ollama.get("enabled"):
+            doors.append(("Ollama door", int(ollama.get("port", 11500)), "NO token"))
+        texts, silent, open_door = [], False, False
+        for door, port, guard in doors:
+            words = []
+            for a in addrs:
+                up = self.connect({"0.0.0.0": "127.0.0.1", "::": "::1"}.get(a, a), port)
+                silent |= not up
+                words.append(f"{a}:{port}" + ("" if up else " NOT LISTENING"))
+            text = f"{door} on {', '.join(words)}"
+            if not all(_is_loopback(a) for a in addrs):
+                text += f" (beyond this machine: {guard}, {who})"
+                open_door |= guard == "NO token" and not allow
+            texts.append(text)
+        if not ollama.get("enabled"):
+            texts.append("Ollama door off")
+        if silent:
+            texts.append("an address missing at the start is skipped until the gate restarts")
+        return Check("listen", WARN if silent or open_door else OK, "; ".join(texts))
+
+    def files(self) -> Check:
+        """The modes of the files with secrets, and of the state. Never their content."""
+        own = self.agent.get("token_file")
+        paths = [Path(str(own)).expanduser()] if own else []
+        for root in default_roots()[1:]:
+            paths += [root / "gate.env", root / "agent.env"]  # what the example units load
+        loose, seen = [], 0
+        for p in dict.fromkeys([*paths, self.state]):
+            try:
+                mode = stat.S_IMODE(p.stat().st_mode)
+            except OSError:
+                continue
+            seen += 1
+            if mode & (stat.S_IRWXG | stat.S_IRWXO):
+                loose.append(f"{p} has mode {mode:o} (chmod {700 if p.is_dir() else 600})")
+        if loose:
+            return Check("files", WARN, "open to other users: " + ", ".join(loose))
+        return Check("files", OK if seen else OFF, f"{seen} private" if seen else "none yet")
+
+    def privacy(self) -> Check:
+        """Can the project classes be read, and what counts where they cannot?"""
+        from llm_gate.agent import privacy_registry as reg
+        from llm_gate.agent.cascade import CascadeConfig, cloud_allowed
+        from llm_gate.knowledge.manifest import parse_entry
+
+        cfg = CascadeConfig.from_config(self.agent.get("cascade"))
+        cloud = cloud_allowed("unknown", cfg)
+        unknown = f"`unknown`, which {'may go to Claude' if cloud else 'stays local'}"
+        own = os.path.expanduser(os.path.expandvars(cfg.privacy_manifest))
+        path = Path(own) if own else self.state / "corpus" / "manifest.jsonl"
+        words, status, found = [], OK, bool(cfg.privacy_projects)
+        try:
+            lines = [ln for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            good = 0
+            for line in lines:
+                try:
+                    d = json.loads(line)
+                    good += isinstance(d, dict) and parse_entry(d) is not None
+                except ValueError:
+                    continue
+            found = True
+            words.append(f"{good} projects in the manifest")
+            if good < len(lines):
+                status = WARN
+                words.append(f"{len(lines) - good} damaged line(s): those projects are {unknown}")
+        except FileNotFoundError:
+            sources = (self.rag.get("sources") or {}).values() if self.rag.get("enabled") else ()
+            wanted = own or any(s and s.get("enabled") and s.get("manifest") for s in sources)
+            status = WARN if wanted else OK
+            words.append(f"no manifest{f' at {path}' if wanted else ''}")
+        except UnicodeDecodeError:
+            found, status = True, FAIL
+            words.append(f"{path} is not UTF-8: the cascade stops on it")
+        except OSError as exc:
+            found, status = True, FAIL
+            words.append(
+                f"{path} cannot be read ({type(exc).__name__}): its projects are {unknown}"
+            )
+        try:
+            chosen = reg.entries(self.state / "agent" / "privacy.jsonl")
+            found = found or bool(chosen)
+            words.append(f"{len(chosen)} in the registry")
+        except reg.RegistryError:
+            found, status = True, FAIL if status == FAIL else WARN
+            words.append("the registry cannot be read: what could go to Claude is `private`")
+        words.append(f"an unlisted project is {unknown}")
+        return Check("privacy", OFF if status == OK and not found else status, "; ".join(words))
 
     def slots(self) -> Check:
         s = Slots()
@@ -301,6 +596,9 @@ class Health:
             self.disk,
             self.units,
             self.notices,
+            self.listen,
+            self.files,
+            self.privacy,
         ]
         if self._slots():
             checks.append(self.slots)
@@ -345,7 +643,18 @@ def main(argv: list[str] | None = None) -> int:
     return 1 if bad else 0
 
 
-__all__ = ["FAIL", "OFF", "OK", "WARN", "Check", "Health", "main", "on_demand_ports", "sentence"]
+__all__ = [
+    "FAIL",
+    "OFF",
+    "OK",
+    "WARN",
+    "Check",
+    "Health",
+    "main",
+    "on_demand_ports",
+    "sentence",
+    "tcp_open",
+]
 
 
 if __name__ == "__main__":

@@ -135,6 +135,18 @@ def nvidia_busy(
     return busy
 
 
+def busy_unless_here(mesh: Any, busy: Callable[[Worker], bool]) -> Callable[[Worker], bool]:
+    """``busy`` for this machine's workers. Another machine's GPU cannot be seen
+    from here (its model server does not say whether a game runs), so it counts as
+    busy, like any GPU whose state is not known."""
+
+    def check(w: Worker) -> bool:
+        urls = (w.url, *w.fallback_urls)
+        return not mesh.is_here(w.node, urls, local=bool(w.attrs.get("local"))) or busy(w)
+
+    return check
+
+
 class PoolEmbedder:
     """Embed through the pool: one query on the best worker, bulk across all."""
 
@@ -160,7 +172,7 @@ class PoolEmbedder:
         pool: ComputePool[Any, Any] = ComputePool(
             workers_from_mesh(mesh, category),
             probe=ollama_probe,
-            gpu_busy=nvidia_busy(),
+            gpu_busy=busy_unless_here(mesh, nvidia_busy()),
             night=night,
         )
         return cls(pool)
@@ -193,6 +205,7 @@ class PoolEmbedder:
 __all__ = [
     "FOREIGN_VRAM_MIB",
     "PoolEmbedder",
+    "busy_unless_here",
     "gpu_state",
     "nvidia_busy",
     "ollama_embed",

@@ -159,6 +159,8 @@ gateway:
 # What `llm-gate health` asks for beyond the configuration above.
 health:
   index_max_age_h: 30           # the last full index run may be this old
+  eval_max_age_d: 30            # the last complete evaluation may be this old; 0 = any age
   min_free_gb: 20               # free space where the state lives
   mounts: []                    # paths that must be mounted, e.g. [/data]
-  units: []                     # systemd user units that must run, e.g. [llm-gate.service]
+  units: []                     # systemd user units that must run, e.g. [llm-gate.service];
+                                # failed llm-gate* units and late timers show without it

@@ -59,16 +59,16 @@ def record(project: Path, cls: str, *, confirmed: bool) -> None:
         f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
-def lookup(project: Path) -> Entry | None:
-    """The entry of the deepest folder that holds ``project`` (a real path)."""
-    p = registry_path()
+def entries(path: Path | None = None) -> dict[Path, Entry]:
+    """Every recorded project, the last line for each; empty when there is no file."""
+    p = path or registry_path()
     try:
         lines = p.read_text(encoding="utf-8").splitlines()
     except FileNotFoundError:
-        return None
+        return {}
     except (OSError, UnicodeDecodeError) as exc:
         raise RegistryError(f"{p}: {exc}") from exc
-    entries: dict[Path, Entry] = {}
+    out: dict[Path, Entry] = {}
     for n, line in enumerate(lines, 1):
         if not line.strip():
             continue
@@ -77,11 +77,17 @@ def lookup(project: Path) -> Entry | None:
             e = Entry(Path(str(row["path"])), str(row["class"]), row.get("confirmed") is True)
         except (ValueError, KeyError, TypeError) as exc:
             raise RegistryError(f"{p}: line {n} cannot be read") from exc
-        entries[e.path] = e
+        out[e.path] = e
+    return out
+
+
+def lookup(project: Path) -> Entry | None:
+    """The entry of the deepest folder that holds ``project`` (a real path)."""
+    known = entries()
     for folder in (project, *project.parents):
-        if folder in entries:
-            return entries[folder]
+        if folder in known:
+            return known[folder]
     return None
 
 
-__all__ = ["Entry", "RegistryError", "lookup", "record", "registry_path"]
+__all__ = ["Entry", "RegistryError", "entries", "lookup", "record", "registry_path"]

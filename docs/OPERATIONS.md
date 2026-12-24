@@ -9,8 +9,9 @@ code; where that was not possible it says **not verified**.
 
 1. **Packages**: Python 3.12 or newer and `git`. `bubblewrap` for `llm-gate-eval`
    and `llm-gate new`; `ruff` for the style check of an evaluation run;
-   `nvidia-smi` when an embedding worker is `when: idle` or `night` (without it such
-   a worker counts as busy and is never used).
+   `nvidia-smi` when an embedding worker on this machine is `when: idle` or `night`
+   (without it such a worker counts as busy and is never used, and neither is one
+   on another machine: [KNOWLEDGE.md](KNOWLEDGE.md) §3).
 2. **The program**, in an environment of its own, with its commands where the units
    look for them (`~/.local/bin`):
 
@@ -160,8 +161,8 @@ one, *shareable* is `LLM_GATE_TOKEN_SHAREABLE`; paths are below `src/llm_gate/`.
 **The doors on 11500**: `/api/chat`, `/api/generate`, `/api/show`, `/api/tags`,
 `/api/version`, `/api/ps`. Whoever reaches the port may use the conversation models
 but the command one, a paid backend of their chains included. Private passages only
-for callers in `gateway.ollama.private_from` (loopback); GET and POST requests from
-web pages get 403 (`server.py` `make_ollama_handler`, `web_page`).
+for callers in `gateway.ollama.private_from` (loopback); GET, HEAD and POST
+requests from web pages get 403 (`server.py` `make_ollama_handler`, `web_page`).
 
 **Not ports of llm-gate**
 
@@ -178,7 +179,7 @@ machines use a VPN, a direct cable or a TLS proxy. Behind a proxy on this machin
 tell them apart; the gateway does not read `X-Forwarded-For`.
 
 An address in `listen` that cannot be bound at the start is skipped with a warning
-and **not tried again**: restart the gateway when the link is up.
+and **not tried again**: restart the gateway when the link is up. `llm-gate health` shows it (`listen`).
 
 ## 4. Backup and restore
 
@@ -221,9 +222,10 @@ sqlite3 ~/.local/share/llm-gate/rag/rag.db ".backup '/path/to/backup/rag.db'"
    empty is taken for a disk that is not mounted: its passages stay.
 6. Start the gateway, then `llm-gate health`: `gate`, `chat`, `code` and `embed` must
    be `OK`; `index` must show a plausible number of passages; `spend` must show this
-   month's amount, not `$0.00`; `eval` the last run. Health does not check the
-   classes: `llm-gate code --cascade --local-only -p "…" --output json` in a private
-   project shows them under `privacy`.
+   month's amount, not `$0.00` or `no ledger yet`; `eval` the last run; `privacy` the
+   number of projects you had. For the class of one project:
+   `llm-gate code --cascade --local-only -p "…" --output json` in it shows the class
+   under `privacy`.
 7. Enable the timers.
 
 ## 5. Upgrading
@@ -295,17 +297,31 @@ looks at another state directory. "Log" is
 | `OK gate` without a token set | health takes a 401 for an answer then: it says nothing about the token | set `token_file` (§1) |
 | `chat` / `code` / `embed`: `NAME DOWN` | that server does not answer. `FAIL`: none does; `WARN`: others do | the server on its machine; the address in `mesh.yaml` |
 | … `NAME away` | a machine with `when: reachable` sleeps; not a problem while another answers | – |
-| … `NAME not in the mesh` | `llm.yaml` names a server that `mesh.yaml` does not have, or the file was not found or is not valid YAML. An Ollama server known only from `LLM_GATE_OLLAMA_URL` shows this too, although it works | the name; `LLM_GATE_MESH`; `/etc/llm-gate/mesh.yaml` wins over yours |
+| … `NAME not in the mesh` | `llm.yaml` names a server that `mesh.yaml` does not have, or the file was not found or is not valid YAML. For `ollama-11b` also: `LLM_GATE_OLLAMA_URL` is not set in health's environment | the name; `LLM_GATE_MESH`; `/etc/llm-gate/mesh.yaml` wins over yours |
+| … `NAME up, but refuses our token` / `wants a token and the gateway sends it none` | it answers 401 or 403. Only OpenAI-compatible model servers get a token, an Ollama never does | the variable in the server's `token_env` (`mesh.yaml`) in `gate.env`; restart the gateway |
+| … `NAME up, but wants a token and VAR is not set here` | health cannot tell whether the gateway's token is right | run health with the variable set |
+| `WARN embed … never used from here: NAME` | a worker on another machine has `when: idle` or `night`, which look at this machine's GPU | `reachable` or `always`; a wrong `self:` in `mesh.yaml`? ([KNOWLEDGE.md](KNOWLEDGE.md) §3) |
 | `FAIL index cannot be read` | no index yet, or another state directory | `llm-gate-rag index`; `LLM_GATE_STATE_DIR` |
 | `FAIL index never finished` | no run came to its end | the log of `llm-gate-index-nightly` |
 | `WARN index last nightly run …` | older than `health.index_max_age_h` (30) | the timer; did `--until` end the run early? Such a run does not count |
 | `index … N not embedded` | those passages are found by words only | `llm-gate-rag status`: is a worker allowed now? Is the slot taken? |
-| `eval …` | never a warning, however old or bad the last run is | read the date |
+| `WARN eval … too old` / `no complete run` | the last complete run is older than `health.eval_max_age_d` (30; 0 = any age) / every run was broken off. A bad result is no warning | the timer and log of `llm-gate-eval` |
+| `WARN eval … NO HELD-OUT LOCK` / `lock cannot be read` | nothing keeps the test repositories out of training; no run starts | restore `heldout.lock.json`, do not make a new one ([EVAL.md](EVAL.md) §2) |
 | `WARN spend` | this month's allowance up to today is used up; the chains go on with the next backend | wait, or raise `budget` |
+| `FAIL spend … Claude is not called` | the ledger or its `.holds` cannot be read or written | owner and mode of the file; is `budget.ledger` in `ReadWritePaths=`? |
+| `spend … open reservation(s)` | calls running now; one left by a crash is booked after 15 minutes | – |
+| `spend … no ledger yet` | no paid call was ever written down here. After a restore: the ledger is missing | §4 |
 | `FAIL disk` / `WARN disk NOT MOUNTED` | under `health.min_free_gb` / a path in `health.mounts` is not mounted | free space; mount it before the next index |
 | `FAIL units NAME …` | not `active` | `systemctl --user status NAME` |
+| `FAIL units NAME failed` for a unit you did not list | a user unit named `llm-gate*` failed. The evaluation also ends so when its slot was taken (75) or a game ran (3) | `systemctl --user status NAME`; then `reset-failed NAME` |
+| `WARN units NAME.timer is enabled but stopped` | it will not fire until it is started, for example after an upgrade | `systemctl --user start NAME.timer` |
+| `WARN units NAME.timer was due …` | its time passed over 5 minutes ago and its job does not run | `systemctl --user status NAME.timer` |
+| `WARN listen … NOT LISTENING` | an address was missing when the gateway started, or the gateway is down | restart the gateway when the link is up |
+| `WARN listen … NO token, allow_from is empty` | whoever reaches the Ollama door may use the models, paid ones included | `gateway.allow_from`; a narrower `gateway.listen` (§3) |
+| `WARN files …` | the `token_file`, `gate.env`, `agent.env` or the state directory is open to group or others | the `chmod` it names |
+| `privacy …` | how many projects have a class. `WARN`: a manifest you use is missing or has damaged lines, or the registry cannot be read (then what could go to Claude stays local). `FAIL`: the manifest cannot be read. A lost class counts as `unknown`, which may go to Claude unless `cascade.privacy.local_only` names it | restore the files (§4) before any cascade or ladder runs |
 | `slots NAME held by …` | information, never a warning | after a crash the slot is free within two minutes |
 | `… could not be checked (…)` | the check itself failed, often on a wrong value in the configuration | the exception's name; the section of that part |
 
-A timed job that failed shows only when you look: `systemctl --user --failed` and
-`systemctl --user list-timers 'llm-gate*'`.
+Units with other names are looked at only when `health.units` lists them. When each
+timer fires next: `systemctl --user list-timers 'llm-gate*'`.

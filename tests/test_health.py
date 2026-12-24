@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""`llm-gate health`: ten parts, looked at without waking or paying for anything."""
+"""`llm-gate health`: every part, looked at without waking or paying for anything."""
 
 from __future__ import annotations
 
@@ -87,6 +87,7 @@ def _health(tmp_path: Path, *, up: set[str], **kw: Any) -> tuple[Health, list[st
         "rag": {"enabled": True},
         "free_bytes": lambda _p: 500 * 10**9,
         "now": lambda: NOW,
+        "connect": lambda _host, _port: True,
         **kw,
     }
     h = Health(
@@ -99,10 +100,11 @@ def _by_name(h: Health) -> dict[str, health.Check]:
     return {c.name: c for c in h.all()}
 
 
-def test_a_healthy_stack_is_ten_lines_and_wakes_nothing(tmp_path):
+def test_a_healthy_stack_is_one_line_per_part_and_wakes_nothing(tmp_path):
     h, asked = _health(tmp_path, up={"http://127.0.0.1:18100", "http://127.0.0.1"})
     got = _by_name(h)
-    assert len(got) == 10
+    parts = "gate chat code embed index eval spend disk units notices listen files privacy"
+    assert list(got) == parts.split()
     assert (got["gate"].status, got["chat"].status, got["embed"].status) == (OK, OK, OK)
     assert got["chat"].text == "chat-s up"  # the paid models are never probed
     # The laptop is away and the local coder starts on demand: both are fine,
@@ -188,7 +190,20 @@ def test_on_demand_ports_and_the_spoken_sentence():
     bad = [*fine, health.Check("disk", WARN, "/data"), health.Check("index", FAIL, "x")]
     for lang in ("pl", "en"):
         assert sentence(fine, lang) != sentence(bad, lang)
-        for name in ("gate", "chat", "code", "embed", "index", "eval", "spend", "disk"):
+        for name in (
+            "gate",
+            "chat",
+            "code",
+            "embed",
+            "index",
+            "eval",
+            "spend",
+            "disk",
+            "units",
+            "listen",
+            "files",
+            "privacy",
+        ):
             one = sentence([health.Check(name, FAIL, "")], lang)
             assert "health." not in one and "{" not in one
     assert sentence(bad, "pl") == "Brama modeli wymaga uwagi: dysk, indeks bazy wiedzy."

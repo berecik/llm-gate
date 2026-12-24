@@ -130,8 +130,9 @@ The commented shipped file is the reference; the important parts:
   on another port, without a token. Off by default. Web pages are refused;
   `allow_hosts` lists public DNS names of your own that may use the port.
 * **`health`** — what `llm-gate health` asks for beyond the rest of the
-  configuration: `index_max_age_h`, `min_free_gb`, `mounts` (paths that must be
-  mounted), `units` (systemd user units that must run).
+  configuration: `index_max_age_h`, `eval_max_age_d` (30; 0 = any age),
+  `min_free_gb`, `mounts` (paths that must be mounted), `units` (systemd user units
+  that must run; user units named `llm-gate*` are looked at without being listed).
 
 ### `llm-gate health`
 
@@ -142,10 +143,11 @@ OK    code     big away, coder on demand
 ...
 ```
 
-Ten lines: the gate, the conversation, coding and embedding model servers, the
-age of the index, the last evaluation, today's and this month's spend, disk and
-mounts, units, notices; an eleventh, who holds which GPU slot, when there are
-any. Exit code 1 when something needs you; `--json` for a
+One line per part: the gate, the conversation, coding and embedding model servers,
+the age of the index, the last complete evaluation and its held-out lock, the spend
+with its caps and open reservations, disk and mounts, units and timers, notices, the
+listen addresses and who may use them, the modes of the secret files and the state
+directory, the project classes; and who holds which GPU slot, when there are any. Exit code 1 when something needs you; `--json` for a
 program, `--sentence [--lang pl|en]` for one sentence a voice assistant can say.
 It asks no model anything and spends nothing. A server that systemd starts on
 demand is not connected to, because that would load the model. Run it with the

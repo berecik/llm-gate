@@ -320,6 +320,33 @@ def test_normal_clients_keep_using_the_tokenless_port(tmp_path, serve, headers):
     assert _call(port, "/api/tags", headers=headers)[0] == 200
 
 
+def _head(port: int, path: str, headers: dict[str, str]) -> tuple[int, bytes]:
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        c.request("HEAD", path, headers=headers)
+        r = c.getresponse()
+        return r.status, r.read()
+    finally:
+        c.close()
+
+
+@pytest.mark.parametrize("path", ["/", "/api/tags", "/api/version", "/api/ps"])
+def test_head_on_the_tokenless_port_follows_the_rule_of_get(tmp_path, serve, path):
+    port, _local = _door(tmp_path, serve)
+    assert _head(port, path, {}) == (200, b"")
+    for bad in ({"Host": "rebound.example.net"}, {"Origin": "https://evil.example.net"}):
+        assert _call(port, path, headers=bad)[0] == 403
+        assert _head(port, path, bad) == (403, b"")
+
+
+@pytest.mark.parametrize("path", ["/v1/models", "/mcp", "/v1/ask/1", "/v1/messages"])
+def test_head_on_the_token_port_is_no_way_round_the_token(serve, path):
+    port = serve(make_handler(_gateway(None, _Backend("c"), _Backend("l")), TOKEN))
+    for headers in ({}, {"Origin": "https://evil.example.net"}):
+        assert _call(port, path, headers=headers)[0] == 401
+        assert _head(port, path, headers) == (501, b"")  # not offered to anyone
+
+
 @pytest.mark.parametrize("raw", [b"[" * 100_000, b"\xff\xfe", b"[]", b'{"model": {}}'])
 def test_malformed_bodies_get_an_answer_not_a_dropped_connection(tmp_path, serve, raw):
     port, _local = _door(tmp_path, serve)

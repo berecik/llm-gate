@@ -13,11 +13,14 @@ embeds llm-gate may name its own file, see :func:`llm_gate.paths.set_host_dirs`)
 
 from __future__ import annotations
 
+import ipaddress
 import os
-from collections.abc import Iterator
+import socket
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -46,6 +49,27 @@ def deployed_path() -> Path | None:
         if p2.is_file():
             return p2
     return None
+
+
+def own_address(host: str) -> bool:
+    """Whether ``host`` (a name or an address) is this machine. Sends nothing to it:
+    only an address of one's own can be bound."""
+    try:
+        found = {str(i[4][0]) for i in socket.getaddrinfo(host, None)}
+    except (OSError, UnicodeError):
+        return False
+    for addr in found:
+        ip = ipaddress.ip_address(addr.split("%")[0])
+        if ip.is_loopback or ip.is_unspecified:
+            return True
+        family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
+        try:
+            with socket.socket(family, socket.SOCK_DGRAM) as s:
+                s.bind((addr, 0))
+                return True
+        except OSError:
+            continue
+    return False
 
 
 @dataclass
@@ -88,6 +112,15 @@ class Mesh:
         n = self._nodes.get(node)
         return n.get("host") if n else None
 
+    def is_here(self, node: str, urls: Iterable[str], *, local: bool = False) -> bool:
+        """Whether a resource runs on this machine: its node is ours (``self:`` or
+        ``LLM_GATE_NODE``); when we do not know our own name, it is marked
+        ``local`` or one of its URLs is an address of this machine."""
+        if self.self_node:
+            return node == self.self_node
+        hosts = (urlsplit(str(u)).hostname for u in urls)
+        return local or any(own_address(h) for h in hosts if h)
+
     def _iter(self, category: str) -> Iterator[Resource]:
         for node, ndata in self._nodes.items():
             host = ndata.get("host", "")
@@ -113,4 +146,4 @@ class Mesh:
         return next((r for r in self._iter(category) if r.name == name), None)
 
 
-__all__ = ["Mesh", "Resource"]
+__all__ = ["Mesh", "Resource", "own_address"]

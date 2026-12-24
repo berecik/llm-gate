@@ -61,8 +61,9 @@ product: one maintainer, no stability promises yet.
   mined from your own held-out repositories (commit reproduction, function
   completion, project questions), with tests run in a bubblewrap sandbox and
   one comparable result file per run. See [docs/EVAL.md](docs/EVAL.md).
-* **A health check.** `llm-gate health` prints ten lines (servers, index age,
-  last evaluation, spend, disk) without waking a model or spending anything.
+* **A health check.** `llm-gate health` prints a line per part (servers, index
+  age, last evaluation, spend, disk, units, listen addresses, file modes, project
+  classes) without waking a model or spending anything.
 * **Notices and questions.** Agents and scripts can `notify_owner` and
   `ask_owner` (MCP or HTTP). llm-gate writes them to a spool directory that a
   voice assistant or any other program can speak; answers come back by voice

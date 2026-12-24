@@ -85,6 +85,15 @@ messages:
   health.units:
     pl: "usługi systemowe"
     en: "system services"
+  health.listen:
+    pl: "adresy, na których słucha brama"
+    en: "the listen addresses"
+  health.files:
+    pl: "uprawnienia plików z sekretami"
+    en: "the permissions of the secret files"
+  health.privacy:
+    pl: "klasy prywatności projektów"
+    en: "the projects' privacy classes"
   health.notices:
     pl: "powiadomienia"
     en: "notices"
