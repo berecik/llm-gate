@@ -6,6 +6,11 @@ numbers only. Fakes only."""
 from __future__ import annotations
 
 import json
+import socket
+import threading
+import time
+import urllib.request
+from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,7 +19,18 @@ from typing import Any
 import pytest
 from agent_fake import FakeModel, text, tools
 from test_cascade import CHECK, FIX, FakeSup, _env, cascade, make_repo, settings_for
-from test_cloud_fallback import ALLOW, DOORS, ask, events, later, prepared, rows, site
+from test_cloud_fallback import (
+    ALLOW,
+    DOORS,
+    SAID,
+    ask,
+    dead_url,
+    events,
+    later,
+    prepared,
+    rows,
+    site,
+)
 from test_ladder import ladder, split, sup, task
 
 from llm_gate.agent import trace
@@ -24,8 +40,10 @@ from llm_gate.gateway import local_tools, usage_log
 from llm_gate.gateway.passthrough import (
     CodeModel,
     Passthrough,
+    Upstream,
     code_models_from_config,
 )
+from llm_gate.gateway.server import GatewayServer, make_ollama_handler
 
 __all__ = ["_env", "site"]  # fixtures
 TUNED = {"private_weights": True}
@@ -86,7 +104,8 @@ def test_unknown_conversations_are_private_for_every_caller() -> None:
 def test_the_setting_and_the_other_names_of_the_same_server() -> None:
     class Mesh:
         def resource(self, _category: str, name: str) -> Any:
-            return SimpleNamespace(kind="openai", url=f"http://127.0.0.1:1/{name}", attrs={})
+            port = {"box": 1, "laptop": 2}[name]
+            return SimpleNamespace(kind="openai", url=f"http://127.0.0.1:{port}", attrs={})
 
     def marked(value: Any) -> list[str]:
         spec: dict[str, Any] = {
@@ -100,6 +119,235 @@ def test_the_setting_and_the_other_names_of_the_same_server() -> None:
     assert marked(None) == marked(False) == []
     # A typo is no way to the cloud.
     assert marked(True) == marked("yes") == marked("false") == ["tuned", "fallback"]
+
+
+# One conversation, whatever door and model it goes on with. ``SAID`` is a sentence of the
+# tuned model.
+
+
+class Router:
+    """The conversation models: Claude first, then a local backend."""
+
+    def __init__(self, local: str = "house", url: str = "") -> None:
+        self.asked: list[Any] = []
+        self.local, self.said, self.url = local, "A local word.", url
+        self.down = False  # Claude is
+
+    def is_cloud(self, name: str) -> bool:
+        return name == "claude"
+
+    def route(self, _task: Any, local_only: bool = False) -> Iterator[tuple[str, Any]]:
+        def claude(user: str, **kw: Any) -> str:
+            self.asked.append((user, kw))
+            return "" if self.down else "A word from Claude."
+
+        def stream(user: str, **kw: Any) -> Iterator[str]:
+            yield from (claude(user, **kw), "")
+
+        if not local_only:
+            yield "claude", SimpleNamespace(chat=claude, stream_text=stream)
+        yield self.local, SimpleNamespace(chat=lambda *_a, **_kw: self.said, url=self.url)
+
+
+CHAT_DOORS = [(d, s) for d in ("openai", "ollama") for s in (False, True)]
+
+
+def chat(s: Any, turns: list[Any], *, door: str = "openai", stream: bool = False) -> str:
+    """Ask the conversation model; its words."""
+    body = {"model": "gate-chat", "messages": turns, "stream": stream}
+    if door == "openai":
+        status, _, raw = s.post(body)
+        assert status == 200
+    else:
+        srv = GatewayServer(("127.0.0.1", 0), make_ollama_handler(s.gw))
+        threading.Thread(target=srv.serve_forever, args=(0.01,), daemon=True).start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_address[1]}/api/chat"
+            with urllib.request.urlopen(url, json.dumps(body).encode(), timeout=10) as r:
+                raw = r.read()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+    out = ""
+    for line in raw.decode().splitlines():
+        line = line.removeprefix("data: ").strip()
+        if line and line != "[DONE]":
+            d = json.loads(line)
+            c = (d.get("choices") or [{}])[0]
+            out += (c.get("message") or c.get("delta") or d.get("message") or {}).get("content", "")
+    return out
+
+
+def turns(*said: str) -> list[dict[str, str]]:
+    return [
+        {"role": "assistant" if i % 2 else "user", "content": text} for i, text in enumerate(said)
+    ]
+
+
+@pytest.mark.parametrize(("door", "stream"), DOORS)
+@pytest.mark.parametrize("cloud", [True, False])
+def test_its_answer_stays_local_when_a_conversation_model_goes_on(
+    site: Any, door: str, stream: bool, cloud: bool
+) -> None:
+    with FakeModel([text(SAID, json_body=not stream)]) as fake:
+        s = site(model=TUNED, url=fake.url)
+        if not cloud:  # the coding models have no cloud: it is remembered all the same
+            s.pt.cloud = None
+        s.gw.router = r = Router()
+        assert s.post(ask("hello", door=door, stream=stream), door=door)[0] == 200
+    for to, streamed in CHAT_DOORS:
+        kw: dict[str, Any] = {"door": to, "stream": streamed}
+        assert chat(s, turns("hello", SAID, "go on"), **kw) == r.said
+        # In a new conversation, told by the person; and an answer it never saw.
+        assert chat(s, turns(f"It said:\n{SAID} And now?"), **kw) == r.said
+        assert chat(s, turns("hello", "Something else.", "go on"), **kw) == r.said
+    assert r.asked == []
+
+
+@pytest.mark.parametrize(("door", "stream"), CHAT_DOORS)
+def test_a_clean_conversation_still_reaches_claude(site: Any, door: str, stream: bool) -> None:
+    s = site(model=TUNED)
+    s.gw.router = r = Router()
+    s.gw.work.weights.add("Yes.")
+    kw: dict[str, Any] = {"door": door, "stream": stream}
+    first = chat(s, turns("yes"), **kw)  # a person's "yes" is no quotation
+    assert first == "A word from Claude."
+    second = chat(s, turns("yes", first, "go on"), **kw)
+    chat(s, turns("yes", first, "go on", second, "more"), **kw)
+    assert len(r.asked) == 3
+    # The same history, one answer from elsewhere.
+    assert chat(s, turns("yes", first, "go on", "Other.", "more"), **kw) == r.said
+
+
+def test_a_conversation_backend_on_its_server_is_the_same_model(site: Any) -> None:
+    for name, at in (("coder", ""), ("other", "same")):
+        s = site(model=TUNED)
+        url = s.pt.models["gate-code"].upstreams[0].urls[0] if at else ""
+        s.gw.router = r = Router(name, url.replace("127.0.0.1", "LOCALHOST"))
+        r.down, r.said = True, SAID
+        assert chat(s, turns("hello")) == SAID
+        r.down = False
+        r.asked.clear()
+        assert chat(s, turns("hello", SAID, "go on")) == SAID
+        assert chat(s, turns(f"{SAID} Is it so?")) == SAID
+        assert r.asked == []
+
+
+def stock(s: Any) -> None:
+    ups = s.pt.models["gate-code"].upstreams
+    s.pt.models["stock"] = CodeModel("stock", ups, cloud_fallback=True)
+
+
+@pytest.mark.parametrize(("door", "stream"), DOORS)
+def test_a_clean_conversation_with_another_model_goes_on(
+    site: Any, door: str, stream: bool
+) -> None:
+    """With tool calls, and the answer as each door gives it to its client."""
+    call = ("read_file", {"path": "a.py", "deep": {"b": 1, "a": "x  y"}})
+    s = site(events("Reading it.", call), events("Done."), model=TUNED)
+    stock(s)
+
+    def post(**kw: Any) -> int:
+        body = ask("Fix it", door=door, stream=stream, **kw) | {"model": "stock"}
+        return int(s.post(body, ALLOW, door=door)[0])
+
+    def history(said: str) -> list[Any]:
+        first = {"role": "user", "content": "Fix it"}
+        path = {"deep": {"a": "x  y", "b": 1}, "path": "a.py"}  # in another order
+        if door == "openai":
+            fn = {"name": "read_file", "arguments": json.dumps(path, indent=1)}
+            return [
+                first,
+                {"role": "assistant", "content": said, "tool_calls": [{"id": "1", "function": fn}]},
+                {"role": "tool", "tool_call_id": "1", "content": "x = 1"},
+            ]
+        use = {"type": "tool_use", "id": "1", "name": "read_file", "input": path}
+        back = {"type": "tool_result", "tool_use_id": "1", "content": "x = 1"}
+        return [
+            first,
+            {"role": "assistant", "content": [{"type": "text", "text": said}, use]},
+            {"role": "user", "content": [back]},
+        ]
+
+    assert post() == 200
+    assert post(messages=history("Reading it. ")) == 200
+    assert post(messages=history("Reading that.")) == 503
+    assert len(s.claude.calls) == 2
+
+
+def test_a_restart_and_a_repeated_first_message_do_not_clear_it(site: Any) -> None:
+    s = site(model=TUNED)
+    stock(s)
+    # The gate has just restarted; somebody begins another session with the same words.
+    assert s.post(ask("continue", model="stock"), ALLOW)[0] == 200
+    assert s.post(later("continue", model="stock"), ALLOW)[0] == 503
+    assert len(s.claude.calls) == 1
+
+
+def test_a_new_session_with_the_same_first_words_is_another_one(site: Any) -> None:
+    with FakeModel([text(SAID, json_body=True)]) as fake:
+        s = site(events("Looking."), model=TUNED, url=fake.url)
+        assert s.post(ask("continue"), ALLOW)[0] == 200
+    stock(s)
+    assert s.post(ask("continue", model="stock"), ALLOW)[0] == 200
+    assert s.post(later("continue", model="stock"), ALLOW)[0] == 200
+    old = later("continue", model="stock")
+    old["messages"][1]["content"] = SAID
+    assert s.post(old, ALLOW)[0] == 503
+
+
+def test_the_same_answer_in_a_private_and_a_clean_session_is_private(site: Any) -> None:
+    s = site(events("Looking."), model=TUNED)
+    stock(s)
+    assert s.post(ask("continue", model="stock"), ALLOW)[0] == 200
+    s.pt.work.saw(turns("continue"), {"content": "Looking."}, True)
+    s.pt.work.saw(turns("continue"), {"content": "Looking."}, False)
+    assert s.post(later("continue", model="stock"), ALLOW)[0] == 503
+
+
+def test_one_server_however_it_is_written(monkeypatch: pytest.MonkeyPatch) -> None:
+    names = {"gpu-box": ["192.0.2.7"], "gpu-box.lan": ["192.0.2.7", "2001:db8::7"]}
+    names |= {"laptop": ["192.0.2.8"], "me": ["192.0.2.1"]}
+    real = socket.getaddrinfo
+
+    def lookup(host: str, *a: Any, **kw: Any) -> Any:
+        if host in names:
+            return [(0, 0, 0, "", (ip, 0)) for ip in names[host]]
+        if any(c.isalpha() for c in host) and ":" not in host:
+            raise socket.gaierror("no such name")
+        return real(host, *a, **kw)
+
+    from llm_gate.gateway import passthrough
+
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+    monkeypatch.setattr(
+        passthrough, "own_address", lambda a: a in ("127.0.0.1", "::1", "0.0.0.0", "192.0.2.1")
+    )
+
+    def same(a: str, b: str, *nodes: str) -> bool:
+        x, y = nodes or ("", "")
+        one, two = Upstream("a", (dead_url(), a), node=x), Upstream("b", (b,), node=y)
+        assert passthrough.same_server(one, two) == passthrough.same_server(two, one)
+        return passthrough.same_server(one, two)
+
+    here = "http://127.0.0.1:12000"
+    for other in (
+        "http://localhost:12000",
+        "HTTP://LocalHost:12000/",
+        "http://[::1]:12000",
+        "http://[::ffff:127.0.0.1]:12000",
+        "http://0.0.0.0:12000",
+        "http://me:12000",
+        "http://127.0.0.1:12000/v1/..",
+        "http://nobody-knows:12000",  # cannot be told
+        "http://127.0.0.1:port",
+    ):
+        assert same(here, other), other
+    assert same("http://gpu-box", "http://GPU-BOX.lan.:80/") and same("https://me", "http://me:443")
+    assert same("http://gpu-box:1", "http://198.51.100.7:1", "gpu", "gpu")  # one mesh node
+    assert not same(here, "http://127.0.0.1:12001")
+    assert not same(here, "http://gpu-box:12000")
+    assert not same("http://gpu-box:1", "http://laptop:1", "gpu", "laptop")
 
 
 def test_the_gate_tells_its_clients(site: Any) -> None:
@@ -236,18 +484,22 @@ def test_the_usage_file_has_numbers_only(
     old.write_text("")
     other.write_text("")
     s.post(ask("Fix Acme", door=door, stream=stream), ALLOW, door=door)
+
+    def written(n: int) -> list[str]:  # after the client has its answer
+        for _ in range(100):
+            files = {*(tmp_path / "usage").glob("20*.jsonl")} - {old}
+            lines = [x for p in files for x in p.read_text().splitlines()]
+            if len(lines) == n:
+                return lines
+            time.sleep(0.02)
+        raise AssertionError("not written")
+
+    written(1)
     s.post(ask("Fix Acme", door=door), door=door)  # no model answers
+    lines = written(2)
     files = sorted((tmp_path / "usage").glob("20*.jsonl"))
     assert len(files) == 1 and not old.exists() and other.exists()
-    for _ in range(100):  # written after the client has its answer
-        lines = files[0].read_text().splitlines()
-        if len(lines) == 2:
-            break
-        import time
-
-        time.sleep(0.02)
-    # Each line is written after its client has the answer: the order is not fixed.
-    first, second = sorted((json.loads(x) for x in lines), key=lambda r: r["status"])
+    first, second = (json.loads(x) for x in lines)
     assert set(first) <= {
         *("at", "door", "model", "status", "seconds", "ttfb_s", "tool_calls"),
         *usage_log.TOKENS,

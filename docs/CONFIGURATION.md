@@ -260,7 +260,9 @@ The nightly loop, see [LOOP.md](LOOP.md). A switch is on only when it says `true
 | `eval.taskset`, `.skip_tasks`, `.kinds`, `.repeats` | `""`, `[]`, `[commit, function]`, 3 | as for `llm-gate-eval run` |
 | `eval.max_age_days` | 30 | older measurements of the current model are repeated |
 | `decide.margin`, `.confidence`, `.tool_call_margin` | 0.03, 0.95, 0.01 | LOOP.md §4 |
+| `decide.max_lost` | 0.02 | a repeat that lost a larger share of its attempts is measured again; at most 0.05 |
 | `promote` | false | false = a better model waits for `llm-gate-loop promote` |
-| `keep_versions` | 2 | |
+| `keep_versions` | 2 | finished models kept besides those in use or waiting; 1 or more |
+| `machine_id` | `""` | a name for this machine, only where the system has no id of its own (LOOP.md §3) |
 | `synced_paths` | `[]` | folders that are copied elsewhere: no model is written there |
 | `report.keep_days`, `report.notice` | 90, true | |

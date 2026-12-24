@@ -31,7 +31,7 @@ import os
 import re
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
@@ -415,6 +415,14 @@ class CloudReply:
     tried: list[str] = field(default_factory=list)
     url: str = "anthropic-api"
     status: int = 200
+    record: Callable[[Sequence[bytes]], None] | None = None  # gets the whole answer
+
+    def recorded(self, record: Callable[[Sequence[bytes]], None] | None) -> CloudReply:
+        """This reply; ``record`` gets the raw answer before the client has all of it."""
+        self.record = record
+        if self.body and record is not None:
+            record([self.body])
+        return self
 
     @property
     def cost_usd(self) -> float:
@@ -432,6 +440,15 @@ class CloudReply:
         return f"data: {json.dumps(data, ensure_ascii=False)}\n\n".encode()
 
     def lines(self) -> Iterator[bytes]:
+        sent: list[bytes] = []
+        for line in self._lines():
+            if self.record is not None:
+                sent.append(line)
+                if line.strip() == b"data: [DONE]":
+                    self.record(sent)
+            yield line
+
+    def _lines(self) -> Iterator[bytes]:
         try:
             yield self._chunk({"role": "assistant", **self.first})
             for delta in self.deltas:

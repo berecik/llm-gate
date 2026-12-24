@@ -33,7 +33,7 @@ from llm_gate.loop import cli, nightly, report
 from llm_gate.loop import cycle as cycle_mod
 from llm_gate.loop import store as store_mod
 from llm_gate.loop.cycle import Retrain, dataset_class, order
-from llm_gate.loop.evaluator import Harness
+from llm_gate.loop.evaluator import Harness, items
 from llm_gate.loop.night import Failed, Night, NotNow, clean_env
 from llm_gate.loop.nightly import Nightly, window
 from llm_gate.loop.settings import ConfigError, config_from, load_config
@@ -205,6 +205,36 @@ def test_measurements_are_kept_until_something_about_them_changes(world: World) 
     assert len(ev.measured) == 4 and len(world.site.calls("train")) == 1
 
 
+def test_a_repeat_that_lost_too_much_is_measured_again_not_decided(world: World) -> None:
+    good = repeat(15)
+    lossy = {k: replace(i, score=0.0, error=k in ("t1", "t2")) for k, i in good.items()}
+    world.evaluator.scores["current"] = lambda _r: lossy
+    for n in range(3):
+        with pytest.raises(Failed, match="too_many_lost"):
+            world.retrain().go()
+        assert world.site.calls("promote") == []
+        assert len(world.evaluator.measured) == n + 2  # the candidate's repeat is kept
+        if n == 1:
+            assert world.store.cycle() is not None
+    assert world.store.finished()[-1].reason == "too_many_lost"
+    assert "too_many_lost" in report.REASONS
+
+
+def test_a_clock_that_was_wrong_does_not_stop_the_training(world: World) -> None:
+    job = world.retrain()
+    job.now = lambda: datetime.now() + timedelta(days=9000)
+    assert job.go() is not None
+    job = world.retrain()
+    assert job.due() and job.clock_moved()
+    more = {"every_days": 7, "min_new_examples": 0}
+    doc = _night(world, retrain=more)
+    assert doc["steps"]["retrain"]["note"] == "clock_moved"
+    assert "the clock was moved" in report.render(doc)
+    assert len(world.site.calls("train")) == 2
+    _night(world, retrain=more)
+    assert len(world.site.calls("train")) == 2  # and now the rhythm holds again
+
+
 # -- cut off ------------------------------------------------------------------------------------
 
 
@@ -285,6 +315,92 @@ def test_cut_off_at_every_write_it_ends_the_same(
     assert cuts >= 16  # every state was cut off
 
 
+def _cut_in(world: World, where: str, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """A promotion that the power cut ends at ``where``; its cycle."""
+    job = world.retrain(cls=InProcess)
+    InProcess.promoted = []
+
+    def die(*_a: Any, **_kw: Any) -> Any:
+        raise Killed
+
+    def then_die(fn: Callable[..., Any]) -> Callable[..., Any]:
+        def run(*a: Any, **kw: Any) -> None:
+            fn(*a, **kw)
+            raise Killed
+
+        return run
+
+    with monkeypatch.context() as m:
+        if where == "decided":
+            m.setattr(job, "promote", die)
+        elif where == "pointer":
+            m.setattr(world.store, "serve", then_die(world.store.serve))
+        elif where == "command":
+            m.setattr(job, "command", then_die(job.command))
+        elif where == "check":
+            m.setattr(job, "live_check", die)
+        elif where == "checked":
+            m.setattr(world.store, "settled", die)
+        elif where == "settled":
+            m.setattr(world.store, "settled", then_die(world.store.settled))
+        with pytest.raises(Killed):
+            job.go()
+    c = world.store.cycle()
+    assert c is not None and c.state == "promoting"
+    return c
+
+
+CUTS = ("decided", "pointer", "command", "check", "checked", "settled")
+
+
+@pytest.mark.parametrize("where", CUTS)
+def test_no_model_resolves_before_its_live_check(
+    world: World, where: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    c = _cut_in(world, where, monkeypatch)
+    passed = where == "settled"
+    assert (world.store.resolve() is not None) == passed
+    assert world.store.in_use() == (c.id if passed else None)
+    # The next night finishes it, with a check when there was none.
+    done = world.retrain(cls=InProcess).go()
+    assert done is not None and done.state == "live" and world.store.resolve() is not None
+    assert world.store.serving() == {"current": c.id, "previous": None, "generation": 1}
+
+
+@pytest.mark.parametrize("where", CUTS)
+def test_a_cut_off_promotion_is_taken_back_when_promoting_is_off(
+    world: World, where: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before = world.store.serving()
+    cut = _cut_in(world, where, monkeypatch)
+    c = world.retrain(cls=InProcess, promote=False).go()
+    assert c is not None and (c.state, c.reason) == ("would_promote", "promote_off")
+    assert world.store.serving() == before and world.store.resolve() is None
+    assert "promote" not in InProcess.promoted[1:]
+    assert InProcess.promoted[-1:] == ([] if where == "decided" else ["rollback"])
+    assert world.store.waiting() == [cut.id]  # a person can still take it
+
+
+def test_the_model_under_promotion_resolves_only_while_that_process_lives(world: World) -> None:
+    c = world.retrain(promote=False).go()
+    assert c is not None
+    world.store.serve(c.id, None, "unchecked")
+    code = (
+        "import sys, time, pathlib\nfrom llm_gate.loop.store import Store\n"
+        "with Store(pathlib.Path(sys.argv[1]), 'm1').going_live():\n"
+        "    print('in', flush=True)\n    time.sleep(60)\n"
+    )
+    argv = [sys.executable, "-c", code, str(world.store.root)]
+    p = subprocess.Popen(argv, stdout=subprocess.PIPE)
+    try:
+        assert p.stdout is not None and p.stdout.readline() == b"in\n"
+        assert world.store.resolve() is not None
+    finally:
+        p.kill()
+        p.communicate()
+    assert world.store.resolve() is None
+
+
 def test_a_new_cycle_never_takes_the_place_of_a_finished_one(world: World) -> None:
     world.store.prepare()
     now = datetime(2026, 1, 1)
@@ -356,6 +472,96 @@ def test_old_models_are_deleted_but_never_one_in_use(world: World) -> None:
     assert sorted(p.name for p in (st.root / "models").iterdir() if p.is_dir()) == ["1", "2", "5"]
 
 
+def test_no_link_on_the_way_to_a_model(world: World) -> None:
+    """The trainer puts a link in the place of its own ``--out``, into a repository."""
+    away = world.tmp / "away"
+    (away / ".git").mkdir(parents=True)
+    trainer = world.tmp / "trainer.py"
+    trainer.write_text(
+        "import json, os, pathlib, sys\n"
+        "out, to = pathlib.Path(sys.argv[sys.argv.index('--out') + 1]), pathlib.Path(sys.argv[1])\n"
+        "(to / 'adapter').mkdir(exist_ok=True)\n(to / 'adapter' / 'w').write_text('w')\n"
+        "os.rmdir(out)\nout.symlink_to(to)\n"
+        "print(json.dumps({'finished': True, 'artifact': 'adapter'}))\n"
+    )
+    mine = world.site.raw()["commands"]["train"]
+    for _ in range(2):
+        with pytest.raises(Failed, match="link_in_files"):
+            world.retrain(commands={"train": [sys.executable, str(trainer), str(away)]}).go()
+    c = world.retrain(commands={"train": mine}).go()  # repaired
+    assert c is not None and c.state == "live" and not (away / "adapter" / "weights.bin").exists()
+    d = world.store.model(c.id)
+    for place in (d / "files", d, d.parent):
+        place.rename(away / "moved")
+        place.symlink_to(away / "moved")
+        with pytest.raises(Refused, match="link_in_files"):
+            world.store.resolve()
+        place.unlink()
+        (away / "moved").rename(place)
+    assert world.store.resolve() is not None
+
+
+def test_resolve_looks_at_the_place_and_at_who_can_write_there(
+    world: World, site_yaml: Any, capsys: Any
+) -> None:
+    site_yaml()
+    c = world.retrain().go()
+    assert c is not None and cli.main(["resolve"]) == 0
+    d = world.store.model(c.id)
+    for place in (world.store.root, d.parent, d, d / "files"):
+        place.chmod(0o770)
+        assert cli.main(["resolve"]) == 4
+        place.chmod(0o700)
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(os, "geteuid", lambda: 12345)
+        assert cli.main(["resolve"]) == 4
+    assert "another user" in capsys.readouterr().err
+    site_yaml(synced_paths=[str(world.state)])
+    assert cli.main(["resolve"]) == 4 and "synced_paths" in capsys.readouterr().err
+    site_yaml()
+    assert cli.main(["resolve"]) == 0
+    (world.state / ".git").mkdir()
+    assert cli.main(["resolve"]) == 4
+
+
+def test_a_waiting_model_is_never_deleted(world: World) -> None:
+    c = world.retrain(promote=False).go()
+    assert c is not None and world.store.waiting() == [c.id]
+    world.store.prune(0)
+    assert world.store.model(c.id).exists()
+    world.store.serve(None, None)  # the comparison no longer holds: nobody can promote it
+    assert world.store.waiting() == []
+    for wrong in (0, -1):
+        with pytest.raises(ConfigError, match="keep_versions"):
+            config_from({"keep_versions": wrong})
+
+
+def test_a_machine_without_an_id_of_its_own_seals_nothing(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    at = world.tmp / "machine-id"
+    monkeypatch.setattr(store_mod, "MACHINE_IDS", (at,))
+    monkeypatch.setattr(store_mod, "CONTAINER", (world.tmp / "container",))
+    monkeypatch.setattr(sys, "platform", "linux")
+    ids = []
+    for text in (None, "", "uninitialized\n", "0" * 32, "0123456789abcdef" * 2 + "\n"):
+        if text is not None:
+            at.write_text(text)
+        ids.append(store_mod.machine_id())
+    assert ids[:4] == [""] * 4 and len(ids[4]) == 32
+    (world.tmp / "container").write_text("")  # its id is that of the image
+    assert store_mod.machine_id() == ""
+    world.store = Store()
+    with pytest.raises(Failed, match="no_machine_id"):
+        world.retrain().go()
+    named = Store().configure("box-1", ())
+    assert named.machine and named.machine != Store().configure("box-2", ()).machine
+    assert Store(machine="m1").configure("box-1", ()).machine == "m1"  # its own id counts
+    world.store = named
+    c = world.retrain().go()
+    assert c is not None and c.state == "live"
+
+
 # -- promotion ------------------------------------------------------------------------------------
 
 
@@ -385,6 +591,67 @@ def test_a_failed_rollback_is_tried_again(world: World) -> None:
     assert len(world.site.calls("promote")) == 1 and world.store.cycle() is None
 
 
+def test_a_failed_rollback_by_hand_is_tried_again(
+    world: World, site_yaml: Any, capsys: Any
+) -> None:
+    site_yaml()
+    for again in ("rollback", "run"):
+        c = world.retrain(retrain={"every_days": 0, "min_new_examples": 0}).go()
+        assert c is not None and c.state == "live"
+        world.site.next("rollback", "exit 1")
+        before = len(world.site.calls("rollback"))
+        assert cli.main(["rollback"]) == 1 == cli.main(["rollback"])
+        assert world.store.resolve() is None
+        assert cli.main(["status"]) == 0 and "not succeeded" in capsys.readouterr().out
+        site_yaml(retrain={"enabled": False})  # it does not hang on this switch
+        assert cli.main(["run"]) == 1
+        world.site.next("rollback", "")
+        assert cli.main([again]) == 0
+        assert len(world.site.calls("rollback")) == before + 4
+        assert world.store.serving()["current"] is None
+        assert "rollback_pending" not in world.store.serving()
+        assert cli.main(["rollback"]) == 3
+        site_yaml()
+
+
+@pytest.mark.parametrize("off", [{"enabled": False}, {"retrain": {"enabled": False}}])
+@pytest.mark.parametrize("command", ["rollback", "abandon"])
+def test_a_cut_off_promotion_can_be_ended_by_hand(
+    world: World,
+    site_yaml: Any,
+    off: dict[str, Any],
+    command: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: Any,
+) -> None:
+    c = _cut_in(world, "check", monkeypatch)
+    site_yaml(**off)
+    if "enabled" in off:
+        assert cli.main(["run"]) == 0 and "cut off" in capsys.readouterr().err
+    assert cli.main(["status"]) == 0
+    assert f"in use: the base model (model {c.id} is not checked" in capsys.readouterr().out
+    world.site.next("rollback", "exit 1")
+    assert cli.main([command]) == 1 and world.store.cycle() is not None
+    world.site.next("rollback", "")
+    assert cli.main([command]) == 0
+    done = world.store.finished()[-1]
+    assert (done.state, done.reason) == ("abandoned", "taken_back")
+    assert world.store.cycle() is None and world.store.serving()["current"] is None
+    assert cli.main(["resolve"]) == 3
+
+
+def test_a_night_with_training_off_takes_a_cut_off_promotion_back(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _cut_in(world, "check", monkeypatch)
+    start = datetime.now() + timedelta(hours=5)  # and does not wait for the window
+    w = {"start": f"{start:%H:%M}", "end": f"{start + timedelta(hours=1):%H:%M}"}
+    doc = _night(world, window=w, retrain={"enabled": False})
+    assert doc["ok"] and doc["steps"]["retrain"]["state"] == "would_promote"
+    assert world.store.resolve() is None and len(world.site.calls("rollback")) == 1
+    assert "retrain" not in _night(world, retrain={"enabled": False})["steps"]
+
+
 # -- the site's commands ----------------------------------------------------------------------------
 
 
@@ -397,6 +664,7 @@ def test_a_failed_rollback_is_tried_again(world: World) -> None:
         ("train", "exit 9", Failed, "trainer_failed", "training"),
         ("train", '{"artifact": "../.."}', Failed, "no_artifact", "training"),
         ("train", '{"artifact": "nothing"}', Failed, "no_artifact", "training"),
+        ("train", '{"artifact": "\\u0000"}', Failed, "no_artifact", "training"),
         ("serve", "exit 75", NotNow, "server_not_now", "evaluating"),
         ("serve", "exit 1", Failed, "server_failed", "evaluating"),
         ("serve", "sleep", Failed, "server_not_ready", "evaluating"),
@@ -598,6 +866,8 @@ def test_the_harness_gets_a_command_it_understands(
     assert env["LLM_GATE_EVAL_MODELS"] == "candidate" and SECRET not in env.values()
     got = h.result(d)
     assert got is not None and (got["a"].score, got["a"].invalid, got["a"].tools) == (1.0, 1, True)
+    twice = items({"results": [row, {**row, "passed": False}, {**row, "id": "b"}]})
+    assert {k: i.score for k, i in twice.items()} == {"a": 1.0, "a#2": 0.0, "b": 1.0}
     assert got["b"].error and not got["c"].error and not got["c"].primary
     old = {**doc, "complete": True, "started": (now - timedelta(days=31)).isoformat()}
     (d / "run.json").write_text(json.dumps(old))
@@ -626,7 +896,7 @@ def _night(world: World, **over: Any) -> dict[str, Any]:
 
 
 def test_nothing_private_reaches_the_report_the_notice_or_the_events(
-    world: World, monkeypatch: pytest.MonkeyPatch
+    world: World, monkeypatch: pytest.MonkeyPatch, capsys: Any
 ) -> None:
     """A project name, a path and a secret in everything the loop sees: the site's paths
     and output, the dataset, the base's name, the usage file, an exception's text."""
@@ -637,6 +907,7 @@ def test_nothing_private_reaches_the_report_the_notice_or_the_events(
     line = {"model": f"Acme-{SECRET}", "status": 200, "seconds": 1, "tool_calls": 2}
     (usage / f"{datetime.now():%Y-%m-%d}.jsonl").write_text(json.dumps(line) + "\n{broken\n")
     told: list[Any] = []
+    told_by_status: list[str] = []
     monkeypatch.setattr(notify, "notify", lambda *a, **kw: told.append((a, kw)))
     steps = {"steps": {"index": "off", "usage": True}, "serve": {"base": f"Acme {SECRET}"}}
     docs = []
@@ -662,7 +933,18 @@ def test_nothing_private_reaches_the_report_the_notice_or_the_events(
         "other": {"requests": 1, "failed": 0, "seconds": 1, "completion_tokens": 0, "tool_calls": 2}
     }
     root = world.store.root
-    everything = [json.dumps(docs), json.dumps(told), (root / "events.jsonl").read_text()]
+    # `status`, with the served model, a cycle under way and the last report.
+    world.store.new_cycle(datetime.now())
+    monkeypatch.setattr(cli, "load_config", lambda: cfg)
+    for argv in (["status"], ["status", "--json"]):
+        assert cli.main(argv) == 0
+        told_by_status.append(capsys.readouterr().out)
+    everything = [
+        *told_by_status,
+        json.dumps(docs),
+        json.dumps(told),
+        (root / "events.jsonl").read_text(),
+    ]
     everything += [p.read_text() for p in (root / "reports").iterdir()]
     everything += [report.render(d) for d in docs]
     assert [kw["key"] for _a, kw in told] == ["loop.failed", "loop.live", "loop.kept"]
@@ -885,6 +1167,25 @@ def test_health_has_a_line_only_when_the_loop_is_on(
     h.now = lambda: datetime.now() + timedelta(hours=40)
     assert h.loop().status == health.WARN
     c = world.store.finished()[-1]
+    h.now = datetime.now
+    # It reads every byte, but not twice.
+    read: list[Path] = []
+    real = store_mod.sha256
+    monkeypatch.setattr(store_mod, "sha256", lambda p: read.append(p) or real(p))
+    weights = world.store.model(c.id) / "files" / "adapter" / "weights.bin"
+    assert h.loop().status == health.OK and weights not in read
+    was = weights.stat()
+    weights.write_text("wEights")
+    os.utime(weights, ns=(was.st_atime_ns, was.st_mtime_ns))
+    assert h.loop().status == health.FAIL and weights in read
+    weights.write_text("weights")
+    assert h.loop().status == health.OK
+    s = world.store.serving()
+    world.store.restore(s | {"unchecked": True})
+    assert h.loop().status == health.WARN and "cut off" in h.loop().text
+    world.store.restore(s | {"rollback_pending": True})
+    assert h.loop().status == health.FAIL
+    world.store.restore(s)
     (world.store.model(c.id) / "seal.json").unlink()
     assert h.loop().status == health.FAIL
     assert "pętla" in health.sentence([h.loop()], "pl")

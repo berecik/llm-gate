@@ -39,6 +39,7 @@ REASONS = {
     "too_many_nights": "the cycle took more nights than allowed and was given up",
     "by_person": "the cycle was given up by hand",
     "promote_off": "would promote; promoting is switched off (loop.yaml promote)",
+    "taken_back": "the promotion was taken back by hand; the earlier model is back",
     "not_marked_private": (
         "would promote; but the running gate does not mark the live model private_weights"
     ),
@@ -52,13 +53,18 @@ REASONS = {
     "trainer_failed": "the trainer failed",
     "trainer_answer": "the trainer's last line is not the answer the contract asks for",
     "no_artifact": "the trainer named no artifact inside its output folder",
-    "link_in_files": "the trainer's output holds a symbolic link",
-    "no_machine_id": "this machine has no machine id to seal a model with",
+    "link_in_files": "the model's folder is, or holds, a symbolic link",
+    "misplaced": "the model lies in a git repository or in a folder of synced_paths",
+    "open_directory": "the model's folder belongs to, or is open to, another user",
+    "no_machine_id": (
+        "this machine has no machine id of its own to seal a model with (loop.yaml machine_id)"
+    ),
     "port_busy": "the port for the model under test is in use",
     "server_failed": "the server of the model under test ended before it was ready",
     "server_not_ready": "the server of the model under test was not ready in time",
     "server_gone": "the server of the model under test ended during the measurement",
     "eval_failed": "the measurement failed",
+    "too_many_lost": "the server or the harness lost too many attempts; it is measured again",
     "promote_failed": "the promote command failed; the earlier model is back",
     "live_check_failed": "the new model did not answer with a tool call; the earlier one is back",
     "rollback_failed": "THE ROLLBACK COMMAND FAILED: check which model is served",
@@ -70,6 +76,7 @@ REASONS = {
     "command_failed": "the command failed",
     "index_old": "the last full index run is too old, or failed",
     "timeout": "it took too long and was stopped",
+    "clock_moved": "a recorded date lies in the future: the clock was moved; it was left out",
     "error": "an unexpected error; see the private log",
 }
 
@@ -145,6 +152,8 @@ def render(doc: Mapping[str, Any]) -> str:
         if step.get("exit") is not None:
             words += f" (exit {step['exit']})"
         out.append(f"- **{name}**: {words}")
+        if step.get("note") in REASONS:
+            out.append(f"  - {REASONS[step['note']]}")
         if step.get("nights"):
             out.append(f"  - nights so far: {step['nights']}")
         if "examples" in step:
@@ -200,11 +209,18 @@ class Reporter:
                     p.unlink(missing_ok=True)
 
 
-_DECIDED = ("better", "worse", "too_small", "cannot_tell", "tool_calls", "not_comparable")
+_DECIDED = (
+    *("better", "worse", "too_small", "cannot_tell", "tool_calls"),
+    *("not_comparable", "incomplete"),
+)
 
 
 def latest(store: Store) -> dict[str, Any] | None:
-    for p in sorted((store.root / "reports").glob("*.json"), reverse=True):
+    """The last report; one dated in the future (the clock was moved) only when there
+    is no other."""
+    found = sorted((store.root / "reports").glob("*.json"), reverse=True)
+    tomorrow = f"{datetime.now() + timedelta(days=1):%Y-%m-%d}"
+    for p in sorted(found, key=lambda p: p.stem > tomorrow):
         if isinstance(d := read_json(p), dict):
             return d
     return None

@@ -22,7 +22,7 @@ from typing import Any
 
 from llm_gate.agent import gate
 from llm_gate.dataset import private
-from llm_gate.loop.decide import PROMOTE, Repeat, decide, hopeless
+from llm_gate.loop.decide import PROMOTE, Repeat, decide, hopeless, incomplete
 from llm_gate.loop.evaluator import Evaluator, Harness
 from llm_gate.loop.night import NOT_NOW, Failed, Night, NotNow
 from llm_gate.loop.settings import LoopConfig
@@ -32,6 +32,7 @@ from llm_gate.slots import Held, SlotBusy
 SAVED = 4  # the trainer was cut off and can go on
 MAX_FAILURES = 3
 COMMAND_S = 300.0
+CLOCK_SLACK = timedelta(hours=1)
 COMPARED = ("live", "kept", "would_promote")  # cycles that got an answer
 BASE = "base"  # the name of the untuned model's measurements
 
@@ -122,11 +123,18 @@ class Retrain:
     def due(self) -> bool:
         """Is it time for a new cycle? Half a day early counts: a nightly timer does
         not start at the same second."""
-        done = self.store.finished()
+        done = [x for x in self.store.finished() if not self._in_future(x)]
         if not done:
             return True
         age = self.now() - datetime.fromisoformat(done[-1].started)
         return age > timedelta(days=self.cfg.every_days) - timedelta(hours=12)
+
+    def _in_future(self, c: Cycle) -> bool:
+        return datetime.fromisoformat(c.started) > self.now() + CLOCK_SLACK
+
+    def clock_moved(self) -> bool:
+        """Is a cycle dated in the future? It does not say when the next one is due."""
+        return any(map(self._in_future, self.store.finished()))
 
     # -- one night -------------------------------------------------------------------------
     def go(self) -> Cycle | None:
@@ -180,6 +188,8 @@ class Retrain:
         if c.state == "decided":
             self.settle(c)
         if c.state == "promoting":
+            if not self.cfg.promote:
+                return self.take_back(c, "promote_off")
             self.promote(c)
 
     @contextmanager
@@ -263,6 +273,8 @@ class Retrain:
     # -- training --------------------------------------------------------------------------
     def train(self, c: Cycle) -> None:
         work, files = self.store.work(c.id), self.store.model(c.id) / "files"
+        if files.is_symlink():  # left by an attempt that was refused
+            files.unlink()
         for d in (work, files.parent, files):
             private.make_dir(d)
         argv = [
@@ -305,11 +317,19 @@ class Retrain:
         except Refused as exc:
             raise Failed(exc.code) from exc
         root = self.store.root / "runs" / c.measured
-        names = {"candidate": c.id, "current": serving["current"] or BASE}
+        names = {"candidate": c.id, "current": self.store.in_use() or BASE}
         got: dict[str, dict[int, Repeat]] = {"candidate": {}, "current": {}}
 
         def place(arm: str, repeat: int) -> Path:
             return root / str(names[arm]) / f"r{repeat}"
+
+        def finished(arm: str, repeat: int) -> Repeat | None:
+            """None = to be measured; one that lost too much is measured again."""
+            have = self.evaluator.result(place(arm, repeat))
+            if have is not None and incomplete(have, self.cfg.rule):
+                shutil.rmtree(place(arm, repeat))
+                return None
+            return have
 
         todo = order(self.cfg.repeats)
         while todo:
@@ -319,7 +339,7 @@ class Retrain:
                 batch.append(todo.pop(0)[1])
             missing = []
             for r in batch:
-                if (have := self.evaluator.result(place(arm, r))) is not None:
+                if (have := finished(arm, r)) is not None:
                     got[arm][r] = have
                 else:
                     missing.append(r)
@@ -330,9 +350,10 @@ class Retrain:
                         for d in (root, root / str(names[arm]), place(arm, r)):
                             private.make_dir(d)
                         self.evaluator.measure(self.night, place(arm, r), r, seed, gone)
-                        found = self.evaluator.result(place(arm, r))
-                        if found is None:
+                        if self.evaluator.result(place(arm, r)) is None:
                             raise Failed("eval_failed")
+                        if (found := finished(arm, r)) is None:
+                            raise Failed("too_many_lost")
                         got[arm][r] = found
             first = got["candidate"].get(1), got["current"].get(1)
             if first[0] and first[1] and hopeless(first[0], first[1], self.cfg.rule):
@@ -402,33 +423,60 @@ class Retrain:
         if c.before is None:
             c.before = self.store.serving()
             self.store.save(c)
-        old = c.before["current"]
-        if not c.undo:
-            c.undo = self._put_live(c, old)
-            if not c.undo:
+        why = c.undo
+        if not why:
+            with self.store.going_live():
+                why = self._put_live(c, c.before["current"])
+            if not why:
                 return self._finish(c, "live", "better")
+        self.take_back(c, why)
+        if c.state == "abandoned":
+            raise Failed(c.undo)
+
+    def take_back(self, c: Cycle, why: str) -> None:
+        """Back to what was in use before the promotion ``c`` began. When the rollback
+        command fails, the next night, or a person, tries again."""
+        if c.before is not None:
+            c.undo = c.undo or why
             self.store.save(c)
-        if self.store.serving()["current"] != old:
-            self.store.serve(old, c.before["previous"])
-        self.command("rollback", self._artifact_or_base(old))  # fails: again next night
-        self._finish(c, "abandoned", c.undo)
-        raise Failed(c.undo)
+            if self.store.serving() != c.before:
+                self.store.restore(c.before)
+            self.command("rollback", self._artifact_or_base(c.before["current"]))
+        c.undo = c.undo or why
+        # Switched off is no word against the model: a person can still promote it.
+        self._finish(c, "would_promote" if c.undo == "promote_off" else "abandoned", c.undo)
+
+    def recover(self) -> None:
+        """What must not wait for the window: a rollback whose command failed, and a
+        promotion that was cut off before promoting was switched off."""
+        if self.store.serving().get("rollback_pending"):
+            self.roll_back()
+        c = self.store.cycle()
+        if c and c.state == "promoting" and not (self.cfg.promote and self.cfg.retrain):
+            self.night.cycle = c.id
+            self.take_back(c, "promote_off")
 
     def _put_live(self, c: Cycle, old: str | None) -> str:
-        """``""`` = the model is live; else why not."""
+        """``""`` = the model is live and passed its check; else why not."""
         try:
             artifact = self.store.promotable(c.id)
         except Refused as exc:
             return exc.code
         if not self.may_go_live(c.id):
             return "not_marked_private"
-        if self.store.serving()["current"] != c.id:
-            self.store.serve(c.id, old)
+        s = self.store.serving()
+        if s["current"] != c.id:
+            self.store.serve(c.id, old, "unchecked")
+        elif not s.get("unchecked"):
+            return ""  # cut off after the check
         try:
             self.command("promote", artifact, self._artifact_or_base(old))
         except Failed as exc:
             return exc.code
-        return "" if self.live_check(self.cfg.live_model) else "live_check_failed"
+        if not self.live_check(self.cfg.live_model):
+            return "live_check_failed"
+        self.store.settled()
+        return ""
 
     def _artifact_or_base(self, cid: str | None) -> Path | None:
         try:
@@ -438,6 +486,8 @@ class Retrain:
 
     def command(self, name: str, artifact: Path | None, previous: Path | None = None) -> None:
         """The site's ``promote`` or ``rollback``. A night's end does not cut it off."""
+        if not self.cfg.commands[name]:
+            raise Failed(f"{name}_failed")
         argv = [*self.cfg.commands[name], "--artifact", str(artifact or "none")]
         if name == "promote":
             argv += ["--previous", str(previous or "none")]
@@ -448,11 +498,15 @@ class Retrain:
     # -- by hand ----------------------------------------------------------------------------
     def roll_back(self) -> str | None:
         """Back to the previous model; None = the base model. A second call goes on to
-        the base model, never forward again."""
+        the base model, never forward again. When the command failed, or was cut off,
+        the next call only repeats it."""
         s = self.store.serving()
-        target = s["previous"] if self._artifact_or_base(s["previous"]) else None
-        self.store.serve(target, None)
+        target: str | None = s["current"]
+        if not s.get("rollback_pending"):
+            target = s["previous"] if self._artifact_or_base(s["previous"]) else None
+            self.store.serve(target, None, "rollback_pending")
         self.command("rollback", self._artifact_or_base(target))
+        self.store.settled()
         return target
 
 

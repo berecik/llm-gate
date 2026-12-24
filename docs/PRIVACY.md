@@ -41,10 +41,12 @@ What else holds:
 * **An answer made from private passages stays private in the next turn.** The
   client sends it back as history; the gateway recognises it (by hashes of the
   answer and its sentences, kept in memory only) and uses local models for that
-  conversation. Limits: a restart forgets it, a sentence under 24 letters is not
-  recognised, and neither is text the client re-worded or the user retyped. For
-  the coding models it only decides about the cloud fallback; other gateways are
-  not part of this.
+  conversation, also when a person quotes it in a new one. Limits: a restart
+  forgets it, a sentence under 24 letters is not recognised, and neither is text
+  that was re-worded. An answer that a coding model made from private passages
+  counts for the coding models only (code repeats whole lines everywhere); one by a
+  model with `private_weights` counts for every model. Other gateways are not part
+  of this.
 * **A private project's code stays away from Claude in the cascade, the ladder
   and `llm-gate new`.** The class comes from `cascade.privacy.projects`, else
   from the manifest and the choice made in `llm-gate new`. `private` or `client`
@@ -77,11 +79,21 @@ The mark only ever makes something more local. No header, project class or earli
 answer lifts it:
 
 * **Every conversation it takes part in is private**, from its first request and for
-  every model it goes on with: no cloud fallback, no `gateway.cloud_models` route.
-  While a marked model is configured, a conversation under way that the gate does not
-  remember counts as private for every caller.
+  every model it goes on with, at every door (OpenAI, Anthropic, Ollama): no cloud
+  fallback, no `gateway.cloud_models` route, and the conversation models use the local
+  backends of their chain.
+* **Only what the gate saw being made is not private.** While a marked model is
+  configured, a conversation under way goes to a cloud model only when every earlier
+  answer in it is one that this process gave, to the same turn, without private
+  material. The gate keeps a hash of each answer with the turn before it, no text. So a
+  new session that begins with the words of an old one is told apart from it; when two
+  sessions got the same answer to the same words, and one is private, both are.
 * **Every name of the same server is marked too**, because the server answers with
-  the same weights. That includes a server that is only a fallback.
+  the same weights. That includes a server that is only a fallback, and a backend in
+  `routing.tasks`. The same server is the same port of the same machine: `localhost`,
+  `::1`, this machine's own addresses, names with the same address and resources of one
+  mesh node are compared, not the text or the path. What cannot be told, such as a name
+  that does not resolve when the gate starts, counts as the same, and the log says so.
 * **Claude does not see its work.** A cascade, ladder or `llm-gate new` with a marked
   model has no Claude plan, fix or review, also in a `shareable` project; the result
   says so (`chain_end.cut.kind: privacy`, `privacy.private_weights`). The MCP worker
@@ -89,10 +101,26 @@ answer lifts it:
 * The gate tells its clients: `private_weights` in `/v1/models` and the header
   `X-LLM-Gate-Private-Weights: true` on answers.
 
+**What it keeps local without need.** As long as a marked model is configured, for
+every caller and every model with a cloud backend:
+
+* a conversation from before a restart of the gate stays local until it ends; so does
+  one with an answer from somewhere else;
+* so does one whose client rewrites what it sends back: an answer it changed, or an
+  earlier turn it shortened or left out just before an answer. A client that keeps
+  only the last turns of a chat may cross this line in every long chat;
+* so does one older than the last 50,000 answers of the gate;
+* a conversation with a line of code (24 letters or more) that the marked model has
+  also written stays local, although the line is a common one.
+
+A new conversation is free of this. To be rid of it altogether, serve the marked model
+from a gate of its own.
+
 Limits: after such a change is in your project, the project's own class decides who
 may read it. Text a person copies from an answer into another conversation is
-recognised only when it is quoted. The mark covers `code_models`; do not name the same
-server in `routing.tasks` together with a cloud backend.
+recognised only when whole sentences or lines are quoted, and not after a restart. The
+gate cannot see that a tunnel on another port, or an address of a machine that the mesh
+lists under another node, leads to the same server: mark that model as well.
 
 ### Numbers about use
 

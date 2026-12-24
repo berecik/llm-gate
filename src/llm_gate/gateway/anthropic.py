@@ -773,6 +773,7 @@ def serve(
             cloud_ok=ok,
             private=private,
             limit_usd=max_usd(h.headers),
+            asked=oai.get("messages"),
         )
     except NoUpstream as exc:
         log.info("gateway %s anthropic %s → 503 (%s)", client, model.name, exc)

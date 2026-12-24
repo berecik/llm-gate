@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from llm_gate.loop import report
-from llm_gate.loop.cycle import Retrain
+from llm_gate.loop.cycle import CLOCK_SLACK, Retrain
 from llm_gate.loop.night import Failed, Night, NotNow
 from llm_gate.loop.settings import LoopConfig, clock
 from llm_gate.loop.store import Store, StoreError, read_json, write_json
@@ -58,7 +58,7 @@ class Nightly:
             ("index", self.cfg.index != "off", self.index),
             ("usage", self.cfg.usage, self.usage),
             ("tune", self.cfg.tune, self.tune),
-            ("retrain", self.cfg.retrain, self.retrain),
+            ("retrain", self.cfg.retrain or self._unfinished(), self.retrain),
         ]
         for name, on, step in todo:
             if on:
@@ -111,13 +111,19 @@ class Nightly:
         done = read_json(path) or {}
         if last := done.get("tune"):
             age = self.now() - datetime.fromisoformat(last)
-            if age < timedelta(days=self.cfg.tune_every_days) - timedelta(hours=12):
+            soon = timedelta(days=self.cfg.tune_every_days) - timedelta(hours=12)
+            if -CLOCK_SLACK <= age < soon:
                 return {"status": "ok"}
         self._own("tune", "llm_gate.knowledge", "tune")
         write_json(path, {**done, "tune": self.now().isoformat(timespec="seconds")})
         return {"status": "ok"}
 
     # -- the retrain -----------------------------------------------------------------------
+    def _unfinished(self) -> bool:
+        """A promotion or a rollback to be taken care of, whatever is switched on."""
+        c = self.store.cycle()
+        return bool(c and c.state == "promoting") or "rollback_pending" in self.store.serving()
+
     def retrain(self) -> dict[str, Any]:
         job = self.make(
             self.cfg,
@@ -128,15 +134,19 @@ class Nightly:
         )
         c = self.store.cycle()
         cid = c.id if c else ""
-        if c is None and not job.due():
-            return {"status": "ok", "reason": "not_due"}
+        moved = {"note": "clock_moved"} if job.clock_moved() else {}
+        if c is None and not self._unfinished() and not (self.cfg.retrain and job.due()):
+            return {"status": "ok", "reason": "not_due", **moved}
 
         def go() -> dict[str, Any]:
+            job.recover()
+            if not self.cfg.retrain or (self.store.cycle() is None and not job.due()):
+                return {"status": "ok"}
             self._wait_for_window()
             job.go()
             return {"status": "ok"}
 
-        out = self._contained(go)
+        out = self._contained(go) | moved
         self.store.prune(self.cfg.keep_versions)
         cid = cid or self.night.cycle
         c = self.store.cycle() or next((x for x in self.store.finished() if x.id == cid), None)

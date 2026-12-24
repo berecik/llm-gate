@@ -582,19 +582,29 @@ class Health:
 
     def loop(self) -> Check:
         from llm_gate.loop import report
+        from llm_gate.loop.settings import load_config
         from llm_gate.loop.store import Refused, Store
 
-        store = Store(self.state / "loop")
+        cfg = load_config()
+        store = Store(self.state / "loop").configure(cfg.machine_id, cfg.synced_paths)
         try:
-            store.resolve(quick=True)
+            store.resolve_again()
         except Refused as exc:
             return Check("loop", FAIL, f"the promoted model: {report.REASONS[exc.code]}")
-        if why := store.misplaced():
+        s = store.serving()
+        if s.get("unchecked") and store.in_use() != s["current"]:
+            text = "a promotion was cut off; `llm-gate-loop run` or `rollback` ends it"
+            return Check("loop", WARN, text)
+        if s.get("rollback_pending"):
+            return Check("loop", FAIL, report.REASONS["rollback_failed"])
+        if why := store.misplaced(cfg.synced_paths):
             return Check("loop", WARN, f"its directory is not a place for private models ({why})")
         last = report.latest(store)
         if last is None:
             return Check("loop", WARN, "no night yet")
         age = (self.now() - datetime.fromisoformat(last["finished"])).total_seconds()
+        if age < -3600:
+            return Check("loop", WARN, "the last report is dated in the future: the clock moved")
         text = f"last night {_age(age)}" + ("" if last["ok"] else ", a step FAILED")
         state = (last["steps"].get("retrain") or {}).get("state")
         text += f", {report.STATES[state]}" if state in report.STATES else ""

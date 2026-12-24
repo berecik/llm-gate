@@ -29,16 +29,13 @@ model is a cloud one: with it no route ever yields a private passage.
 
 from __future__ import annotations
 
-import hashlib
 import hmac
 import ipaddress
 import json
 import logging
-import re
 import threading
 import time
 import traceback
-from collections import OrderedDict
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -48,6 +45,7 @@ from urllib.parse import urlsplit
 
 from llm_gate.gateway import anthropic, local_tools, owner_doors
 from llm_gate.gateway.passthrough import Passthrough, relay
+from llm_gate.gateway.private_work import PrivateWork
 from llm_gate.llm.localllm import LlmError
 from llm_gate.llm.openai import OpenAiError
 from llm_gate.routing.model_router import Task
@@ -77,45 +75,6 @@ MCP_PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26")
 MCP_TOP_K_MAX = 20
 MCP_PASSAGE_CHARS = 1500
 OLLAMA_VERSION = "0.13.0"
-
-
-class PrivateAnswers:
-    """Remembers what was answered from private passages, so that the text
-    stays with the local models when a client sends it back as history.
-
-    Kept as hashes of the answer and of its sentences (a client may re-wrap or
-    cut what it shows), in memory only: after a restart an older conversation is
-    not recognised."""
-
-    MIN_SENTENCE = 24  # letters and digits; shorter ones are too common
-
-    def __init__(self, size: int = 20_000) -> None:
-        self._seen: OrderedDict[bytes, None] = OrderedDict()
-        self._size = size
-        self._lock = threading.Lock()
-
-    @classmethod
-    def _keys(cls, text: str) -> list[bytes]:
-        def key(s: str) -> str:
-            return "".join(ch for ch in s.casefold() if ch.isalnum())
-
-        parts = [key(s) for s in re.split(r"[.!?\n]+", text)]
-        whole = key(text)
-        found = {p for p in parts if len(p) >= cls.MIN_SENTENCE} | ({whole} if whole else set())
-        return [hashlib.sha256(p.encode()).digest() for p in found]
-
-    def add(self, text: str) -> None:
-        with self._lock:
-            for k in self._keys(text):
-                self._seen[k] = None
-                self._seen.move_to_end(k)
-            while len(self._seen) > self._size:
-                self._seen.popitem(last=False)
-
-    def __contains__(self, text: object) -> bool:
-        keys = self._keys(str(text))
-        with self._lock:
-            return any(k in self._seen for k in keys)
 
 
 class GatewayError(Exception):
@@ -172,13 +131,6 @@ def split_messages(
             history.append((pending, content))
             pending = None
     return "\n\n".join(system_parts), history, turns[-1][1]
-
-
-def _said(body: Mapping[str, Any]) -> Iterator[tuple[str, str]]:
-    """(role, text) of every turn a model (or a tool) produced earlier."""
-    for m in body.get("messages") or []:
-        if m.get("role") not in ("user", "system", "developer"):
-            yield str(m.get("role")), content_text(m.get("content") or "")
 
 
 def models_from_config(spec: Any) -> dict[str, Task]:
@@ -247,13 +199,8 @@ class Gateway:
         # (an IDE's long Claude answer) don't hold up the conversation clients.
         self._lock = threading.Lock()
         self._route_lock = threading.Lock()
-        self._private_answers = PrivateAnswers()
-        if code is not None:
-            # Kept apart: code repeats whole lines everywhere, which would pull
-            # unrelated conversations onto the local models.
-            code_answers = PrivateAnswers()
-            code.remember = code_answers.add
-            code.quotes_private = lambda t: t in code_answers or t in self._private_answers
+        # What is private in a conversation: one memory, and one question, for all doors.
+        self.work = code.work if code is not None else PrivateWork()
 
     def models(self) -> dict[str, Any]:
         def mark(name: str) -> dict[str, Any]:  # read by the cascade
@@ -300,9 +247,13 @@ class Gateway:
         kwargs: dict[str, Any] = {"history": history} if history else {}
         kctx = self._context(task, user, include_private)
         local_only = bool(kctx is not None and kctx.local_only)
-        if not local_only and any(said in self._private_answers for _u, said in _said(body)):
-            log.info("gateway: the history quotes a private answer — local models only")
+        if not local_only and (why := self.work.why_local(body.get("messages"))):
+            log.info("gateway: %s — local models only", why)
             local_only = True
+
+        def seen(pieces: Iterator[str], private: bool) -> Iterator[str]:
+            return _seen(self.work, body["messages"], pieces, private)
+
         is_cloud = getattr(self.router, "is_cloud", lambda _n: False)
         chain = self.router.route(task, local_only=True) if local_only else self.router.route(task)
         while True:
@@ -323,7 +274,9 @@ class Gateway:
                     first = ""
                     while not first:
                         first = next(it)
-                    return Answer(engine, model, _then(first, it, engine), sources)
+                    return Answer(
+                        engine, model, seen(_then(first, it, engine), local_only), sources
+                    )
                 if cloud:
                     text = backend.chat(user, system=sys_for or None, **kwargs).strip()
                 else:
@@ -336,8 +289,13 @@ class Gateway:
                 continue
             if text:
                 if not cloud and kctx is not None and any(h.private for h in kctx.hits):
-                    self._private_answers.add(text)
-                return Answer(engine, model, iter([text]), sources)
+                    self.work.passages.add(text)
+                tuned = self.code is not None and self.code.serves_tuned(
+                    engine, str(getattr(backend, "url", "") or "")
+                )
+                if tuned:
+                    self.work.weights.add(text)
+                return Answer(engine, model, seen(iter([text]), local_only or tuned), sources)
         raise GatewayError(503, f"no backend answered for {model}")
 
     def complete(
@@ -578,6 +536,18 @@ def _then(first: str, rest: Iterator[str], engine: str) -> Iterator[str]:
         log.warning("gateway: %s stream broke off (%s)", engine, exc)
     finally:
         _close(rest)
+
+
+def _seen(work: PrivateWork, asked: Any, pieces: Iterator[str], private: bool) -> Iterator[str]:
+    """``pieces``; the answer is remembered before the client can send it back."""
+    said: list[str] = []
+    try:
+        for p in pieces:
+            said.append(p)
+            yield p
+    finally:
+        _close(pieces)
+        work.saw(asked, {"content": "".join(said)}, private)
 
 
 def _close(it: Any) -> None:

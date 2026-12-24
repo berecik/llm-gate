@@ -52,6 +52,7 @@ class LoopConfig:
     promote: bool = False
     keep_versions: int = 2
     synced_paths: tuple[Path, ...] = ()
+    machine_id: str = ""
     keep_days: int = 90
     notice: bool = True
 
@@ -121,9 +122,15 @@ def config_from(raw: Mapping[str, Any]) -> LoopConfig:
         margin=float(dec.get("margin", Rule.margin)),
         confidence=float(dec.get("confidence", Rule.confidence)),
         tool_call_margin=float(dec.get("tool_call_margin", Rule.tool_call_margin)),
+        max_lost=float(dec.get("max_lost", Rule.max_lost)),
     )
     if not 0.5 < rule.confidence < 1 or rule.margin < 0 or rule.tool_call_margin < 0:
         raise ConfigError("decide: confidence is between 0.5 and 1, the margins are 0 or more")
+    if not 0 <= rule.max_lost <= 0.05:
+        raise ConfigError("decide.max_lost is a share between 0 and 0.05")
+    keep = int(raw.get("keep_versions", d.keep_versions))
+    if keep < 1:
+        raise ConfigError("keep_versions is 1 or more")
     return LoopConfig(
         enabled=raw.get("enabled") is True,
         index=index,
@@ -152,8 +159,9 @@ def config_from(raw: Mapping[str, Any]) -> LoopConfig:
         max_age_days=float(ev.get("max_age_days", d.max_age_days)),
         rule=rule,
         promote=raw.get("promote") is True,
-        keep_versions=max(0, int(raw.get("keep_versions", d.keep_versions))),
+        keep_versions=keep,
         synced_paths=tuple(Path(p).expanduser() for p in _list(raw.get("synced_paths"))),
+        machine_id=str(raw.get("machine_id") or "").strip(),
         keep_days=int(report.get("keep_days", d.keep_days)),
         notice=report.get("notice", d.notice) is True,
     )

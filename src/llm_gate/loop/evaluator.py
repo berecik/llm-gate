@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
+from collections import Counter
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -41,8 +42,14 @@ def _lost(error: str) -> bool:
 
 
 def items(doc: Mapping[str, Any]) -> dict[str, Item]:
+    seen: Counter[str] = Counter()
+
+    def name(tid: str) -> str:  # older task sets give two tasks one id
+        seen[tid] += 1
+        return tid if seen[tid] == 1 else f"{tid}#{seen[tid]}"
+
     return {
-        str(r["id"]): Item(
+        name(str(r["id"])): Item(
             score=float(bool(r.get("passed"))),
             primary=r.get("task_metric") == "tests",
             tools=r.get("kind") == "commit",

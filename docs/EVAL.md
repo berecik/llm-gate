@@ -292,7 +292,8 @@ their results on these tasks are not comparable.
 
 `run --until 06:30` stops at that time: the task under way is not scored, the
 file is marked `complete: false`, and the exit code is 3. `run --resume RUN.json`
-goes on with an unfinished file, with the tasks it does not have yet. Give the same
+goes on with an unfinished file, with the tasks it does not have yet (of two tasks with
+one id, in an older set, each is done once). Give the same
 options as before: another model, repeat, sampling, selection, task set or lock is
 refused, and so is a cloud run. `--out-dir` writes the run files somewhere else.
 

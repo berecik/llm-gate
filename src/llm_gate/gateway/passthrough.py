@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import hashlib
 import http.client
+import ipaddress
 import json
 import logging
 import os
@@ -68,7 +69,9 @@ from llm_gate.gateway.cloud_code import (
     header_allows,
     max_usd,
 )
+from llm_gate.gateway.private_work import PrivateWork, answer_message, answer_text
 from llm_gate.gateway.usage_log import ToolCalls, UsageLog
+from llm_gate.mesh import own_address
 from llm_gate.slots import PRIORITY_HEADER, Slots, slot_of
 
 log = logging.getLogger("llm_gate.gateway")
@@ -95,6 +98,7 @@ class Upstream:
     model: str = ""
     token: str = field(default="", repr=False)
     slot: str = ""  # its GPU's slot (llm_gate.slots)
+    node: str = ""  # its machine in the mesh
 
 
 @dataclass(frozen=True)
@@ -175,6 +179,7 @@ def code_models_from_config(
                     model=str(attrs.get("model", "") or ""),
                     token=environ.get(token_env, "") if token_env else "",
                     slot=slot_of(attrs),
+                    node=str(getattr(res, "node", "") or ""),
                 )
             )
         if not ups:
@@ -199,14 +204,59 @@ def code_models_from_config(
 def _spread_private_weights(models: dict[str, CodeModel]) -> dict[str, CodeModel]:
     """A server that answers for a model with private weights has them under every
     name: the other models it is an upstream of count the same."""
-    urls = {u for m in models.values() if m.private_weights for up in m.upstreams for u in up.urls}
+    tuned = [up for m in models.values() if m.private_weights for up in m.upstreams]
     for name, m in models.items():
-        if not m.private_weights and any(u in urls for up in m.upstreams for u in up.urls):
+        if not m.private_weights and any(same_server(a, b) for a in m.upstreams for b in tuned):
             log.warning(
                 "gateway: %s shares a server with a model of private_weights: also private", name
             )
             models[name] = replace(m, private_weights=True)
     return models
+
+
+def _place(url: str) -> tuple[str, int] | None:
+    """Host and port of ``url``; None when it cannot be read."""
+    try:
+        p = urlsplit(url if "://" in url else f"//{url}")
+        host = (p.hostname or "").rstrip(".")
+        return (host, p.port or (443 if p.scheme == "https" else 80)) if host else None
+    except ValueError:
+        return None
+
+
+def _addresses(host: str) -> set[str] | None:
+    """What ``host`` stands for, every address of this machine as ``self``; None when
+    that cannot be found out."""
+    if host == "localhost" or host.endswith(".localhost"):
+        return {"self"}
+    out = set()
+    try:
+        for found in socket.getaddrinfo(host, None):
+            ip = ipaddress.ip_address(str(found[4][0]).split("%")[0])
+            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+                ip = ip.ipv4_mapped
+            out.add("self" if own_address(str(ip)) else str(ip))
+    except (OSError, ValueError):  # a UnicodeError is a ValueError
+        return None
+    return out or None
+
+
+def same_server(a: Upstream, b: Upstream) -> bool:
+    """Do two upstreams reach one server: the same port of the same machine, however it
+    is written? What cannot be told counts as the same. The path does not matter."""
+
+    def same(x: str, y: str) -> bool:
+        p, q = _place(x), _place(y)
+        if p is None or q is None:
+            return True
+        if p[1] != q[1]:
+            return False
+        if p[0] == q[0] or (a.node and a.node == b.node):
+            return True
+        here, there = _addresses(p[0]), _addresses(q[0])
+        return here is None or there is None or bool(here & there)
+
+    return any(same(x, y) for x in a.urls for y in b.urls)
 
 
 def cloud_models_from_config(
@@ -318,8 +368,10 @@ class Reply:
     first: bytes = b""  # streaming: the first line, read before committing
     body: bytes = b""  # non-streaming: the whole answer
     tried: list[str] = field(default_factory=list)
-    # Gets the answer's text at the end (an answer made from private passages).
+    # Gets the answer's text at the end (a private answer).
     remember: Callable[[str], None] | None = None
+    # Gets the raw answer at the end, private or not (PrivateWork.saw).
+    record: Callable[[Sequence[bytes]], None] | None = None
     _sent: list[bytes] = field(default_factory=list)
 
     @property
@@ -334,7 +386,7 @@ class Reply:
         """The streamed answer, line by line, starting with ``first``."""
         line = self.first or self.resp.readline()
         while line:
-            if self.remember is not None:
+            if self.remember is not None or self.record is not None:
                 self._sent.append(line)
                 if line.strip() == b"data: [DONE]":
                     self.note()  # before the client can send it back
@@ -342,10 +394,14 @@ class Reply:
             line = self.resp.readline()
 
     def note(self) -> None:
-        """Hand the answer so far to ``remember``, once."""
+        """Hand the answer so far to ``remember`` and ``record``, once."""
+        raw = [self.body, *self._sent]
         if self.remember is not None:
-            self.remember(answer_text([self.body, *self._sent]))
+            self.remember(answer_text(raw))
             self.remember = None
+        if self.record is not None:
+            self.record(raw)
+            self.record = None
 
     def close(self) -> None:
         """Drop the upstream connection — a server that streams stops generating."""
@@ -354,75 +410,6 @@ class Reply:
             self.conn.close()
         except OSError:
             pass
-
-
-def content_of(part: Any) -> str:
-    return str(part.get("text") or "") if isinstance(part, dict) else ""
-
-
-def strings(v: Any) -> Iterator[str]:
-    """Every string inside a JSON value."""
-    if isinstance(v, str):
-        yield v
-    elif isinstance(v, dict | list):
-        for x in v.values() if isinstance(v, dict) else v:
-            yield from strings(x)
-
-
-def unpacked(raw: str) -> list[str]:
-    """``raw`` and, if it is JSON, the strings in it (without their escapes),
-    JSON inside those too."""
-    out, todo = [], [raw]
-    while todo:
-        text = todo.pop()
-        out.append(text)
-        if text.lstrip()[:1] in ("{", "[", '"'):
-            try:
-                todo += strings(json.loads(text))
-            except (ValueError, RecursionError):
-                pass
-    return out
-
-
-def said_in(message: Mapping[str, Any]) -> Iterator[str]:
-    """All a message carries to the model: its text (a tool result too) and the
-    arguments of its tool calls."""
-    c = message.get("content")
-    for text in [c] if isinstance(c, str) else map(content_of, c if isinstance(c, list) else ()):
-        yield from unpacked(text) if message.get("role") == "tool" else [text]
-    calls = message.get("tool_calls")
-    for tc in calls if isinstance(calls, list) else ():
-        fn = tc.get("function") if isinstance(tc, dict) else None
-        args = fn.get("arguments") if isinstance(fn, dict) else None
-        if args:
-            yield from unpacked(args if isinstance(args, str) else json.dumps(args))
-
-
-def answer_text(raw: Sequence[bytes]) -> str:
-    """What the model said, out of a JSON answer or its SSE lines: the text and
-    the strings inside tool-call arguments (a sub-agent's prompt is one)."""
-    text: list[str] = []
-    args: dict[int, str] = {}
-    for line in raw:
-        try:
-            choices = json.loads(line.strip().removeprefix(b"data:")).get("choices") or []
-        except (ValueError, AttributeError):
-            continue
-        for c in choices:
-            m = c.get("message") or c.get("delta") or {}
-            text.append(str(m.get("content") or ""))
-            for i, tc in enumerate(m.get("tool_calls") or []):
-                n = int(tc.get("index", i))
-                part = (tc.get("function") or {}).get("arguments")
-                args[n] = args.get(n, "") + str(part or "")
-
-    said = ["".join(text)]
-    for a in args.values():
-        try:
-            said += strings(json.loads(a))
-        except ValueError:
-            said.append(a)
-    return "\n".join(said)
 
 
 class _Failed(Exception):
@@ -454,15 +441,14 @@ class Passthrough:
         cloud_models: Mapping[str, CodeModel] | None = None,
     ) -> None:
         self.models = dict(models)
-        self._tuned = any(m.private_weights for m in self.models.values())
+        #: what is private in a conversation; the gateway's other doors ask it too
+        self.work = PrivateWork(tuned=any(m.private_weights for m in self.models.values()))
+        self._tuned_backends: dict[tuple[str, str], bool] = {}
         #: counts and timings per request (usage_log.py); None = not kept
         self.usage_log: UsageLog | None = None
         self.cloud = cloud
         self.cloud_models = dict(cloud_models or {}) if cloud is not None else {}
-        # Set by the gateway: remember an answer made from private passages, and
-        # ask whether a text quotes one (its own or a conversation model's).
-        self.remember: Callable[[str], None] | None = None
-        self.quotes_private: Callable[[str], bool] = lambda _text: False
+        self.remember: Callable[[str], None] = self.work.code.add
         self.timeouts = timeouts or Timeouts()
         # (query, include_private) → (prompt block, passages, any private); the
         # gateway wires its knowledge-base call in; None = no RAG on this host.
@@ -511,6 +497,20 @@ class Passthrough:
         Anthropic door can't map a name to one."""
         return self.cloud_models.get(served)
 
+    def serves_tuned(self, name: str, url: str = "") -> bool:
+        """Is the conversation backend ``name`` a server of a model with
+        ``private_weights``?"""
+        key = (name, url)
+        if key not in self._tuned_backends:
+            one = Upstream(name, (url,) if url else ())
+            self._tuned_backends[key] = any(
+                up.name == name or same_server(one, up)
+                for m in self.models.values()
+                if m.private_weights
+                for up in m.upstreams
+            )
+        return self._tuned_backends[key]
+
     # -- request -------------------------------------------------------------------------
     def wants_rag(self, model: CodeModel, suffix: bool, body: Mapping[str, Any]) -> bool:
         asked = body.get("x_rag")
@@ -536,19 +536,19 @@ class Passthrough:
         idx = first_user_index(messages) if isinstance(messages, list) else None
         if idx is None or not isinstance(messages, list):
             # nothing to know the conversation by
-            return out, 0, trusted or self._tuned
+            return out, 0, trusted or self.work.tuned
         include_private = bool(model.rag_private and trusted)
         query = query_of(messages[idx].get("content"))
         roles = [m.get("role") if isinstance(m, dict) else "" for m in messages]
         # One under way that is not remembered (a restart, eviction, an edited first
         # message) may hold private passages, whatever the models are set to now.
-        # The same for what a tuned model wrote, whoever the caller is.
-        unknown = (trusted or self._tuned) and sum(
-            r not in ("system", "developer") for r in roles
-        ) > 1
+        unknown = trusted and sum(r not in ("system", "developer") for r in roles) > 1
         conv = hashlib.sha256(query.encode()).hexdigest()
+        # A tuned model's part in it is known by the answers, not by the first message:
+        # two sessions may begin with the same words.
+        tuned = model.private_weights or self.work.unvouched(messages)
         if self._context is None or not rag or not query.strip():
-            return out, 0, self._private_seen.note(conv, model.private_weights, unknown=unknown)
+            return out, 0, self._private_seen.note(conv, False, unknown=unknown) or tuned
         key = hashlib.sha256(f"{int(include_private)}\0{query}".encode()).hexdigest()
         cached = self.blocks.get(key)
         if cached is None:
@@ -565,7 +565,7 @@ class Passthrough:
         return (
             out,
             n,
-            self._private_seen.note(conv, private or model.private_weights, unknown=unknown),
+            self._private_seen.note(conv, private, unknown=unknown) or tuned,
         )
 
     def cloud_ok(self, headers: Any, body: Mapping[str, Any], private: bool) -> bool:
@@ -575,10 +575,9 @@ class Passthrough:
         arguments."""
         if self.cloud is None or private or not header_allows(headers):
             return False
-        for m in body.get("messages") or ():
-            if isinstance(m, dict) and any(map(self.quotes_private, said_in(m))):
-                log.info("gateway: the request quotes a private answer — not to the cloud")
-                return False
+        if why := self.work.why_local(body.get("messages"), code=True):
+            log.info("gateway: %s — not to the cloud", why)
+            return False
         return True
 
     # -- forwarding ----------------------------------------------------------------------
@@ -663,19 +662,29 @@ class Passthrough:
         private: bool = False,
         limit_usd: float | None = None,
         batch: bool = False,
+        asked: Any = None,
     ) -> Reply | CloudReply:
         """The first upstream URL that accepts the request (failover happens
         only here, before anything reached the client). With none left, Claude,
         if the model has the fallback and :meth:`cloud_ok` agreed. ``private``:
         remember the answer as made from private passages. ``limit_usd``: the
-        most a cloud call may cost. ``batch``: a job asks, not a person."""
+        most a cloud call may cost. ``batch``: a job asks, not a person. ``asked``: the
+        messages as the client sent them; the answer is remembered with them."""
+        record = None
+        if self.work.tuned:
+            mark = private or model.private_weights or bool(self.work.why_local(asked, code=True))
+
+            def record(raw: Sequence[bytes]) -> None:
+                self.work.saw(asked, answer_message(raw), mark)
+
         if model.cloud is not None and self.cloud is not None:
             if not cloud_ok:
                 raise CloudRefused(
                     f"a cloud model takes only requests with {CLOUD_HEADER}: allow "
                     "and no private passages"
                 )
-            return self.cloud.open(body, stream=stream, route=model.cloud, limit_usd=limit_usd)
+            direct = self.cloud.open(body, stream=stream, route=model.cloud, limit_usd=limit_usd)
+            return direct.recorded(record)
         tried: list[str] = []
         for up in model.upstreams:
             fwd = dict(body)
@@ -702,10 +711,14 @@ class Passthrough:
                     )
                     continue
                 reply.tried = tried
-                if private and self.cloud is not None:
+                if model.private_weights:
+                    reply.remember = self.work.weights.add  # every door looks there
+                elif private and self.cloud is not None:
                     reply.remember = self.remember
-                    if reply.body:
-                        reply.note()
+                if 200 <= reply.status < 300:
+                    reply.record = record
+                if reply.body:
+                    reply.note()
                 return reply
         if cloud_ok and model.cloud_fallback and self.cloud is not None:
             try:
@@ -714,7 +727,7 @@ class Passthrough:
                 log.info("gateway: %s: no cloud fallback (%s)", model.name, exc)
             else:
                 answer.tried = tried
-                return answer
+                return answer.recorded(record)
         raise NoUpstream(f"no upstream answered for {model.name} ({'; '.join(tried)})")
 
 
@@ -820,6 +833,7 @@ def relay(
             private=private,
             limit_usd=max_usd(h.headers),
             batch=str(h.headers.get(PRIORITY_HEADER) or "").strip().lower() == "batch",
+            asked=body.get("messages"),
         )
     except (NoUpstream, CloudRefused) as exc:
         log.info("gateway %s %s → 503 (%s)", client, model.name, exc)

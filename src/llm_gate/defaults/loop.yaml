@@ -51,8 +51,10 @@ decide:
   margin: 0.03                # the least gain in the share of passed test-based tasks
   confidence: 0.95            # one-sided
   tool_call_margin: 0.01      # the most the share of malformed tool calls may rise by
+  max_lost: 0.02              # a repeat that lost more attempts than this is measured again
 
 promote: false                # false = the report says "would promote"
-keep_versions: 2              # finished models kept besides the current and the previous
+keep_versions: 2              # finished models kept besides those in use or waiting; 1 or more
 synced_paths: []              # folders that are copied elsewhere: no model is written there
+machine_id: ""                # only where the system has no id of its own (a container)
 report: { keep_days: 90, notice: true }

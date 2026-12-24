@@ -819,6 +819,35 @@ def test_an_unfinished_run_goes_on_where_it_stopped(
         go(resume=path)
 
 
+@pytest.mark.parametrize("stop_at", [1, 2, 3])
+def test_two_tasks_with_one_id_are_both_done_after_a_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop_at: int
+) -> None:
+    """Older sets give a getter and its setter one id."""
+    asked: list[int] = []
+    stopped: list[int] = []
+
+    def runner(task: Mapping[str, Any], *_: Any) -> dict[str, Any]:
+        if task["n"] == stop_at and not stopped:
+            stopped.append(1)
+            raise agent.Stopped("the deadline is reached")
+        asked.append(task["n"])
+        return {"passed": True, "score": 1.0}
+
+    ts, cfg = _fake_tasks(monkeypatch, runner)
+    for n, t in enumerate(ts["tasks"]):
+        t["n"] = n
+    ts["tasks"][2]["id"] = "q1"
+    kw: dict[str, Any] = {"mirrors": tmp_path, "work": tmp_path / "w", "gw": FakeGateway([])}
+    kw |= {"out_dir": tmp_path / "runs", "lock_id": "L"}
+    path = run.run_taskset(ts, cfg, **kw)
+    doc = json.loads(run.run_taskset(ts, cfg, resume=path, **kw).read_text())
+    assert asked == [0, 1, 2, 3] and doc["complete"]
+    assert [r["id"] for r in doc["results"]] == ["q0", "q1", "q1", "q3"]
+    more = {**doc, "complete": False, "results": [*doc["results"], doc["results"][1]]}
+    assert run.resumable(more, cfg, ts, "L") == "it has other tasks"
+
+
 def test_until_is_the_next_time_the_clock_shows_it() -> None:
     from llm_gate.eval.cli import until_epoch
 

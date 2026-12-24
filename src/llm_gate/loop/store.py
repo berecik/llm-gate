@@ -12,7 +12,10 @@
 * ``runs/``, ``work/``, ``logs/``, ``reports/``, ``events.jsonl``, ``children/``.
 
 A model resolves only when its files are the sealed ones, on the machine that
-trained it, after a decision to promote it.
+trained it, after a decision to promote it and after it passed the live check. While
+the check is still to come, ``serving.json`` says ``unchecked`` and the model before
+it is the answer. The one exception: the process that promotes it is alive and holds
+``going_live``, because the server must load the model to be checked.
 """
 
 from __future__ import annotations
@@ -21,6 +24,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -102,15 +106,28 @@ def sha256(path: Path) -> str:
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+MACHINE_IDS = (Path("/etc/machine-id"), Path("/var/lib/dbus/machine-id"))
+CONTAINER = (Path("/.dockerenv"), Path("/run/.containerenv"))  # the id is the image's
+
+
+def _hashed_id(raw: str) -> str:
+    return hashlib.sha256(f"llm-gate-loop:{raw}".encode()).hexdigest()[:32]
+
+
 def machine_id() -> str:
     """A hash that is the same after a reboot and another on every other machine;
-    ``""`` when this system has no machine id."""
+    ``""`` when this system has no machine id of its own (none, an empty or a filler
+    one, or a container, whose id comes with the image)."""
     raw = ""
-    for p in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+    if any(p.exists() for p in CONTAINER):
+        return ""
+    for p in MACHINE_IDS:
         try:
-            raw = raw or Path(p).read_text(encoding="ascii").strip()
+            found = p.read_text(encoding="ascii").strip()
         except (OSError, ValueError):
             continue
+        if not raw and re.fullmatch(r"[0-9a-f]{32}", found) and len(set(found)) > 1:
+            raw = found
     if not raw and sys.platform == "darwin":
         argv = ["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"]
         try:
@@ -118,7 +135,7 @@ def machine_id() -> str:
         except (OSError, subprocess.SubprocessError):
             return ""
         raw = next((x for x in out.stdout.splitlines() if "IOPlatformUUID" in x), "")
-    return hashlib.sha256(f"llm-gate-loop:{raw}".encode()).hexdigest()[:32] if raw else ""
+    return _hashed_id(raw) if raw else ""
 
 
 def in_git(path: Path) -> bool:
@@ -148,6 +165,16 @@ class Store:
     def __init__(self, root: Path | None = None, machine: str | None = None) -> None:
         self.root = root or loop_dir()
         self.machine = machine_id() if machine is None else machine
+        self.synced: tuple[Path, ...] = ()
+        self._known: dict[str, Any] | None = None  # digests that health remembers
+
+    def configure(self, machine: str, synced: tuple[Path, ...]) -> Store:
+        """The site's settings: ``loop.machine_id``, which counts only on a system
+        without an id of its own, and ``synced_paths``."""
+        if machine and not self.machine:
+            self.machine = _hashed_id(f"configured:{machine}")
+        self.synced = synced
+        return self
 
     # -- the directory -------------------------------------------------------------------
     def misplaced(self, synced: tuple[Path, ...] = ()) -> str:
@@ -162,6 +189,7 @@ class Store:
         return ""
 
     def prepare(self, synced: tuple[Path, ...] = ()) -> None:
+        self.synced = synced
         if why := self.misplaced(synced):
             raise StoreError(
                 "the loop's directory is inside a git repository"
@@ -254,15 +282,19 @@ class Store:
         folder in ``files/``."""
         if not self.machine:
             raise Refused("no_machine_id")
-        files = self.model(c.id) / "files"
+        files = self._in_place(c.id)
         root = Path(os.path.realpath(files))
-        at = Path(os.path.realpath(files / artifact))
-        if not artifact or not at.exists() or (at != root and root not in at.parents):
+        try:
+            at = Path(os.path.realpath(files / artifact))
+            found = bool(artifact) and at.exists() and (at == root or root in at.parents)
+        except ValueError:  # not a path at all
+            found = False
+        if not found:
             raise Refused("no_artifact")
-        digests = _digests(files)
+        digests = self._digests(files)
         if not digests:
             raise Refused("no_artifact")
-        for p in (files, *files.rglob("*")):
+        for p in (files.parent, files, *files.rglob("*")):
             private.tighten(p)
         seal = {
             "format": FORMAT,
@@ -291,6 +323,23 @@ class Store:
         d = read_json(self.model(cid) / "decision.json") or {}
         return bool(d.get("generation") == self.serving()["generation"])
 
+    def _in_place(self, cid: str) -> Path:
+        """The ``files`` folder of ``cid``, which really lies in this directory, and
+        this directory where private models may lie."""
+        files = self.model(cid) / "files"
+        if any(p.is_symlink() for p in (self.root / "models", files.parent, files)):
+            raise Refused("link_in_files")
+        if self.misplaced(self.synced):
+            raise Refused("misplaced")
+        return files
+
+    def _own(self, cid: str) -> None:
+        """Nobody else can change, or swap, what is checked here."""
+        for p in (self.root, self.root / "models", self.model(cid), self.model(cid) / "files"):
+            s = p.stat()
+            if s.st_uid != os.geteuid() or s.st_mode & 0o077:
+                raise Refused("open_directory")
+
     def artifact(self, cid: str, *, quick: bool = False) -> Path:
         """The sealed artifact of ``cid``, its files checked; :class:`Refused`
         when they, or the machine, are others. ``quick``: only the names and sizes,
@@ -301,13 +350,15 @@ class Store:
             raise Refused("no_seal")
         if not self.machine or seal.get("machine") != self.machine:
             raise Refused("other_machine")
+        files = self._in_place(cid)
         try:
-            found, sealed = _digests(d / "files", quick), dict(seal["files"])
+            self._own(cid)
+            found, sealed = self._digests(files, quick), dict(seal["files"])
             if quick:
                 sealed = {k: {"size": v["size"]} for k, v in sealed.items()}
             if found != sealed:
                 raise Refused("changed_files")
-            return Path(os.path.realpath(d / "files")) / str(seal["artifact"])
+            return Path(os.path.realpath(files)) / str(seal["artifact"])
         except (OSError, LookupError, TypeError, AttributeError):
             raise Refused("changed_files") from None
 
@@ -327,34 +378,100 @@ class Store:
     # -- what is served --------------------------------------------------------------------
     def serving(self) -> dict[str, Any]:
         """``current`` and ``previous`` (model ids, or None for the base model) and
-        ``generation``, which grows with every change."""
+        ``generation``, which grows with every change. ``unchecked``: ``current`` has
+        not passed its live check. ``rollback_pending``: the rollback command has not
+        succeeded yet."""
         d = read_json(self.root / "serving.json")
         if not isinstance(d, dict):
             return {"current": None, "previous": None, "generation": 0}
         return d
 
-    def serve(self, current: str | None, previous: str | None) -> dict[str, Any]:
+    def serve(self, current: str | None, previous: str | None, mark: str = "") -> None:
+        """``mark``: ``unchecked`` or ``rollback_pending``, until :meth:`settled`."""
         d = {
             "current": current,
             "previous": previous,
             "generation": int(self.serving()["generation"]) + 1,
         }
+        write_json(self.root / "serving.json", d | ({mark: True} if mark else {}))
+
+    def settled(self) -> None:
+        """The live check was passed, or the rollback command succeeded."""
+        d = {k: v for k, v in self.serving().items() if k not in ("unchecked", "rollback_pending")}
         write_json(self.root / "serving.json", d)
-        return d
+
+    def restore(self, before: Mapping[str, Any]) -> None:
+        """Take a promotion back: nothing has changed since ``before``."""
+        write_json(self.root / "serving.json", dict(before))
+
+    @contextmanager
+    def going_live(self) -> Iterator[None]:
+        """While this process lives and is in the block, :meth:`resolve` gives the
+        model under promotion. The kernel ends it with the process."""
+        with private.open_file(self.root / "going_live") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            yield
+
+    def _is_going_live(self) -> bool:
+        try:
+            fd = os.open(self.root / "going_live", os.O_RDONLY)
+        except OSError:
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(fd)
+        return False
+
+    def in_use(self) -> str | None:
+        """The id of the model :meth:`resolve` is about; None = the base model."""
+        s = self.serving()
+        if s.get("unchecked") and not self._is_going_live():
+            s = self.serving()  # it may have passed the check this moment
+            if s.get("unchecked"):
+                return str(s["previous"]) if s["previous"] else None
+        return str(s["current"]) if s["current"] else None
 
     def resolve(self, *, quick: bool = False) -> Path | None:
         """The artifact the site's server may load now; None = the base model."""
         path = self.root / "serving.json"
         if path.exists() and read_json(path) is None:
             raise Refused("no_record")
-        cid = self.serving()["current"]
-        return self.promotable(str(cid), quick=quick) if cid else None
+        cid = self.in_use()
+        return self.promotable(cid, quick=quick) if cid else None
+
+    def resolve_again(self) -> Path | None:
+        """:meth:`resolve` for a check that runs often: a file is read again only when
+        its size, times or inode changed since it was last read."""
+        at = self.root / "digests.json"
+        known = read_json(at)
+        self._known = dict(known) if isinstance(known, dict) else {}
+        before = dict(self._known)
+        try:
+            return self.resolve()
+        finally:
+            if self._known != before:
+                try:
+                    write_json(at, self._known)
+                except OSError:
+                    pass  # two checks at once: read again next time
+            self._known = None
+
+    def waiting(self) -> list[str]:
+        """The models that "would promote" and still can be."""
+        return [
+            c.id
+            for c in self.finished()
+            if c.state == "would_promote" and self.compared_with_current(c.id)
+        ]
 
     def prune(self, keep: int) -> None:
         """Delete the models that are neither served, nor the way back, nor under
-        way, nor among the ``keep`` newest others."""
+        way, nor waiting for a person, nor among the ``keep`` newest others."""
         s, c = self.serving(), self.cycle()
-        fixed = {s["current"], s["previous"], c.id if c else None}
+        fixed = {s["current"], s["previous"], c.id if c else None, *self.waiting()}
         if c and c.before:
             fixed |= {c.before.get("current"), c.before.get("previous")}
         models = [p for p in (self.root / "models").iterdir() if p.is_dir()]
@@ -365,13 +482,23 @@ class Store:
             if p.is_dir() and (c is None or p.name != c.id):
                 shutil.rmtree(p, ignore_errors=True)
 
+    def _digests(self, files: Path, quick: bool = False) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        for p in sorted(files.rglob("*")):
+            if p.is_symlink():
+                raise Refused("link_in_files")  # what it points to is not sealed
+            if p.is_file():
+                size = {"size": p.stat().st_size}
+                out[str(p.relative_to(files))] = size if quick else {"sha256": self._sha(p), **size}
+        return out
 
-def _digests(files: Path, quick: bool = False) -> dict[str, dict[str, Any]]:
-    out: dict[str, dict[str, Any]] = {}
-    for p in sorted(files.rglob("*")):
-        if p.is_symlink():
-            raise Refused("link_in_files")  # what it points to is not sealed
-        if p.is_file():
-            size = {"size": p.stat().st_size}
-            out[str(p.relative_to(files))] = size if quick else {"sha256": sha256(p), **size}
-    return out
+    def _sha(self, p: Path) -> str:
+        if self._known is None:
+            return sha256(p)
+        s = p.stat()
+        # A program can set the other times back, but not ctime.
+        now = [s.st_size, s.st_mtime_ns, s.st_ctime_ns, s.st_ino, s.st_dev]
+        key = str(p.relative_to(self.root))
+        if not isinstance(old := self._known.get(key), list) or old[:-1] != now:
+            self._known[key] = old = [*now, sha256(p)]
+        return str(old[-1])

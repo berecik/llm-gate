@@ -38,14 +38,20 @@ def _say(text: str) -> None:
     print(text, file=sys.stderr, flush=True)
 
 
+def _store(cfg: LoopConfig) -> Store:
+    return Store().configure(cfg.machine_id, cfg.synced_paths)
+
+
 def cmd_run(a: argparse.Namespace, cfg: LoopConfig) -> int:
     if a.until:
         clock(a.until, datetime.now())
-    store = Store()
+    store = _store(cfg)
     if a.dry_run:
         return _dry(cfg, store, a.until)
     if not cfg.enabled:
         _say("the loop is off (loop.yaml enabled)")
+        if (c := store.cycle()) and c.state == "promoting":
+            _say("a promotion was cut off; `llm-gate-loop rollback` takes it back")
         return 0
     if problems := cfg.problems():
         _say("loop.yaml: " + "; ".join(problems))
@@ -102,14 +108,18 @@ def _on(x: bool) -> str:
 
 
 def cmd_status(a: argparse.Namespace, cfg: LoopConfig) -> int:
-    store = Store()
+    store = _store(cfg)
     c, s, last = store.cycle(), store.serving(), report.latest(store)
     try:
         path = store.resolve(quick=True)
-        serves = "the base model" if path is None else f"model {s['current']}"
+        serves = "the base model" if path is None else f"model {store.in_use()}"
     except Refused as exc:
-        serves = f"model {s['current']} is refused: {report.REASONS[exc.code]}"
-    waiting = [x.id for x in store.finished() if x.state == "would_promote"]
+        serves = f"model {store.in_use()} is refused: {report.REASONS[exc.code]}"
+    waiting = store.waiting()
+    if s.get("unchecked"):
+        serves += f" (model {s['current']} is not checked yet)"
+    if s.get("rollback_pending"):
+        serves += " (the rollback command has not succeeded yet)"
     if a.json:
         doc = {
             "enabled": cfg.enabled,
@@ -130,9 +140,9 @@ def cmd_status(a: argparse.Namespace, cfg: LoopConfig) -> int:
     return 0
 
 
-def cmd_resolve(_a: argparse.Namespace, _cfg: LoopConfig) -> int:
+def cmd_resolve(_a: argparse.Namespace, cfg: LoopConfig) -> int:
     try:
-        path = Store().resolve()
+        path = _store(cfg).resolve()
     except Refused as exc:
         _say(f"refused: {report.REASONS[exc.code]}")
         return REFUSED
@@ -153,7 +163,7 @@ def cmd_promote(a: argparse.Namespace, cfg: LoopConfig) -> int:
     if problems := replace(cfg, promote=True, retrain=True).problems():
         _say("loop.yaml: " + "; ".join(problems))
         return 2
-    store = Store()
+    store = _store(cfg)
     store.prepare(cfg.synced_paths)
     with store.lock() as mine:
         if not mine or store.orphans():
@@ -193,20 +203,22 @@ def cmd_rollback(_a: argparse.Namespace, cfg: LoopConfig) -> int:
     if not cfg.commands["rollback"]:
         _say("loop.yaml: commands.rollback is empty")
         return 2
-    store = Store()
+    store = _store(cfg)
     store.prepare(cfg.synced_paths)
     with store.lock() as mine:
         if not mine or store.orphans():
             _say("a run is going")
             return 3
-        if (c := store.cycle()) and c.state == "promoting":
-            _say("a promotion was cut off; `llm-gate-loop run` finishes it or takes it back")
-            return 1
-        if store.serving()["current"] is None:
-            _say("nothing is promoted")
-            return NOTHING
+        s, job = store.serving(), _by_hand(store, cfg)
         try:
-            target = _by_hand(store, cfg).roll_back()
+            if (c := store.cycle()) and c.state == "promoting":  # cut off: one step back
+                job.take_back(c, "taken_back")
+                target = store.in_use()
+            elif s["current"] is None and not s.get("rollback_pending"):
+                _say("nothing is promoted")
+                return NOTHING
+            else:
+                target = job.roll_back()
         except Failed as exc:
             _say(report.REASONS[report.code(exc.code)])
             return 1
@@ -215,7 +227,7 @@ def cmd_rollback(_a: argparse.Namespace, cfg: LoopConfig) -> int:
 
 
 def cmd_abandon(_a: argparse.Namespace, cfg: LoopConfig) -> int:
-    store = Store()
+    store = _store(cfg)
     store.prepare(cfg.synced_paths)
     with store.lock() as mine:
         if not mine or store.orphans():
@@ -226,9 +238,13 @@ def cmd_abandon(_a: argparse.Namespace, cfg: LoopConfig) -> int:
             _say("no cycle is under way")
             return 0
         if c.state == "promoting":
-            _say("a promotion was cut off; `llm-gate-loop run` finishes it or takes it back")
-            return 1
-        store.finish(c, "abandoned", "by_person", datetime.now())
+            try:
+                _by_hand(store, cfg).take_back(c, "taken_back")
+            except Failed as exc:
+                _say(report.REASONS[report.code(exc.code)])
+                return 1
+        else:
+            store.finish(c, "abandoned", "by_person", datetime.now())
     _say(f"cycle {c.id} is given up")
     return 0
 

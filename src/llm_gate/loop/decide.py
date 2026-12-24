@@ -13,12 +13,11 @@ import math
 import random
 import statistics
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 PROMOTE, KEEP = "promote", "keep"
 MIN_TASKS = 20  # fewer say nothing
-MAX_ERRORS = 0.05  # share of attempts the harness or the server lost
 DRAWS = 4000
 
 
@@ -27,6 +26,7 @@ class Rule:
     margin: float = 0.03
     confidence: float = 0.95  # one-sided
     tool_call_margin: float = 0.01
+    max_lost: float = 0.02  # share of attempts the harness or the server may lose
 
 
 @dataclass(frozen=True)
@@ -48,7 +48,7 @@ Repeat = Mapping[str, Item]
 @dataclass(frozen=True)
 class Decision:
     verdict: str  # promote | keep
-    # better | worse | too_small | cannot_tell | tool_calls | not_comparable
+    # better | worse | too_small | cannot_tell | tool_calls | not_comparable | incomplete
     reason: str
     tasks: int = 0
     repeats: int = 0
@@ -85,6 +85,16 @@ def _rate(rows: Sequence[tuple[int, int, int, int]]) -> tuple[float, float]:
     return invalid_c / calls_c if calls_c else 0.0, invalid_b / calls_b if calls_b else 0.0
 
 
+def incomplete(repeat: Repeat, rule: Rule | None = None) -> bool:
+    """Did the server or the harness lose too many attempts of this repeat?"""
+    lost = sum(i.error for i in repeat.values())
+    return lost > (rule or Rule()).max_lost * len(repeat)
+
+
+def _worst(arm: Sequence[Repeat], **lost: Any) -> list[Repeat]:
+    return [{k: replace(i, **lost) if i.error else i for k, i in r.items()} for r in arm]
+
+
 def _silent(arm: Sequence[Repeat]) -> float:
     quiet = sum(i.tools and i.calls <= i.invalid for r in arm for i in r.values())
     return quiet / len(arm)
@@ -93,15 +103,21 @@ def _silent(arm: Sequence[Repeat]) -> float:
 def decide(
     candidate: Sequence[Repeat], current: Sequence[Repeat], rule: Rule | None = None
 ) -> Decision:
+    """What was lost counts as the worst case for the candidate: its own lost attempts
+    as failed, those of the current model as passed and without a malformed call."""
     rule = rule or Rule()
-    arms = [*candidate, *current]
     n = len(candidate)
-    if not n or n != len(current) or not _same_tasks(arms):
+    same = _same_tasks([*candidate, *current])
+    too_many = any(incomplete(r, rule) for r in (*candidate, *current))
+    candidate = _worst(candidate, score=0.0)
+    current = _worst(current, score=1.0, tools=False, invalid=0)
+    arms = [*candidate, *current]
+    if not n or n != len(current) or not same:
         return Decision(KEEP, "not_comparable", repeats=n)
     ids = sorted(k for k, i in arms[0].items() if i.primary)
-    lost = [sum(i.error for r in arm for i in r.values()) for arm in (candidate, current)]
-    if len(ids) < MIN_TASKS or max(lost) > MAX_ERRORS * n * len(arms[0]):
-        return Decision(KEEP, "not_comparable", tasks=len(ids), repeats=n)
+    if len(ids) < MIN_TASKS or too_many:
+        reason = "incomplete" if too_many else "not_comparable"
+        return Decision(KEEP, reason, tasks=len(ids), repeats=n)
 
     def mean(arm: Sequence[Repeat], task: str) -> float:
         return statistics.fmean(r[task].score for r in arm)
@@ -168,7 +184,7 @@ def hopeless(candidate: Repeat, current: Repeat, rule: Rule | None = None) -> bo
     a false "better" any more likely."""
     rule = rule or Rule()
     d = decide([candidate], [current], rule)
-    return d.reason != "not_comparable" and d.high < rule.margin
+    return d.reason not in ("not_comparable", "incomplete") and d.high < rule.margin
 
 
 def sentence(d: Decision) -> str:
@@ -196,7 +212,7 @@ def sentence(d: Decision) -> str:
             f"{100 * d.invalid_candidate:.1f} % against {100 * d.invalid_current:.1f} %)."
         ),
         "not_comparable": (
-            "No decision: the two models were not measured on the same tasks, on too few, "
-            "or with too many failed attempts."
+            "No decision: the two models were not measured on the same tasks, or on too few."
         ),
+        "incomplete": "No decision: too many attempts were lost by the server or the harness.",
     }[d.reason]

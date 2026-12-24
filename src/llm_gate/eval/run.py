@@ -10,6 +10,7 @@ import shutil
 import statistics
 import sys
 import time
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -390,13 +391,15 @@ def run_taskset(
         started, run_id = datetime.fromisoformat(before["started"]), str(before["run_id"])
     run_work = work / "runs" / run_id
     results: list[dict[str, Any]] = list(before.get("results") or ())
-    have = {str(r["id"]) for r in results}
+    # Tasks are done in order, so of two with one id (an older set) the first is done first.
+    have = Counter(str(r["id"]) for r in results)
     out_dir.mkdir(parents=True, exist_ok=True)
     path = resume or out_dir / f"{run_id}.json"
     t_run = time.monotonic() - float(before.get("wall_s") or 0)
     stopped = ""
     for i, task in enumerate(tasks, 1):
-        if str(task["id"]) in have:
+        if have[str(task["id"])] > 0:
+            have[str(task["id"])] -= 1
             continue
         why = should_stop()
         if why:
@@ -510,8 +513,8 @@ def resumable(
     for k in (*same, "skipped_tasks", "taskset_sha", "lock_id"):
         if doc.get(k) != now[k]:
             return f"its {k} is another"
-    known = {str(t["id"]) for t in select(taskset["tasks"], cfg)}
-    if not {str(r["id"]) for r in doc.get("results") or ()} <= known:
+    known = Counter(str(t["id"]) for t in select(taskset["tasks"], cfg))
+    if not Counter(str(r["id"]) for r in doc.get("results") or ()) <= known:
         return "it has other tasks"
     return ""
 
