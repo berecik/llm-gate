@@ -110,7 +110,7 @@ given back to a person and not free again in time; Claude is not asked instead),
 |---|---|---|
 | `ok` | 0 | the checks pass (and a wanted review approved, or none wanted) |
 | `failed` | 1 | the checks still fail where the chain ended |
-| — | 2 | bad options or configuration (no git repository, unreadable `checks.yaml`) |
+| `error` | 2 | bad options or configuration (an unknown option, no git repository, unreadable `checks.yaml`): a short result with `stop_reason: "usage"` and `error` |
 | `unreviewed` | 3 | the checks pass, a review was wanted but the chain was cut before it |
 | `no_change` | 4 | the checks pass but the project is unchanged (nothing was done) |
 | `busy` | 5 | the GPU slot (`--slot`) was not free in time: nothing was run and Claude was not called ([SLOTS.md](SLOTS.md)) |
@@ -353,6 +353,9 @@ route; `llm-gate code trace [ID] [--json] [--list]` shows one cascade.
 `usd_notional`; `api`: `calls`, `usd` and `usd_unsettled`, the part of `usd`
 that is an upper estimate), `purpose`, `notices`, `trail`, and `applied`.
 Calls that did no work (a plan limit, no login, no budget) are not in `calls`.
+A usage error (exit 2), also of a command line that cannot be read, has only
+`version`, `kind`, `status: "error"`, `stop_reason: "usage"`, `exit_code` and
+`error`.
 
 ## 8. Limits of this version
 

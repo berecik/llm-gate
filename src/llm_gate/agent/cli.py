@@ -27,10 +27,14 @@ from llm_gate.agent.client import GateAway
 from llm_gate.agent.headless import (
     EXIT_CODES,
     Options,
+    ResultParser,
     SetupError,
     build,
+    has_flag,
     run_headless,
     sessions_table,
+    usage_error,
+    wants_json,
 )
 from llm_gate.agent.procgroup import orderly_stop
 from llm_gate.agent.session import list_sessions
@@ -38,8 +42,8 @@ from llm_gate.agent.workspace import find_root
 from llm_gate.limits import amount
 
 
-def parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
+def parser() -> ResultParser:
+    p = ResultParser(
         prog="llm-gate code",
         description="A coding agent on your own models, through llm-gate.",
         epilog="llm-gate code sessions — list sessions; llm-gate code --claude — Claude Code "
@@ -147,7 +151,10 @@ def main(argv: list[str] | None = None) -> int:
         from llm_gate.agent.cascade_cli import cost_main, trace_main
 
         return (cost_main if args_in[0] == "cost" else trace_main)(args_in[1:])
-    a = parser().parse_args(args_in)
+    p = parser()
+    if wants_json(args_in):
+        p.report = lambda message: _report(message, args_in)
+    a = p.parse_args(args_in)
     task = a.task
     if task == "-":
         task = sys.stdin.read()
@@ -229,15 +236,13 @@ def main(argv: list[str] | None = None) -> int:
             fix_baseline=a.fix_baseline,
         )
     if wrong:
-        print(f"llm-gate code: {wrong}", file=sys.stderr)
-        return EXIT_CODES["usage"]
+        return _refuse(wrong, a.output)
     if a.purpose or a.fix_baseline or any(x is not None for x in (a.max_usd, a.slot, a.slot_wait)):
-        print(
-            "llm-gate code: --purpose, --max-usd, --slot, --slot-wait and --fix-baseline "
+        return _refuse(
+            "--purpose, --max-usd, --slot, --slot-wait and --fix-baseline "
             "need --cascade or --ladder",
-            file=sys.stderr,
+            a.output,
         )
-        return EXIT_CODES["usage"]
     opts = Options(
         cwd=Path(a.cwd).resolve(),
         model=a.model,
@@ -251,14 +256,35 @@ def main(argv: list[str] | None = None) -> int:
     )
     if task is not None:
         if not task.strip():
-            print("llm-gate code: the task is empty", file=sys.stderr)
-            return EXIT_CODES["usage"]
+            return _refuse("the task is empty", a.output)
         with orderly_stop():
             return run_headless(opts, task, output=a.output, verbose=a.verbose)
     if a.worktree:
-        print("llm-gate code: --worktree works with -p only", file=sys.stderr)
-        return EXIT_CODES["usage"]
+        return _refuse("--worktree works with -p only", a.output)
     return _interactive(opts, show_reasoning=a.show_reasoning)
+
+
+def _report(message: str, argv: list[str]) -> None:
+    """The JSON result for a command line argparse refused, of the kind it asked for."""
+    if has_flag(argv, "--ladder", "--la"):
+        from llm_gate.agent.ladder_cli import usage as ladder_usage
+
+        ladder_usage(message, "json", sys.stdout)
+    elif has_flag(argv, "--cascade", "--ca"):
+        from llm_gate.agent.cascade_cli import usage as cascade_usage
+
+        cascade_usage(message, "json", sys.stdout)
+    else:
+        usage_error(message, "json", sys.stdout)
+
+
+def _refuse(message: str, output: str) -> int:
+    """A usage error without a cascade or ladder: always on standard error, and
+    as a result when one was asked for."""
+    print(f"llm-gate code: {message}", file=sys.stderr)
+    if output == "json":
+        usage_error(message, output, sys.stdout)
+    return EXIT_CODES["usage"]
 
 
 def _wants_claude(argv: list[str]) -> bool:

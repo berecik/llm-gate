@@ -150,7 +150,7 @@ def usage(message: str, output: str, out: TextIO, *, status: str = "usage") -> i
             "exit_code": code,
             "error": message,
         }
-        out.write(json.dumps(report, ensure_ascii=False) + "\n")
+        out.write(json.dumps(report) + "\n")
     else:
         print(f"llm-gate code --ladder: {message}", file=sys.stderr)
     return code

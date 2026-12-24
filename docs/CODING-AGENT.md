@@ -385,7 +385,7 @@ decide.
 |---|---|
 | 0 | done |
 | 1 | the gate or the model failed (`upstream_error`), or the gate was away and did not come back (`gate_unreachable`, §8) |
-| 2 | bad options or configuration (no token, unknown session, `--worktree` outside git) |
+| 2 | `usage`: bad options or configuration (no token, unknown session, `--worktree` outside git) |
 | 3 | done, but one or more actions were refused (the result may be incomplete) |
 | 4 | step limit (`max_steps`) |
 | 5 | time limit (`time_limit`) |
@@ -426,9 +426,15 @@ decide.
 ```
 
 A usage error (exit 2) prints `{"version": 1, "status": "error",
-"stop_reason": "usage", "exit_code": 2, "error": "…"}`. With `--output text`
-the final answer goes to standard output and a one-line summary (stop reason,
-steps, tokens, time, files, refusals) to standard error.
+"stop_reason": "usage", "exit_code": 2, "error": "…"}`. That holds too when the
+command line itself is wrong (an unknown option, a bad value, a limit that is no
+finite number); with `--cascade` or `--ladder` the object has their `kind`. The JSON
+goes to standard output. What the command line parser refuses is also on standard
+error, as text. Only `--output json` asks for the object: a line without it, or with
+a misspelt one (`--output jsn`), prints the text alone.
+
+With `--output text` the final answer goes to standard output and a one-line summary
+(stop reason, steps, tokens, time, files, refusals) to standard error.
 
 **`refused_by_rule`** groups the refused calls, the most frequent first; a call that
 broke several rules counts under each. `allow` lists what `--allow` would need (at most

@@ -220,8 +220,8 @@ base. For a class that may reach Claude they see shareable passages only.
 Exit codes: 0 `ok`, 1 `failed` (also when the gate stays away for `gate_wait_s`,
 [CODING-AGENT.md](CODING-AGENT.md) §8), 2 bad options or nothing created, 3
 `unreviewed` (§5: often the normal end), 130 `interrupted` (Ctrl-C, SIGTERM or
-SIGHUP; the JSON then has only `version`, `schema`, `kind`, `status`, `exit_code`
-and `error`).
+SIGHUP; the JSON then has only `version`, `schema`, `kind`, `status`, `stop_reason`,
+`exit_code` and `error`).
 
 `--output json` prints:
 
@@ -250,7 +250,9 @@ and `error`).
 `privacy.cloud_allowed`, `supervisor_calls`, `wall_s`, `resume`; of each stage
 everything but `detail` and `runs`; and the five fields of `refused`. New fields
 may appear without a new version, and everything else may change. A run that could
-not start has only `version`, `schema`, `kind`, `status`, `exit_code` and `error`.
+not start has only `version`, `schema`, `kind`, `status`, `stop_reason`, `exit_code`
+and `error`. `stop_reason` is `usage` (exit 2, `status: "error"`: bad options, also a
+command line that cannot be read), `failed` (the gate stayed away) or `interrupted`.
 
 The runs' traces are shown by `llm-gate code trace ID`. When a ladder fails, the
 work of its finished tasks is kept as a diff in the project's `.git/llm-gate/`.

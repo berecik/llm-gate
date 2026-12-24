@@ -15,13 +15,14 @@ result is a diff, the owner's working tree untouched.
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, NoReturn, TextIO
 
 from llm_gate.agent.client import ChatClient, Completion, GateAway
 from llm_gate.agent.cloud import fallback_allowed
@@ -59,6 +60,38 @@ def exit_code(stop_reason: str, refused: int) -> int:
     if stop_reason == "done" and refused:
         return EXIT_CODES["done_with_refusals"]
     return EXIT_CODES.get(stop_reason, 1)
+
+
+class ResultParser(argparse.ArgumentParser):
+    """A command line whose errors also reach a program: ``report`` gets the
+    message before the usual text on standard error and exit code 2."""
+
+    report: Callable[[str], object] | None = None
+
+    def error(self, message: str) -> NoReturn:
+        if self.report is not None:
+            self.report(message)
+        super().error(message)
+
+
+def has_flag(argv: Sequence[str], flag: str, shortest: str) -> bool:
+    """Is ``flag`` given, for a command line that argparse did not accept?
+    ``shortest`` is its shortest abbreviation that argparse takes."""
+    options = argv[: argv.index("--")] if "--" in argv else argv
+    return any(a.startswith(shortest) and flag.startswith(a) for a in options)
+
+
+def wants_json(argv: Sequence[str]) -> bool:
+    """Does ``argv`` ask for ``--output json``? Read before argparse, which may
+    refuse the line: the last ``text`` or ``json`` counts, other values do not."""
+    options = list(argv[: argv.index("--")] if "--" in argv else argv)
+    wanted = ""
+    for i, a in enumerate(options):
+        name, eq, value = a.partition("=")
+        if name.startswith("--o") and "--output".startswith(name):
+            value = value if eq else "".join(options[i + 1 : i + 2])
+            wanted = value if value in ("text", "json") else wanted
+    return wanted == "json"
 
 
 class SetupError(Exception):
@@ -272,11 +305,11 @@ def run_headless(
     except (SetupError, WorkspaceError) as exc:
         if wt is not None:
             wt.remove()
-        return _usage_error(str(exc), output, out)
+        return usage_error(str(exc), output, out)
     except GateAway as exc:
         if wt is not None:
             wt.remove()
-        return _usage_error(str(exc), output, out, "gate_unreachable")
+        return usage_error(str(exc), output, out, "gate_unreachable")
     try:
         result = built.agent.run(task)
         diff, files = wt.diff() if wt is not None else tracker.result(built.ctx.originals)
@@ -334,7 +367,7 @@ def result_json(
     }
 
 
-def _usage_error(message: str, output: str, out: TextIO, reason: str = "usage") -> int:
+def usage_error(message: str, output: str, out: TextIO, reason: str = "usage") -> int:
     code = EXIT_CODES[reason]
     if output == "json":
         out.write(
@@ -379,13 +412,17 @@ __all__ = [
     "RESULT_SCHEMA_VERSION",
     "Built",
     "Options",
+    "ResultParser",
     "SetupError",
     "StderrEvents",
     "build",
     "client_options",
     "exit_code",
+    "has_flag",
     "load_settings",
     "result_json",
     "run_headless",
     "sessions_table",
+    "usage_error",
+    "wants_json",
 ]

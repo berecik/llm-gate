@@ -132,7 +132,7 @@ the knowledge base, because the text of a task may later reach a supervisor.
 |---|---|---|
 | `ok` | 0 | every task done, the checks pass, a wanted review approved |
 | `failed` | 1 | a task failed, was dropped or was skipped, the checks fail on the whole change, or the reviewer asked for changes that were not made |
-| — | 2 | bad options or configuration |
+| `error` | 2 | bad options or configuration, `stop_reason: "usage"` (§6) |
 | `unreviewed` | 3 | the checks pass, a review was wanted but could not be had |
 | `no_change` | 4 | nothing was changed |
 | `busy` | 5 | the GPU slot (`--slot`) was not free in time: nothing was run and Claude was not called |
@@ -199,7 +199,8 @@ until `schema` changes: `schema`, `kind`, `status`, `exit_code`, `error`,
 `files_changed`; `chain_end.cut` with `kind`, `why` and, for `kind: "time"`
 and `interrupted`, `not_started` and `dropped`; of each check `name` and `status`; `baseline`; `review`; and
 all of `branch`. New fields and new values of `cut.kind` may appear without a
-new version. Everything else may change. A usage error (exit 2) has only
+new version. Everything else may change. A usage error (exit 2), also of a command
+line that cannot be read (an unknown option, a bad value), has only
 `version`, `schema`, `kind`, `status: "error"`, `stop_reason: "usage"`,
 `exit_code` and `error`; so has a busy slot (exit 5), with `status: "busy"` and
 `stop_reason: "busy"`, and an unexpected error (exit 1, `stop_reason: "error"`);

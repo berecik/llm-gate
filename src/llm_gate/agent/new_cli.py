@@ -40,7 +40,7 @@ from llm_gate.agent.generate import (
     read_state,
     stages_done,
 )
-from llm_gate.agent.headless import SetupError, load_settings
+from llm_gate.agent.headless import ResultParser, SetupError, load_settings, wants_json
 from llm_gate.agent.interview import Interview, InterviewError
 from llm_gate.agent.ladder import LadderConfig
 from llm_gate.agent.procgroup import orderly_stop
@@ -117,8 +117,8 @@ class Terminal:
         return None if answer == "/done" else answer or "No preference: decide yourself."
 
 
-def parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
+def parser() -> ResultParser:
+    p = ResultParser(
         prog="llm-gate new",
         description="Make a new project after a conversation: a specification you confirm, "
         "then checks, features and documentation written by agents (docs/NEW-PROJECT.md).",
@@ -477,8 +477,12 @@ def main(
     configuration is without it. ``worker`` replaces the local agent as a whole,
     ``session_dir`` is where sessions are kept, ``generator`` has more fields
     for :class:`Generator`."""
-    args = parser().parse_args(argv)
     out = out or sys.stdout
+    argv = list(sys.argv[1:] if argv is None else argv)
+    p = parser()
+    if wants_json(argv):
+        p.report = lambda message: _usage(message, "json", out)
+    args = p.parse_args(argv)
     # Standard output carries the result only, when something will read it.
     term = Terminal(sys.stderr if args.output == "json" or args.spec_only else out, reader)
     resume = f"llm-gate new {shlex.quote(str(args.dir))} --resume"
@@ -535,10 +539,11 @@ def _usage(message: str, output: str, out: TextIO, reason: str = "usage") -> int
             "schema": NEW_SCHEMA,
             "kind": "new",
             "status": "error" if reason == "usage" else reason,
+            "stop_reason": reason,
             "exit_code": code,
             "error": message,
         }
-        out.write(json.dumps(row, ensure_ascii=False) + "\n")
+        out.write(json.dumps(row) + "\n")
     else:
         print(f"llm-gate new: {message}", file=sys.stderr)
     return code
