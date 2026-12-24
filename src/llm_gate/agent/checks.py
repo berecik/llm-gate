@@ -46,7 +46,7 @@ from typing import Any
 import yaml
 
 from llm_gate.agent.permissions import Policy, allow_options
-from llm_gate.agent.procgroup import start_group
+from llm_gate.agent.procgroup import start_group, stop_group
 from llm_gate.agent.tools import _cap, _kill, _shell, child_env
 from llm_gate.limits import amount
 
@@ -222,6 +222,7 @@ def run_check(
         return CheckResult(check.name, check.command, "error", output=str(exc))
     try:
         out, _ = proc.communicate(timeout=timeout)
+        stop_group(proc)  # what it left in the background
     except subprocess.TimeoutExpired:
         out = _kill(proc)
         text = _cap(out.decode("utf-8", errors="replace"), output_chars)

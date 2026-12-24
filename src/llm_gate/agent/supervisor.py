@@ -487,8 +487,8 @@ Runner = Callable[[list[str], str, Path, dict[str, str], float], tuple[int, str,
 def run_child(
     argv: list[str], stdin: str, cwd: Path, env: dict[str, str], timeout: float
 ) -> tuple[int, str, str]:
-    """Run a child to its end or until ``timeout`` (then its whole process
-    group is stopped and :class:`subprocess.TimeoutExpired` raised)."""
+    """Run a child to its end or until ``timeout`` (then all it started is
+    stopped and :class:`subprocess.TimeoutExpired` raised)."""
     return run_group(argv, stdin, cwd, env, timeout)
 
 

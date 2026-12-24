@@ -558,6 +558,7 @@ def _bash(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     timed_out = False
     try:
         out, _ = proc.communicate(timeout=timeout)
+        stop_group(proc)  # what it left in the background
     except subprocess.TimeoutExpired:
         timed_out = True
         out = _kill(proc)
@@ -588,7 +589,7 @@ def _bash(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
 
 
 def _kill(proc: subprocess.Popen[bytes]) -> bytes:
-    """Stop a command with its process group; what it had written."""
+    """Stop a command with all it started; what it had written."""
     stop_group(proc)
     return drain(proc)
 
@@ -806,7 +807,8 @@ def all_tools(*, knowledge: bool = True) -> dict[str, Tool]:
         Tool(
             "bash",
             "Run a shell command in the project root (each call starts there). "
-            "Returns output and exit code. Use for tests, linters, git status.",
+            "Returns output and exit code. Use for tests, linters, git status. "
+            "Its background processes are stopped when it ends.",
             {
                 "command": _S,
                 "timeout": {**_I, "description": "seconds (default 120)"},

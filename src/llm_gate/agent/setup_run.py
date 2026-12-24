@@ -32,7 +32,7 @@ import yaml
 from llm_gate import paths
 from llm_gate.agent import setup_macos, shellparse
 from llm_gate.agent.permissions import Policy, RuleSet
-from llm_gate.agent.procgroup import start_group
+from llm_gate.agent.procgroup import start_group, stop_group
 from llm_gate.agent.spec import SetupStep
 from llm_gate.agent.tools import _cap, _kill, _shell, child_env
 from llm_gate.config import PACKAGE_DEFAULTS
@@ -275,6 +275,7 @@ def _execute(
     timed_out = False
     try:
         out, _ = proc.communicate(timeout=timeout)
+        stop_group(proc)  # what it left in the background
     except subprocess.TimeoutExpired:
         timed_out = True
         out = _kill(proc)

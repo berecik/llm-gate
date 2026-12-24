@@ -56,6 +56,9 @@ check .` with `[tool.ruff]`, `mypy` with `[tool.mypy]`, `pytest -q` with
 `go.mod` (`go vet ./...`, `go test ./...`). A project without checks is
 judged by the worker finishing its task.
 
+What a check leaves running, such as a server that a test did not stop, is
+stopped when the check ends ([CODING-AGENT.md](CODING-AGENT.md) §2).
+
 Checks go through the **same permission policy** as the agent's `bash` tool
 ([CODING-AGENT.md](CODING-AGENT.md) §3). Nobody is asked during a cascade, so a
 check the rules do not allow is *refused* — reported, not run — and counts as
@@ -247,8 +250,9 @@ command line; `nan`, `inf` or a negative number is a usage error (exit code 2).
   limits; `supervisor.subscription_daily_calls` caps how many the cascade may
   make in a day. `total_cost_usd` from Claude Code is recorded as
   `usd_notional` (what the same call would cost on the API), not as spend.
-* A run killed with **SIGKILL** cannot stop its `claude` or its commands: they go
-  on to their own end. The call is counted all the same.
+* A run killed with **SIGKILL** leaves no result. On Linux its `claude` and its
+  commands are stopped all the same; on macOS they go on to their own end. The
+  call is counted either way.
 * Settings that Claude Code always loads (managed settings) still apply.
 * A level-2 run that edits the worktree also runs the project's checks, which
   run the project's code with your rights.

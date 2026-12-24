@@ -134,6 +134,9 @@ def run(
             pass
         raw, _ = proc.communicate()
         timed_out = True
+    except BaseException:  # Ctrl-C does not reach a session of its own
+        proc.kill()  # the process namespace ends with it
+        raise
     text = raw.decode("utf-8", "replace")
     if len(text) > output_limit:
         text = "…(truncated)…\n" + text[-output_limit:]

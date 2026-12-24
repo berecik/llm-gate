@@ -116,11 +116,26 @@ inside a string are unpacked; tool calls that a model writes as
 `<tool_call>{…}</tool_call>` text are read too.
 
 `bash` never keeps state between calls (each starts in the root), never
-outlives the task's time limit, stops the whole process group on a timeout or
-Ctrl-C (SIGTERM, SIGKILL after at most 5 s), keeps the head and tail of long
+outlives the task's time limit, keeps the head and tail of long
 output, and does not pass the gate
 token or Claude/OpenAI API keys to the command. `PAGER` and `GIT_PAGER` are
 `cat`; git never prompts.
+
+**Nothing a command started outlives it.** This holds for `bash`, the checks,
+setup commands and `claude`, after a normal end, a timeout and Ctrl-C: what is
+left gets SIGTERM, and SIGKILL after at most 5 s. So a server started with `&`
+is gone in the next `bash` call: start it and use it in one command, or keep it
+running yourself outside the agent.
+
+* On Linux each command runs under a small process of llm-gate's own (named
+  `llm-gate-run`), which finds every descendant, also one that left the process
+  group or whose parent has ended (the server behind `go run`), and which ends them
+  when llm-gate itself is killed, SIGKILL included.
+* On macOS it is the process group only: a process that starts a session of its
+  own (`setsid`) stays, and so does everything after a SIGKILL of llm-gate.
+* Not stopped anywhere: what another service starts on request (`systemd-run`,
+  `docker run -d`), processes of another user (`sudo`), and what is left when a
+  command kills `llm-gate-run` itself with SIGKILL.
 
 `search_knowledge` asks the gate (`POST /v1/rag/search`); when the gate does
 not answer it reads the local knowledge store directly (if `rag.yaml` enables

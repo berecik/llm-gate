@@ -1,28 +1,40 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Child processes in their own process group, and one rule to stop them.
+"""Commands that leave no process behind, and one rule to stop them.
 
-Whoever starts a child with :func:`start_group` stops it with
-:func:`stop_group`: signal the whole group politely, wait at most
-:data:`GRACE_S`, SIGKILL what is left, reap. No step waits without a bound, so
-a process that ignores the polite signal cannot outlive a deadline.
+Whoever starts a child with :func:`start_group` ends it with
+:func:`stop_group`, also after a normal end: signal all it started politely,
+wait at most :data:`GRACE_S`, SIGKILL what is left, reap. No step waits without
+a bound, so a process that ignores the polite signal cannot outlive a deadline.
+
+On Linux "all it started" is every descendant, in whatever session: the command
+runs under :mod:`.warden`, which also ends it when this process dies.
+Elsewhere (macOS) it is the process group: a child that calls ``setsid`` is not
+found, and SIGKILL of this process leaves the children behind.
 
 A group of its own also misses the signals its parent gets. A command that runs
 such children does so inside :func:`orderly_stop`, which makes SIGTERM and
 SIGHUP the same ``KeyboardInterrupt`` as Ctrl-C, so that every ``except`` that
-stops a group works for them too. Only SIGKILL leaves the children behind.
+stops a group works for them too.
 """
 
 from __future__ import annotations
 
+import errno
+import json
 import os
+import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
+import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+
+from llm_gate.agent import warden
 
 #: How long a group may take to end after the polite signal.
 GRACE_S = 5.0
@@ -33,6 +45,7 @@ SAME_STOP_S = 10.0
 
 _lock = threading.Lock()
 _live: set[subprocess.Popen[Any]] = set()  # groups that were started and not yet seen to end
+_wardens: weakref.WeakSet[subprocess.Popen[Any]] = weakref.WeakSet()  # run by .warden
 _closed = 0  # > 0: no group may start (all_stopped)
 _held = 0  # > 0: a signal waits (main thread only, as signal handlers are)
 _pending = ""
@@ -130,16 +143,52 @@ def all_stopped() -> Iterator[None]:
             _closed -= 1
 
 
+def _has_warden() -> bool:
+    return sys.platform == "linux" and bool(sys.executable)
+
+
+def _find(program: str, cwd: Any, env: dict[str, str] | None) -> None:
+    """The error ``Popen`` raises for a program that cannot be started: under
+    the warden it would only be an exit code."""
+    path = os.path.join(cwd or "", program) if os.sep in program else program
+    if shutil.which(path, path=(os.environ if env is None else env).get("PATH", os.defpath)):
+        return
+    code = errno.EACCES if os.sep in program and os.path.exists(path) else errno.ENOENT
+    raise OSError(code, os.strerror(code), program)
+
+
+def _popen(argv: list[str], **kw: Any) -> subprocess.Popen[Any]:
+    if not _has_warden():
+        return subprocess.Popen(argv, start_new_session=True, **kw)
+    _find(argv[0], kw.get("cwd"), kw.get("env"))
+    fd = os.memfd_create("command")
+    try:
+        with open(fd, "w", encoding="utf-8", closefd=False) as f:
+            env = os.environ if kw.get("env") is None else kw["env"]
+            json.dump({"argv": argv, "lc_ctype": env.get("LC_CTYPE")}, f)
+        os.lseek(fd, 0, os.SEEK_SET)
+        own = [sys.executable, "-I", "-S", os.path.abspath(warden.__file__)]
+        own += [str(GRACE_S), str(os.getpid()), str(fd)]
+        proc = subprocess.Popen(own, start_new_session=True, pass_fds=(fd,), **kw)
+    finally:
+        os.close(fd)
+    proc.args = argv
+    _wardens.add(proc)
+    return proc
+
+
 def start_group(argv: list[str], **kw: Any) -> subprocess.Popen[Any]:
-    """``Popen`` in a process group of its own. A signal that comes while the
-    child is being started stops it: no child is left that nobody knows."""
+    """``Popen`` for a command that :func:`stop_group` can end with all it
+    started. A signal that comes while the child is being started stops it: no
+    child is left that nobody knows. The calling thread must outlive the
+    command: to the kernel it is the parent."""
     proc: subprocess.Popen[Any] | None = None
     try:
         with signals_held(), _lock:
             if _closed:
                 raise KeyboardInterrupt("stopping")
             _live.difference_update([p for p in _live if p.returncode is not None])
-            proc = subprocess.Popen(argv, start_new_session=True, **kw)
+            proc = _popen(argv, **kw)
             _live.add(proc)
     except BaseException:
         if proc is not None:
@@ -161,17 +210,27 @@ def _signal_group(pid: int, sig: int) -> bool:
 
 
 def stop_group(proc: subprocess.Popen[Any], sig: int = signal.SIGTERM) -> None:
-    """End ``proc`` and its whole process group, in bounded time. The group is
-    killed even when the wait is interrupted (a second Ctrl-C)."""
-    alive = _signal_group(proc.pid, sig)
-    end = time.monotonic() + GRACE_S
+    """End ``proc`` and all it started, in bounded time; after a normal end,
+    what it left in the background. It is killed even when the wait is
+    interrupted (a second Ctrl-C)."""
+    guarded = proc in _wardens
+    if guarded and proc.returncode is not None:
+        return  # the warden ends last
+    alive = _signal_group(proc.pid, sig)  # a warden is alone in its group and passes it on
+    end = time.monotonic() + GRACE_S + (REAP_S if guarded else 0)  # the warden kills by itself
     try:
         while alive and time.monotonic() < end:
             time.sleep(0.02)
             proc.poll()  # an unreaped leader would keep the group in existence
             alive = _signal_group(proc.pid, 0)
     finally:
-        if alive:
+        if alive and guarded:
+            _signal_group(proc.pid, warden.KILL_NOW)
+            try:
+                proc.wait(timeout=REAP_S)
+            except subprocess.TimeoutExpired:  # it hangs: do its work
+                warden.signal_all(proc.pid, signal.SIGKILL)
+        if alive and proc.returncode is None:
             _signal_group(proc.pid, signal.SIGKILL)
         try:
             proc.wait(timeout=REAP_S)
@@ -204,8 +263,8 @@ def run_group(
     argv: list[str], stdin: str, cwd: Path, env: dict[str, str], timeout: float
 ) -> tuple[int, str, str]:
     """Run a child to its end or until ``timeout`` (then
-    :class:`subprocess.TimeoutExpired` is raised). Nothing of its process group
-    outlives the call, whichever way it ends."""
+    :class:`subprocess.TimeoutExpired` is raised). Nothing it started outlives
+    the call, whichever way it ends."""
     proc = start_group(
         argv,
         cwd=cwd,
@@ -223,5 +282,5 @@ def run_group(
         finally:
             close_pipes(proc)
         raise
-    _signal_group(proc.pid, signal.SIGKILL)  # what it left in the background
+    stop_group(proc)  # what it left in the background
     return proc.returncode, out or "", err or ""

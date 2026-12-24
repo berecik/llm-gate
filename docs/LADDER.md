@@ -297,7 +297,7 @@ stash and current branch are not touched; nothing is pushed.
    `ladder.deadline_grace_s`. If that round finishes the task, it counts.
    Otherwise the task is dropped: its change is in the result (`diff` of the
    task), not in the project. An open model call is cut off, and running checks,
-   commands and `claude` are stopped with their process groups.
+   commands and `claude` are stopped with all they started.
 3. The final checks run on what was integrated, bounded by their own
    `timeout_s` only.
 4. The review is skipped. The result is valid, and so is the branch.
@@ -384,6 +384,4 @@ checkout, the stop of a hanging model call, check, command and `claude`, and the
 protected files. **Not verified**: a real night. That means real models and the
 real `claude` at the deadline, the unit files above, a machine that sleeps in
 between (the clock used here stands still meanwhile, so the deadline comes
-late), and whether the default grace fits your models. One gap is known: a
-process started by a check or command that ignores SIGTERM can outlive the stop
-and hold the ladder until it ends.
+late), and whether the default grace fits your models.

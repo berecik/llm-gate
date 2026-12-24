@@ -214,7 +214,7 @@ network, and writes only in the project (not its `.git` and `.llm-gate`) and
 the package cache; home folders, other disks and shared temporary folders
 cannot be read. It differs from bubblewrap in three ways: the rest of the
 system stays readable, a process that a command leaves in the background is
-not stopped with it, and the keychain service is out of reach, which a tool
+stopped with it only while it stays in the command's process group, and the keychain service is out of reach, which a tool
 that checks certificates through it may not survive. Apple marks `sandbox-exec`
 as deprecated and does not support profiles of others; an update of macOS may
 break it. When it is missing, setup is refused as it is without bubblewrap.

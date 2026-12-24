@@ -129,11 +129,18 @@ def test_a_killed_call_is_counted(tmp_path: Path, sig: signal.Signals) -> None:
     assert begin(tmp_path).wait(timeout=30) == 0  # refused: the cap is 1
     assert log.read_text().count("start") == 1
     group = int(log.read_text().split()[1])
-    if sig == signal.SIGKILL:  # nobody can clean up after that one
+    if sig == signal.SIGKILL and sys.platform != "linux":  # nobody can clean up after that one
         os.killpg(group, signal.SIGKILL)
-    else:
-        with pytest.raises(ProcessLookupError):
+        return
+
+    def gone() -> bool:
+        try:
             os.killpg(group, 0)
+        except ProcessLookupError:
+            return True
+        return False
+
+    until(gone)
 
 
 def test_only_calls_that_did_work_use_the_allowance(tmp_path: Path) -> None:
