@@ -51,6 +51,7 @@ from llm_gate.agent.artifacts import (
 )
 from llm_gate.agent.cascade import (
     CASCADE_EXIT,
+    RAN_OUT,
     Cascade,
     CascadeConfig,
     LocalWorker,
@@ -106,6 +107,8 @@ _CHECK_TIMEOUT_S = 900
 #: Characters of a test run that are read for its counts.
 _GATE_OUTPUT = 200_000
 _USABLE = ("ok", "unreviewed")
+_MEND = "the whole judge"
+_CONTRACTS = "the contracts"
 #: Characters of a worker's last reply, and of each failing check, in the result.
 _FOUND_CHARS = 1500
 
@@ -231,25 +234,32 @@ PROJECT_RULES = (
 )
 
 
-def judge_gate(
-    root: Path, spec: ProjectSpec, run: Callable[[list[Check]], list[CheckResult]]
-) -> list[str]:
-    """What is wrong with the judge, before anything is built; ``[]`` = good."""
+def contract_problems(root: Path, spec: ProjectSpec) -> list[str]:
+    """The contracts that are missing, empty or cannot be parsed."""
     out = []
-    makefile = root / "Makefile"
-    text = makefile.read_text(encoding="utf-8", errors="replace") if makefile.is_file() else ""
-    targets = set(_MAKE_TARGET.findall(text))
-    if gone := [t for t in ("check", "smoke", "acceptance") if t not in targets]:
-        return [f"the root Makefile has no target {', '.join(gone)}"]
     for c in spec.contracts:
         p = root / c.path
         if not p.is_file() or not p.read_text(encoding="utf-8", errors="replace").strip():
             out.append(f"the contract {c.path} is missing or empty")
         elif p.suffix in (".yaml", ".yml", ".json"):
             try:
-                yaml.safe_load(p.read_text(encoding="utf-8"))
-            except (yaml.YAMLError, UnicodeDecodeError) as exc:
+                text = p.read_text(encoding="utf-8")
+                json.loads(text) if p.suffix == ".json" else yaml.safe_load(text)
+            except (yaml.YAMLError, ValueError) as exc:  # ValueError: JSON, UTF-8, a date
                 out.append(f"the contract {c.path} cannot be read: {str(exc)[:300]}")
+    return out
+
+
+def judge_gate(
+    root: Path, spec: ProjectSpec, run: Callable[[list[Check]], list[CheckResult]]
+) -> list[str]:
+    """What is wrong with the judge, before anything is built; ``[]`` = good."""
+    makefile = root / "Makefile"
+    text = makefile.read_text(encoding="utf-8", errors="replace") if makefile.is_file() else ""
+    targets = set(_MAKE_TARGET.findall(text))
+    if gone := [t for t in ("check", "smoke", "acceptance") if t not in targets]:
+        return [f"the root Makefile has no target {', '.join(gone)}"]
+    out = contract_problems(root, spec)
     tests = "\n".join(
         p.read_text(encoding="utf-8", errors="replace")
         for p in sorted((root / "acceptance").rglob("*"))
@@ -344,10 +354,12 @@ same formatter rewrite the same files and does nothing else; both leave .llm-gat
             """\
 Smoke tests: for every service at least one real test that it starts (or loads) and answers. \
 `make check` and `make smoke` must pass once they are written. Change the generated code \
-only as far as that needs. A test that starts a service waits at most 10 seconds for it to \
-answer and fails at once when its process has ended: the tests are run many times.""",
+only as far as that needs. When a service has no program yet, writing one is part of this \
+job: the smallest program that starts and answers its health path (a command-line tool: \
+prints its help), and no feature. A test that starts a service waits at most 10 seconds for \
+it to answer and fails at once when its process has ended: the tests are run many times.""",
         ),
-        ("the contracts", f"The contracts between the services: {contracts}."),
+        (_CONTRACTS, f"The contracts between the services: {contracts}."),
         (
             "the acceptance tests",
             f"""\
@@ -364,7 +376,7 @@ server of its own, gets the status, a header and the body back through them, and
 server also when it fails: with a server left open the test run never ends.""",
         ),
     ]
-    return [p for p in parts if contracts or p[0] != "the contracts"]
+    return [p for p in parts if contracts or p[0] != _CONTRACTS]
 
 
 def _judge_text(spec: ProjectSpec, what: str) -> str:
@@ -382,10 +394,31 @@ is expected: names, paths, status codes, the command that starts each service.
 {_INSTALLED}"""
 
 
-def judge_job(spec: ProjectSpec) -> str:
-    """All of the judge in one task: to mend what is there."""
-    parts = "\n".join(f"{n}. {p}" for n, (_, p) in enumerate(_judge_parts(spec), 1))
-    return _judge_text(spec, f"Write:\n{parts}")
+def mend_job(spec: ProjectSpec, problems: list[str]) -> str:
+    """What the gate found, and only that. With the instructions of every part a
+    local model mended the one problem and then wrote all parts again."""
+    contracts = ", ".join(c.path for c in spec.contracts)
+    wrong = "\n".join(f"- {p}" for p in problems)
+    between = f"- The contracts between the services: {contracts}.\n" if contracts else ""
+    return _judge_text(
+        spec,
+        f"""\
+Other agents have written these files already, and this is wrong:
+{wrong}
+
+Fix only these problems and change nothing else: the files were written by earlier parts and \
+are otherwise right. Do not rewrite, extend or tidy them. A part that is missing \
+and not named above is not yours to write. When the problems are gone, stop.
+
+What the parts are, so that a fix keeps to it:
+- The root Makefile: `check` (formatters, linters, type checkers, unit and smoke tests), \
+`smoke` and `acceptance`, all .PHONY. No target hides an exit code or a test runner's summary.
+- The smoke tests: for every service at least one real test that it starts and answers. \
+`make check` and `make smoke` pass now.
+{between}- The acceptance tests in acceptance/, run by `make acceptance` only: they look at the \
+project from outside and do not import its code, every test's name holds the id of its \
+feature, and they run and FAIL now, because nothing is built.""",
+    )
 
 
 def judge_steps(spec: ProjectSpec) -> list[str]:
@@ -1156,9 +1189,52 @@ class Generator:
         finally:
             tree.remove()
 
+    def unfinished(self, res: Mapping[str, Any], stage: Stage, part: str) -> bool:
+        """Did this judge cascade fail only because its worker ran out of steps
+        or time, and leave a change? Then the gate decides, not the worker's
+        last word. What Claude was asked about is never taken this way."""
+        end = res["chain_end"]
+        cut = end["cut"] or {}
+        # A run kept local, by its options or by the project's class: nothing leaves
+        # when the gate judges. Not a budget cut, a missing supervisor, a lost gate or slot.
+        local = cut.get("kind") in ("local_only", "privacy")
+        bounds = local or end["reason"] in ("round limit", "time limit")
+        stop = next((h["verdict"] for h in reversed(res["levels"]) if h["role"] == "worker"), "")
+        if (
+            res["status"] != "failed"
+            or not res["diff"].strip()
+            or res["supervisor_calls"]
+            or stop not in RAN_OUT
+            or not bounds
+        ):
+            return False
+        note = (
+            f"{part}: not finished by its worker ({RAN_OUT[stop]}, {res['rounds']} round(s)); "
+            "its work was taken as it is and judged by the gate"
+        )
+        self.notices.append(note)
+        self.say(f"      {note}")
+        stage.status = "unreviewed"
+        stage.detail = stage.detail or str(cut.get("why") or "")
+        return True
+
+    def judge_part(self, name: str, job: str, stage: Stage) -> bool:
+        """One cascade of the judge; False = its change was not taken."""
+        res = self.cascade(job, stage, judged=False, task=name)
+        rules = any(f["path"].startswith(".llm-gate/") for f in res["files_changed"])
+        if res["status"] not in (*_USABLE, "no_change") and (
+            rules or not self.unfinished(res, stage, name)
+        ):
+            raise StageError(f"the judge could not be written: {res['error']}")
+        if rules:
+            return False
+        self.take(res)
+        return True
+
     def write_judge(self, stage: Stage, problems: list[str]) -> None:
-        """The first round writes the parts one by one; a later one mends the
-        whole. A resumed run does the parts again unless the last one is there."""
+        """The first round writes the parts one by one; a later one mends what
+        the gate found. A resumed run does the parts again unless the last one is
+        there. A contract that cannot be read is mended before the next part."""
         steps = []
         if not any((self.root / "acceptance").glob("*")):
             names = [name for name, _ in _judge_parts(self.spec)]
@@ -1166,22 +1242,24 @@ class Generator:
         for _ in range(self.cfg.judge_rounds):
             if self.remaining() <= 0:
                 break
-            refused = False
-            for name, job in list(steps) or [("the whole judge", judge_job(self.spec))]:
-                if problems:
+            if not steps:
+                problems = problems or self.gate()
+            taken = True
+            for name, job in list(steps) or [(_MEND, mend_job(self.spec, problems))]:
+                if steps and problems:
                     job += "\n\nSome of it is there already, but this is wrong:\n" + "\n".join(
                         f"- {p}" for p in problems
                     )
-                res = self.cascade(job, stage, judged=False, task=name)
-                if res["status"] not in (*_USABLE, "no_change"):
-                    raise StageError(f"the judge could not be written: {res['error']}")
-                if any(f["path"].startswith(".llm-gate/") for f in res["files_changed"]):
-                    problems = ["the change touched .llm-gate/, so none of it was taken"]
-                    refused = True
+                taken = self.judge_part(name, job, stage)
+                if not taken:
+                    note = "the change touched .llm-gate/, so none of it was taken"
+                    problems = [note, *(p for p in problems if p != note)]
                     break
-                self.take(res)
                 steps = steps[1:]
-            if refused:
+                if name == _CONTRACTS and (bad := contract_problems(self.root, self.spec)):
+                    # Once; what is still wrong then, the gate reports.
+                    self.judge_part(name, mend_job(self.spec, bad), stage)
+            if not taken:
                 continue
             problems = self.formatted(stage)
             if not problems:

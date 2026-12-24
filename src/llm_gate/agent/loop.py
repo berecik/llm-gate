@@ -23,8 +23,10 @@ a GPU slot that another job took (``slot_lost``), or Ctrl-C (``interrupted``).
   to :meth:`Events.ask` when interactive and is refused when headless; every
   refusal is kept in :attr:`Agent.refused`.
 * **Context.** Before each request the size is estimated; above
-  ``compact_at`` of ``context_tokens`` the oldest tool results (all but the
-  last ``keep_tool_results``) are shortened to one line.
+  ``compact_at`` of ``context_tokens`` the oldest tool results (never the last
+  ``keep_tool_results``) are shortened to one line, then the long arguments of
+  the calls before those, until ``compact_to`` is reached: every compaction
+  costs the model server its prompt cache, so it must not run at every step.
 """
 
 from __future__ import annotations
@@ -79,6 +81,7 @@ STOP_REASONS = (
 _TEXT_CALL = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
 _CONTEXT_ERR = re.compile(r"context|too long|too many tokens|exceed", re.IGNORECASE)
 _TEXT_IDS = itertools.count(1)
+_LONG_ARGUMENT = 400  # characters of one argument that compaction leaves alone
 NUDGE = (
     "Your last reply was empty. Either call a tool to continue the task, or reply "
     "with a short summary of what you did."
@@ -257,27 +260,44 @@ class Agent:
         self._log_new()
 
     # -- context -----------------------------------------------------------------------
-    def estimate_tokens(self) -> int:
+    def _size(self) -> int:
         size = sum(len(json.dumps(m, ensure_ascii=False)) for m in self.messages)
-        size += sum(len(json.dumps(t.schema())) for t in self.tools.values())
-        return int(size / CHARS_PER_TOKEN)
+        return size + sum(len(json.dumps(t.schema())) for t in self.tools.values())
+
+    def estimate_tokens(self) -> int:
+        return int(self._size() / CHARS_PER_TOKEN)
 
     def compact(self, *, force: bool = False) -> tuple[int, int]:
-        """Shorten old tool results (and, forced, old long replies). Returns
-        (messages shortened, characters saved)."""
-        keep = 2 if force else max(0, self.settings.limits.keep_tool_results)
+        """Shorten old tool results, then the long arguments of old tool calls,
+        oldest first, until the context is down to ``compact_to``. Forced: all
+        of them, and old long replies. Returns (messages shortened, characters
+        saved)."""
+        limits = self.settings.limits
+        keep = 2 if force else max(0, limits.keep_tool_results)
+        share = min(limits.compact_to, limits.compact_at)
+        target = 0 if force else limits.context_tokens * share * CHARS_PER_TOKEN
+        size = self._size()
         tool_idx = [i for i, m in enumerate(self.messages) if m.get("role") == "tool"]
         old = tool_idx[: max(0, len(tool_idx) - keep)]
+        # The calls whose results are all old: those before the call that the
+        # first kept result answers.
+        first_kept = tool_idx[len(old)] if len(old) < len(tool_idx) else len(self.messages)
+        calls = [i for i, m in enumerate(self.messages[:first_kept]) if m.get("tool_calls")][:-1]
         n, saved = 0, 0
-        for i in old:
-            content = str(self.messages[i].get("content") or "")
-            if len(content) <= 240 or content.startswith("[compacted"):
+        for i in (*old, *calls):
+            if size <= target:
+                break
+            m = self.messages[i]
+            short = _short_result(m) if m.get("role") == "tool" else _short_calls(m)
+            less = len(json.dumps(m, ensure_ascii=False)) - len(
+                json.dumps(short, ensure_ascii=False)
+            )
+            if less <= 0:
                 continue
-            first = content.strip().splitlines()[0][:120] if content.strip() else ""
-            stub = f"[compacted: an earlier result of {len(content)} characters; began: {first}]"
-            self.messages[i] = {**self.messages[i], "content": stub}
+            self.messages[i] = short
             n += 1
-            saved += len(content) - len(stub)
+            saved += less
+            size -= less
         if force:
             last_user = max(
                 (i for i, m in enumerate(self.messages) if m.get("role") == "user"), default=0
@@ -298,7 +318,7 @@ class Agent:
             return
         n, _ = self.compact()
         if n:
-            self.events.notice(f"compacted {n} old tool result(s) to fit the context")
+            self.events.notice(f"compacted {n} old message(s) to fit the context")
         if self.estimate_tokens() > budget * 0.95:
             n, _ = self.compact(force=True)
             if n:
@@ -602,6 +622,38 @@ class Agent:
                 "seconds": round(comp.seconds, 3),
             }
         )
+
+
+def _short_result(m: dict[str, Any]) -> dict[str, Any]:
+    content = str(m.get("content") or "")
+    if len(content) <= 240 or content.startswith("[compacted"):
+        return m
+    first = content.strip().splitlines()[0][:120] if content.strip() else ""
+    stub = f"[compacted: an earlier result of {len(content)} characters; began: {first}]"
+    return {**m, "content": stub}
+
+
+def _short_calls(m: dict[str, Any]) -> dict[str, Any]:
+    """The message with the long arguments of its calls shortened: what was
+    written is in the file. The arguments stay JSON."""
+
+    def short(text: str) -> str:
+        if len(text) <= _LONG_ARGUMENT:
+            return text
+        return f"[compacted: {len(text)} characters of an earlier call; began: {text[:80]}]"
+
+    calls = []
+    for call in m["tool_calls"]:
+        fn = call["function"]
+        try:
+            args = json.loads(fn["arguments"])
+        except ValueError:
+            args = None
+        if isinstance(args, dict) and len(fn["arguments"]) > _LONG_ARGUMENT:
+            arguments = json.dumps(map_strings(args, short), ensure_ascii=False)
+            call = {**call, "function": {**fn, "arguments": arguments}}
+        calls.append(call)
+    return {**m, "tool_calls": calls}
 
 
 def _parse_args(raw: str) -> tuple[dict[str, Any], str]:

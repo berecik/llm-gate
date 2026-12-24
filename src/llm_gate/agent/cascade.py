@@ -107,6 +107,11 @@ CASCADE_EXIT = {
     "interrupted": 130,
 }
 
+#: Why a chain ended whose local rounds are used up.
+LOCAL_FAILED = "local levels could not make the checks pass"
+#: A worker's stop reason when it ran out of its own bounds, in words.
+RAN_OUT = {"max_steps": "steps ran out", "time_limit": "time ran out"}
+
 #: Risk areas: a change touching one of these (by path, or by a line it adds
 #: or removes) is reviewed at level 3 although its checks pass.
 DEFAULT_RISK: dict[str, dict[str, list[str]]] = {
@@ -1222,13 +1227,13 @@ class Cascade:
                 if not may_ask():
                     raise _End(
                         level,
-                        "local levels could not make the checks pass",
+                        LOCAL_FAILED,
                         cut_reason("a local-only run (--local-only, or an MCP worker tool)"),
                     )
                 if st.supervisor_calls >= cfg.max_supervisor_calls:
                     raise _End(
                         level,
-                        "local levels could not make the checks pass",
+                        LOCAL_FAILED,
                         {"kind": "rounds", "why": "max_supervisor_calls reached"},
                     )
                 diff, _ = wt.diff()
@@ -1247,9 +1252,7 @@ class Cascade:
                     ),
                 )
                 if not v.available:
-                    raise _End(
-                        level, "local levels could not make the checks pass", unavailable_cut(v)
-                    )
+                    raise _End(level, LOCAL_FAILED, unavailable_cut(v))
                 after = checks_now() if cfg.level2_edit else results
                 st.last_checks = after
                 if v.outcome == "approve" and (all_pass(after) if checks else True):
@@ -1315,7 +1318,13 @@ class Cascade:
         else:
             status = "ok"
         code = CASCADE_EXIT[status]
-        chain_end = {"level": end.level, "reason": end.reason, "cut": end.cut}
+        reason = end.reason
+        if reason == LOCAL_FAILED and not checks:  # there was nothing to make pass
+            reason = f"the worker did not finish in {st.rounds} round(s): " + RAN_OUT.get(
+                st.last_stop, f"it stopped with {st.last_stop}"
+            )
+            error = reason if error == end.reason else error
+        chain_end = {"level": end.level, "reason": reason, "cut": end.cut}
         hops = [r for r in _read_trace(trace) if r.get("type") == "hop"]
         rec_end = trace.write(
             {

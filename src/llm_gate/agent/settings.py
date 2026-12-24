@@ -271,6 +271,7 @@ class Limits:
     max_wall_s: float = 1800.0
     context_tokens: int = 32768
     compact_at: float = 0.75
+    compact_to: float = 0.5
     keep_tool_results: int = 6
     max_output_tokens: int = 8192
     stream_retries: int = 1

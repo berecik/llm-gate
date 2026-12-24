@@ -355,6 +355,41 @@ def test_compaction_keeps_recent_results(root: Path) -> None:
     assert any("compacted" in x for x in ev.notices)
 
 
+def _long_session(root: Path, **limits: Any) -> tuple[int, list[int]]:
+    """80 steps that write files and read them in turn, with the shipped limits:
+    how often it compacted, and the steps at which a recent result or call was
+    not whole."""
+    steps, keep = 80, 6
+    lost: list[int] = []
+
+    def respond(body: dict[str, Any], k: int) -> Reply:
+        got = [m["content"] for m in body["messages"] if m["role"] == "tool"]
+        calls = [c for m in body["messages"] for c in m.get("tool_calls", [])]
+        args = [json.loads(c["function"]["arguments"]) for c in calls]
+        recent = [*got[-keep:], *(str(a) for a in args[-keep:])]
+        lost.extend(k for x in recent if "[compacted" in x)
+        if k >= steps:
+            return text("done")
+        if k % 2:
+            return tools(("read", {"path": f"f{k - 1}.txt"}))
+        return tools(("write", {"path": f"f{k}.txt", "content": f"line {k}\n" * 300}))
+
+    ev = Recorder()
+    with FakeModel(respond) as fake:
+        agent = make_agent(fake, root, events=ev, max_steps=steps + 1, **limits)
+        assert agent.run("go").stop_reason == "done"
+    return sum("compacted" in x for x in ev.notices), lost
+
+
+def test_a_long_session_is_compacted_rarely(root: Path) -> None:
+    """What was written fills the context as well as what was read, and without a
+    lower mark nearly every step had to compact again."""
+    rarely, lost = _long_session(root)
+    often, _ = _long_session(root, compact_to=0.75)
+    assert (root / "f0.txt").read_text() == "line 0\n" * 300  # the call ran whole
+    assert lost == [] and 1 <= rarely <= 10 and often >= 4 * rarely, (rarely, often)
+
+
 def test_context_full_stops(root: Path) -> None:
     with FakeModel([text("never")]) as fake:
         agent = make_agent(fake, root, context_tokens=50)

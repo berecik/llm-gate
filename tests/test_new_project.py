@@ -30,11 +30,13 @@ from llm_gate.agent.generate import (
     GenerateResult,
     Generator,
     NewConfig,
+    contract_problems,
     count_tests,
     docs_problems,
     judge_gate,
     judge_steps,
     leftovers,
+    mend_job,
     only_layout,
     protected_paths,
     read_state,
@@ -477,6 +479,158 @@ def test_a_judge_part_that_touches_the_rules_is_done_again(tmp_path: Path) -> No
         j[j.index("part ") :][:9] for j in jobs
     ]
     assert "none of it was taken" in jobs[2]
+
+
+# A worker that runs out of steps: it writes, and never says that it is done.
+def unfinished(
+    tmp_path: Path, write: Callable[[str], dict[str, str]], privacy: str = "private", **kw: Any
+) -> tuple[dict[str, Any], list[str]]:
+    """``--local-only`` with two steps a round. ``write`` gets the judge's job and
+    says what its worker writes; ``{}`` = it says it is done. Returns the jobs too."""
+    jobs: list[str] = []
+
+    def answer(body: dict[str, Any], idx: int) -> Reply:
+        users = [m["content"] for m in body["messages"] if m["role"] == "user"]
+        job = next((u for u in users if JUDGE in u), "")
+        if not job:
+            return CLI(body, idx)
+        if job not in jobs:
+            jobs.append(job)
+        content = write(job)
+        return files(**content) if content else text("Done.")
+
+    with FakeModel(answer) as fake:
+        spec = replace(spec_of("cli-tool"), privacy=privacy)
+        kw = {"local_only": True, "confirmed": True, **kw}
+        gen = generator(fake, tmp_path, spec, **kw)
+        gen.cascade_cfg = replace(gen.cascade_cfg, worker_max_steps=2)
+        return gen.run().data, jobs
+
+
+def part_of(job: str) -> dict[str, str]:
+    """What the job's worker has to write."""
+    if "Acceptance tests in the folder" in job:
+        return {p: c for p, c in CLI_JUDGE.items() if "acceptance/" in p}
+    if "\nSmoke tests: for every" in job:
+        return {p: c for p, c in CLI_JUDGE.items() if "smoke/" in p}
+    return {p: c for p, c in CLI_JUDGE.items() if "/test_" not in p or "tests/" in p}
+
+
+def test_the_gate_judges_work_its_worker_did_not_finish(tmp_path: Path) -> None:
+    r, jobs = unfinished(tmp_path, part_of)
+    judge = r["stages"][2]
+    assert r["error"] == "" and stages_done(tmp_path / "work" / "p") == list(STAGES), r
+    assert (judge["status"], r["status"]) == ("unreviewed", "unreviewed") and judge["detail"]
+    assert len(jobs) == 3 and {x["status"] for x in judge["runs"]} == {"failed"}
+    notes = [n for n in r["notices"] if "not finished by its worker (steps ran out" in n]
+    assert [n.split(":")[0] for n in notes] == [
+        "the root Makefile",
+        "the smoke tests",
+        "the acceptance tests",
+    ]
+
+
+def test_unfinished_work_that_is_wrong_is_mended(tmp_path: Path) -> None:
+    path, right = "acceptance/test_acceptance.py", True
+
+    def write(job: str) -> dict[str, str]:
+        if "Fix only these problems" not in job and path not in part_of(job):
+            return part_of(job)
+        if "Fix only these problems" in job and right:
+            return {path: CLI_ACCEPTANCE}
+        return {path: CLI_ACCEPTANCE.replace("f2", "x") + f"# {time.monotonic()}\n"}
+
+    r, jobs = unfinished(tmp_path, write)
+    assert r["error"] == "" and len(jobs) == 4, r
+    assert "- no acceptance test names the feature f2" in jobs[-1]
+    assert any(n.startswith("the whole judge: not finished") for n in r["notices"])
+    # Never right: the gate has the last word, within the same rounds.
+    right = False
+    r, _ = unfinished(tmp_path / "b", write)
+    assert by_stage(r)["judge"] == "failed" and "names the feature f2" in r["error"]
+    assert len(r["stages"][2]["runs"]) == 3 + NewConfig().judge_rounds - 1
+
+
+def test_unfinished_work_that_is_not_taken(tmp_path: Path) -> None:
+    ran_out = "the worker did not finish in 1 round(s): steps ran out"
+    # Nothing was written.
+    r, jobs = unfinished(tmp_path / "b", lambda job: {".llm-gate/x": "refused"})
+    assert by_stage(r)["judge"] == "failed" and ran_out in r["error"] and len(jobs) == 1
+    assert not any("not finished by its worker" in n for n in r["notices"])
+
+
+def test_unfinished_work_of_a_project_kept_local_by_its_class_is_taken(tmp_path: Path) -> None:
+    # A project that Claude may not see for its class ends with a privacy cut: the
+    # gate judges here, nothing leaves.
+    r, _ = unfinished(tmp_path, part_of, local_only=False)
+    assert r["stages"][2]["runs"][0]["chain_end"]["cut"]["kind"] == "privacy"
+    assert by_stage(r)["judge"] != "failed"
+    assert any("not finished by its worker" in n for n in r["notices"])
+
+
+def test_a_change_the_supervisor_rejected_is_not_taken(tmp_path: Path) -> None:
+    sup = FakeSup([Verdict("changes", changes=["start again"])] * 9)
+    r, _ = unfinished(
+        tmp_path,
+        lambda job: CLI_JUDGE,
+        "shareable",
+        local_only=False,
+        supervisors={"2": [sup], "3": [sup]},
+    )
+    (run,) = r["stages"][2]["runs"]
+    assert sup.calls and run["chain_end"]["reason"] == "round limit"
+    assert by_stage(r)["judge"] == "failed" and "could not be written" in r["error"]
+    assert not any("not finished by its worker" in n for n in r["notices"])
+    assert not (tmp_path / "work" / "p" / "Makefile").exists()
+
+
+def test_a_contract_is_parsed_before_the_next_part(tmp_path: Path) -> None:
+    good, path = API_JUDGE["contracts/todo.yaml"], "contracts/todo.yaml"
+    early = {p: c for p, c in API_JUDGE.items() if "acceptance/" not in p and p != path}
+    tries = [
+        files(**early),
+        text("Done."),
+        files(**{path: "openapi: 3.1.0\npaths: {/todos: [}\n"}),
+        files(**{path: good}),
+        files(**{"acceptance/test_acceptance.py": API_ACCEPTANCE}),
+    ]
+    with FakeModel(script(lambda: tries.pop(0), files(**{"api/server.py": API_BUILT}))) as fake:
+        r = go(fake, tmp_path, spec_of("todo-api"))
+        asked = [str(b["messages"][-1]["content"]) for b in fake.bodies]
+    assert r["error"] == "" and not tries, r
+    repair, after = [j for j in asked if JUDGE in j][-2:]
+    assert "contracts/todo.yaml cannot be read: while parsing" in repair and "line 2" in repair
+    assert "Fix only these problems" in repair and "This is part 4 of 4" in after
+
+
+def test_contracts_are_read_by_their_extension(tmp_path: Path) -> None:
+    spec = spec_of("todo-api")
+    for name, content, fault in (
+        ("a.yaml", "a: {b: 1}", ""),
+        ("a.yml", "a: [", "cannot be read"),
+        ("a.yaml", "when: 2026-13-45", "cannot be read"),
+        ("a.json", '{"a":\t1}', ""),
+        ("a.json", "a: 1", "cannot be read"),
+        ("a.proto", "message {", ""),
+        ("a.yaml", " \n", "missing or empty"),
+    ):
+        (tmp_path / name).write_text(content)
+        one = replace(spec, contracts=[replace(spec.contracts[0], path=name)])
+        found = contract_problems(tmp_path, one)
+        assert (len(found) == 1 and fault in found[0]) if fault else found == [], (name, found)
+
+
+def test_mending_names_the_problem_and_not_every_part() -> None:
+    spec = spec_of("todo-api")
+    job = mend_job(spec, ["the contract contracts/todo.yaml cannot be read"])
+    assert JUDGE in job and "- the contract contracts/todo.yaml cannot be read" in job
+    assert "Fix only these problems and change nothing else" in job
+    assert "- The contracts between the services: contracts/todo.yaml." in job
+    for words in ("Write only this", "add a .PHONY target `format`", "add one more test"):
+        assert any(words in part for part in judge_steps(spec)) and words not in job
+    smoke = judge_steps(spec)[1]
+    assert "When a service has no program yet, writing one is part of this job" in smoke
+    assert "waits at most 10 seconds" in smoke
 
 
 def test_a_judge_that_proves_nothing_stops_the_run(tmp_path: Path) -> None:

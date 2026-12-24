@@ -11,7 +11,7 @@ import io
 import json
 import subprocess
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -704,3 +704,20 @@ def test_ctrl_c_kills_the_child(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         else:
             supervisor.run_child(["sleep", "30"], "", tmp_path, {"PATH": "/usr/bin:/bin"}, 30.0)
     assert procs[0].poll() is not None
+
+
+@pytest.mark.parametrize(("steps", "said"), [(1, "steps ran out"), (9, "time ran out")])
+def test_without_checks_the_end_names_what_the_worker_ran_out_of(
+    tmp_path: Path, steps: int, said: str
+) -> None:
+    repo = make_repo(tmp_path / "p", checks=None)
+    with FakeModel(lambda b, n: tools(("write", {"path": "b.txt", "content": str(n)}))) as fake:
+        c = cascade(fake, repo, tmp_path, deep_model="", worker_max_steps=steps, escalate_after=2)
+        c.local_only = True
+        if steps > 1:
+            c.cfg = replace(c.cfg, worker_max_time_s=0.001)
+        res = c.run("write").data
+    want = f"the worker did not finish in 2 round(s): {said}"
+    assert res["checks"] == [] and res["status"] == "failed"
+    assert res["error"] == res["chain_end"]["reason"] == want
+    assert res["stop_reason"] == "local levels could not make the checks pass"

@@ -109,7 +109,9 @@ The result says how the chain ended: `chain_end = {level, reason, cut}`, with
 `rounds`, `time`, `local` (no local model answered), `gate` (the gate itself was
 away and did not come back), `slot` (the GPU slot was
 given back to a person and not free again in time; Claude is not asked instead),
-`interrupted` or `local_only`.
+`interrupted` or `local_only`. A cascade without checks whose worker never finished says so
+in `chain_end.reason` and `error` (*the worker did not finish in 2 round(s): steps ran
+out*, or *time ran out*); its `stop_reason` is the same as with checks.
 
 | `status` | exit code | |
 |---|---|---|

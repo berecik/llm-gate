@@ -418,14 +418,21 @@ and `git status --short` (first 20 lines).
 | `max_wall_s` | 1800 | wall time per task; no command outlives it |
 | `context_tokens` | 32768 | the model's window as the agent budgets it |
 | `compact_at` | 0.75 | compact above this share of the window |
+| `compact_to` | 0.5 | … down to this share, when enough of it is old; more than `compact_at` counts as `compact_at` |
 | `keep_tool_results` | 6 | the newest tool results are never compacted |
 | `max_output_tokens` | 8192 | `max_tokens` of each request |
 | `stream_retries` | 1 | a stream cut mid-way is asked again this often |
 
 The size is estimated from the messages (≈ 3.5 characters a token). Above
 `compact_at`, old tool results are replaced by one line (`[compacted: an
-earlier result of N characters; began: …]`); above 95 % old long replies are
-shortened too; if it still does not fit, the task stops with
+earlier result of N characters; began: …]`), oldest first, until the context is
+down to `compact_to`. When that is not enough, the long arguments (over 400
+characters) of the calls before the newest results are shortened the same way:
+what a `write` wrote is in the file. Every compaction costs the model server its
+prompt cache, so the next answer is slow; the gap between the two shares keeps
+it rare. The newest `keep_tool_results` results and their calls stay whole, unless
+the context is still above 95 %: then only the newest two do, and old long replies are
+shortened too. If it still does not fit, the task stops with
 `context_full`. A server answer of 400 that says the context is exceeded
 compacts and retries once.
 

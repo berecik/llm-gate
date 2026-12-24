@@ -43,7 +43,8 @@ limits:
   max_steps: 60               # model turns per task (each may call several tools)
   max_wall_s: 1800            # wall time per task
   context_tokens: 32768       # the model's window as the agent budgets it
-  compact_at: 0.75            # compact old tool results above this share of it
+  compact_at: 0.75            # compact old tool results and calls above this share of it
+  compact_to: 0.5             # ... down to this share, so that it runs rarely
   keep_tool_results: 6        # the most recent tool results are never compacted
   max_output_tokens: 8192     # max_tokens of each request
   stream_retries: 1           # a stream cut mid-way is asked again this often

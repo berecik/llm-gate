@@ -115,8 +115,25 @@ still fails, its files stay there uncommitted: mend them and use `--resume`.
 The first round is one cascade for each part, in this order: the `Makefile`,
 the smoke tests, the contracts, the acceptance tests. Each has its own step
 budget (`cascade.worker.max_steps`), and a review looks at one part at a time.
-A later round mends the whole in one cascade. The gate looks at everything
-together, after each round.
+When a service has no program yet, the smallest one that starts and answers is
+written with its smoke test. A later round is one cascade that is told only what the
+gate found, and to change nothing else. The gate looks at everything together,
+after each round.
+
+The contracts are parsed right after their part (`.json` as JSON, `.yaml` and `.yml`
+as YAML). One that is missing or cannot be read goes back once, with the parser's
+message, before the acceptance tests are written; what is still wrong then, the
+gate reports.
+
+**A part whose worker ran out of steps or time** is not thrown away: what it left is
+taken, a notice names the part, and the gate decides as it does for every part. The
+stage then ends `unreviewed` at best. This holds only when nothing else ended the
+work: not when Claude was asked in that cascade, not when a budget kept Claude from
+being asked (`chain_end.cut.kind` `budget`), not when the gate was away, and not for a
+change to `.llm-gate/`. Those still stop the stage. So it holds for `--local-only` runs
+and for a `private` or `client` project, whose runs stay local by their class: the gate
+judges on this machine and nothing leaves it. In `build`, `accept` and `docs` the checks
+decide after every round already, whether the worker finished or not.
 
 **Wrong acceptance tests** are not found by this gate: a test that fails because a
 helper of its own is wrong is as red as one that fails because nothing is built. The

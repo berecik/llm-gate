@@ -201,7 +201,8 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   and `claude.models` (launcher: role → a name the door maps).
 * **The own agent:** `model` (`gate-code-fast`) and `fallback_models`
   (`[gate-code]`); `limits` (`max_steps`, `max_wall_s`, `context_tokens`,
-  `compact_at`, `keep_tool_results`, `max_output_tokens`, `stream_retries`);
+  `compact_at`, `compact_to`, `keep_tool_results`, `max_output_tokens`,
+  `stream_retries`);
   `timeouts`; `instructions` (`AGENTS.md` / `CLAUDE.md` from the project root,
   capped); per-tool limits under `tools` (`bash`, `read`, `grep`, `glob`, `move`,
   `copy`, `delete`; CODING-AGENT.md §8); `knowledge` (`search_knowledge`,
