@@ -25,6 +25,7 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
+from llm_gate.agent.gitrun import hardened, is_bare
 from llm_gate.dataset.settings import DatasetConfig
 from llm_gate.eval.lock import HeldOutLock, load_manifest, secret_files
 from llm_gate.knowledge.manifest import local_host, map_path, parse_entry
@@ -67,23 +68,23 @@ class Repo:
         self.path = path
         self._cat: subprocess.Popen[bytes] | None = None
 
-    def _cmd(self, *args: str) -> list[str]:
-        # Archives keep their first owner's uid; reading them is still safe:
-        # no hook or alias runs, and optional locks are off.
-        return [
-            "git",
-            "--no-optional-locks",
-            "-c",
-            "safe.directory=*",
-            "-c",
-            "core.quotepath=off",
-            "-C",
-            str(self.path),
-            *args,
-        ]
+    def _git(self, *args: str) -> tuple[list[str], dict[str, str]]:
+        """The command line and the environment: git as :mod:`llm_gate.agent.gitrun` runs
+        it, so no program that the repository's configuration names."""
+        # Archives keep their first owner's uid; reading them is still safe.
+        settings = {"safe.directory": "*", "core.quotepath": "off"}
+        env = {"GIT_OPTIONAL_LOCKS": "0"}
+        try:
+            return hardened(self.path, args, env=env, bare=is_bare(self.path), settings=settings)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise subprocess.CalledProcessError(128, "git", stderr=str(exc).encode()) from exc
 
     def run(self, *args: str) -> str:
-        out = subprocess.run(self._cmd(*args), check=True, capture_output=True)
+        argv, env = self._git(*args)
+        try:
+            out = subprocess.run(argv, cwd=self.path, env=env, check=True, capture_output=True)
+        except OSError as exc:  # there is no such folder
+            raise subprocess.CalledProcessError(128, "git", stderr=str(exc).encode()) from exc
         return out.stdout.decode("utf-8", "replace")
 
     def try_run(self, *args: str) -> str:
@@ -95,9 +96,13 @@ class Repo:
     def blob(self, oid: str) -> bytes:
         """Content of an object (or ``rev:path``); empty when there is none."""
         if self._cat is None:
-            self._cat = subprocess.Popen(
-                self._cmd("cat-file", "--batch"), stdin=subprocess.PIPE, stdout=subprocess.PIPE
-            )
+            argv, env = self._git("cat-file", "--batch")
+            try:
+                self._cat = subprocess.Popen(
+                    argv, cwd=self.path, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE
+                )
+            except OSError:
+                return b""
         assert self._cat.stdin and self._cat.stdout
         self._cat.stdin.write(oid.encode() + b"\n")
         self._cat.stdin.flush()

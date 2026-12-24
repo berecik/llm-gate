@@ -3,8 +3,8 @@
 
 git is not run and no file of the working tree is opened. Whatever is not fully
 understood gives ``None`` (= not known), never a shorter list: another version, a
-checksum that does not fit, a split or sparse index, a submodule (git may be set
-up to look into it).
+checksum that does not fit, a split or sparse index. git may be set up to look into
+submodules, so the files that those track are in the list as well.
 """
 
 from __future__ import annotations
@@ -18,12 +18,39 @@ MAX_BYTES = 32 * 1024 * 1024
 #: Extensions that add no paths. git names the ones a reader may not pass over in
 #: small letters: ``link`` (a split index), ``sdir`` (a sparse one).
 _EXTENSIONS = frozenset({b"TREE", b"REUC", b"UNTR", b"FSMN", b"EOIE", b"IEOT"})
-_FILES = frozenset({0o100000, 0o120000})  # and symbolic links; not folders, submodules
+_FILES = frozenset({0o100000, 0o120000})  # and symbolic links; not folders
+_SUBMODULE = 0o160000
 
 
 def tracked(top: Path) -> frozenset[str] | None:
     """The tracked paths of the repository whose working tree is ``top``, from
-    there; ``None`` = not known."""
+    there, with those of its submodules; ``None`` = not known."""
+    return _tracked(top, 0)
+
+
+def _tracked(top: Path, depth: int) -> frozenset[str] | None:
+    read = _read(top)
+    if read is None or depth > 8:
+        return None
+    files, links = read
+    out = set(files)
+    for name in links:
+        if not os.path.lexists(top / name / ".git"):
+            continue  # not checked out: there is nothing to look into
+        inner = _tracked(top / name, depth + 1)
+        if inner is None:
+            return None
+        out.update(f"{name}/{n}" for n in inner)
+    return frozenset(out)
+
+
+def submodules(top: Path) -> frozenset[str] | None:
+    """The folders that the index of ``top`` has as submodules; ``None`` = not known."""
+    read = _read(top)
+    return None if read is None else read[1]
+
+
+def _read(top: Path) -> tuple[frozenset[str], frozenset[str]] | None:
     try:
         git = top / ".git"
         if git.is_file():  # a linked worktree or a submodule
@@ -42,8 +69,8 @@ def tracked(top: Path) -> frozenset[str] | None:
         return None
 
 
-def _paths(data: bytes) -> frozenset[str] | None:
-    """The paths in an index; ``None``, or one of the errors above = not understood."""
+def _paths(data: bytes) -> tuple[frozenset[str], frozenset[str]] | None:
+    """The files and the submodules in an index; ``None``, or one of the errors above = not understood."""
     if hashlib.sha1(data[:-20], usedforsecurity=False).digest() == data[-20:]:
         size = 20
     elif hashlib.sha256(data[:-32]).digest() == data[-32:]:
@@ -54,7 +81,7 @@ def _paths(data: bytes) -> frozenset[str] | None:
     signature, version, count = struct.unpack_from(">4sII", data)
     if signature != b"DIRC" or version not in (2, 3, 4):
         return None
-    out = set[str]()
+    out, links = set[str](), set[str]()
     at, name = 12, b""
     for _ in range(count):
         start = at
@@ -65,7 +92,8 @@ def _paths(data: bytes) -> frozenset[str] | None:
             if version == 2:
                 return None
             at += 2
-        if mode & 0o170000 not in _FILES:
+        kind = mode & 0o170000
+        if kind not in _FILES and kind != _SUBMODULE:
             return None
         kept = b""
         if version == 4:  # how much of the name before does not stay, then the rest
@@ -82,13 +110,13 @@ def _paths(data: bytes) -> frozenset[str] | None:
         if not name or min(len(name), 0xFFF) != flags & 0xFFF:
             return None
         at = stop + 1 if version == 4 else start + ((stop - start) // 8 + 1) * 8
-        out.add(os.fsdecode(name))
+        (links if kind == _SUBMODULE else out).add(os.fsdecode(name))
     while at < end:
-        kind, length = struct.unpack_from(">4sI", data, at)
-        if kind not in _EXTENSIONS:
+        extension, length = struct.unpack_from(">4sI", data, at)
+        if extension not in _EXTENSIONS:
             return None
         at += 8 + length
-    return frozenset(out) if at == end else None
+    return (frozenset(out), frozenset(links)) if at == end else None
 
 
-__all__ = ["MAX_BYTES", "tracked"]
+__all__ = ["MAX_BYTES", "submodules", "tracked"]

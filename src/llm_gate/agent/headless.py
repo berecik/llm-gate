@@ -140,8 +140,10 @@ def build(
     cloud: bool = True,
     privacy: str = "",
     web_job: WebJob | None = None,
+    rules: Policy | None = None,
 ) -> Built:
-    """``project``: whose privacy class counts, when ``root`` is a worktree of it.
+    """``rules``: those of the whole job, read before its first run; else the files are
+    read now. ``project``: whose privacy class counts, when ``root`` is a worktree of it.
     ``privacy``: that class, where the caller has decided it already. ``web_job``: what
     this agent shares with the others of a cascade or ladder.
     ``cloud=False``: never let the gate fall back to Claude, whatever the class.
@@ -168,19 +170,20 @@ def build(
         web = open_web(s, root, project or root, privacy=privacy, job=web_job)
     except ValueError as exc:
         raise SetupError(str(exc)) from exc
+    how: dict[str, Any] = {
+        "links": opts.links,
+        "returns_diff": opts.returns_diff,
+        "project_web": web is not None and web.settings.project_rules,
+    }
     try:
-        policy = Policy.load(
-            root,
-            s.permissions,
-            user_permissions_file(),
-            links=opts.links,
-            returns_diff=opts.returns_diff,
-            project_web=web is not None and web.settings.project_rules,
-        )
+        if rules is not None:
+            policy = rules.for_run(root, **how)
+        else:
+            policy = Policy.load(root, s.permissions, user_permissions_file(), **how)
     except ValueError as exc:
         raise SetupError(f"permissions: {exc}") from exc
-    for verdict, rules in (("allow", opts.allow), ("deny", opts.deny)):
-        for text in rules:
+    for verdict, given in (("allow", opts.allow), ("deny", opts.deny)):
+        for text in given:
             try:
                 kind, pattern = parse_rule(text)
             except ValueError as exc:
@@ -321,6 +324,7 @@ def run_headless(
         tracker = Tracker(root)
         if wt is None:
             tracker.start()
+        protected = built.policy.protected_state()
     except (SetupError, WorkspaceError) as exc:
         if wt is not None:
             wt.remove()
@@ -338,12 +342,17 @@ def run_headless(
             wrong = f"{exc}; the files are as the run left them"
         if wt is not None and (moved := wt.moved()):
             wrong = "; ".join(x for x in (wrong, moved) if x)
+        changed = built.policy.changed_rules(protected)
+        if changed and result.stop_reason != "interrupted":
+            built.agent.refuse_run(changed)
     finally:
         # What could not be read is only there.
         keep = opts.keep_worktree or (wt is not None and bool(wt.broken))
         if wt is not None and not keep:
             wt.remove()
     code = exit_code(result.stop_reason, len(built.agent.refused))
+    if changed:
+        result.error = "; ".join(x for x in (result.error, changed) if x)
     if wrong:
         code = 130 if result.stop_reason == "interrupted" else 1
         result.error = "; ".join(x for x in (result.error, wrong) if x)
@@ -351,8 +360,8 @@ def run_headless(
     if output == "json":
         out.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     else:
-        if result.final:
-            out.write(result.final.rstrip() + "\n")
+        if report["final"]:
+            out.write(report["final"].rstrip() + "\n")
         _text_summary(report, sys.stderr)
     out.flush()
     return code
@@ -376,7 +385,7 @@ def result_json(
         "stop_reason": result.stop_reason,
         "exit_code": code,
         "error": result.error,
-        "final": result.final,
+        "final": agent.without_secrets(result.final),
         "model": agent.model,
         "project": str(built.ctx.root if wt is None else wt.project),
         "worktree": None if wt is None else {"path": str(wt.path), "kept": kept},
@@ -393,6 +402,8 @@ def result_json(
         "wall_s": round(wall, 2),
         # only where the web tools are on: tool, host, status and bytes of each request
         **({"web": list(built.ctx.web.requests)} if built.ctx.web is not None else {}),
+        # only where there are any: what happened to the project meanwhile
+        **({"notices": list(wt.notices)} if wt is not None and wt.notices else {}),
     }
 
 
@@ -425,6 +436,7 @@ def _text_summary(report: dict[str, Any], err: TextIO) -> None:
     err.writelines(
         f"  refused {r['tool']}: {r['target']} ({r['reason']})\n" for r in report["refused"]
     )
+    err.writelines(f"  note: {n}\n" for n in report.get("notices", ()))
     if report["error"]:
         err.write(f"  error: {report['error']}\n")
 

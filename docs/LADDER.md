@@ -106,7 +106,7 @@ nothing; a change to the checks' configuration (`pyproject.toml`, `Makefile`,
 `package.json`, `conftest.py` and similar); tests removed or renamed.
 
 A change that touches `.llm-gate/` (the project's checks and permissions) is
-refused and its task fails. [`llm-gate new`](NEW-PROJECT.md) protects more files
+refused and its task fails. The rules are read once, for all tasks and rounds. [`llm-gate new`](NEW-PROJECT.md) protects more files
 (contracts, acceptance tests, lock files, the root `Makefile`): a task that
 changes one, by whatever means, is done again (`ladder.max_repairs`), then fails.
 A project can declare such files itself (§10).
@@ -290,7 +290,7 @@ stash and current branch are not touched; nothing is pushed.
   `branch.error` says so.
 
 The ladder fails, like a cascade, when another branch, a tag, the stash, `HEAD` or the index
-of your repository is not what it was at the start ([CODING-AGENT.md](CODING-AGENT.md) §3).
+of your repository, its `.git/config`, hooks or `info/`, is not what it was at the start ([CODING-AGENT.md](CODING-AGENT.md) §3).
 So do not commit or stage there while it runs.
 
 `--apply` keeps its rules; both may be given.

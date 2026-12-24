@@ -1,14 +1,19 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""The git commands that llm-gate runs itself in a tree which an agent can write.
+"""The git commands that llm-gate runs itself in a tree which an agent can write, or
+which came from somebody else.
 
-git runs programs that the repository's configuration names: filters, hooks, a file
-system monitor. An agent may have written that configuration, so here none of them
+git runs programs that the repository's configuration names: filters, hooks (also those
+of ``[hook "name"]`` sections), a file system monitor, a signature check. An agent or
+the author of a cloned project may have written that configuration, so here none of them
 runs, none could see the gateway's credentials (:func:`.childenv.child_env`), and git
-is ended at a time-out together with all it started.
+is ended at a time-out together with all it started. The same holds for the submodules:
+git looks into them with *their* configuration.
 
 Without the filters git sees the files as they are on the disk. What a filter would
 have made of them (git-lfs, git-crypt) is for the callers to think of:
 :func:`filtered` names those files.
+
+A bare repository is only used where the caller names it as such (``bare=True``).
 """
 
 from __future__ import annotations
@@ -18,7 +23,7 @@ import subprocess
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from llm_gate.agent.childenv import child_env
+from llm_gate.agent.childenv import child_env, with_git_settings
 from llm_gate.agent.procgroup import close_pipes, start_group, stop_group
 
 TIMEOUT_S = 120.0
@@ -44,9 +49,16 @@ _PLAIN = frozenset(
 )
 _FILTER_KEYS = ("clean", "smudge", "process", "required")
 _SETTINGS = {
+    "safe.bareRepository": "explicit",
     "core.hooksPath": os.devnull,
     "core.fsmonitor": "false",
     "commit.gpgSign": "false",
+    "tag.gpgSign": "false",
+    "log.showSignature": "false",  # it would run gpg.program
+    "diff.submodule": "short",  # "diff" runs the programs of the submodule's own files
+    "status.submoduleSummary": "false",
+    "gc.auto": "0",  # it would run gc.recentObjectsHook
+    "maintenance.auto": "false",
 }
 
 
@@ -77,28 +89,92 @@ def _run(
     return subprocess.CompletedProcess(argv, proc.returncode, out or b"", err or b"")
 
 
-def _with(env: dict[str, str], settings: Mapping[str, str]) -> dict[str, str]:
-    """``env`` with more settings for git. As variables, not as ``-c``: there a name
-    with a ``=`` would be read as another one."""
-    try:
-        n = int(env.get("GIT_CONFIG_COUNT", "0"))
-    except ValueError:
-        n = 0
-    out = dict(env)
-    for i, (key, value) in enumerate(settings.items(), n):
-        out[f"GIT_CONFIG_KEY_{i}"], out[f"GIT_CONFIG_VALUE_{i}"] = key, value
-    out["GIT_CONFIG_COUNT"] = str(n + len(settings))
-    return out
-
-
-def _filters(at: Path, env: dict[str, str]) -> list[str]:
-    """The names of the filters that are configured. ``git config`` runs nothing."""
-    argv = ["git", "config", "--includes", "-z", "--name-only", "--get-regexp", r"^filter\."]
+def _names(at: Path, env: dict[str, str], *sections: str) -> list[tuple[str, str]]:
+    """(section, name) of each ``[section "name"]`` heading of the configuration. ``git
+    config`` runs nothing."""
+    keys = rf"^({'|'.join(sections)})\."
+    argv = ["git", "config", "--includes", "-z", "--name-only", "--get-regexp", keys]
     r = _run(argv, at, env, b"", 20, False)
     if r.returncode not in (0, 1):  # 1 = there are none
         raise subprocess.SubprocessError(f"git config: {os.fsdecode(r.stderr).strip()}")
-    keys = os.fsdecode(r.stdout).split("\0")
-    return list(dict.fromkeys(k.partition(".")[2].rpartition(".")[0] for k in keys if k))
+    out = []
+    for key in os.fsdecode(r.stdout).split("\0"):
+        section, _, rest = key.partition(".")
+        if name := rest.rpartition(".")[0]:
+            out.append((section, name))
+    return list(dict.fromkeys(out))
+
+
+def _submodules(at: Path, env: dict[str, str]) -> list[Path]:
+    """The folders of the submodules that are checked out, as the index names them."""
+    env = {k: v for k, v in env.items() if not k.endswith("_PATHSPECS")}
+    r = _run(["git", "ls-files", "--stage", "-z", "--full-name", ":/"], at, env, b"", 60, False)
+    rows = os.fsdecode(r.stdout).split("\0")
+    names = {row.partition("\t")[2] for row in rows if row.startswith("160000 ")}
+    if not names:  # also: ``at`` is not in a repository (yet)
+        return []
+    top = _run(["git", "rev-parse", "--show-toplevel"], at, env, b"", 20, False).stdout
+    root = Path(os.fsdecode(top).rstrip("\n"))
+    return [root / n for n in sorted(names) if os.path.lexists(root / n / ".git")]
+
+
+def _switched_off(at: Path, env: dict[str, str]) -> dict[str, str]:
+    """Settings that switch off each filter and hook which the configuration names, there
+    and in the submodules."""
+    out: dict[str, str] = {}
+    alone = {k: v for k, v in env.items() if not k.startswith("GIT_")}
+    alone = with_git_settings(alone, _SETTINGS)
+    todo, seen = [(at, env)], set()
+    while todo:
+        here, its = todo.pop()
+        for section, name in _names(here, its, "filter", "hook"):
+            if section == "hook":
+                out[f"hook.{name}.enabled"] = "false"
+                continue
+            for key in _FILTER_KEYS:
+                out[f"filter.{name}.{key}"] = "false" if key == "required" else ""
+        for folder in _submodules(here, its):
+            if (real := os.path.realpath(folder)) not in seen:
+                seen.add(real)
+                todo.append((folder, alone))
+    return out
+
+
+def hardened(
+    at: Path,
+    args: Sequence[str],
+    *,
+    env: Mapping[str, str] | None = None,
+    own_env: bool = True,
+    bare: bool = False,
+    settings: Mapping[str, str] | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    """The command line and the environment with which ``git ARGS`` in ``at`` runs no
+    program of the repository."""
+    base = child_env()
+    if not own_env:
+        base = {k: v for k, v in base.items() if not k.startswith("GIT_")}
+    base.pop("GIT_EXTERNAL_DIFF", None)
+    base |= {"GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1"}
+    if bare:
+        base["GIT_DIR"] = os.path.realpath(at)
+    base = with_git_settings(base | dict(env or {}), {**_SETTINGS, **(settings or {})})
+    if not _is_plain(args):
+        base = with_git_settings(base, _switched_off(at, base))
+    if args[0] in ("diff", "log", "show"):
+        args = [args[0], "--no-ext-diff", "--no-textconv", *args[1:]]
+    elif args[0] == "blame":
+        args = [args[0], "--no-textconv", *args[1:]]
+    return ["git", *args], base
+
+
+def is_bare(at: Path) -> bool:
+    """Is the folder ``at`` itself a git directory, by git's own test?"""
+    return (at / "HEAD").is_file() and (at / "objects").is_dir() and (at / "refs").is_dir()
+
+
+def _is_plain(args: Sequence[str]) -> bool:
+    return args[0] in _PLAIN or tuple(args[:2]) in (("worktree", "remove"), ("worktree", "prune"))
 
 
 def run_git(
@@ -109,31 +185,22 @@ def run_git(
     stdin: bytes = b"",
     timeout: float = TIMEOUT_S,
     own_env: bool = True,
+    bare: bool = False,
+    settings: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     """Run ``git ARGS`` in ``at``; what it returns is not checked. Raises ``OSError`` or
     :class:`subprocess.SubprocessError` when it cannot run or does not end.
-    ``own_env=False``: without the ``GIT_*`` variables of this process."""
-    base = child_env()
-    if not own_env:
-        base = {k: v for k, v in base.items() if not k.startswith("GIT_")}
-    base.pop("GIT_EXTERNAL_DIFF", None)
-    base |= {"GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1", **(env or {})}
-    settings = dict(_SETTINGS)
-    plain = args[0] in _PLAIN or tuple(args[:2]) in (("worktree", "remove"), ("worktree", "prune"))
-    if not plain:
-        for name in _filters(at, base):
-            settings |= {
-                f"filter.{name}.{key}": "false" if key == "required" else "" for key in _FILTER_KEYS
-            }
-    if args[0] in ("diff", "log", "show"):
-        args = [args[0], "--no-ext-diff", "--no-textconv", *args[1:]]
-    return _run(["git", *args], at, _with(base, settings), stdin, timeout, not plain)
+    ``own_env=False``: without the ``GIT_*`` variables of this process. ``bare``: ``at``
+    is a bare repository. ``settings``: more of git's settings for this call."""
+    argv, full = hardened(at, args, env=env, own_env=own_env, bare=bare, settings=settings)
+    return _run(argv, at, full, stdin, timeout, not _is_plain(args))
 
 
 def filtered(at: Path) -> list[str]:
     """The tracked files below ``at`` that a configured filter rewrites on their way into
     the repository (git-lfs, git-crypt)."""
-    names = set(_filters(at, child_env()))
+    env = with_git_settings(child_env(), _SETTINGS)
+    names = {name for _, name in _names(at, env, "filter")}
     if not names:
         return []
     files = run_git(at, ["ls-files", "-z"]).stdout
@@ -142,4 +209,4 @@ def filtered(at: Path) -> list[str]:
     return [f for f, value in zip(rows[::3], rows[2::3], strict=False) if value in names]
 
 
-__all__ = ["TIMEOUT_S", "filtered", "run_git"]
+__all__ = ["TIMEOUT_S", "filtered", "hardened", "is_bare", "run_git"]

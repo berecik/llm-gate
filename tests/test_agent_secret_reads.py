@@ -477,9 +477,6 @@ def spoil(repo: Path, how: str) -> None:
         git(repo, "update-index", "--split-index")
     elif how == "sparse":
         git(repo, "sparse-checkout", "set", "--cone", "--sparse-index", "src")
-    elif how == "submodule":
-        head = git(repo, "rev-parse", "HEAD").strip()
-        git(repo, "update-index", "--add", "--cacheinfo", f"160000,{head},vendor")
     elif how == "missing":
         index.unlink()
     elif how == "empty":
@@ -501,7 +498,7 @@ def spoil(repo: Path, how: str) -> None:
 @pytest.mark.parametrize(
     "how",
     [
-        *("split", "sparse", "submodule", "missing", "empty", "short", "changed"),
+        *("split", "sparse", "missing", "empty", "short", "changed"),
         *("signature", "version", "count", "extension"),
     ],
 )

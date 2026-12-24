@@ -189,7 +189,7 @@ ASKED = [
     "git init sub",
     "git update-ref refs/heads/main topic",
     "git gc",
-    "git stash show -p",
+    "git stash show --output=x",
     "git stash branch x",
 ]
 
@@ -531,7 +531,7 @@ def test_only_the_listed_commands_changed(repo: Path) -> None:
     was denied is allowed, and no other line has another verdict."""
     listed = [r for r in RULES["allow"]["bash"] if r.split()[1:2] and r.startswith("git ")]
     listed = [r for r in listed if r.split()[1] in gitwrites._COMMANDS and r != "git stash list"]
-    assert len(listed) == 17
+    assert len(listed) == 18
     old_rules = {**RULES, "allow": {"bash": [r for r in RULES["allow"]["bash"] if r not in listed]}}
     old, new = Policy(repo, base=RuleSet.of(old_rules)), policy(repo)
     subs = [*(r.removeprefix("git ") for r in listed)]

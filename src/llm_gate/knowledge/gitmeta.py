@@ -11,11 +11,11 @@ the global ``git config user.email``).
 from __future__ import annotations
 
 import logging
-import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from llm_gate.agent.gitrun import run_git
 from llm_gate.knowledge.chunker import Chunk
 from llm_gate.knowledge.secrets import redact
 
@@ -27,13 +27,10 @@ HISTORY_KEY = ".git#history"  # pseudo file of a repo's commit chunks
 
 
 def _git(repo: Path, *args: str) -> str | None:
-    exe = shutil.which("git")
-    if not exe:
-        return None
+    """git as :mod:`llm_gate.agent.gitrun` runs it: a project folder may be a clone of
+    somebody else's, with programs in its configuration."""
     try:
-        out = subprocess.run(
-            [exe, "-C", str(repo), *args], capture_output=True, timeout=GIT_TIMEOUT_S, check=False
-        )
+        out = run_git(repo, args, timeout=GIT_TIMEOUT_S)
     except (OSError, subprocess.SubprocessError):
         return None
     if out.returncode != 0:
@@ -46,20 +43,12 @@ def is_repo(path: Path) -> bool:
 
 
 def default_authors() -> list[str]:
-    exe = shutil.which("git")
-    if not exe:
-        return []
     try:
-        out = subprocess.run(
-            [exe, "config", "--global", "user.email"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        ).stdout.strip()
+        out = run_git(Path.cwd(), ["config", "--global", "user.email"], timeout=5)
     except (OSError, subprocess.SubprocessError):
         return []
-    return [out] if out else []
+    name = out.stdout.decode("utf-8", errors="replace").strip()
+    return [name] if name else []
 
 
 def _author_args(authors: list[str]) -> list[str]:

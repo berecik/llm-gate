@@ -23,7 +23,6 @@ import re
 import shlex
 import shutil
 import statistics
-import subprocess
 import tempfile
 import time
 from collections import Counter
@@ -34,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from llm_gate.agent.generate import LOCKFILES, STAGES, count_tests, highest_level
+from llm_gate.agent.gitrun import run_git
 from llm_gate.agent.settings import Settings, user_permissions_file
 from llm_gate.agent.setup_run import SANDBOX_PATH, SetupConfig, cache_dir, run_setup
 from llm_gate.eval import blackbox, run, sandbox
@@ -496,15 +496,11 @@ def rebuild(
         return {"ok": None, "lockfile": False, "detail": "the setup stage was not finished"}
     place.restore()
     root = place.project.with_name("rebuild")
-    cloned = subprocess.run(
-        ["git", "clone", "-q", "--no-hardlinks", str(place.project), str(root)],
-        capture_output=True,
-        text=True,
-        timeout=300,
-        check=False,
-    )
+    args = ["clone", "-q", "--no-hardlinks", str(place.project), str(root)]
+    cloned = run_git(root.parent, args, timeout=300)
     if cloned.returncode:
-        return {"ok": False, "lockfile": False, "detail": cloned.stderr[-_TAIL:]}
+        said = cloned.stderr.decode("utf-8", "replace")
+        return {"ok": False, "lockfile": False, "detail": said[-_TAIL:]}
     locked = any(p.name in LOCKFILES for p in root.rglob("*"))
     results = run_setup(
         case.rebuild,

@@ -5,6 +5,8 @@ calls in a tree that an agent can write: without the credentials of the gateway.
 from __future__ import annotations
 
 import os
+import sys
+from collections.abc import Mapping
 
 # Environment variables the agent's commands never see.
 SECRET_ENV = (
@@ -17,6 +19,7 @@ SECRET_ENV = (
     "BRAVE_SEARCH_API_KEY",
     "BRAVE_API_KEY",
 )
+_PR_SET_DUMPABLE = 4  # linux/prctl.h
 _OWN_PREFIXES = ("LLM_GATE_", "BLAZEN_")
 _SECRET_WORDS = ("TOKEN", "KEY", "SECRET", "PASSWORD")
 
@@ -30,13 +33,44 @@ def is_secret_var(name: str) -> bool:
     return name.startswith(_OWN_PREFIXES) and any(w in name for w in _SECRET_WORDS)
 
 
+def shield_process() -> bool:
+    """Keep this process's memory and first environment, with the keys in it, from other
+    programs of the same user: a test that an agent runs could read them from ``/proc``
+    (taking a key out of ``os.environ`` leaves it there). For the start of a command, on
+    Linux: what it starts is not affected, and it leaves no core dump. False = not done."""
+    if sys.platform != "linux":
+        return False
+    import ctypes
+
+    try:
+        return bool(ctypes.CDLL(None).prctl(_PR_SET_DUMPABLE, 0, 0, 0, 0) == 0)
+    except (OSError, AttributeError):  # a C library without it
+        return False
+
+
+def with_git_settings(env: Mapping[str, str], settings: Mapping[str, str]) -> dict[str, str]:
+    """``env`` with more settings for git, which count more than those of any file. As
+    variables, not as ``-c``: there a name with a ``=`` would be read as another one."""
+    try:
+        n = int(env.get("GIT_CONFIG_COUNT", "0"))
+    except ValueError:
+        n = 0
+    out = dict(env)
+    for i, (key, value) in enumerate(settings.items(), n):
+        out[f"GIT_CONFIG_KEY_{i}"], out[f"GIT_CONFIG_VALUE_{i}"] = key, value
+    out["GIT_CONFIG_COUNT"] = str(n + len(settings))
+    return out
+
+
 def child_env() -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not is_secret_var(k)}
     env.pop("CDPATH", None)  # `cd x` means the folder x here, as the rules read it
     env.update({"PAGER": "cat", "GIT_PAGER": "cat", "GIT_TERMINAL_PROMPT": "0"})
     # No one can type into an editor: git takes the message it has, or says it is empty.
     env.update({"GIT_EDITOR": "true", "GIT_SEQUENCE_EDITOR": "true"})
-    return env
+    # A plain folder with HEAD, objects/ and refs/ in it is a repository to git, with a
+    # configuration that names programs. git takes one only where it is told to.
+    return with_git_settings(env, {"safe.bareRepository": "explicit"})
 
 
-__all__ = ["SECRET_ENV", "child_env", "is_secret_var"]
+__all__ = ["SECRET_ENV", "child_env", "is_secret_var", "shield_process", "with_git_settings"]

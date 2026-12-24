@@ -190,7 +190,19 @@ permissions:
       - git stash list
       - git remote -v
       - git worktree list
-      - git config --get
+      - git remote get-url
+      - git config
+      - git describe
+      - git shortlog
+      - git reflog
+      - git merge-base
+      - git name-rev
+      - git rev-list
+      - git ls-tree
+      - git check-ignore
+      - git check-attr
+      - git count-objects
+      - git clean            # only with -n, which deletes nothing
       # git on this repository only. Known forms and options; what throws work away
       # (reset --hard, restore/checkout of a folder, branch -D, stash drop, -f …), rewrites
       # published commits, runs a program or skips the hooks still asks. In a run that

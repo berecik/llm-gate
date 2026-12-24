@@ -34,6 +34,7 @@ from http.server import BaseHTTPRequestHandler
 from typing import Any
 
 from llm_gate import env
+from llm_gate.agent.childenv import shield_process
 from llm_gate.config import load
 from llm_gate.gateway import anthropic, usage_log
 from llm_gate.gateway.cloud_code import PURPOSE_CODE, CloudCoder, CloudRoute
@@ -62,6 +63,8 @@ log = logging.getLogger("llm_gate.gateway")
 
 
 def main(argv: list[str] | None = None) -> int:
+    if argv is None:  # a process of its own, which may hold the gateway's token
+        shield_process()
     args = sys.argv[1:] if argv is None else argv
     if args[:1] == ["code"]:  # `llm-gate code …` — the coding agent, not the gateway
         from llm_gate.agent.cli import main as code_main

@@ -31,7 +31,6 @@ from typing import TYPE_CHECKING, Any
 from unicodedata import normalize
 from urllib.parse import unquote_plus, urlsplit
 
-from llm_gate.agent.childenv import child_env
 from llm_gate.agent.gitrun import run_git
 from llm_gate.agent.newfile import new_file
 from llm_gate.agent.permissions import (
@@ -217,13 +216,10 @@ def _set(out: WebSettings, name: str, value: Any, key: str) -> None:
 def _git(*args: str) -> str:
     """One answer of git, without this process's ``GIT_*``; :class:`OSError` or
     :class:`subprocess.SubprocessError` when it has none to give."""
-    env = {k: v for k, v in child_env().items() if not k.startswith("GIT_")}
-    r = subprocess.run(
-        ["git", *args], env=env, capture_output=True, text=True, timeout=20, check=False
-    )
+    r = run_git(Path.cwd(), args, timeout=20, own_env=False)
     if r.returncode not in (0, 1):  # 1 = the key is not set
         raise subprocess.CalledProcessError(r.returncode, "git")
-    return r.stdout.strip()
+    return r.stdout.decode("utf-8").strip()
 
 
 def _trees(*folders: Path) -> set[Path]:
@@ -431,6 +427,19 @@ def _forms(text: str) -> list[str]:
     return list(dict.fromkeys([*forms, *(visible(normalize("NFKC", f)) for f in forms)]))
 
 
+def without_values(text: str, values: Iterable[str]) -> str:
+    """``text`` without these keys, in upper or lower case."""
+    for s in values:
+        if len(s) >= 6 and s.casefold() in text.casefold():
+            text = re.sub(re.escape(s), lambda _m: REDACTED, text, flags=re.IGNORECASE)
+    return text
+
+
+def known_values() -> list[str]:
+    """The keys in this process's environment."""
+    return [v for k, v in os.environ.items() if is_secret_var(k)]
+
+
 def map_strings(value: Any, change: Callable[[str], str]) -> Any:
     """``value`` with every string in it changed."""
     if isinstance(value, str):
@@ -522,10 +531,7 @@ class Web:
 
     def clean(self, text: str) -> str:
         """For what is written down: without the values of known keys."""
-        for s in self.known_secrets():
-            if len(s) >= 6 and s.casefold() in text.casefold():
-                text = re.sub(re.escape(s), lambda _m: REDACTED, text, flags=re.IGNORECASE)
-        return text
+        return without_values(text, self.known_secrets())
 
     # -- caps
     def spend(self, what: str) -> None:
@@ -615,7 +621,7 @@ def open_web(
         provider = Brave(client, ws.key_env, lambda: os.environ.get(ws.key_env, ""))
 
     def known() -> list[str]:
-        return [settings.token, *(v for k, v in os.environ.items() if is_secret_var(k))]
+        return [settings.token, *known_values()]
 
     closed = closed_for(project, root, settings, ws, decided=privacy)
     return Web(ws, client, provider, closed, known, job=job)
@@ -1134,7 +1140,9 @@ __all__ = [
     "closed_for",
     "guidance",
     "is_material",
+    "known_values",
     "map_strings",
     "open_web",
     "web_tools",
+    "without_values",
 ]

@@ -15,6 +15,7 @@ import difflib
 import errno
 import fnmatch
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -275,6 +276,7 @@ def _remember(ctx: ToolContext, p: Path) -> None:
         ctx.originals[key] = content_of(p, ctx.policy.root)
 
 
+_KEY = secrets.token_bytes(32)
 _SHOWN = 20_000_000  # bytes of a file whose text goes into a diff
 _CONTROL = re.compile(r"[\x00-\x06\x0e-\x1a\x1c-\x1f]")
 
@@ -293,9 +295,11 @@ def content_of(p: Path, root: Path) -> str | None:
         return None
     size = p.stat().st_size
     if _secret_name(p, root):
+        # Tells one content from another in this run; a plain hash of a short secret
+        # could be tried out.
         with p.open("rb") as f:
-            digest = hashlib.file_digest(f, "sha256").hexdigest()
-        return f"[looks like a secret file: {size} bytes, sha256 {digest[:12]}]\n"
+            mark = hashlib.file_digest(f, lambda: hmac.new(_KEY, digestmod="sha256")).hexdigest()
+        return f"[looks like a secret file: {size} bytes, mark {mark[:12]}]\n"
     with p.open("rb") as f:
         if size <= _SHOWN and b"\0" not in f.read(8192):
             text = p.read_text(encoding="utf-8", errors="replace")
@@ -429,6 +433,15 @@ def _check_dir(args: dict[str, Any], ctx: ToolContext) -> Decision:
 # -- grep ------------------------------------------------------------------------------
 
 
+def _may_search(ctx: ToolContext, base: Path, real: Path) -> bool:
+    """May this file (links followed) be read without asking, as ``read`` would? Below a
+    folder outside the project that somebody allowed, what does not look secret may."""
+    d = ctx.policy.check_read(real)
+    if d.allowed or d.verdict == "deny" or ctx.policy.inside(base) or base not in real.parents:
+        return d.allowed
+    return not is_forbidden(real.relative_to(base))
+
+
 def _grep(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     pattern = args.get("pattern")
     if not isinstance(pattern, str) or not pattern:
@@ -447,6 +460,7 @@ def _grep(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     glob = args.get("glob")
     cap = int(ctx.settings.tool("grep", "max_matches", 200))
     out: list[str] = []
+    left_out: list[str] = []
     for f in files:
         if (
             isinstance(glob, str)
@@ -455,22 +469,32 @@ def _grep(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
             and not path_matches(glob, f, base if base.is_dir() else base.parent)
         ):
             continue
+        real = ctx.policy.resolve(f)
+        if f != base and not _may_search(ctx, base, real):
+            left_out.append(_rel(ctx, f))
+            continue
         try:
-            if f.stat().st_size > 2_000_000:
+            if real.stat().st_size > 2_000_000:
                 continue
-            text = _read_text(f)
+            text = _read_text(real, follow=False)
         except (OSError, ToolError):
             continue
         for n, line in enumerate(text.splitlines(), 1):
             if rx.search(line):
-                real = ctx.policy.resolve(f)
                 if not ctx.policy.inside(real) or is_forbidden(real.relative_to(ctx.policy.root)):
-                    ctx.private_seen = True  # a link out of the project, or secrets
+                    ctx.private_seen = True  # a rule allows it; it is private all the same
                 out.append(f"{_rel(ctx, f)}:{n}: {line[:300]}")
                 if len(out) > cap:
                     break
         if len(out) > cap:
             break
+    if left_out:
+        more = f" and {len(left_out) - 5} more" if len(left_out) > 5 else ""
+        files_ = "file was" if len(left_out) == 1 else "files were"
+        note += (
+            f"({len(left_out)} {files_} not searched, secret-looking or outside the project: "
+            f"{', '.join(left_out[:5])}{more})\n"
+        )
     if not out:
         return ToolResult(note + f"no matches for {pattern!r}")
     text = "\n".join(out[:cap])

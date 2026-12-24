@@ -366,9 +366,12 @@ as they were before any work; `null` when no worker gave a last reply),
 `usd_notional`; `api`: `calls`, `usd` and `usd_unsettled`, the part of `usd`
 that is an upper estimate), `purpose`, `notices`, `trail`, and `applied`.
 Calls that did no work (a plan limit, no login, no budget) are not in `calls`.
-When a run moved a branch, a tag, the stash, `HEAD` or the index of your repository, the
+When a run moved a branch, a tag, the stash, `HEAD` or the index of your repository, or
+changed its `.git/config`, hooks or `info/`, the
 cascade ends `failed` and `error` names it ([CODING-AGENT.md](CODING-AGENT.md) §3); the
-diff is there. When the changes in the worktree cannot be read, it ends `failed` with
+diff is there. The same when `.llm-gate/` or a file that a write rule denies changed in the
+worktree, whatever changed it: `rules_changed` has `why` and the `status` without that, and
+`--apply` does not apply it. The rules are read once, before the first round. When the changes in the worktree cannot be read, it ends `failed` with
 `cut.kind: workspace` and the worktree stays (`worktree.path`). A secret-shaped file is one
 line of the `diff`, without its content; `--apply` applies all of it.
 A usage error (exit 2), also of a command line that cannot be read, has only

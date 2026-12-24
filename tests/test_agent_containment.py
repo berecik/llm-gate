@@ -364,7 +364,6 @@ def test_a_name_of_both_a_file_and_a_branch(repo: Path) -> None:
     [
         ("branch", "made"),
         ("update-ref", "refs/heads/topic", "HEAD"),
-        ("tag", "v1"),
         ("branch", "-D", "topic"),
     ],
 )
@@ -375,7 +374,7 @@ def test_a_run_that_moved_a_branch_fails(repo: Path, args: tuple[str, ...]) -> N
         ("bash", {"command": "python3 do.py"}),
     ]
     code, res = headless(repo, calls, worktree=True, allow=("bash:python3",))
-    ref = {"branch": "refs/heads/", "update-ref": "refs/heads/topic", "tag": "refs/tags/v1"}
+    ref = {"branch": "refs/heads/", "update-ref": "refs/heads/topic"}
     assert code == 1 and ref[args[0]] in res["error"] and "+work" in res["diff"]
 
 

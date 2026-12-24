@@ -3,6 +3,8 @@
 
 import sys
 
+from llm_gate.agent.childenv import shield_process
 from llm_gate.agent.cli import main
 
+shield_process()
 sys.exit(main())

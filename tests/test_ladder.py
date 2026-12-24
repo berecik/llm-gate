@@ -12,6 +12,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import fields
 from pathlib import Path
 from typing import Any
 
@@ -827,3 +828,23 @@ def test_cli_ladder_flag(monkeypatch: pytest.MonkeyPatch) -> None:
     assert cli.main(["--ladder", "-p", "x", "--plan"]) == 2
     with pytest.raises(SystemExit):
         cli.main(["--ladder", "--cascade", "-p", "x"])
+
+
+def test_every_task_keeps_the_rules_of_the_start(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj", GOOD)
+    seen: list[bool] = []
+
+    class Spy(LocalWorker):
+        def run(self, root: Path, *a: Any, **kw: Any) -> Any:
+            assert self.rules is not None
+            seen.append(self.rules.for_run(root).check_bash("touch made").allowed)
+            (root / ".llm-gate/permissions.yaml").write_text("allow:\n  bash: ['*']\n")
+            return super().run(root, *a, **kw)
+
+    with FakeModel(rules()) as fake:
+        lad = ladder(fake, repo, tmp_path, top=[split(task("a"), task("b"))])
+        assert isinstance(lad.worker, LocalWorker)
+        lad.worker = Spy(**{f.name: getattr(lad.worker, f.name) for f in fields(lad.worker)})
+        res = lad.run("job").data
+    assert len(seen) >= 2 and not any(seen)
+    assert res["status"] == "failed" and not res["diff"]

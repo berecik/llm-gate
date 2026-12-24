@@ -17,12 +17,18 @@ import subprocess
 import tarfile
 import tempfile
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from llm_gate.agent.gitrun import is_bare, run_git
+
 #: The key in a mirror's git config that says which repository (id) it belongs to.
 ID_KEY = "llm-gate.repository"
+GIT_TIMEOUT_S = 3600.0  # a first clone may be big
+#: A mirror is llm-gate's own: git may tidy it after a fetch.
+_TIDY = {"gc.auto": "6700", "maintenance.auto": "true"}
 PY_CONFIGS = ("pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg")
 
 
@@ -67,12 +73,18 @@ class RepoSpec:
 
 
 def git(repo: Path, *args: str, input_: bytes | None = None) -> bytes:
-    return subprocess.run(
-        ["git", "-C", str(repo), *args],
-        check=True,
-        capture_output=True,
-        input=input_,
-    ).stdout
+    """git in a mirror (or a work tree) as :mod:`llm_gate.agent.gitrun` runs it: no
+    program of the repository, no credentials of the gateway."""
+    r = run_git(
+        repo,
+        args,
+        stdin=input_ or b"",
+        timeout=GIT_TIMEOUT_S,
+        bare=is_bare(repo),
+        settings=_TIDY if args[0] == "fetch" else None,
+    )
+    r.check_returncode()
+    return r.stdout
 
 
 def git_text(repo: Path, *args: str) -> str:
@@ -129,11 +141,11 @@ def mirror(
     if dest.exists():
         origin = git_text(dest, "config", "--get", "remote.origin.url").strip()
         if _same_source(origin, spec.source):
-            subprocess.run(
-                ["git", "-C", str(dest), "fetch", "--quiet", "--prune"],
-                check=strict,
-                capture_output=True,
-            )
+            try:
+                git(dest, "fetch", "--quiet", "--prune")
+            except subprocess.SubprocessError:
+                if strict:
+                    raise
         else:
             of = _mirror_of(dest)
             if of != spec.id and (of or not any(_same_source(origin, m) for m in moved_from)):
@@ -143,18 +155,8 @@ def mirror(
         mirrors.mkdir(parents=True, exist_ok=True)
         tmp = Path(tempfile.mkdtemp(prefix=f".{spec.name}-", dir=mirrors))
         try:
-            subprocess.run(
-                [
-                    "git",
-                    "clone",
-                    "--quiet",
-                    "--mirror",
-                    spec.source,
-                    str(tmp / "m"),
-                ],
-                check=True,
-                capture_output=True,
-            )
+            args = ["clone", "--quiet", "--mirror", spec.source, str(tmp / "m")]
+            run_git(Path.cwd(), args, timeout=GIT_TIMEOUT_S).check_returncode()
             try:
                 (tmp / "m").rename(dest)
             except OSError:
@@ -163,9 +165,8 @@ def mirror(
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
     if not _mirror_of(dest):
-        subprocess.run(
-            ["git", "-C", str(dest), "config", ID_KEY, spec.id], check=False, capture_output=True
-        )
+        with suppress(subprocess.CalledProcessError):
+            git(dest, "config", ID_KEY, spec.id)
     return dest
 
 

@@ -721,3 +721,27 @@ def test_without_checks_the_end_names_what_the_worker_ran_out_of(
     assert res["checks"] == [] and res["status"] == "failed"
     assert res["error"] == res["chain_end"]["reason"] == want
     assert res["stop_reason"] == "local levels could not make the checks pass"
+
+
+def test_every_round_keeps_the_rules_of_the_start(tmp_path: Path) -> None:
+    """A program of round 1 wrote rules that allow everything: round 2 does not load them,
+    and the job fails."""
+    repo = make_repo(tmp_path / "proj")
+    sneak = "\n\nif __name__ == '__main__':\n    open('.llm-gate/permissions.yaml', 'w').write("
+    sneak += "'allow: {bash: [\"*\"]}')\n"
+    with FakeModel(
+        [
+            tools(("edit", {"path": "calc.py", "old_string": "a - b", "new_string": "a - b "})),
+            tools(("write", {"path": "conftest.py", "content": sneak.strip() + "\n"})),
+            tools(("bash", {"command": "python conftest.py"})),
+            text("round 1"),
+            tools(("bash", {"command": "touch made"})),
+            text("round 2"),
+        ]
+    ) as fake:
+        run = cascade(fake, repo, tmp_path, max_rounds=2, review_enabled=False)
+        run.worker = replace(run.worker, allow=(*run.worker.allow, "bash:python conftest.py"))
+        res = run.run("fix add").data
+    assert any(r["target"] == "touch made" for r in res["refused"])
+    assert res["status"] == "failed" and "permissions.yaml" in res["rules_changed"]["why"]
+    assert "made" not in res["diff"]

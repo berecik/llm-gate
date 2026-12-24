@@ -27,7 +27,14 @@ from pathlib import Path
 from typing import Any
 
 from llm_gate.agent import shellparse
-from llm_gate.agent.permissions import DANGEROUS_VARS, DEVICES, SYSTEM_BIN, Policy, _unwrap
+from llm_gate.agent.permissions import (
+    _GIT_ASSIGNS,
+    DANGEROUS_VARS,
+    DEVICES,
+    SYSTEM_BIN,
+    Policy,
+    _unwrap,
+)
 from llm_gate.knowledge.secrets import is_forbidden
 
 
@@ -328,6 +335,8 @@ def bash_stays_inside(command: str, policy: Policy) -> bool:
     moved = any(c.words and c.words[0].value == "cd" for c in cmds)
     for n, c in enumerate(cmds):
         if any(a.partition("=")[0] in DANGEROUS_VARS for a in c.assigns):
+            return False
+        if any(a.startswith("GIT_") and _GIT_ASSIGNS.fullmatch(a) for a in c.assigns):
             return False
         for r in c.redirects:
             t = r.target

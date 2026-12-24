@@ -91,8 +91,9 @@ from llm_gate.agent.supervisor import (
     Verdict,
 )
 from llm_gate.agent.trace import Trace
-from llm_gate.agent.webtools import WebJob
-from llm_gate.agent.workspace import Diff, WorkspaceError, Worktree, find_root
+from llm_gate.agent.webtools import WebJob, known_values, without_values
+from llm_gate.agent.workspace import MASKED, Diff, WorkspaceError, Worktree, find_root
+from llm_gate.knowledge.secrets import redact
 from llm_gate.limits import amount, count
 from llm_gate.slots import Held, SlotBusy
 
@@ -557,6 +558,9 @@ class LocalWorker:
     privacy: str = ""
     #: One for all rounds: ``replace()`` hands the same one on.
     web: WebJob = field(default_factory=WebJob)
+    #: The permission rules of the whole job, read before its first round: a round may
+    #: have written other ones, or a program that it started.
+    rules: Policy | None = None
 
     def bound_wait(self, s: Settings) -> None:
         """Keep the wait for a gate that is away within the job's own time."""
@@ -603,6 +607,7 @@ class LocalWorker:
                 project=self.project,
                 privacy=self.privacy,
                 web_job=self.web,
+                rules=self.rules,
             )
         except GateAway as exc:
             seconds = round(time.monotonic() - started, 2)
@@ -877,18 +882,17 @@ class Cascade:
                 wt.remove()
 
     def _policy(self, wt: Worktree, s: Settings) -> Policy:
+        how: dict[str, Any] = {"links": wt.targets, "returns_diff": True}
+        rules: Policy | None = getattr(self.worker, "rules", None)
         try:
-            policy = Policy.load(
-                wt.path,
-                s.permissions,
-                user_permissions_file(),
-                links=wt.targets,
-                returns_diff=True,
-            )
+            if rules is not None:
+                policy = rules.for_run(wt.path, **how)
+            else:
+                policy = Policy.load(wt.path, s.permissions, user_permissions_file(), **how)
         except ValueError as exc:
             raise SetupError(f"permissions: {exc}") from exc
-        for verdict, rules in (("allow", self.worker.allow), ("deny", self.worker.deny)):
-            for text in rules:
+        for verdict, given in (("allow", self.worker.allow), ("deny", self.worker.deny)):
+            for text in given:
                 kind, pattern = parse_rule(text)
                 (policy.grant if verdict == "allow" else policy.forbid)(kind, pattern)
         return policy
@@ -900,6 +904,9 @@ class Cascade:
         root = wt.path
         policy = self._policy(wt, s)
         parent = self.parent
+        # A ladder looks itself at the files that it protects by rules of its own.
+        guard = policy.for_run(root, links=wt.targets, returns_diff=True) if parent else policy
+        protected = guard.protected_state()
         try:
             checks, checks_source = (
                 (list(parent.checks), parent.checks_source) if parent else discover(root)
@@ -940,6 +947,7 @@ class Cascade:
                 links=wt.targets,
                 project=parent.project if parent else project,
                 privacy=privacy,
+                rules=policy,
             )
 
         def checks_now(role: str = "checks") -> list[CheckResult]:
@@ -1335,6 +1343,11 @@ class Cascade:
             status = "unreviewed"
         else:
             status = "ok"
+        rules_changed: dict[str, str] = {}
+        if why_rules := guard.changed_rules(protected, lets=policy):
+            rules_changed = {"why": why_rules, "status": status}
+            status = status if status == "interrupted" else "failed"
+            error = "; ".join(x for x in (error, why_rules) if x)
         code = CASCADE_EXIT[status]
         reason = end.reason
         if reason == LOCAL_FAILED and not checks:  # there was nothing to make pass
@@ -1375,7 +1388,7 @@ class Cascade:
             "stop_reason": end.reason,
             "exit_code": code,
             "error": error,
-            "final": st.final,
+            "final": redact(without_values(st.final, [s.token, *known_values()])),
             "final_from": st.final_from,
             "model": st.model,
             "project": str(project),
@@ -1409,6 +1422,8 @@ class Cascade:
             "baseline": baseline_report(st.before),
             "checks_before": [r.as_dict() for r in st.before],
             "checks_source": checks_source,
+            # why files that the rules protect fail the run, and its status without that
+            "rules_changed": rules_changed,
             "plan": st.steps,
             "review": {"wanted": st.review_wanted, "done": st.reviewed},
             "rounds": st.rounds,
@@ -1419,7 +1434,7 @@ class Cascade:
             },
             "cost_by_route": routes(hops),
             "purpose": cfg.ledger_purpose,
-            "notices": st.notices,
+            "notices": [*st.notices, *([] if parent else wt.notices)],
             "trail": st.trail,
         }
         return CascadeResult(data)
@@ -1565,6 +1580,9 @@ def apply_diff(project: Path, diff: str, *, reverse: bool = False) -> str:
     whole = diff.patch if isinstance(diff, Diff) else diff
     if not whole.strip():
         return ""
+    if all(line.startswith(MASKED) for line in whole.splitlines()):
+        # Its text, without the patch: git would call it no patch at all.
+        return "the diff only names secret-looking files; their content is left out of it"
     args = ["apply", "--whitespace=nowarn", *(["-R"] if reverse else []), "-"]
     r = run_git(project, args, stdin=whole.encode("utf-8"))
     err = r.stderr.decode("utf-8", "replace").strip()

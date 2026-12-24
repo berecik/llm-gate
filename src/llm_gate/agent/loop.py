@@ -50,7 +50,7 @@ from llm_gate.agent.client import (
     ToolCall,
 )
 from llm_gate.agent.cloud import stays_inside
-from llm_gate.agent.permissions import BROKEN_RULES, Decision, allow_options
+from llm_gate.agent.permissions import BROKEN_RULES, RULES_CHANGED, Decision, allow_options
 from llm_gate.agent.session import Session, close_open_calls
 from llm_gate.agent.settings import Settings
 from llm_gate.agent.spec import SPEC_FILE
@@ -64,7 +64,8 @@ from llm_gate.agent.tools import (
     normalise_args,
     resolve_tool,
 )
-from llm_gate.agent.webtools import is_material, map_strings
+from llm_gate.agent.webtools import is_material, known_values, map_strings, without_values
+from llm_gate.knowledge.secrets import redact
 
 CHARS_PER_TOKEN = 3.5
 STOP_REASONS = (
@@ -249,6 +250,21 @@ class Agent:
         model may have put into a URL that was then refused."""
         web = self.ctx.web
         return value if web is None else map_strings(value, web.clean)
+
+    def refuse_run(self, why: str) -> None:
+        """A finding about the whole run, once: a git command that changed the files of the
+        rules is listed already."""
+        rules = (BROKEN_RULES, RULES_CHANGED)
+        if not any(n["rule"] in rules for r in self.refused for n in r["needs"]):
+            row = {"tool": "run", "target": "", "verdict": "refused", "reason": why}
+            needs = [{"rule": RULES_CHANGED, "allow": ""}]
+            self.refused.append(self.without_secrets({**row, "needs": needs}))
+
+    def without_secrets(self, value: Any) -> Any:
+        """For what leaves the run (the result, a list of refusals): as the session file
+        has it, and without the values of the keys that this process knows."""
+        keys = [self.settings.token, *known_values()]
+        return map_strings(value, lambda text: redact(without_values(text, keys)))
 
     def _log_new(self) -> None:
         for m in self.messages[self._logged :]:
@@ -482,7 +498,7 @@ class Agent:
                             "reason": decision.reason,
                             "needs": [{"rule": r, "allow": a} for r, a in decision.needs],
                         }
-                        self.refused.append(self._clean(row))
+                        self.refused.append(self.without_secrets(row))
                         result = ToolResult(
                             f"Error: not permitted — {decision.reason}. Do not try the same "
                             "thing another way; continue without it, or say in your final "
@@ -498,7 +514,7 @@ class Agent:
                         if self.ctx.broken_rules:
                             why, self.ctx.broken_rules = self.ctx.broken_rules, ""
                             self.refused.append(
-                                self._clean(
+                                self.without_secrets(
                                     {
                                         "tool": name,
                                         "target": target_of(args),

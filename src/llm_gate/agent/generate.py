@@ -798,6 +798,7 @@ class Generator:
         self.by_rule: list[dict[str, Any]] = []
         self.privacy = ("private", "not decided yet")
         self.links: list[str] = []
+        self._rules: Policy | None = None
 
     # -- the run -------------------------------------------------------------------------
     def run(self) -> GenerateResult:
@@ -887,12 +888,26 @@ class Generator:
         git(self.root, *args, env=_GIT_ID)
         return git(self.root, "rev-parse", "--short", "HEAD").stdout.strip()
 
+    def rules(self) -> Policy:
+        """The project's rules, read once: after the first stage wrote them, and before
+        any program of the project ran in this run."""
+        if self._rules is None:
+            try:
+                self._rules = Policy.load(
+                    self.root, self.settings.permissions, user_permissions_file()
+                )
+            except ValueError as exc:
+                raise SetupError(f"permissions: {exc}") from exc
+        return self._rules
+
+    def ruled(self) -> LocalWorker:
+        if not isinstance(self.worker, LocalWorker):  # somebody's own
+            return self.worker
+        return replace(self.worker, rules=self.rules())
+
     def checks(self, checks: list[Check]) -> list[CheckResult]:
         """Run checks in the project; files they leave behind are taken out."""
-        try:
-            policy = Policy.load(self.root, self.settings.permissions, user_permissions_file())
-        except ValueError as exc:
-            raise SetupError(f"permissions: {exc}") from exc
+        policy = self.rules().for_run(self.root)
         for c in checks:
             policy.grant("bash", c.command)
         before = snapshot(self.root)
@@ -918,7 +933,7 @@ class Generator:
                     max_supervisor_calls=min(c.max_supervisor_calls, self.calls_left),
                     max_time_s=max(1.0, min(c.max_time_s, self.remaining())),
                 ),
-                worker=self.worker,
+                worker=self.ruled(),
                 settings=self.settings,
                 local_only=self.local_only,
                 plan=False,
@@ -948,7 +963,7 @@ class Generator:
                     max_time_s=max(1.0, min(c.max_time_s, self.remaining())),
                 ),
                 self.cascade_cfg,
-                worker=self.worker,
+                worker=self.ruled(),
                 settings=self.settings,
                 local_only=self.local_only,
                 supervisors=self.supervisors,
@@ -1104,6 +1119,7 @@ class Generator:
         (self.root / SPEC_FILE).write_text(self.spec.to_yaml(), encoding="utf-8")
         rules = {"allow": {"bash": list(PROJECT_RULES)}}
         (own / "permissions.yaml").write_text(yaml.safe_dump(rules), encoding="utf-8")
+        self.rules()
 
     def stage_setup(self, stage: Stage) -> None:
         state = read_state(self.root)
@@ -1238,7 +1254,9 @@ class Generator:
         """One cascade of the judge; False = its change was not taken."""
         res = self.cascade(job, stage, judged=False, task=name)
         rules = any(f["path"].startswith(".llm-gate/") for f in res["files_changed"])
-        if res["status"] not in (*_USABLE, "no_change") and (
+        # A change of the rules alone is asked for again, without it.
+        status = res["rules_changed"].get("status", res["status"])
+        if status not in (*_USABLE, "no_change") and (
             rules or not self.unfinished(res, stage, name)
         ):
             raise StageError(f"the judge could not be written: {res['error']}")
@@ -1343,7 +1361,8 @@ class Generator:
                 job += "\n\nThis was wrong:\n" + "\n".join(f"- {p}" for p in problems)
             stage.status, stage.detail = "ok", ""
             res = self.cascade(job, stage, judged=True)
-            if res["status"] not in (*_USABLE, "no_change"):
+            status = res["rules_changed"].get("status", res["status"])
+            if status not in (*_USABLE, "no_change"):
                 raise StageError(f"the documentation could not be written: {res['error']}")
             other = [
                 f["path"]

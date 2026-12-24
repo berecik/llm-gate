@@ -38,6 +38,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from llm_gate.agent.childenv import shield_process
 from llm_gate.eval import agent, cloud, generate, lock, mine, run, sandbox, settings, tasksets
 from llm_gate.eval.cases import CASES_DIR, CaseError, load_cases
 from llm_gate.eval.repos import RepoSpec, by_name, git_text, mirror
@@ -734,6 +735,8 @@ def cmd_estimate(a: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if argv is None:  # a process of its own, which may hold keys
+        shield_process()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     p = argparse.ArgumentParser(
         prog="llm-gate-eval",

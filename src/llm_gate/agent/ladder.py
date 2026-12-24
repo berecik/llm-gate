@@ -787,6 +787,7 @@ class _Run:
             supervisors=ladder.supervisors,
         )
         self.policy = self.base._policy(wt, s)
+        self.guarded = self.policy.protected_state()
         try:
             self.checks, self.checks_source = discover(wt.path)
         except ChecksError as exc:
@@ -812,6 +813,8 @@ class _Run:
         )
         self.alarm = _Alarm(self.meter.stop_at)
         self.worker = _timed(ladder.worker, self.alarm)
+        if isinstance(self.worker, LocalWorker):
+            self.worker = replace(self.worker, rules=self.policy)
         self.served: list[str] | None = None
         self.gate_away: GateAway | None = None
         try:
@@ -1604,6 +1607,10 @@ class _Run:
         if moved := self.wt.moved(but=str((branch or {}).get("name") or "")):
             status = status if status == "interrupted" else "failed"
             error = "; ".join(x for x in (error, moved) if x)
+        if changed := self.policy.changed_rules(self.guarded):
+            status = status if status == "interrupted" else "failed"
+            error = "; ".join(x for x in (error, changed) if x)
+        self.notices += self.wt.notices
         results = [r for o in self.outcomes for r in o.results]
         own = [r for r in read(self.trace.path) if r.get("type") == "hop"]
         by_level = _merge_levels([_by_level(own), *(r["by_level"] for r in results)])

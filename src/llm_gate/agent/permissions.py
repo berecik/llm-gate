@@ -54,7 +54,7 @@ from typing import Any, Literal
 
 import yaml
 
-from llm_gate.agent import gitindex, gitwrites, searches, shellparse
+from llm_gate.agent import gitindex, gitplaces, gitwrites, searches, shellparse
 from llm_gate.agent.shellparse import SimpleCommand, Word
 from llm_gate.agent.webclient import WebError, clean_host, inner_address
 from llm_gate.knowledge.secrets import is_forbidden
@@ -164,12 +164,15 @@ _PROGRAM_VARS = frozenset(
         "GCONV_PATH",
     }
 )
-# Assignments that do so for git only: another configuration (which names programs),
-# repository or index, and a trace written to a file (GIT_TRACE=1 is harmless).
+# Assignments that do so for git: another configuration (which names programs),
+# repository or index, a file that git reads or writes. Every GIT_ variable counts that
+# is not known to be harmless; GIT_TRACE=1 is, a trace written to a file is not.
 _GIT_ASSIGNS = re.compile(
-    r"(?:HOME|XDG_CONFIG_HOME|GIT_(?:DIR|COMMON_DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY"
-    r"|ALTERNATE_OBJECT_DIRECTORIES|TEMPLATE_DIR|CONFIG_(?:KEY|VALUE)_\d+))=.*"
-    r"|GIT_TRACE\w*=(?!(?:\d|true|false)?\Z).*",
+    r"(?:HOME|XDG_CONFIG_HOME)=.*"
+    r"|GIT_(?!(?:(?:AUTHOR|COMMITTER)_\w+|OPTIONAL_LOCKS|TERMINAL_PROMPT|MERGE_AUTOEDIT"
+    r"|CONFIG_NOSYSTEM|CEILING_DIRECTORIES|REFLOG_ACTION|ADVICE|NO_LAZY_FETCH"
+    r"|NO_REPLACE_OBJECTS|FLUSH|PROGRESS_DELAY|(?:LITERAL|GLOB|NOGLOB|ICASE)_PATHSPECS)="
+    r"|TRACE\w*=(?:\d|true|false)?\Z)\w*=.*",
     re.DOTALL,
 )
 # Harmless redirect targets.
@@ -191,7 +194,7 @@ GUARDS: dict[str, tuple[str, ...]] = {
         "-fprintf",
         "-fls",
     ),
-    "sort": ("-o", "--output", "--compress-program"),
+    "sort": ("-o", "--output", "--compress-program", "--files0-from"),
     "tree": ("-o",),
     "rg": ("--pre", "--hostname-bin", "--search-zip", "-z"),
     "git diff": ("--output", "--ext-diff", "--textconv"),
@@ -200,7 +203,44 @@ GUARDS: dict[str, tuple[str, ...]] = {
     "git stash": ("--output", "--ext-diff", "--textconv"),
     "git blame": ("--output",),
     "git grep": ("-O", "--open-files-in-pager", "--textconv"),
-    "date": ("-s", "--set"),
+    "git reflog": ("--output", "--ext-diff", "--textconv"),
+    "git shortlog": ("--output",),
+    "git rev-list": ("--output",),
+    # They print the lines of a file as names, dates or patterns.
+    "date": ("-s", "--set", "-f", "--file"),
+    "file": ("-f", "--files-from", "-m", "--magic-file", "-C", "--compile"),
+}
+# Options with which a command goes through links to other folders, whose names are then
+# in none of its words: single letters, whole options, and the letters that take the rest
+# of their word as a value. What `grep -R` and `rg -L` would reach is looked at file by
+# file (searches.files_searched), so they ask only when it is outside, or secret.
+_FOLLOWS: dict[str, tuple[str, tuple[str, ...], str]] = {
+    "ls": ("LH", ("--dereference",), "ITw"),
+    "find": ("LH", ("-follow",), ""),
+    "du": ("LDH", ("--dereference",), "BdtX"),
+    "tree": ("l", (), "LIPoHT"),
+    "stat": ("L", ("--dereference",), "c"),
+}
+# Letters whose value is text, not a file: nothing after them in the word is a path.
+_TEXT_LETTERS = {
+    **dict.fromkeys(("grep", "egrep", "fgrep"), "emABCdD"),
+    "rg": "eEgjmMrtTABCd",
+    "ls": "ITw",
+    "tree": "LIP",
+    "diff": "xIFUW",
+    "du": "Bdt",
+    "pytest": "kmrnpW",
+    "cut": "dfcb",
+    "sort": "tk",
+    "date": "dI",
+    "stat": "c",
+    "head": "nc",
+    "tail": "nc",
+    "git grep": "emABC",
+    "git log": "SGLn",
+    "git show": "SGL",
+    "git diff": "SG",
+    **dict.fromkeys(("git commit", "git tag", "git merge", "git stash"), "mSu"),
 }
 # Whole options that are the beginning of a guarded one.
 _NOT_SHORTENED = frozenset({"--text"})
@@ -229,6 +269,8 @@ _AFTER_MOVE = "a path after git changed the files"
 _UNIGNORES = "a change to .gitignore that may uncover a secret file"
 #: Said when the rules' own files, or files that no one may write, are not what they were.
 BROKEN_RULES = "git changed files that the rules protect"
+#: … by whatever ran during the run, a program that a check started as well.
+RULES_CHANGED = "files that the rules protect changed during the run"
 _MAX_TREE = 5000  # entries of a folder that a git command names
 # They change how git reads the paths it is given.
 _PATHSPECS = re.compile(r"--\w+-pathspecs|GIT_\w+_PATHSPECS=.*", re.DOTALL)
@@ -259,8 +301,17 @@ _INDEX_KEPT = frozenset(
         "describe",
         "reflog",
         "merge-base",
+        "name-rev",
+        "check-ignore",
+        "check-attr",
+        "count-objects",
     ]
 )
+# Those of them that may also run in a submodule or another worktree of the project.
+_READS_ELSEWHERE = _INDEX_KEPT - {"format-patch", "cat-file"}
+# After these the index holds nothing but what it held, what they name, and what they
+# would add from the working tree or from a commit that was looked at.
+_INDEX_FOLLOWED = frozenset({"add", "commit", "switch", "checkout", "merge", "mv", "rm"})
 # They may give git another repository or index (also from the agent's environment).
 _GIT_PLACES = ("GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE", "GIT_COMMON_DIR")
 # `$F`, `${F}`, `$1`, `$@`; how many values of a line's variables are tried.
@@ -570,15 +621,23 @@ class Policy:
         self.user = user or RuleSet({}, "user")
         self.project = project or RuleSet({}, "project")
         self.session = RuleSet({}, "session")
+        self._project_hosts: list[str] = []  # that the project's own file allows
         self.ignored_web: list[str] = []  # hosts allowed by the project's file, without effect
         self._index_moved = False  # does the line checked now change git's index?
         self._files_moved = False  # … or files, so that .gitignore may be another one?
         # … or files that it does not name, among them links; the current commit; the
         # index, from another commit? And does a part run beside the others?
         self._tree_moved = self._refs_moved = self._index_other = self._beside = False
+        # Of these moves, what is not known; the links that a known one brings in. May an
+        # ignore file leave out less? The index hold other files, a branch or a stash
+        # have moved in a way that is not followed?
+        self._tree_unknown = self._ignores_moved = False
+        self._index_unknown = self._refs_unknown = False
+        self._new_links: set[Path] = set()
         self._made: list[Path] = []  # what the line writes itself
         self.inits = False  # does the line make the project a repository?
-        self._repository = _repository(self.root)
+        self._repository = gitplaces.repository(self.root)
+        self._registered = gitplaces.registered(self._repository, self.root)
         self.links = {n: Path(os.path.realpath(p)) for n, p in (links or {}).items()}
 
     @classmethod
@@ -601,7 +660,7 @@ class Policy:
         ):
             raise ValueError(f"{own / 'permissions.yaml'} is reached through a link: not read")
         project = RuleSet.from_file(own / "permissions.yaml")
-        ignored = [] if project_web else project.rules.get("allow", {}).pop("web", [])
+        hosts = project.rules.get("allow", {}).pop("web", [])
         policy = cls(
             root,
             base=RuleSet.of(base, "agent.yaml permissions"),
@@ -610,18 +669,51 @@ class Policy:
             links=links,
             returns_diff=returns_diff,
         )
-        policy.ignored_web = ignored
+        policy._project_hosts = hosts
+        policy._open_web(project_web)
         return policy
+
+    def _open_web(self, project_web: bool) -> None:
+        self.ignored_web = [] if project_web else self._project_hosts
+        if project_web and self._project_hosts:
+            rules = self.project.as_dict()
+            rules.setdefault("allow", {})["web"] = list(self._project_hosts)
+            self.project = RuleSet(rules, self.project.source)
 
     def without_rules(self) -> Policy:
         """The built-in checks alone, for the same project as it was at the start."""
-        out = Policy(self.root, links=self.links)
-        out._repository = self._repository
-        return out
+        return self._with_state(Policy(self.root, links=self.links))
+
+    def _with_state(self, other: Policy) -> Policy:
+        other._repository, other._registered = self._repository, self._registered
+        return other
+
+    def for_run(
+        self,
+        root: Path,
+        *,
+        links: Mapping[str, Path] | None = None,
+        returns_diff: bool = False,
+        project_web: bool = False,
+    ) -> Policy:
+        """The same rules for a run in ``root``, a working tree made from this project
+        (or the project itself). Nothing is read there: an earlier run, or a program that
+        it started, may have written other rules."""
+        out = Policy(
+            root,
+            base=self.base,
+            user=self.user,
+            project=self.project,
+            links=links,
+            returns_diff=returns_diff,
+        )
+        out._project_hosts = self._project_hosts
+        out._open_web(project_web)
+        return self._with_state(out) if out.root == self.root else out
 
     def repository_made(self) -> None:
         """The project became a repository by a ``git init`` that was allowed."""
-        self._repository = _repository(self.root)
+        self._repository = gitplaces.repository(self.root)
 
     # -- session -----------------------------------------------------------------------
     def grant(self, kind: str, pattern: str) -> None:
@@ -879,9 +971,34 @@ class Policy:
             "the owner has to look at it before anything else runs here"
         )
 
-    def check_change(self, paths: Iterable[Path]) -> Decision:
-        """Every one of ``paths`` is changed or removed: a write to each."""
-        return self._all((p, self.check_write(p, link=True)) for p in paths)
+    def changed_rules(self, before: Mapping[str, str], *, lets: Policy | None = None) -> str:
+        """Which of the files that the rules protect are not what they were at the start of
+        the run (``before``: :meth:`protected_state`), whatever changed them; ``""`` = none.
+        Not those that the owner's own rules (of ``lets``, else of this one) let the agent
+        write."""
+        after, lets = self.protected_state(), lets or self
+        names = [n for n in sorted({*before, *after}) if before.get(n) != after.get(n)]
+        if ".llm-gate" in names and "folder" in (before.get(".llm-gate"), after.get(".llm-gate")):
+            # A folder that is new or gone: for what is in it, see there.
+            there = {before.get(".llm-gate", ""), after.get(".llm-gate", "")}
+            if there == {"folder", ""} and len(names) > 1:
+                names.remove(".llm-gate")
+        names = [n for n in names if not lets.check_write(self.root / n, link=True).allowed]
+        if not names:
+            return ""
+        more = f" and {len(names) - 5} more" if len(names) > 5 else ""
+        own = any(PurePath(n).parts[:1] == (".llm-gate",) for n in names)
+        what = " (the change touches .llm-gate/, the project's checks and permissions)"
+        return (
+            f"{RULES_CHANGED}: {', '.join(names[:5])}{more}{what if own else ''}. Nothing was "
+            "put back; look at it before anything else runs with these files"
+        )
+
+    def check_change(self, paths: Iterable[Path], same: Iterable[Path] = ()) -> Decision:
+        """Every one of ``paths`` is changed or removed: a write to each. ``same``: those
+        whose content stays."""
+        kept = {*same}
+        return self._all((p, self.check_write(p, link=True, adds=p in kept)) for p in paths)
 
     def check_move(self, pairs: Iterable[tuple[Path, Path]], *, copy: bool = False) -> Decision:
         """Every ``(source, destination)``: the first is read (and removed), the second
@@ -958,8 +1075,13 @@ class Policy:
         self._index_moved = self._files_moved = self._index_other = self._beside = False
         self._tree_moved = beside and self._tree_moved
         self._refs_moved = beside and self._refs_moved
+        self._tree_unknown = beside and self._tree_unknown
+        self._refs_unknown = beside and self._refs_unknown
+        self._new_links = self._new_links if beside else set()
+        self._ignores_moved = self._index_unknown = False
         self._made, self.inits = [], False
-        parts, extra = self._parts(command, cwd or self.root, depth=0, known={})
+        start = cwd or self.root
+        parts, extra = self._parts(command, start, depth=0, known={"PWD": [str(start)]})
         decisions = [
             self._decide(
                 "bash",
@@ -996,6 +1118,8 @@ class Policy:
         # What runs in the background may do so before or after the rest.
         self._index_moved = self._index_moved or any(c.after == "&" for c in cmds)
         self._files_moved = self._files_moved or any(c.after == "&" for c in cmds)
+        self._ignores_moved = self._ignores_moved or any(c.after == "&" for c in cmds)
+        self._index_unknown = self._index_unknown or any(c.after == "&" for c in cmds)
         self._beside = self._beside or any(c.after == "&" for c in cmds)
         for n, c in enumerate(cmds):
             start = cwd
@@ -1073,7 +1197,9 @@ class Policy:
                 extra.append(self._unseen(f"{t.value!r} {_MAY_BE_LINK}", rule=_AFTER_MOVE))
             if r.writes:
                 self._files_moved = True
-                self._made.append(self.resolve(t.value, cwd))
+                to = self.resolve(t.value, cwd)
+                self._ignores_moved = self._ignores_moved or to.name.casefold() == ".gitignore"
+                self._made.append(to)
                 extra.append(self.check_write(t.value, cwd, adds=_adds_plainly(c, r)))
             if r.reads:
                 extra.append(self.check_read(t.value, cwd))
@@ -1092,6 +1218,8 @@ class Policy:
         for a in sets:
             if a.partition("=")[0] in _PROGRAM_VARS:
                 ask(f"sets {a.partition('=')[0]}, which changes what runs")
+            elif a.startswith("GIT_") and _GIT_ASSIGNS.fullmatch(a):
+                ask(f"sets {a.partition('=')[0]}, which changes what git runs, reads or writes")
         name = words[0]
         if name.dynamic:
             ask(f"the program name {name.value!r} is not known before the shell runs")
@@ -1123,7 +1251,8 @@ class Policy:
             ask(f"{prog} runs text as commands")
         if prog == "xargs":
             ask("xargs runs a command built from its input")
-        if self._tree_moved and prog != "git" and (named := _may_name_paths(argv)):
+        named = _may_name_paths(argv) if self._tree_moved and prog != "git" else ""
+        if named and (named := self._may_be_link(named, words, cwd)):
             extra.append(self._unseen(f"{named!r} {_MAY_BE_LINK}", rule=_AFTER_MOVE))
         at = cwd
         changes, diff_only = _Changes(), False
@@ -1141,7 +1270,7 @@ class Policy:
                 or (argv[1:2] == ["branch"] and _guarded(argv))
                 or gitwrites.shares_refs(argv, lambda name: os.path.lexists(at / name))
             )
-            if not why and len(argv) > 1 and self._other_repository(at):
+            if not why and len(argv) > 1 and self._other_repository(at, argv):
                 extra.append(
                     self._unseen(
                         f"git would use another repository than the project had at the start "
@@ -1149,8 +1278,12 @@ class Policy:
                         rule=_OTHER_REPOSITORY,
                     )
                 )
-            if self._tree_moved and (named := _git_after_move(argv, words)):
+            named = _git_after_move(argv, words) if self._tree_moved else ""
+            if named and (named := self._may_be_link(named, words, cwd, at)):
                 extra.append(self._unseen(f"{named!r} {_MAY_BE_LINK}", rule=_AFTER_MOVE))
+            if argv[1:2] == ["remote"] and argv[2:] and gitwrites.addresses_hold_secrets(at):
+                say = "the address of a remote may hold a password or token"
+                extra.append(self._unseen(say, rule=_GIT_PRINTS))
             if not why:
                 changes = self._git_changes(argv, words, at, sets, known)
                 extra.extend(changes.extra)
@@ -1176,6 +1309,8 @@ class Policy:
             if w.glob and not w.dynamic and not writer and not w.value.startswith("-"):
                 extra.extend(self._globbed(w.value, cwd, may_write))
                 continue
+            if not writer:
+                extra.extend(self._glued(w, argv, cwd, may_write))
             for cand in _path_candidates(w):
                 if cand.dynamic:
                     if writer or cand.value.startswith(("~", "$HOME", "${HOME}")):
@@ -1197,6 +1332,7 @@ class Policy:
                 elif linked or (rel := self._view(p)) is None or is_forbidden(rel):
                     extra.append(self.check_read(p, may_write=may_write))
         self._files_moved = self._files_moved or writer
+        self._ignores_moved = self._ignores_moved or writer
         if not writer:
             extra.extend(self._unnamed(argv, words, cwd, piped=c.piped))
             if prog == "git":
@@ -1209,10 +1345,13 @@ class Policy:
                 kept = (
                     argv[1:2] == []
                     or argv[1] in _INDEX_KEPT
-                    or argv[1:3] in (["stash", "list"], ["stash", "show"])
+                    or argv[1:3] == ["stash", "list"]
+                    or (changes.read is not None and changes.read.stays and not changes.why)
                 )
+                stays = kept or argv[1] in ("add", "commit")
                 self._index_moved = self._index_moved or not kept
-                self._files_moved = self._files_moved or not (kept or argv[1] in ("add", "commit"))
+                self._files_moved = self._files_moved or not stays
+                self._ignores_moved = self._ignores_moved or (not stays and changes.uncovers)
                 self._note_moves(argv, changes, kept=kept, known=not why, piped=c.piped)
         if prog == "cd":
             target = words[1] if len(words) > 1 else None
@@ -1223,7 +1362,7 @@ class Policy:
                 if self._view(new) is None:
                     extra.append(self.check_read(new))
                 cwd = new
-        guarded = _guarded(argv) or bool(changes.why)
+        guarded = _guarded(argv) or _follows_links(argv) or bool(changes.why)
         shown = " ".join(_quote(a) for a in argv)
         free = "prints lines by number" if lines else ""
         why = changes.why
@@ -1231,27 +1370,74 @@ class Policy:
             why = f"git {argv[1]} is about another machine"
         return _Part(argv, shown, hard, builtin_deny, guarded, spellings, free, why), cwd
 
-    def _other_repository(self, at: Path) -> bool:
-        """Would git in ``at`` use another repository than the project's at the start?"""
-        now = _repository(at)
-        return now is not None and now != self._repository
+    def _other_repository(self, at: Path, argv: list[str]) -> bool:
+        """Would git in ``at`` use another repository than the project's at the start?
+        What only reads may use one of its submodules or worktrees that was there."""
+        now = gitplaces.repository(at)
+        if now is None or now == self._repository:
+            return False
+        reads = argv[1] in _READS_ELSEWHERE or argv[1:3] in (
+            ["stash", "list"],
+            ["worktree", "list"],
+        )
+        return not (reads and not _guarded(argv) and self._registered.get(now[0]) == now[1])
+
+    def _may_be_link(self, named: str, words: list[Word], cwd: Path, at: Path | None = None) -> str:
+        """The word that may lead through a link which git brought in earlier in the line;
+        ``""`` = none does. ``named``: the word that counts where that is not known."""
+        if self._tree_unknown:
+            return named
+        if not self._new_links:
+            return ""
+        search = searches.read_search([w.value for w in words]) if words else None
+        if search is not None and search.follow:
+            return named
+        for w in words[1:]:
+            if w.dynamic or w.glob:
+                return w.value
+            cands = [w.value, *(c.value for c in _path_candidates(w)), *_suffixes(w.value, "")]
+            if any(self._through_new_link(v, p) for v in cands for p in {cwd, at or cwd}):
+                return w.value
+        return ""
+
+    def _through_new_link(self, value: str, cwd: Path) -> bool:
+        """Does the path go through one of the new links, or name a folder with one in it?"""
+        here = Path("/") if value.startswith("/") else cwd
+        for part in PurePath(os.path.expanduser(value)).parts:
+            here = Path(os.path.normpath(here / part))
+            if here in self._new_links or (here.is_symlink() and part != ".."):
+                return True
+        return any(here in p.parents for p in self._new_links)
 
     def _note_moves(
         self, argv: list[str], changes: _Changes, *, kept: bool, known: bool, piped: bool
     ) -> None:
         """What this git command leaves uncertain for the rest of the line."""
         sub = argv[1] if len(argv) > 1 else ""
-        if kept or sub in _STAYS:
-            return
         w = changes.read
+        if w is not None and w.force:
+            self._index_unknown = True
+        if not kept and sub not in _INDEX_FOLLOWED:
+            self._index_unknown = True
+            # A tag may have the name of a branch, and a stash is another one now.
+            self._refs_unknown = self._refs_unknown or w is None or not known or w.refs
+        if kept or sub in _STAYS:
+            if w is not None and w.stays and w.refs:  # `git switch -c NAME`
+                self._refs_moved = True
+            return
         if w is None or not known:  # not a command that gitwrites reads
             self._tree_moved = self._refs_moved = self._index_other = True
+            self._tree_unknown = self._index_unknown = True
         else:
             self._tree_moved = self._tree_moved or changes.tree
             # A tag or a stash leaves HEAD and the branches where they are.
             self._refs_moved = self._refs_moved or (changes.refs and sub not in ("tag", "stash"))
             self._index_other = self._index_other or sub in ("reset", "restore", "stash")
             self._index_other = self._index_other or changes.tree
+            if changes.tree and changes.links is None:
+                self._tree_unknown = self._index_unknown = True
+            elif changes.tree:
+                self._new_links |= changes.links or set()
         self._beside = self._beside or piped
 
     def _git_changes(
@@ -1281,6 +1467,7 @@ class Policy:
         if w.either and not self.returns_diff:  # there a `--` is needed, whatever it is
             out.refs = gitwrites.is_commit(at, w.either)
             out.tree = out.tree or out.refs
+        out.uncovers = sub not in ("switch", "checkout", "mv") or w.tree or bool(w.files)
         before = [x.value for x in words[1 : len(words) - len(given)]]
         own = [a.partition("=")[0] for a in sets if shellparse._is_assignment(a)]
         own = [n for n in own if not gitwrites.HARMLESS_VARS.match(n)]
@@ -1317,21 +1504,35 @@ class Policy:
                 "run it on its own"
             )
         self.inits = self.inits or (sub == "init" and not out.why)
+        if out.tree and args is not None and top is not None and not out.why:
+            came = None
+            if not self._refs_unknown:
+                came = gitwrites.brought(top, w, sub, moved=self._refs_moved)
+            if came is not None:
+                out.links = {top / n for n in came.links}
+                out.uncovers = came.ignores
+        if w.stash is not None and not out.why:
+            self._stash_shown(w.stash, top, out)
         if w.target and not (":" not in w.target and gitwrites.is_commit(at, w.target)):
             why = f"{w.target} is no commit: with a tag of a file its content can be printed"
             out.extra.append(self._unseen(why, rule=_GIT_PRINTS))
         if w.shows:
             out.extra.append(self._unseen(w.shows, rule=_GIT_PRINTS))
         out.extra += [self.check_read(p, at) for p in w.reads]
+        same: set[Path] = set()
+        back = bool(w.files) and sub in ("checkout", "restore")
+        if back and out.why and top is not None and not (self._ignores_moved or self._index_other):
+            # It asks for more than those ignore files, and they stay as they are.
+            same = {top / n for n in gitwrites.unchanged(at, w, ".gitignore")}
         for name in w.files:
             p = self.entry(name, at)
             if sub == "rm" and p in (top, self.root):
                 out.why = out.why or "git rm of the whole repository"
             out.extra.append(
-                self.check_change([p]) if sub == "init" else self._tree_change([(p, None)])
+                self.check_change([p]) if sub == "init" else self._tree_change([(p, None)], same)
             )
         if w.files and sub in ("checkout", "restore") and args is not None and top is not None:
-            self._git_writes(w, sub, at, top, out)
+            self._git_writes(w, sub, at, top, out, same)
         if w.moves:
             to = self.entry(w.moves[1], at)
             pairs = [
@@ -1339,6 +1540,7 @@ class Policy:
                 for p in (self.entry(m, at) for m in w.moves[0])
             ]
             out.tree = out.tree or any(_holds_links(a) for a, _ in pairs)
+            out.uncovers = out.tree or any(_holds_ignores(p) for pair in pairs for p in pair)
             if any(self._hides(a, b) for a, b in pairs):
                 out.deny = "git mv would give a secret-looking file a plain name"
             out.extra.append(self._tree_change(pairs))
@@ -1347,7 +1549,13 @@ class Policy:
         return out
 
     def _git_writes(
-        self, w: gitwrites.GitWrite, sub: str, at: Path, top: Path, out: _Changes
+        self,
+        w: gitwrites.GitWrite,
+        sub: str,
+        at: Path,
+        top: Path,
+        out: _Changes,
+        same: Iterable[Path],
     ) -> None:
         """The word on every file that comes from a commit or the index, also where there
         is none now."""
@@ -1359,15 +1567,31 @@ class Policy:
             out.extra.append(self._unseen(why, rule=_MANY))
             out.tree = True
             return
+        if any(PurePath(n).name.casefold() == ".gitignore" for _, n in files):
+            out.uncovers = True
         if len(files) > _MAX_TREE:
             why = f"git {sub} would write more files than can be looked at each"
             out.extra.append(self._unseen(why, rule=_MANY))
         # A link or a submodule: what is named after it may be somewhere else.
         out.tree = out.tree or any(not mode.startswith("100") for mode, _ in files)
-        out.extra.append(self.check_change(top / name for _, name in files[:_MAX_TREE]))
+        out.extra.append(self.check_change((top / name for _, name in files[:_MAX_TREE]), same))
 
-    def _tree_change(self, pairs: Sequence[tuple[Path, Path | None]]) -> Decision:
-        """The word on files and folders that git moves, or removes (``None``)."""
+    def _stash_shown(self, name: str, top: Path | None, out: _Changes) -> None:
+        """The word on the secret-looking files that ``git stash show`` may print."""
+        if top is None:
+            return
+        found = None if self._refs_unknown else gitwrites.stash_secrets(top, name)
+        if found == []:
+            return
+        what = ", ".join(found[:3]) if found else "files that are not known"
+        why = f"git stash show may print {what} (secret-looking); use --stat instead of the patch"
+        out.extra.append(self._unseen(why, rule=_GIT_PRINTS))
+
+    def _tree_change(
+        self, pairs: Sequence[tuple[Path, Path | None]], same: Iterable[Path] = ()
+    ) -> Decision:
+        """The word on files and folders that git moves, or removes (``None``). ``same``:
+        ignore files that will be there again with the same content."""
         moves, gone = list[tuple[Path, Path]](), list[Path]()
         for src, dst in pairs:
             try:
@@ -1380,14 +1604,14 @@ class Policy:
                 gone += [src, *below]
             else:
                 moves += [(p, dst / p.relative_to(src)) for p in (src, *below)]
-        return worst([self.check_change(gone), self.check_move(moves)], kind="write")
+        return worst([self.check_change(gone, same), self.check_move(moves)], kind="write")
 
     def _git_stores(
         self, w: gitwrites.GitWrite, sub: str, at: Path, top: Path, out: _Changes
     ) -> None:
         """The secret-looking files whose content would enter the repository. One that
         is named and new is refused; one that comes with others asks."""
-        files = gitwrites.stored(at, top, w, moved=self._files_moved)
+        files = gitwrites.stored(at, top, w, moved=self._files_moved, uncovered=self._ignores_moved)
         if files is None:
             why = f"git does not say which files git {sub} would store"
             out.extra.append(self._unseen(why, rule=_GIT_STORES))
@@ -1395,11 +1619,16 @@ class Policy:
         new, old = files
         named = {self.entry(s, at) for s in w.adds or []}
         plain = [n for n in new if top / n in named]
-        # Not there yet, so git does not list it: named here, or written by this line.
+        # Not listed by git: not there yet, but named here or written by this line; or
+        # ignored as it is now, and the line changes files first.
         for p in named:
-            if top in p.parents and not os.path.lexists(p):
+            if top in p.parents and (
+                not os.path.lexists(p) or (w.new and self._files_moved and p.is_file())
+            ):
                 name = p.relative_to(top).as_posix()
-                if is_forbidden(PurePath(name)) and not gitwrites.is_tracked(top, name):
+                if name in plain or not is_forbidden(PurePath(name)):
+                    continue
+                if not gitwrites.is_tracked(top, name):
                     plain.append(name)
         vague = not w.adds or any(_vague(s) for s in w.adds)
         for p in self._made if w.new else []:
@@ -1510,15 +1739,13 @@ class Policy:
         elif not g.search and argv[1] != "format-patch":
             limit += ", or use --stat instead of the patch"
         if (
-            self._index_moved
+            (self._index_moved and (self._index_unknown or self._ignores_moved))
             or ".git" in at.relative_to(top if top in at.parents else at).parts
             or any(v in os.environ for v in _GIT_PLACES)
         ):
             own = False
         try:
-            hits = searches.files_printed(
-                g, at, top, lambda: gitindex.tracked(top) if own else None
-            )
+            hits = searches.files_printed(g, at, top, lambda: self._tracked(top) if own else None)
         except searches.TooMany:
             why = f"there are too many files to look for secret ones: {limit}"
             return [*out, self._unseen(why, rule=rule)]
@@ -1537,6 +1764,38 @@ class Policy:
         )
         denied = any(d.verdict == "deny" for _, d in held)
         return [*out, self._unseen(why, "deny" if denied else "ask", rule)]
+
+    def _tracked(self, top: Path) -> Iterable[str] | None:
+        """The files that git tracks when the command runs; of those that an earlier part
+        of the line adds, the secret-looking ones. ``None`` = not known."""
+        now = gitindex.tracked(top)
+        if now is None or not self._index_moved:
+            return now
+        more = gitwrites.untracked_secrets(top)
+        return None if more is None else {*now, *more}
+
+    def _glued(self, w: Word, argv: list[str], cwd: Path, may_write: bool) -> list[Decision]:
+        """The word on files that hang on a short option (``-f/etc/x``, ``-bf.env``). What
+        follows any letter may be one; it counts when it is a file outside the project
+        that exists, or one inside that looks secret or that a rule names."""
+        prog = argv[0]
+        key = " ".join(argv[:2]) if prog == "git" else prog
+        if prog in _NO_PATHS:
+            return []
+        out: list[Decision] = []
+        for v in (w.value, *_braces(w.value)):
+            for end in _suffixes(v, _TEXT_LETTERS.get(key, "")):
+                if w.dynamic and "$" in end:
+                    if end.startswith(("$HOME", "${HOME}")):
+                        why = f"path {end!r} is not known before the shell runs"
+                        out.append(self._unseen(why, rule=UNREADABLE))
+                    continue
+                p = self.resolve(end, cwd)
+                if self._view(p) is None and (not end.strip("/") or not os.path.lexists(p)):
+                    continue
+                d = self.check_read(p, may_write=may_write)
+                out += [] if d.allowed else [d]
+        return out
 
     def _plain_cd(self, c: SimpleCommand, cwd: Path, new: Path) -> bool:
         """``cd FOLDER`` with a folder of the project that is there (else the shell
@@ -1589,6 +1848,8 @@ class _Changes:
     deny: str = ""
     refs: bool = False
     tree: bool = False  # it may bring in files that nobody looked at, links among them
+    links: set[Path] | None = None  # the links among those, ``None`` = not known
+    uncovers: bool = True  # may an ignore file leave out less than before?
     read: gitwrites.GitWrite | None = None
     extra: list[Decision] = field(default_factory=list)
 
@@ -1615,21 +1876,6 @@ _NO_PATHS = frozenset(
 _GOALS = frozenset({"npm", "pnpm", "yarn", "cargo", "go"})
 
 
-def _repository(at: Path) -> tuple[Path, tuple[Any, ...]] | None:
-    """The top of the repository that git uses in ``at``, and which one it is."""
-    top = next((p for p in (at, *at.parents) if os.path.lexists(p / ".git")), None)
-    if top is None:
-        return None
-    git = top / ".git"
-    try:
-        if git.is_file():
-            return top, ("file", git.read_bytes()[:4096], git.is_symlink())
-        info = git.stat()
-        return top, ("folder", info.st_dev, info.st_ino, git.is_symlink())
-    except OSError:
-        return top, ("unknown",)
-
-
 def _may_name_paths(argv: list[str]) -> str:
     """The first word of a command that may be a file's or folder's; ``""`` = none is."""
     prog, args = argv[0], argv[1:]
@@ -1646,8 +1892,8 @@ def _may_name_paths(argv: list[str]) -> str:
             value = a.partition("=")[2]
             if value and not value.isdigit():
                 return a
-        elif not a.startswith("-") and a and not a.isdigit() and a not in DEVICES:
-            return a
+        elif a not in DEVICES and ("/" in a if a.startswith("-") else a and not a.isdigit()):
+            return a  # a name, or -f/x
     return ""
 
 
@@ -1689,6 +1935,15 @@ def _holds_links(p: Path) -> bool:
         return True
     try:
         return any(q.is_symlink() for q in tree(p, _MAX_TREE))
+    except (searches.TooMany, OSError):
+        return True
+
+
+def _holds_ignores(p: Path) -> bool:
+    if p.name.casefold() == ".gitignore":
+        return True
+    try:
+        return any(q.name.casefold() == ".gitignore" for q in tree(p, _MAX_TREE))
     except (searches.TooMany, OSError):
         return True
 
@@ -1818,11 +2073,16 @@ def _unwrap(words: list[Word]) -> tuple[list[Word], str]:
             i = 1
             while i < len(words):
                 v = words[i].value
-                if v in ("-i", "--ignore-environment", "-0", "--null", "-"):
+                if v in ("-i", "--ignore-environment", "-"):
+                    why = f"env {v} takes away variables that keep git to this repository"
+                    i += 1
+                elif v in ("-0", "--null"):
                     i += 1
                 elif v in ("-u", "--unset", "-C", "--chdir", "-S", "--split-string"):
                     if v in ("-C", "--chdir", "-S", "--split-string"):
                         return words, f"env {v} changes what runs"
+                    if i + 1 < len(words) and words[i + 1].value.startswith("GIT_"):
+                        why = f"env {v} {words[i + 1].value} changes what git does"
                     i += 2
                 elif shellparse._is_assignment(v):
                     if v.partition("=")[0] in DANGEROUS_VARS:
@@ -1955,6 +2215,12 @@ def _guarded(argv: list[str]) -> bool:
             elif a.startswith("-") and set(a[1:]) - set("arvqli"):
                 return True
     if argv[:2] == ["git", "remote"] and argv[2:] not in ([], ["-v"], ["--verbose"]):
+        rest = [a for a in argv[3:] if a not in ("--all", "--push")]
+        if argv[2] != "get-url" or len(rest) != 1 or rest[0].startswith("-"):
+            return True
+    # Other words may be a command that deletes entries.
+    plain = ("show", "list", "HEAD")
+    if argv[:2] == ["git", "reflog"] and argv[2:] and argv[2] not in plain and argv[2][:1] != "-":
         return True
     if argv[0] == "uniq" and _uniq_writes(argv[1:]):
         return True
@@ -1980,6 +2246,48 @@ def _guarded(argv: list[str]) -> bool:
                         return True
         return False
     return False
+
+
+def _follows_links(argv: list[str]) -> bool:
+    """Is an option of :data:`_FOLLOWS` given?"""
+    letters, longs, takes = _FOLLOWS.get(argv[0], ("", (), ""))
+    if not letters:
+        return False
+    for a in (x for w in argv[1:] for x in (w, *_braces(w))):
+        if a == "--":
+            break
+        if a in longs:
+            return True
+        if a.startswith("--"):
+            option = a.partition("=")[0]
+            if len(option) > 3 and any(x.startswith(option) for x in longs if x[:2] == "--"):
+                return True
+            if any(option.startswith(x) for x in longs if x[:2] == "--"):
+                return True
+        elif argv[0] == "find":
+            if a in {f"-{x}" for x in letters}:
+                return True
+        elif a.startswith("-"):
+            for ch in a[1:]:
+                if ch in letters:
+                    return True
+                if ch in takes:
+                    break
+    return False
+
+
+def _suffixes(word: str, text: str) -> list[str]:
+    """What may be the value of a short option in ``word``: all that follows each letter,
+    up to one of ``text``, whose value is no file."""
+    if len(word) < 3 or word[0] != "-" or word[1] == "-":
+        return []
+    out = []
+    for i, ch in enumerate(word[1:], 2):
+        if ch in text:
+            break
+        if word[i:]:
+            out.append(word[i:])
+    return out
 
 
 def _uniq_writes(args: list[str]) -> bool:
@@ -2032,9 +2340,11 @@ def _looks_like_path(v: str, writer: bool) -> bool:
 
 
 __all__ = [
+    "BROKEN_RULES",
     "KEPT",
     "KINDS",
     "RETURNS_DIFF",
+    "RULES_CHANGED",
     "Decision",
     "Policy",
     "RuleSet",

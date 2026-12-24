@@ -46,6 +46,10 @@ CACHE_EXCLUDES = (
 )
 
 
+#: How the line begins that stands for the change of a secret-looking file.
+MASKED = "# left out: "
+
+
 class WorkspaceError(Exception):
     pass
 
@@ -222,8 +226,8 @@ def tree_diff(root: Path, before: str, after: str) -> tuple[str, list[dict[str, 
     def about(sha: str) -> str:
         if not sha.strip("0"):
             return "nothing"
-        size = git(root, "cat-file", "-s", sha, check=False).stdout.strip() or "?"
-        return f"{size} bytes, {sha[:12]}"
+        # Not its hash: with that, a short secret can be found by trying.
+        return f"{git(root, 'cat-file', '-s', sha, check=False).stdout.strip() or '?'} bytes"
 
     shown = ""
     if len(secret) < len(rows):
@@ -233,7 +237,7 @@ def tree_diff(root: Path, before: str, after: str) -> tuple[str, list[dict[str, 
     for meta, name in secret:
         _, _, old, new, code = meta.split()
         shown += (
-            f"# {name!r} looks like a secret file and was {kinds.get(code[:1], code)} "
+            f"{MASKED}{name!r} looks like a secret file and was {kinds.get(code[:1], code)} "
             f"({about(old)} -> {about(new)}); its content is left out here\n"
         )
     return Diff(shown, diff), files
@@ -258,19 +262,67 @@ def edits_diff(root: Path, originals: dict[str, str | None]) -> tuple[str, list[
     return "".join(out), files
 
 
+#: Namespaces that git itself uses. Others belong to tools (``refs/jj/``, checkpoints of an
+#: editor), which write them at any time.
+_OWN_REFS = tuple(
+    f"refs/{x}"
+    for x in ("heads/", "tags/", "stash", "notes/", "replace/", "bisect/", "rewritten/")
+    + ("worktree/", "remotes/")
+)
+
+
 def shared_state(project: Path) -> dict[str, str]:
     """What a worktree shares with the repository it was made from, and the current
-    branch and index of ``project``. Not the remote-tracking branches: an editor
-    fetches in the background."""
-    refs = git(project, "for-each-ref", "--format=%(refname) %(objectname)").stdout
-    out = dict(line.split(" ", 1) for line in refs.splitlines())
-    out = {k: v for k, v in out.items() if not k.startswith(("refs/remotes/", "refs/prefetch/"))}
+    branch and index of ``project``: refs, the list of stashes, the configuration, hooks
+    and ``info/``. Not where the remote-tracking branches are: an editor fetches in the
+    background."""
+    form = "--format=%(refname) %(objectname) %(symref)"
+    out = {}
+    for line in git(project, "for-each-ref", form).stdout.splitlines():
+        name, value, symref = line.split(" ", 2)
+        if not name.startswith(("refs/remotes/", "refs/prefetch/")):
+            out[name] = value
+        elif symref:  # origin/HEAD
+            out[name] = symref
     branch = git(project, "symbolic-ref", "-q", "HEAD", check=False).stdout.strip()
     commit = git(project, "rev-parse", "--verify", "-q", "HEAD", check=False).stdout.strip()
     out["HEAD"] = f"{branch} {commit}"
     index = _git(project, ["ls-files", "--stage", "-z"]).stdout
-    out["the index"] = hashlib.sha256(index).hexdigest()
+    out[_INDEX] = hashlib.sha256(index).hexdigest()
+    own = Path(git(project, "rev-parse", "--absolute-git-dir").stdout.rstrip("\n"))
+    shared = git(project, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    common = Path(shared.stdout.rstrip("\n"))
+    files = [(own / "config.worktree", "config.worktree"), (common / "config", "config")]
+    files.append((common / "logs/refs/stash", _STASHES))
+    for folder in ("hooks", "info"):
+        found = sorted(p for p in (common / folder).rglob("*") if p.is_file() or p.is_symlink())
+        # `git update-server-info` and `git gc` write info/refs.
+        files += [(p, p.relative_to(common).as_posix()) for p in found if p.name != "refs"]
+    for p, name in files:
+        if mark := _mark(p):
+            out[name if name == _STASHES else f".git/{name}"] = mark
     return out
+
+
+_INDEX = "the index (what is staged)"
+_STASHES = "the list of stashes"
+
+
+def _mark(p: Path) -> str:
+    """What tells whether a file, its mode or a link changed; ``""`` = there is none."""
+    try:
+        if p.is_symlink():
+            return f"link {os.readlink(p)}"
+        if not p.is_file():
+            return ""
+        with p.open("rb") as f:
+            return f"{p.stat().st_mode:o} {hashlib.file_digest(f, 'sha256').hexdigest()}"
+    except OSError as exc:
+        return f"unreadable: {exc.errno}"
+
+
+def _changed(old: str | None, new: str | None) -> str:
+    return "is new" if old is None else "is gone" if new is None else "is another one"
 
 
 @dataclass
@@ -314,6 +366,7 @@ class Worktree:
     #: :func:`shared_state` of the project when the worktree was made.
     shared: dict[str, str] = field(default_factory=dict)
     broken: str = ""  # why the state of its files could not be read
+    notices: list[str] = field(default_factory=list)  # what moved() saw that is no fault
 
     @property
     def targets(self) -> dict[str, Path]:
@@ -370,9 +423,10 @@ class Worktree:
             raise WorkspaceError(f"the changes in {self.path} cannot be shown: {exc}") from exc
 
     def moved(self, but: str = "") -> str:
-        """Which branches, tags or stashes of the owner's repository, or its index, are not
-        what they were when the worktree was made; ``""`` = all are. No run may change
-        them. ``but``: the branch that llm-gate wrote itself."""
+        """What the worktree shares with the owner's repository, or its index, and is not
+        what it was when the worktree was made; ``""`` = all is. No run may change it.
+        ``but``: the branch that llm-gate wrote itself. New tags, which a fetch brings, and
+        the refs of other tools go into ``notices``."""
         try:
             now = shared_state(self.project)
         except (WorkspaceError, OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -381,12 +435,28 @@ class Worktree:
         names = [
             n for n in sorted({*now, *self.shared}) if n != own and now.get(n) != self.shared.get(n)
         ]
-        if not names:
+        harmless = [
+            n
+            for n in names
+            if (n.startswith("refs/") and not n.startswith(_OWN_REFS))
+            or (n not in self.shared and n.startswith(("refs/tags/", "refs/remotes/")))
+        ]
+
+        def listed(some: list[str]) -> str:
+            said = [f"{n} {_changed(self.shared.get(n), now.get(n))}" for n in some[:5]]
+            return ", ".join(said) + (f" and {len(some) - 5} more" if len(some) > 5 else "")
+
+        self.notices = (
+            [f"in {self.project} meanwhile (not a fault of the run): {listed(harmless)}"]
+            if harmless
+            else []
+        )
+        if not (names := [n for n in names if n not in harmless]):
             return ""
-        more = f" and {len(names) - 5} more" if len(names) > 5 else ""
         return (
-            f"{', '.join(names[:5])}{more} of {self.project} changed during the run, which must "
-            "not touch them. Nothing was put back: if it was not you, look at `git reflog`"
+            f"{listed(names)}: this of {self.project} changed during the run, which must "
+            "not touch it. The run's own work is in `diff`. Nothing was put back: if it was "
+            "not you (or your editor), look at `git reflog` and at the files named"
         )
 
     def remove(self) -> None:
@@ -398,6 +468,7 @@ class Worktree:
 
 
 __all__ = [
+    "MASKED",
     "Diff",
     "Tracker",
     "WorkspaceError",

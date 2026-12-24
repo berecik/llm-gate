@@ -111,6 +111,7 @@ _COMMANDS: dict[str, _Opts] = {
     "reset": _opts("qN", longs="soft mixed quiet no-refresh refresh intent-to-add"),
     "init": _opts("q", "b", "quiet", "initial-branch"),
     "worktree": _opts("vz", longs="verbose porcelain"),
+    "clean": _opts("ndxXq", "e", "dry-run quiet", "exclude"),
     "config": _opts(
         "z",
         longs="get global system local worktree show-origin show-scope "
@@ -135,7 +136,7 @@ _PLAIN_FIELDS = re.compile(
     r"|subject|align|end|color|if|then|else)(?::[^()]*)?\)|%%|%[0-9a-f]{2}",
     re.IGNORECASE,
 )
-_READS_CONFIG = frozenset({"--get", "--get-all", "--get-regexp", "--list", "-l", "get", "list"})
+_PRINTS_CONFIG = frozenset({"--get-all", "--get-regexp", "--list", "-l", "list"})
 
 #: git commands that reach another machine. No shipped rule names one, so they ask.
 #: This is the one place that says which they are ("git-network" in agent.yaml): a
@@ -216,6 +217,14 @@ class GitWrite:
     either: str = ""  # a file's name that git takes for a revision, if there is one
     target: str = ""  # what a tag is given to
     shows: str = ""  # why it may print the content of a file
+    #: The one revision whose files a ``git switch`` or ``git merge`` brings in.
+    brings: str = ""
+    stays: bool = False  # it changes no file, and the index neither
+    stash: str | None = None  # the stash whose patch it may print, "" = the last
+
+
+_STATS = frozenset(["stat", "shortstat", "numstat", "name-only", "name-status", "summary"])
+_STASH_SHOW = _opts("puU", longs=f"patch include-untracked only-untracked {' '.join(_STATS)}")
 
 
 def _read(
@@ -269,20 +278,26 @@ def read_write(
         verb = args.pop(0) if args and not args[0].startswith("-") else "push"
         if verb == "list":
             return None
+        if verb == "show":
+            given, plain, after, odd = _read(args, _STASH_SHOW)
+            stats = {n for n, _ in given} & _STATS
+            which = [*plain, *(after or [])]
+            w = GitWrite(stays=True, stash=None if stats and not odd else "".join(which[:1]))
+            if odd or len(which) > 1:
+                w.asks = f"git stash show {odd or which[1]} is not a form that runs without asking"
+            return w
         if verb not in ("push", "pop", "apply"):
             why = {"drop": "throws a stash away", "clear": "throws every stash away"}
             said = why.get(verb, "is not a form that runs without asking")
-            return GitWrite(f"git stash {verb} {said}", refs=verb != "show")
+            return GitWrite(f"git stash {verb} {said}", refs=True)
     elif sub == "worktree":
         verb = args.pop(0) if args else ""
         if verb != "list":
             return GitWrite(f"git worktree {verb} changes the worktrees", refs=True)
     elif sub == "config":
-        if not args or args[0] not in _READS_CONFIG:
-            return GitWrite("git config may change the configuration; read one value with --get")
-        if args[0] not in ("--get", "get"):
+        if args and args[0] in _PRINTS_CONFIG:
             return GitWrite("git config would print values that may hold a password or token")
-        args = args[1:] if not args[0].startswith("-") else args
+        verb = args.pop(0) if args and args[0] == "get" else ""
     options, plain, after, odd = _read(args, _COMMANDS[sub])
     names = {n for n, _ in options}
     w = GitWrite(reads=[v for n, v in options if n in ("F", "file") and v != "-"])
@@ -294,12 +309,21 @@ def read_write(
             said = {"n": _WHY["no-verify"], "v": "prints a patch"}.get(name, said)
         w.asks = f"git {sub} {odd} {said}"
     paths = [*plain, *(after or [])]
-    if sub == "config" and not odd and not (len(paths) == 1 and _PLAIN_CONFIG.fullmatch(paths[0])):
+    asked = verb == "get" or "get" in names
+    if sub == "config" and not asked and (odd or len(paths) != 1):
+        w.asks = "git config may change the configuration; read one value with --get"
+    elif (
+        sub == "config" and not odd and not (len(paths) == 1 and _PLAIN_CONFIG.fullmatch(paths[0]))
+    ):
         w.asks = (
             "git config --get may print a password or token; without asking it reads only "
             "names such as user.name, core.autocrlf or branch.NAME.merge"
         )
-    if sub == "add":
+    if sub == "clean":
+        w.stays = not odd and bool(names & {"n", "dry-run"})
+        if not w.stays:
+            w.asks = "git clean deletes files that git does not know; look at them with -n"
+    elif sub == "add":
         update = bool(names & {"u", "update", "renormalize"})
         w.new, w.force = not update, bool(names & {"f", "force"})
         if paths or update or names & {"A", "all"} or odd:
@@ -324,6 +348,8 @@ def read_write(
         w.refs = after is None or not after or bool(names & {"b", "d", "detach", "t", "track"})
         w.either = plain[0] if spec and after is None else ""
         w.tree = bool(plain) and not after and not w.either
+        w.stays = not odd and not paths and "b" in names
+        w.brings = plain[0] if w.tree and len(paths) == 1 and not odd else ""
     elif sub == "restore":
         if not names & {"S", "staged"} or names & {"W", "worktree"}:
             w.files = paths
@@ -366,6 +392,10 @@ def read_write(
     elif sub == "switch":
         # `git switch -c NAME` stays where it is.
         w.tree = bool(paths) or bool(odd)
+        w.stays = not odd and not paths and bool(names & {"c", "create"})
+        w.brings = paths[0] if len(paths) == 1 and not odd else ""
+    if sub == "merge" and len(paths) == 1 and not odd:
+        w.brings = "" if names & {"abort", "continue", "quit"} else paths[0]
     if w.asks or sub == "init":
         return w
     if sub in ("checkout", "restore") and any(_vague(f, is_dir) for f in w.files):
@@ -481,10 +511,13 @@ def _same(path: Path, blob: str) -> bool:
     return hashlib.new(kind, b"blob %d\0" % len(data) + data).hexdigest() == blob
 
 
-def stored(at: Path, top: Path, w: GitWrite, *, moved: bool) -> tuple[list[str], list[str]] | None:
+def stored(
+    at: Path, top: Path, w: GitWrite, *, moved: bool, uncovered: bool
+) -> tuple[list[str], list[str]] | None:
     """The secret-looking files (from ``top``) whose content ``w`` stores: those new to
     git, and the tracked ones that changed. ``None`` = not known. ``moved``: files may
-    change before it runs, ``.gitignore`` too, so all that could be stored counts."""
+    change before it runs, so all tracked ones count; ``uncovered``: a ``.gitignore``,
+    too, so the ignored ones count as well."""
     where, specs = (at, w.adds) if w.adds else (top, [])
 
     def listed(*options: str) -> list[str] | None:
@@ -493,7 +526,7 @@ def stored(at: Path, top: Path, w: GitWrite, *, moved: bool) -> tuple[list[str],
 
     new: list[str] | None = []
     if w.new:
-        new = listed("-o", *([] if w.force or moved else ["--exclude-standard"]))
+        new = listed("-o", *([] if w.force or uncovered else ["--exclude-standard"]))
     rows = listed("--stage")
     if new is None or rows is None:
         return None
@@ -512,6 +545,157 @@ def is_tracked(top: Path, name: str) -> bool:
 def tracked(top: Path) -> list[str] | None:
     said = _ask_git(top, ["ls-files", "-z"])
     return None if said is None else [n for n in said.split("\0") if n]
+
+
+def untracked_secrets(top: Path) -> list[str] | None:
+    """The secret-looking files that ``git add -A`` would bring in; ``None`` = not known."""
+    said = _ask_git(top, ["ls-files", "-z", "-o", "--exclude-standard"])
+    if said is None:
+        return None
+    return [n for n in said.split("\0") if n and is_forbidden(PurePath(n))]
+
+
+@dataclass
+class Brought:
+    """What the files of another commit change in the working tree."""
+
+    links: set[str]  # new or changed links and submodules, from the top
+    ignores: bool  # may an ignore file leave out less than now?
+
+
+def _files(said: str | None) -> dict[str, tuple[str, str]] | None:
+    """name → (mode, blob) of ``git ls-tree -r -z`` or ``git ls-files --stage -z``."""
+    if said is None:
+        return None
+    out = {}
+    for row in said.split("\0"):
+        meta, _, name = row.partition("\t")
+        if name:
+            words = meta.split(" ")
+            out[name] = (words[0], words[2] if words[1] in ("blob", "commit") else words[1])
+    return out
+
+
+def _tree(top: Path, rev: str) -> dict[str, tuple[str, str]] | None:
+    return _files(_ask_git(top, ["ls-tree", "-r", "-z", "--full-tree", rev]))
+
+
+def _commit(top: Path, name: str, *, switch: bool, moved: bool) -> str:
+    """The commit that ``name`` stands for; ``""`` = not known. ``moved``: HEAD and the
+    current branch may be others by then, so only the name of a branch is one."""
+    query = ["rev-parse", "--verify", "-q"]
+    if name.startswith("-"):
+        if name != "-" or not switch or moved:
+            return ""
+        name = "@{-1}"
+    branch = _ask_git(top, [*query, f"refs/heads/{name}^{{commit}}"])
+    if switch and branch:
+        return branch.strip()
+    if moved:
+        tag = _ask_git(top, [*query, f"refs/tags/{name}"])
+        return branch.strip() if branch and tag is None else ""
+    return (_ask_git(top, [*query, f"{name}^{{commit}}"]) or "").strip()
+
+
+def brought(top: Path, w: GitWrite, sub: str, *, moved: bool) -> Brought | None:
+    """What ``git switch``, ``checkout`` or ``merge`` of the revision ``w.brings`` brings
+    in. ``None`` = not known, or files that look secret, or links whose place a merge may
+    choose. ``moved``: an earlier part of the line moves HEAD."""
+    if not w.brings:
+        return None
+    new = _commit(top, w.brings, switch=sub != "merge", moved=moved)
+    here = _files(_ask_git(top, ["ls-files", "--stage", "-z", "--full-name", ":/"]))
+    there = _tree(top, new) if new else None
+    if here is None or there is None:
+        return None
+    if any(is_forbidden(PurePath(n)) and n not in here for n in there):
+        return None
+    odd = {n for n, v in there.items() if v[0] in ("120000", "160000") and here.get(n) != v}
+    if sub != "merge":
+        return Brought(odd, ignores=True)
+    if odd:
+        return None
+    return Brought(odd, ignores=moved or _merge_uncovers(top, new, there))
+
+
+def _merge_uncovers(top: Path, new: str, there: dict[str, tuple[str, str]]) -> bool:
+    """May the merge of ``new`` leave ignore files that leave out less? Not when that side
+    changed none, or only added lines."""
+    base = (_ask_git(top, ["merge-base", "HEAD", new]) or "").strip()
+    old = _tree(top, base) if base else None
+    if old is None:
+        return True
+
+    def text(files: dict[str, tuple[str, str]], name: str) -> str | None:
+        if name not in files:
+            return ""
+        mode, blob = files[name]
+        return _ask_git(top, ["cat-file", "blob", blob]) if mode.startswith("100") else None
+
+    for name in {n for n in (*old, *there) if PurePath(n).name.casefold() == ".gitignore"}:
+        if old.get(name) == there.get(name):
+            continue
+        a, b = text(old, name), text(there, name)
+        if name not in there or a is None or b is None or not ignores_as_much(a, b):
+            return True
+    return False
+
+
+def stash_secrets(top: Path, name: str) -> list[str] | None:
+    """The secret-looking files that a stash holds; ``None`` = not known."""
+    if name.startswith("-"):
+        return None
+    if not name or name.isdigit():
+        name = f"stash@{{{name or 0}}}"
+        if not _ask_git(top, ["rev-parse", "--git-dir"]):
+            return []  # no repository
+        if _ask_git(top, ["for-each-ref", "refs/stash"]) == "":
+            return []  # no stash
+    said = _ask_git(top, ["rev-parse", "--verify", "-q", f"{name}^{{commit}}"])
+    parents = _ask_git(top, ["rev-parse", f"{name}^@"])
+    if not said or parents is None:
+        return None
+    changed = _ask_git(
+        top, ["diff-tree", "-r", "-z", "--no-renames", "--name-only", f"{name}^1", said.strip()]
+    )
+    names = None if changed is None else changed.split("\0")
+    if names is not None and len(parents.split()) > 2:  # git stash -u
+        extra = _tree(top, f"{name}^3")
+        names = None if extra is None else [*names, *extra]
+    return None if names is None else [n for n in names if n and is_forbidden(PurePath(n))]
+
+
+def addresses_hold_secrets(at: Path) -> bool:
+    """May ``git remote -v`` print a password or token? Also when it cannot be told."""
+    said = _ask_git(at, ["config", "--includes", "-z", "--get-regexp", r"^(remote|url)\..*"])
+    if said is None:  # there are none, or git failed
+        return bool(_ask_git(at, ["remote"]))
+    return any(
+        re.search(
+            r"://[^/@\s]*:[^/@\s]*@|://[^/@\s]{12,}@|[?&][\w-]*(?:token|key|secret|pass)",
+            row,
+            re.IGNORECASE,
+        )
+        for row in said.split("\0")
+    )
+
+
+def unchanged(at: Path, w: GitWrite, name: str) -> list[str]:
+    """The files called ``name`` (from the top) that a ``git checkout`` or ``git restore``
+    of ``w.files`` leaves as they are now."""
+    top = (_ask_git(at, ["rev-parse", "--show-toplevel"]) or "").rstrip("\n")
+    if not top or w.source.startswith("-"):
+        return []
+    rows = (
+        _tree(at, w.source)
+        if w.source
+        else _files(_ask_git(at, ["ls-files", "--stage", "-z", "--full-name", ":/"]))
+    )
+    return [
+        n
+        for n, (_, blob) in (rows or {}).items()
+        if PurePath(n).name.casefold() == name and _same(Path(top) / n, blob)
+    ]
 
 
 def ignored(at: Path) -> list[str]:
@@ -539,7 +723,10 @@ def ignores_as_much(old: str, new: str) -> bool:
 
 __all__ = [
     "GIT_NETWORK",
+    "Brought",
     "GitWrite",
+    "addresses_hold_secrets",
+    "brought",
     "ignored",
     "ignores_as_much",
     "is_commit",
@@ -548,8 +735,11 @@ __all__ = [
     "published",
     "read_write",
     "shares_refs",
+    "stash_secrets",
     "stored",
     "tracked",
+    "unchanged",
+    "untracked_secrets",
     "uses_network",
     "written",
 ]

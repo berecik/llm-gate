@@ -24,6 +24,7 @@ import sys
 from datetime import datetime
 from typing import Any
 
+from llm_gate.agent.childenv import shield_process
 from llm_gate.loop import report
 from llm_gate.loop.cycle import Retrain
 from llm_gate.loop.night import Failed, Night
@@ -250,6 +251,8 @@ def cmd_abandon(_a: argparse.Namespace, cfg: LoopConfig) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if argv is None:  # a process of its own, which may hold keys
+        shield_process()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     p = argparse.ArgumentParser(
         prog="llm-gate-loop",
