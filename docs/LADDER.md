@@ -285,6 +285,13 @@ stash and current branch are not touched; nothing is pushed.
 * The commits carry the project's `user.name` and `user.email` from git, or
   `llm-gate ladder` when one of the two is not set. They are not signed, and
   commit hooks do not run.
+* In a repository where a filter rewrites files (git-lfs, git-crypt) the branch is not
+  written, as the files would be committed as they are on disk, unencrypted for example.
+  `branch.error` says so.
+
+The ladder fails, like a cascade, when another branch, a tag, the stash, `HEAD` or the index
+of your repository is not what it was at the start ([CODING-AGENT.md](CODING-AGENT.md) §3).
+So do not commit or stage there while it runs.
 
 `--apply` keeps its rules; both may be given.
 

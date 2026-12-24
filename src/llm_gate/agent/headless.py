@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -330,15 +331,23 @@ def run_headless(
         return usage_error(str(exc), output, out, "gate_unreachable")
     try:
         result = built.agent.run(task)
-        diff, files = wt.diff() if wt is not None else tracker.result(built.ctx.originals)
+        diff, files, wrong = "", list[dict[str, str]](), ""
+        try:
+            diff, files = wt.diff() if wt is not None else tracker.result(built.ctx.originals)
+        except (WorkspaceError, OSError, ValueError, subprocess.SubprocessError) as exc:
+            wrong = f"{exc}; the files are as the run left them"
+        if wt is not None and (moved := wt.moved()):
+            wrong = "; ".join(x for x in (wrong, moved) if x)
     finally:
-        keep = opts.keep_worktree
+        # What could not be read is only there.
+        keep = opts.keep_worktree or (wt is not None and bool(wt.broken))
         if wt is not None and not keep:
             wt.remove()
     code = exit_code(result.stop_reason, len(built.agent.refused))
-    report = result_json(
-        built, result, diff, files, code, time.monotonic() - started, wt, opts.keep_worktree
-    )
+    if wrong:
+        code = 130 if result.stop_reason == "interrupted" else 1
+        result.error = "; ".join(x for x in (result.error, wrong) if x)
+    report = result_json(built, result, diff, files, code, time.monotonic() - started, wt, keep)
     if output == "json":
         out.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     else:

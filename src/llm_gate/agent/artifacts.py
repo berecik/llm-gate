@@ -6,16 +6,15 @@ See docs/NEW-PROJECT.md §4."""
 from __future__ import annotations
 
 import json
-import os
 import re
-import subprocess
 import tempfile
 import tomllib
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-from llm_gate.agent.workspace import git, snapshot, tree_diff
+from llm_gate.agent.gitrun import run_git
+from llm_gate.agent.workspace import Diff, git, snapshot, tree_diff
 
 #: ELF, static library, WebAssembly, Java class or universal Mach-O, Mach-O.
 _COMPILED = (
@@ -33,15 +32,7 @@ def is_compiled(data: bytes) -> bool:
 
 
 def _bytes(root: Path, *args: str, env: dict[str, str], stdin: bytes = b"") -> bytes | None:
-    r = subprocess.run(
-        ["git", *args],
-        cwd=root,
-        input=stdin,
-        capture_output=True,
-        check=False,
-        timeout=120,
-        env={**os.environ, **env},
-    )
+    r = run_git(root, args, env=env, stdin=stdin)
     return r.stdout if r.returncode == 0 else None
 
 
@@ -60,7 +51,8 @@ def without_compiled(
         env = {"GIT_INDEX_FILE": str(Path(td) / "index")}
         git(root, "read-tree", before, env=env)
         apply = ("apply", "--cached", "--whitespace=nowarn", "-")
-        if _bytes(root, *apply, env=env, stdin=diff.encode("utf-8")) is None:
+        whole = diff.patch if isinstance(diff, Diff) else diff
+        if _bytes(root, *apply, env=env, stdin=whole.encode("utf-8")) is None:
             return diff, files, [], []
         after = git(root, "write-tree", env=env).stdout.strip()
         # ":<mode> <mode> <sha> <sha> <status>" NUL path NUL, not quoted

@@ -120,6 +120,10 @@ shows the closest lines and says whether only the whitespace differs.
 three stop at a number of files and folders (`tools.move.max_files`, `tools.copy.max_files`
 1000, `tools.delete.max_files` 200) and `copy` at `tools.copy.max_bytes` (50 MB). A link
 is moved, copied or removed itself; what it leads to stays.
+`edit`, `write` and `copy` never write into a file that is there: the new content goes
+into a file beside it, which then takes its place. So a hard link to a file elsewhere
+stops being one, and the other file keeps its content. What a call names is looked at
+again when it runs. The answer to a change of a secret-shaped file shows no content.
 Common misspellings of tool and argument names (`read_file`, `file_path`,
 `old_str`, `str_replace`, `cmd`…) are accepted; arguments sent as a string
 inside a string are unpacked; tool calls that a model writes as
@@ -167,7 +171,12 @@ Built in:
   paths (`.env`, `.ssh/`, `*.pem`, …, the knowledge base's list) ask;
 * edits and new files inside the project are free; writes outside it are
   **denied**; writing `.llm-gate/**` (the agent's own permissions) is denied;
-  writing `.git/**` asks;
+  writing `.git/**` asks. In a folder below (`pkg/.git`, `pkg/.llm-gate`, in any
+  spelling of upper and lower case), and the project's `.git` itself (a file in a
+  worktree), a write is denied, also by a redirection or `git mv`, and no rule lifts it;
+* `edit` is a read too: it asks for `.env`, and a read rule that denies holds;
+* a change that takes lines out of a `.gitignore` or adds an exception to it asks when a
+  secret-shaped file that is there would no longer be ignored;
 * `move`, `copy`, `mkdir` and `delete` count as a write to every path they change, so
   every write rule holds, and the source of `move` and `copy` as a read. In a folder
   every file counts: one that is protected refuses the whole call, by name. No rule or
@@ -258,15 +267,16 @@ also a shortened one, asks. So do words that are known only when the shell runs
 | `add` | files, folders, `-A`, `-u`, `-f` | `-p`, `-i`, `-e`; when a secret-shaped file comes along (below) |
 | `commit` | `-m`, `-a`, `-F FILE`, `--amend`, `--fixup`, … | `--no-verify`/`-n`, `-v`, `-p`, `--author`, `--date`; `--amend` of a published commit |
 | `switch`, `checkout BRANCH` | also `-c`/`-b NEW`, `--detach` | `-C`/`-B`, `-f`, `--discard-changes`, `-m`, `--orphan` |
-| `restore FILE`, `checkout [REV] -- FILE` | files named one by one; `restore --staged` with anything | a folder, `.`, a pattern: it throws away changes nobody named |
-| `merge`, `cherry-pick`, `revert` | also `--abort`, `--continue` | `-s STRATEGY`, `-e`, `-S` |
+| `restore FILE`, `checkout [REV] -- FILE` | files named one by one; `restore --staged` with anything | a folder, `.`, a pattern: it throws away changes nobody named; `checkout NAME` when `NAME` is a file and a branch counts as both |
+| `merge`, `cherry-pick`, `revert` | also `--abort`, `--continue`, `-X ours`, `-X theirs` | any other `-X`, `-s STRATEGY`, `-e`, `-S` |
 | `rebase` | also `--onto`, `--abort`, `--continue` | `-i`, `-x`/`--exec`; when a commit it rewrites is on a remote-tracking branch, or that cannot be told |
-| `tag` | listing, a new tag | `-d`, `-f`, `-s` |
+| `tag` | listing, a new tag of a commit | `-d`, `-f`, `-s`; a tag of a file (`HEAD:x`); a `--format` with more than names, dates and the subject (`%(raw)`, `%(contents)`) |
+| `branch` | listing (`-a`, `-r`, `-v`, `--list`, `--merged`, …) | every other option, `--no-list` too, and a new branch |
 | `stash` | `push`, `pop`, `apply`, `list` | `drop`, `clear`, `show`, `branch`, `push -p`/`-a` |
 | `mv`, `rm` | files and folders by name; the write rules hold for each | `-f`, patterns, the whole repository |
 | `reset` | `--soft`, `--mixed`, paths | `--hard`, `--merge`, `--keep`, `-p` |
 | `init` | where there is no repository yet | in one; `--template`, `--separate-git-dir`, `--bare` |
-| `config --get NAME`, `worktree list` | reading | `config --list`, a name that can hold a password or token (`remote.*.url`, `http.*.extraheader`, `credential.*`), everything else of `config` and `worktree` |
+| `config --get NAME`, `worktree list` | `user.name`, `user.email`, `init.defaultBranch`, `branch.*.merge`, `remote.*.fetch`, plain settings of `core`, `pull`, `push`, `merge`, … | every other name (it may hold a password, a token or a program), `config --list`, everything else of `config` and `worktree` |
 
 * **Other commands ask as before**: `clean`, `branch NAME`/`-D`/`-f`, `update-ref`, `gc`, …
   and what reaches another machine: `clone`, `fetch`, `pull`, `ls-remote`, `submodule`,
@@ -285,11 +295,32 @@ also a shortened one, asks. So do words that are known only when the shell runs
   yet is denied. `git add -A`, `git add .` or `git stash -u` asks when one that is not
   ignored comes along, and names it; so does `git commit -a` (and `git add`) when a tracked one
   has changed. A line that changes files or `.gitignore` first is taken not to have
-  ignored anything.
+  ignored anything, and a secret-shaped file that it writes first counts as there.
+* **After git changed files, the rest of the line names none.** `git switch`, `merge`,
+  `rebase`, `cherry-pick`, `revert`, `stash pop`, `reset --hard` and files from another
+  commit can put a link where a folder was, and the paths of a line are looked up before
+  it runs. So a later part that names a path, redirects or uses `cd` asks: `git switch
+  topic && cat a.txt` in two calls. `git switch topic && pytest -q` runs. The same for a
+  part beside it (`&`, a pipe). A commit that such a line rewrites counts as published.
+* **Files from a commit are looked at one by one.** `git checkout REV -- DIR` and
+  `git restore` are held against the write rules for each file that git would write, there
+  now or not; more than 5000 ask.
+* **Only the project's own repository.** A git command that would use another one (`git -C
+  pkg …` where `pkg` has a `.git`), or whose `.git` appeared or was replaced during the
+  session, asks. After `git init` in a call of its own the new one is the project's.
+* **The rules' own files are compared** before and after a git command that can change files
+  nobody named. If `.llm-gate/` or a file that a write rule denies is different then
+  (`git switch` to a branch that has another one), the call fails and says which file; a
+  headless run lists it in `refused` and ends with exit code 3. Nothing is put back: look
+  at the files. This run keeps the rules it began with.
 * **A commit runs the repository's hooks**, as `switch`, `merge` and `rebase` do: that is
   the project's own code, with the same trust as its tests. A hook folder inside the
   project (`core.hooksPath`) can be edited like any file.
-* To judge these commands llm-gate runs `git ls-files` and `git rev-list`, which change nothing.
+* To judge these commands, and for diffs and worktrees, llm-gate runs git itself. No
+  program that the repository's configuration names runs with it: hooks,
+  `core.fsmonitor`, filters (`filter.*`), `diff.external` and `textconv` are switched
+  off, tokens and keys are taken out of the environment, and git is ended with all it
+  started when it takes too long.
 * The system prompt says to commit, switch or rewrite only when the task asks for it.
 
 **In a run that returns a diff** (`--worktree`, every round of a cascade, a ladder or
@@ -298,8 +329,16 @@ all that moves `HEAD`, a branch, a tag or the stash is **denied**, and no rule l
 `commit`, `switch`, `checkout BRANCH`, `merge`, `rebase`, `cherry-pick`, `revert`, a new
 `tag`, `stash`, `reset REV`, `branch NAME`/`-f`/`-D`, `update-ref`, `worktree
 add`/`remove`/`prune`, `gc`, `init`, `pull`, … The refusal says that the changes belong in
-the files. What only touches files or the worktree's own index runs: `add`, `mv`, `rm`,
-`restore FILE`, `checkout -- FILE`, `reset`.
+the files. A `fetch` or `push` that writes a local branch or tag (`git fetch . HEAD:x`) is
+denied like them. What only touches files or the worktree's own index runs: `add`, `mv`,
+`rm`, `restore -- FILE`, `checkout -- FILE`, `reset`, `reset HEAD`, `reset -- FILE`. The
+`--` is needed: without it git may take the name for a branch.
+
+A program or a test can still move them. So your branches, tags, stash, `HEAD` and index
+are compared before and after such a run. When one differs the run **fails** and names it;
+the changes are in the result and nothing is put back. This also happens when *you*
+commit, stage or make a branch during the run. Remote-tracking branches do not count: an
+editor may fetch.
 
 ### Rules and files
 
@@ -345,7 +384,8 @@ The layers, and who may lift a deny:
 Order for one action: a deny rule of the session, user or project → deny; a
 base or built-in deny → deny unless the session or the user file allows it;
 something unreadable → ask; a session allow → allow; an ask rule → ask; an
-allow rule → allow; else the built-in verdict. Review the
+allow rule → allow; else the built-in verdict. `.llm-gate` and its `permissions.yaml` are
+not read through a symbolic link: the agent does not start then. Review the
 `.llm-gate/permissions.yaml` of a repository you did not write before you
 run the agent in it: an allowed test runner runs the repository's code.
 
@@ -576,12 +616,19 @@ is the diff between the two, so changes made by commands count too, and your
 own index and working tree are never touched (only objects are added to
 `.git`). Outside git it is the diff of the files the agent's tools changed (a link, a
 binary or a very big file as one line that stands for it).
+Of a **secret-shaped file** (`.env`, also `.env.example`) the diff has one line, never the
+content: its name, size and a short hash. `git apply` passes over that line, so such a
+change is missing when you apply the diff by hand; `--apply`, the ladder and `llm-gate
+new` do apply it. What `.gitignore` left out when the task started stays out.
 Commits and other branches make no difference: it is what changed in the files.
 
 **`--worktree`** snapshots the working tree as it is (uncommitted changes
 included) into an unreferenced commit, adds a detached worktree of it under
 `<state>/agent/worktrees/`, runs the task there, returns the diff (apply it
-with `git apply`), and removes the worktree (`--keep-worktree` keeps it).
+with `git apply`), and removes the worktree (`--keep-worktree` keeps it). It is also kept
+when its changes cannot be read, for example because a program made a repository in a
+folder of it: the run ends with exit code 1, and `error` and `worktree` say where the
+work is. A repository with filters (git-lfs, git-crypt) is taken as its files are on disk.
 Git-ignored folders are not in a worktree; `agent.worktree.link` lists ones to
 symlink in (e.g. `node_modules`). Careful with a virtualenv: a project
 installed in editable mode imports the *original* sources, so tests in the
@@ -700,9 +747,14 @@ the MCP tools `local_generate`, `local_fix` and `local_prepare` (off until
 * The check of what `git add` would store (§3) reads names, not contents, as they are
   before the line runs. A program in the same line that writes a secret file or changes
   `.gitignore` is not seen; nor is a file that was staged before the run.
+* A path is looked up when a call is checked and again when it runs. A program that swaps
+  a folder for a link in the moment between that and the change can still lead it
+  elsewhere; one that runs in the background of the same command could write there itself.
+* The git commands that the *agent* runs do run the hooks and filters of the repository.
 * `git switch`, `merge`, `rebase`, `cherry-pick`, `revert`, `reset` and `stash` change files
-  that the line does not name, so the write rules are not held against them (outside a
-  worktree run, where they are denied). `git switch` replaces an ignored file when the
+  that the line does not name, so the write rules are not held against them before they
+  run (outside a worktree run, where they are denied). A protected file that changed is
+  reported afterwards (§3), not prevented. `git switch` replaces an ignored file when the
   other branch tracks one of that name; that is git's own rule.
 * `git remote -v` prints the addresses in your git configuration, also a token that
   someone wrote into one. (`git config --list` and reading such a value ask.)

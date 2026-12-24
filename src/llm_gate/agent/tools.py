@@ -12,21 +12,27 @@ Common misspellings of tool and argument names (``read_file``,
 from __future__ import annotations
 
 import difflib
+import errno
 import fnmatch
 import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
+import stat
 import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import IO, TYPE_CHECKING, Any
 
+from llm_gate.agent.childenv import SECRET_ENV, child_env, is_secret_var
 from llm_gate.agent.client import ChatClient, GateError
-from llm_gate.agent.permissions import KEPT, Decision, Policy, path_matches, tree
+from llm_gate.agent.gitrun import run_git
+from llm_gate.agent.newfile import new_file
+from llm_gate.agent.permissions import KEPT, Decision, Policy, path_matches, tree, worst
 from llm_gate.agent.procgroup import drain, start_group, stop_group
 from llm_gate.agent.searches import TooMany
 from llm_gate.agent.settings import Settings
@@ -51,17 +57,6 @@ SKIP_DIRS = frozenset(
         "build",
         ".idea",
     }
-)
-# Environment variables the agent's commands never see.
-SECRET_ENV = (
-    "LLM_GATE_TOKEN",
-    "BLAZEN_GATEWAY_TOKEN",
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "OPENAI_API_KEY",
-    "CHAT_GPT_KEY",
-    "BRAVE_SEARCH_API_KEY",
-    "BRAVE_API_KEY",
 )
 TOOL_ALIASES = {
     "read_file": "read",
@@ -151,6 +146,8 @@ class ToolContext:
     # the tool that first read something private in this session, "" = none did
     private_material: str = ""
     web: Web | None = None  # the internet tools (webtools.py), None = off
+    # what git changed although no tool may: the run then ends with a refusal
+    broken_rules: str = ""
 
 
 class ToolError(Exception):
@@ -198,7 +195,14 @@ def normalise_args(args: dict[str, Any]) -> dict[str, Any]:
 def _resolve(ctx: ToolContext, path: Any) -> Path:
     if not isinstance(path, str) or not path.strip():
         raise ToolError("path must be a non-empty string (relative to the project root)")
-    return ctx.policy.resolve(path.strip(), ctx.root)
+    return _usable(ctx.policy.resolve, path, ctx.root)
+
+
+def _usable(find: Callable[[str, Path], Path], path: str, root: Path) -> Path:
+    try:
+        return find(path.strip(), root)
+    except ValueError as exc:  # a null character, or half of a surrogate pair
+        raise ToolError(f"{path!r} is not a path: {exc}") from exc
 
 
 def _rel(ctx: ToolContext, p: Path) -> str:
@@ -218,31 +222,80 @@ def _int(args: dict[str, Any], key: str, default: int | None) -> int | None:
         raise ToolError(f"{key} must be a whole number, got {v!r}") from exc
 
 
-def _read_text(p: Path) -> str:
-    data = p.read_bytes()
+def _read_text(p: Path, *, follow: bool = True) -> str:
+    """``follow=False``: ``p`` is a resolved path, so a link there is a new one."""
+    if follow:
+        data = p.read_bytes()
+    else:
+        with _opened(p) as f:
+            data = f.read()
     if b"\0" in data[:8192]:
         raise ToolError(f"{p.name} is a binary file")
     return data.decode("utf-8", errors="replace")
 
 
+def _opened(p: Path) -> IO[bytes]:
+    """The file ``p``, never what a link at its place leads to."""
+    try:
+        return os.fdopen(os.open(p, os.O_RDONLY | os.O_NOFOLLOW), "rb")
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ToolError(f"{p.name} was replaced by a link meanwhile") from exc
+        raise
+
+
+def _put(p: Path, source: bytes | IO[bytes], mode: int | None = None) -> None:
+    """Make ``source`` the content of ``p``: a new file takes its place, with the
+    permissions of the old one (or ``mode``)."""
+    if mode is None and p.is_file() and not p.is_symlink():
+        mode = stat.S_IMODE(p.stat().st_mode)
+    with new_file(p, 0o666) as (f, keep):
+        if isinstance(source, bytes):
+            f.write(source)
+        else:
+            shutil.copyfileobj(source, f)
+        if mode is not None:
+            os.fchmod(f.fileno(), mode)
+        if not keep(lambda: None):
+            raise ToolError(f"{p.name} leads somewhere else now; nothing was written")
+
+
+def _still_ours(ctx: ToolContext, *paths: Path) -> None:
+    """The paths were resolved again since the check: another one may have taken a
+    folder's place with a link to somewhere else."""
+    for p in paths:
+        d = ctx.policy.check_write(p, link=True)
+        if d.verdict == "deny":
+            raise ToolError(f"not permitted: {d.reason}")
+
+
 def _remember(ctx: ToolContext, p: Path) -> None:
     key = str(p)
     if key not in ctx.originals:
-        ctx.originals[key] = content_of(p)
+        ctx.originals[key] = content_of(p, ctx.policy.root)
 
 
 _SHOWN = 20_000_000  # bytes of a file whose text goes into a diff
 _CONTROL = re.compile(r"[\x00-\x06\x0e-\x1a\x1c-\x1f]")
 
 
-def content_of(p: Path) -> str | None:
+def _secret_name(p: Path, root: Path) -> bool:
+    """Does the file look like a secret one, by its path in the project?"""
+    return is_forbidden(p.relative_to(root) if root in p.parents else p.name)
+
+
+def content_of(p: Path, root: Path) -> str | None:
     """A file as a diff outside git shows it: its text, or one line that stands for a
-    link, a binary or a very big file. ``None`` = there is no file."""
+    link, a secret-looking, a binary or a very big file. ``None`` = there is no file."""
     if p.is_symlink():
         return f"[a link to {os.readlink(p)}]\n"
     if not p.is_file():
         return None
     size = p.stat().st_size
+    if _secret_name(p, root):
+        with p.open("rb") as f:
+            digest = hashlib.file_digest(f, "sha256").hexdigest()
+        return f"[looks like a secret file: {size} bytes, sha256 {digest[:12]}]\n"
     with p.open("rb") as f:
         if size <= _SHOWN and b"\0" not in f.read(8192):
             text = p.read_text(encoding="utf-8", errors="replace")
@@ -281,13 +334,7 @@ def project_files(ctx: ToolContext, base: Path) -> list[Path]:
     when the project is a repository, else a walk; build and dependency
     folders (:data:`SKIP_DIRS`) are skipped either way."""
     try:
-        r = subprocess.run(
-            ["git", "ls-files", "-co", "--exclude-standard", "-z", "--", "."],
-            cwd=base,
-            capture_output=True,
-            timeout=20,
-            check=False,
-        )
+        r = run_git(base, ["ls-files", "-co", "--exclude-standard", "-z", "--", "."], timeout=20)
         if r.returncode == 0:
             names = [n for n in r.stdout.decode("utf-8", "replace").split("\0") if n]
             return sorted(
@@ -315,7 +362,7 @@ def _read(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         raise ToolError(f"{_rel(ctx, p)} is a folder; use glob to list it")
     if not p.exists():
         raise ToolError(f"{_rel(ctx, p)} does not exist; use glob to find the right path")
-    lines = _read_text(p).splitlines()
+    lines = _read_text(p, follow=False).splitlines()
     offset = max(1, _int(args, "offset", 1) or 1)
     max_lines = int(ctx.settings.tool("read", "max_lines", 2000))
     limit = min(max(1, _int(args, "limit", max_lines) or max_lines), max_lines)
@@ -452,7 +499,7 @@ def _edit(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         raise ToolError("old_string and new_string are the same; nothing to change")
     if not p.is_file():
         raise ToolError(f"{_rel(ctx, p)} does not exist; use write to create it")
-    text = _read_text(p)
+    text = _read_text(p, follow=False)
     count = text.count(old)
     replace_all = args.get("replace_all") in (True, "true", 1)
     if count == 0:
@@ -472,13 +519,17 @@ def _edit(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
             "Add the surrounding lines to old_string so it occurs once, "
             "or set replace_all to true to change every occurrence."
         )
+    _still_ours(ctx, p)
     _remember(ctx, p)
     updated = text.replace(old, new) if replace_all else text.replace(old, new, 1)
-    p.write_text(updated, encoding="utf-8")
+    _put(p, updated.encode("utf-8"))
     diff = unified(text, updated, _rel(ctx, p))
     n = count if replace_all else 1
+    said = _cap(diff, 4000)
+    if _secret_name(p, ctx.policy.root):
+        diff = said = "It looks like a secret file, so the change is not shown."
     return ToolResult(
-        f"Edited {_rel(ctx, p)}: {n} replacement{'s' if n > 1 else ''}.\n" + _cap(diff, 4000),
+        f"Edited {_rel(ctx, p)}: {n} replacement{'s' if n > 1 else ''}.\n" + said,
         display=diff,
         changed=[_rel(ctx, p)],
     )
@@ -512,11 +563,14 @@ def _write(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     if p.is_dir():
         raise ToolError(f"{_rel(ctx, p)} is a folder")
     existed = p.exists()
-    old = _read_text(p) if existed else ""
+    old = _read_text(p, follow=False) if existed else ""
+    data = content.encode("utf-8")
+    _still_ours(ctx, p)
     _remember(ctx, p)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(content, encoding="utf-8")
+    _put(p, data)
     diff = unified(old, content, _rel(ctx, p))
+    if _secret_name(p, ctx.policy.root):
+        diff = "It looks like a secret file, so the change is not shown."
     lines = content.count("\n") + (0 if content.endswith("\n") or not content else 1)
     what = "replaced" if existed else "created"
     return ToolResult(
@@ -527,7 +581,25 @@ def _write(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
 
 
 def _check_write(args: dict[str, Any], ctx: ToolContext) -> Decision:
-    return ctx.policy.check_write(_resolve(ctx, args.get("path")))
+    content = args.get("content")
+    return ctx.policy.check_write(
+        _resolve(ctx, args.get("path")), content=content if isinstance(content, str) else None
+    )
+
+
+def _check_edit(args: dict[str, Any], ctx: ToolContext) -> Decision:
+    """An edit shows what is around the change, so it is a read, too."""
+    p = _resolve(ctx, args.get("path"))
+    old, new, after = args.get("old_string"), args.get("new_string"), None
+    if p.name.casefold() == ".gitignore" and isinstance(old, str) and isinstance(new, str) and old:
+        try:
+            after = _read_text(p, follow=False)
+            after = after.replace(old, new, -1 if _yes(args, "replace_all") else 1)
+        except (OSError, ToolError):
+            after = None
+    write = ctx.policy.check_write(p, content=after)
+    read = ctx.policy.check_read(p)
+    return write if read.allowed else worst([write, read], kind=read.kind, target=read.target)
 
 
 # -- delete ----------------------------------------------------------------------------
@@ -541,7 +613,7 @@ def _entry(ctx: ToolContext, path: Any, key: str = "path") -> Path:
     """The file or folder of this name; a link is the link itself."""
     if not isinstance(path, str) or not path.strip():
         raise ToolError(f"{key} must be a non-empty string (relative to the project root)")
-    return ctx.policy.entry(path.strip(), ctx.root)
+    return _usable(ctx.policy.entry, path, ctx.root)
 
 
 def _below(ctx: ToolContext, p: Path, limit: int, what: str) -> list[Path]:
@@ -589,6 +661,7 @@ def _deleted(args: dict[str, Any], ctx: ToolContext) -> tuple[Path, list[Path]]:
 
 def _delete(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     p, below = _deleted(args, ctx)
+    _still_ours(ctx, p, *below)
     if p.is_symlink() or not p.is_dir():
         _remember(ctx, p)
         p.unlink()
@@ -639,7 +712,7 @@ def _ends(args: dict[str, Any], ctx: ToolContext) -> tuple[Path, Path]:
     src = _entry(ctx, args.get("source"), "source")
     _entry(ctx, args.get("destination"), "destination")
     name = str(args["destination"]).strip()
-    folder = ctx.policy.resolve(name, ctx.root)
+    folder = _usable(ctx.policy.resolve, name, ctx.root)
     if folder.is_dir() or name.endswith("/"):
         return src, folder / src.name
     return src, ctx.policy.entry(name, ctx.root)
@@ -700,25 +773,45 @@ def _moved(ctx: ToolContext, pairs: list[tuple[Path, Path]], done: str) -> ToolR
 
 def _move(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     pairs = _transfer(args, ctx, "move")
+    _still_ours(ctx, *(p for pair in pairs for p in pair))
     for a, b in pairs:
         if a.is_symlink() or not a.is_dir():
             _remember(ctx, a)
             _remember(ctx, b)
     src, dst = pairs[0]
     dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.move(src, dst)
+    shutil.move(src, dst, copy_function=_copy_file)
     return _moved(ctx, pairs, "Moved")
+
+
+def _copy_file(a: str | Path, b: str | Path) -> None:
+    """``b`` becomes a new file (or link) like ``a``; what was there is not written into."""
+    a, b = Path(a), Path(b)
+    if a.is_symlink():
+        part = b.with_name(f".{b.name[:100]}.{secrets.token_hex(4)}.part")
+        part.symlink_to(os.readlink(a))
+        try:
+            os.replace(part, b)
+        except OSError:
+            part.unlink(missing_ok=True)
+            raise
+        return
+    with _opened(a) as f:
+        info = os.fstat(f.fileno())
+        _put(b, f, stat.S_IMODE(info.st_mode))
+    os.utime(b, ns=(info.st_atime_ns, info.st_mtime_ns), follow_symlinks=False)
 
 
 def _copy(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     pairs = _transfer(args, ctx, "copy")
+    _still_ours(ctx, *(b for _, b in pairs))
     pairs[0][1].parent.mkdir(parents=True, exist_ok=True)
     for a, b in pairs:
         if a.is_dir() and not a.is_symlink():
             b.mkdir()
             continue
         _remember(ctx, b)
-        shutil.copy2(a, b, follow_symlinks=False)
+        _copy_file(a, b)
     return _moved(ctx, pairs, "Copied")
 
 
@@ -748,33 +841,12 @@ def _mkdir(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     above = next(a for a in (p, *p.parents) if os.path.lexists(a))
     if not above.is_dir():
         raise ToolError(f"{_rel(ctx, above)} is a file; choose another path")
+    _still_ours(ctx, p)
     p.mkdir(parents=True)
     return ToolResult(f"Created the folder {_rel(ctx, p)} (git keeps no empty folder).")
 
 
 # -- bash ------------------------------------------------------------------------------
-
-
-_OWN_PREFIXES = ("LLM_GATE_", "BLAZEN_")
-_SECRET_WORDS = ("TOKEN", "KEY", "SECRET", "PASSWORD")
-
-
-def is_secret_var(name: str) -> bool:
-    """A variable a command run by an agent must not see: the listed credentials
-    and every credential of the gateway itself (``LLM_GATE_TOKEN_PREVIOUS``,
-    ``LLM_GATE_TOKEN_SHAREABLE``, … — whatever is added later)."""
-    if name in SECRET_ENV:
-        return True
-    return name.startswith(_OWN_PREFIXES) and any(w in name for w in _SECRET_WORDS)
-
-
-def child_env() -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if not is_secret_var(k)}
-    env.pop("CDPATH", None)  # `cd x` means the folder x here, as the rules read it
-    env.update({"PAGER": "cat", "GIT_PAGER": "cat", "GIT_TERMINAL_PROMPT": "0"})
-    # No one can type into an editor: git takes the message it has, or says it is empty.
-    env.update({"GIT_EDITOR": "true", "GIT_SEQUENCE_EDITOR": "true"})
-    return env
 
 
 def _shell() -> list[str]:
@@ -793,6 +865,14 @@ NO_IDENTITY = (
 )
 
 
+_GIT_CHANGES = re.compile(
+    r"\bgit\b.*\b(?:switch|checkout|restore|merge|rebase|cherry-pick|revert|reset|stash|pull|am"
+    r"|apply|read-tree|checkout-index|mv|rm|bisect|worktree|submodule|clean)\b|\bgit\b.*\$"
+    r"|\$.*\b(?:switch|checkout|restore|merge|rebase|cherry-pick|revert|reset|stash)\b",
+    re.DOTALL,
+)
+
+
 def _bash(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     command = args.get("command")
     if not isinstance(command, str) or not command.strip():
@@ -807,6 +887,9 @@ def _bash(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     if ctx.deadline is not None:  # a command never outlives the task's time limit
         timeout = max(1.0, min(timeout, ctx.deadline - time.monotonic()))
     cap = int(ctx.settings.tool("bash", "output_chars", 30000))
+    # Not all that git changes can be told from the words of a command.
+    guard = _GIT_CHANGES.search(re.sub(r"[\\'\"]", "", command)) is not None
+    before = ctx.policy.protected_state() if guard else {}
     started = time.monotonic()
     proc = start_group(
         [*_shell(), command],
@@ -838,6 +921,11 @@ def _bash(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
             "seconds": round(seconds, 2),
         }
     )
+    if ctx.policy.inits and proc.returncode == 0:
+        ctx.policy.repository_made()
+    if guard and (why := ctx.policy.broken_rules(before, ctx.policy.protected_state())):
+        ctx.broken_rules = why
+        return ToolResult(f"{text.rstrip()}\nError: {why}.".lstrip(), ok=False)
     if timed_out:
         return ToolResult(
             f"{text}\nError: timed out after {timeout:.0f} s and was stopped "
@@ -1049,7 +1137,7 @@ def all_tools(*, knowledge: bool = True, web: Web | None = None) -> dict[str, To
             },
             ["path", "old_string", "new_string"],
             _edit,
-            _check_write,
+            _check_edit,
         ),
         Tool(
             "write",
@@ -1181,6 +1269,7 @@ __all__ = [
     "all_tools",
     "child_env",
     "content_of",
+    "is_secret_var",
     "missing_required",
     "normalise_args",
     "project_files",

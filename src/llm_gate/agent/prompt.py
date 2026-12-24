@@ -9,6 +9,8 @@ import subprocess
 from datetime import date
 from pathlib import Path
 
+from llm_gate.agent.gitrun import run_git
+
 BASE = """\
 You are a coding agent. You work in the project at {root} on the owner's machine, \
 and you act only through your tools.
@@ -44,30 +46,16 @@ KNOWLEDGE_LINE = (
 
 def git_summary(root: Path) -> str:
     try:
-        branch = subprocess.run(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-            cwd=root,
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
+        branch = run_git(root, ["rev-parse", "--abbrev-ref", "HEAD"], timeout=5)
         if branch.returncode != 0:
             return ""
-        status = subprocess.run(
-            ["git", "status", "--short"],
-            cwd=root,
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
+        status = run_git(root, ["status", "--short"], timeout=10)
     except (OSError, subprocess.SubprocessError):
         return ""
-    lines = status.stdout.splitlines()
+    lines = status.stdout.decode("utf-8", "replace").splitlines()
     shown = "\n".join(lines[:20]) + (f"\n… {len(lines) - 20} more" if len(lines) > 20 else "")
     state = f"\nChanged files:\n{shown}" if lines else " The working tree is clean."
-    return f"\nGit branch: {branch.stdout.strip()}.{state}"
+    return f"\nGit branch: {branch.stdout.decode('utf-8', 'replace').strip()}.{state}"
 
 
 def project_instructions(root: Path, files: list[str], max_chars: int) -> str:

@@ -7,18 +7,25 @@ has the list of its harmless options, and one that is not on it — shortened,
 interactive, running a program, throwing work away — asks. So does a form that
 would throw away changes in files the line does not name.
 
-:func:`read_write` looks at words only. :func:`published` and :func:`stored` ask git
-itself, with queries (``rev-list``, ``ls-files``) that change nothing and run no hook.
+:func:`read_write` looks at words only. :func:`published`, :func:`stored` and the others
+below ask git itself, with queries (``rev-list``, ``ls-files``, …) that change nothing.
+They run through :mod:`.gitrun`: no program that the repository's configuration names
+runs, and none could see the gateway's credentials.
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
+import stat
 import subprocess
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePath
+
+from llm_gate.agent.gitrun import run_git
+from llm_gate.knowledge.secrets import is_forbidden
 
 
 @dataclass(frozen=True)
@@ -105,15 +112,28 @@ _COMMANDS: dict[str, _Opts] = {
     "init": _opts("q", "b", "quiet", "initial-branch"),
     "worktree": _opts("vz", longs="verbose porcelain"),
     "config": _opts(
-        "lz",
-        longs="get get-all get-regexp list global system local worktree show-origin show-scope "
-        "name-only bool int bool-or-int path expiry-date null all includes no-includes",
+        "z",
+        longs="get global system local worktree show-origin show-scope "
+        "bool int bool-or-int path expiry-date null includes no-includes",
         takes="type default",
     ),
 }
-#: Configuration names whose values can carry credentials.
-_KEEPS_SECRETS = re.compile(
-    r"url|header|credential|token|password|secret|proxy|askpass|\*", re.IGNORECASE
+#: The configuration names that may be read without asking. Any other value may be a
+#: password (``sendemail.smtpPass``), an address with a token in it, or a command.
+_PLAIN_CONFIG = re.compile(
+    r"user\.(?:name|email)|init\.defaultbranch|branch\..+\.(?:merge|rebase)|remote\..+\.fetch"
+    r"|core\.(?:abbrev|autocrlf|bare|eol|filemode|ignorecase|logallrefupdates|precomposeunicode"
+    r"|quotepath|repositoryformatversion|safecrlf|symlinks|whitespace)"
+    r"|(?:pull|merge)\.ff|pull\.rebase|push\.default|merge\.conflictstyle|color\.ui"
+    r"|(?:commit|tag)\.gpgsign|rebase\.auto(?:squash|stash)|diff\.algorithm",
+    re.IGNORECASE,
+)
+#: What ``git tag --format`` may print: not ``raw`` or ``contents``, which show the
+#: object itself, and a tag can stand for a file.
+_PLAIN_FIELDS = re.compile(
+    r"%\((?:refname|objectname|objecttype|creatordate|(?:tagger|author|committer)(?:name|date)?"
+    r"|subject|align|end|color|if|then|else)(?::[^()]*)?\)|%%|%[0-9a-f]{2}",
+    re.IGNORECASE,
 )
 _READS_CONFIG = frozenset({"--get", "--get-all", "--get-regexp", "--list", "-l", "get", "list"})
 
@@ -190,12 +210,20 @@ class GitWrite:
     reads: list[str] = field(default_factory=list)  # files that become a message
     #: The commits it writes anew, as arguments of ``git rev-list``.
     rewrites: list[str] | None = None
+    tree: bool = False  # brings in files that the line does not name, or an older state
+    source: str = ""  # the revision that ``files`` come from, "" = the index
+    marked: bool = False  # there is a ``--`` in front of the files
+    either: str = ""  # a file's name that git takes for a revision, if there is one
+    target: str = ""  # what a tag is given to
+    shows: str = ""  # why it may print the content of a file
 
 
-def _read(args: Sequence[str], o: _Opts) -> tuple[dict[str, str], list[str], list[str] | None, str]:
+def _read(
+    args: Sequence[str], o: _Opts
+) -> tuple[list[tuple[str, str]], list[str], list[str] | None, str]:
     """(the options with their values, the plain arguments before a ``--``, those after
     it or ``None``, the first option that is not in ``o``)"""
-    names, plain, i = dict[str, str](), list[str](), 0
+    names, plain, i = list[tuple[str, str]](), list[str](), 0
     while i < len(args):
         a = args[i]
         i += 1
@@ -207,15 +235,16 @@ def _read(args: Sequence[str], o: _Opts) -> tuple[dict[str, str], list[str], lis
                 value, i = args[i], i + 1
             elif name not in o.longs | o.takes:
                 return names, plain, None, a
-            names[name] = value
+            names.append((name, value))
         elif a.startswith("-") and a != "-":
             for j, ch in enumerate(a[1:], 2):
                 if ch not in o.flags + o.values:
                     return names, plain, None, f"-{ch}"
-                names[ch] = a[j:] if ch in o.values else ""
+                value = a[j:] if ch in o.values else ""
+                if ch in o.values and not value and i < len(args):
+                    value, i = args[i], i + 1
+                names.append((ch, value))
                 if ch in o.values:
-                    if not a[j:] and i < len(args):
-                        names[ch], i = args[i], i + 1
                     break
         else:
             plain.append(a)
@@ -251,13 +280,13 @@ def read_write(
     elif sub == "config":
         if not args or args[0] not in _READS_CONFIG:
             return GitWrite("git config may change the configuration; read one value with --get")
-        if args[0] not in ("--get", "get") or any(_KEEPS_SECRETS.search(a) for a in args[1:]):
-            # A token in a remote's address or in a header is part of the configuration.
+        if args[0] not in ("--get", "get"):
             return GitWrite("git config would print values that may hold a password or token")
         args = args[1:] if not args[0].startswith("-") else args
     options, plain, after, odd = _read(args, _COMMANDS[sub])
-    names = set(options)
-    w = GitWrite(reads=[v for n, v in options.items() if n in ("F", "file") and v != "-"])
+    names = {n for n, _ in options}
+    w = GitWrite(reads=[v for n, v in options if n in ("F", "file") and v != "-"])
+    w.marked = after is not None
     if odd:
         name = odd.lstrip("-").partition("=")[0]
         said = _WHY.get(name, "is not an option that runs without asking")
@@ -265,6 +294,11 @@ def read_write(
             said = {"n": _WHY["no-verify"], "v": "prints a patch"}.get(name, said)
         w.asks = f"git {sub} {odd} {said}"
     paths = [*plain, *(after or [])]
+    if sub == "config" and not odd and not (len(paths) == 1 and _PLAIN_CONFIG.fullmatch(paths[0])):
+        w.asks = (
+            "git config --get may print a password or token; without asking it reads only "
+            "names such as user.name, core.autocrlf or branch.NAME.merge"
+        )
     if sub == "add":
         update = bool(names & {"u", "update", "renormalize"})
         w.new, w.force = not update, bool(names & {"f", "force"})
@@ -284,10 +318,16 @@ def read_write(
             w.files = paths[1:] if after is not None and plain else paths
         else:
             w.files = plain[1:]
-        w.refs = not w.files or bool(names & {"b", "d", "detach", "t", "track"})
+        if plain and (after is not None or w.files != plain):
+            w.source = plain[0]
+        # A name that is a file's and a branch's switches to the branch.
+        w.refs = after is None or not after or bool(names & {"b", "d", "detach", "t", "track"})
+        w.either = plain[0] if spec and after is None else ""
+        w.tree = bool(plain) and not after and not w.either
     elif sub == "restore":
         if not names & {"S", "staged"} or names & {"W", "worktree"}:
             w.files = paths
+        w.source = next((v for n, v in reversed(options) if n in ("s", "source")), "")
     elif sub == "rebase":
         w.refs = True
         if not names & {"continue", "skip", "abort", "quit"}:
@@ -296,8 +336,11 @@ def read_write(
             w.rewrites = [tip, "^" + ("@{-1}" if up == "-" else up)]
     elif sub == "tag":
         w.refs = bool(odd) or (bool(paths) and not names & _LISTS_TAGS)
+        w.target = paths[1] if w.refs and len(paths) > 1 else ""
+        if any(n == "format" and "%" in _PLAIN_FIELDS.sub("", v) for n, v in options):
+            w.shows = "git tag --format may print the content of a file"
     elif sub == "stash":
-        w.refs = True
+        w.refs = w.tree = True
         if verb == "push" and (odd or names & {"u", "include-untracked"}):
             w.adds, w.new = paths, True
     elif sub == "mv":
@@ -306,14 +349,23 @@ def read_write(
     elif sub == "rm":
         w.files, w.folders = paths, True
     elif sub == "reset":
-        w.refs = bool(plain) and plain[0] not in ("HEAD", "@") and not exists(plain[0])
-        w.refs = w.refs and len(paths) < 2
+        # Without a `--` the first word may be a revision, also where a file has its name.
+        w.refs = bool(plain) and plain[0] not in ("HEAD", "@") and not after
+        w.tree = bool(odd)
         if odd:  # `--hard` …: what follows it is not read
             w.refs = any(a not in ("HEAD", "@") for a in args if not a.startswith("-"))
     elif sub == "init":
         w.refs, w.files, w.folders = True, paths, True
     elif sub in ("merge", "cherry-pick", "revert", "switch"):
         w.refs = True
+    if sub in ("merge", "rebase", "cherry-pick", "revert"):
+        w.tree = True
+        ways = [v for n, v in options if n in ("X", "strategy-option")]
+        if bad := next((v for v in ways if v not in ("ours", "theirs")), ""):
+            w.asks = w.asks or f"git {sub} -X {bad} may put files into other places"
+    elif sub == "switch":
+        # `git switch -c NAME` stays where it is.
+        w.tree = bool(paths) or bool(odd)
     if w.asks or sub == "init":
         return w
     if sub in ("checkout", "restore") and any(_vague(f, is_dir) for f in w.files):
@@ -335,6 +387,30 @@ def moves_refs(argv: Sequence[str]) -> bool:
     return sub in _MOVE_REFS and not (sub == "notes" and rest[:1] in ([], ["list"], ["show"]))
 
 
+def shares_refs(argv: Sequence[str], exists: Callable[[str], bool]) -> bool:
+    """May this ``git fetch`` or ``git push`` write branches or tags of the repository it
+    runs in (``git fetch . HEAD:refs/heads/x``, ``git push . HEAD:x``)?"""
+    if len(argv) < 2 or argv[1] not in ("fetch", "push"):
+        return False
+    args = list(argv[2:])
+    plain = [a for a in args if not a.startswith("-")]
+    if argv[1] == "push":
+        return any(a.startswith((".", "/", "~", "file:")) or exists(a) for a in plain)
+    for a in args:
+        name, _, value = a.partition("=")
+        if a.startswith("--"):
+            wide = ("--tags", "--prune-tags", "--stdin", "--refmap", "--update-head-ok", "--all")
+            if ":" in value or (len(name) > 2 and any(w.startswith(name) for w in wide)):
+                return True
+        elif a.startswith("-") and set(a[1:]) & set("tPu"):
+            return True
+    # The first name may be an address (host:path); a refspec has none before it.
+    first = plain[0] if plain else ""
+    if ":" in first and not re.match(r"[a-z+]+://|[^\s/:]+@[^\s/:]+:", first):
+        return True
+    return any(":" in a for a in plain[1:])
+
+
 def uses_network(argv: Sequence[str]) -> bool:
     if len(argv) < 2:
         return False
@@ -346,21 +422,11 @@ def uses_network(argv: Sequence[str]) -> bool:
 # -- what only git knows ---------------------------------------------------------------
 
 
-def _ask_git(at: Path, args: Sequence[str]) -> str | None:
+def _ask_git(at: Path, args: Sequence[str], **env: str) -> str | None:
     """The answer of a git query; ``None`` = it failed."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env |= {"GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"}
     try:
-        r = subprocess.run(
-            ["git", "-c", "core.fsmonitor=false", *args],
-            cwd=at,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=20,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
+        r = run_git(at, args, env={"GIT_OPTIONAL_LOCKS": "0", **env}, timeout=20, own_env=False)
+    except (OSError, ValueError, subprocess.SubprocessError):
         return None
     return None if r.returncode else os.fsdecode(r.stdout)
 
@@ -372,10 +438,53 @@ def published(at: Path, commits: Sequence[str]) -> bool:
     return own is None or own != new
 
 
+def is_commit(at: Path, name: str) -> bool:
+    """Is it a commit, or a tag of one? A tag can also be given to a file."""
+    if name.startswith("-"):
+        return False
+    said = _ask_git(at, ["cat-file", "-t", name])
+    if said is not None and said.strip() == "tag":
+        said = _ask_git(at, ["cat-file", "-t", f"{name}^{{}}"])
+    return said is not None and said.strip() == "commit"
+
+
+def written(at: Path, w: GitWrite) -> list[tuple[str, str]] | None:
+    """(mode, path from the top) of every file that a ``git checkout`` or ``git restore``
+    of ``w.files`` writes, there now or not. ``None`` = not known."""
+    if w.source.startswith("-"):
+        return None
+    if w.source:
+        args = ["ls-tree", "-r", "-z", "--full-name", w.source]
+    else:
+        args = ["ls-files", "--stage", "-z", "--full-name"]
+    said = _ask_git(at, [*args, "--", *w.files])
+    if said is None:
+        return None
+    rows = (row.partition("\t") for row in said.split("\0") if row)
+    return [(meta.split(" ")[0], name) for meta, _, name in rows]
+
+
+def _same(path: Path, blob: str) -> bool:
+    """Has the file the content that git stored? Compared here, byte by byte: git itself
+    would run the filters."""
+    try:
+        info = os.lstat(path)
+        if stat.S_ISLNK(info.st_mode):
+            data = os.fsencode(os.readlink(path))
+        elif stat.S_ISREG(info.st_mode) and info.st_size <= 32_000_000:
+            data = path.read_bytes()
+        else:
+            return False
+    except OSError:
+        return False
+    kind = "sha1" if len(blob) == 40 else "sha256"
+    return hashlib.new(kind, b"blob %d\0" % len(data) + data).hexdigest() == blob
+
+
 def stored(at: Path, top: Path, w: GitWrite, *, moved: bool) -> tuple[list[str], list[str]] | None:
-    """The files (from ``top``) whose content ``w`` stores: those new to git, and the
-    tracked ones that changed. ``None`` = not known. ``moved``: files may change before
-    it runs, ``.gitignore`` too, so all that could be stored counts."""
+    """The secret-looking files (from ``top``) whose content ``w`` stores: those new to
+    git, and the tracked ones that changed. ``None`` = not known. ``moved``: files may
+    change before it runs, ``.gitignore`` too, so all that could be stored counts."""
     where, specs = (at, w.adds) if w.adds else (top, [])
 
     def listed(*options: str) -> list[str] | None:
@@ -385,16 +494,62 @@ def stored(at: Path, top: Path, w: GitWrite, *, moved: bool) -> tuple[list[str],
     new: list[str] | None = []
     if w.new:
         new = listed("-o", *([] if w.force or moved else ["--exclude-standard"]))
-    old = listed("-c" if moved else "-m")
-    return None if new is None or old is None else (new, old)
+    rows = listed("--stage")
+    if new is None or rows is None:
+        return None
+    old = []
+    for row in rows:
+        meta, _, name = row.partition("\t")
+        if is_forbidden(PurePath(name)) and (moved or not _same(top / name, meta.split(" ")[1])):
+            old.append(name)
+    return [n for n in new if is_forbidden(PurePath(n))], list(dict.fromkeys(old))
+
+
+def is_tracked(top: Path, name: str) -> bool:
+    return bool(_ask_git(top, ["ls-files", "-z", "--", name], GIT_LITERAL_PATHSPECS="1"))
+
+
+def tracked(top: Path) -> list[str] | None:
+    said = _ask_git(top, ["ls-files", "-z"])
+    return None if said is None else [n for n in said.split("\0") if n]
+
+
+def ignored(at: Path) -> list[str]:
+    """What the ignore rules hide in and below ``at``, a whole folder as ``name/``."""
+    args = ["ls-files", "-o", "-i", "--exclude-standard", "--directory", "-z"]
+    return [n for n in (_ask_git(at, args) or "").split("\0") if n]
+
+
+def ignores_as_much(old: str, new: str) -> bool:
+    """Does an ignore file with the text ``new`` leave out all that ``old`` did? Only when
+    every line is still there, in order, and no line that takes something back is new."""
+
+    def rules(text: str) -> list[str]:
+        return [x for line in text.splitlines() if (x := line.rstrip()) and x[0] != "#"]
+
+    had = rules(old)
+    n = 0
+    for line in rules(new):
+        if n < len(had) and line == had[n]:
+            n += 1
+        elif line.lstrip().startswith("!"):
+            return False
+    return n == len(had)
 
 
 __all__ = [
     "GIT_NETWORK",
     "GitWrite",
+    "ignored",
+    "ignores_as_much",
+    "is_commit",
+    "is_tracked",
     "moves_refs",
     "published",
     "read_write",
+    "shares_refs",
     "stored",
+    "tracked",
     "uses_network",
+    "written",
 ]

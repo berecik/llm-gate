@@ -73,6 +73,7 @@ from llm_gate.agent.checks import (
 )
 from llm_gate.agent.client import ChatClient, GateAway
 from llm_gate.agent.gate import find_waiting
+from llm_gate.agent.gitrun import run_git
 from llm_gate.agent.headless import (
     RESULT_SCHEMA_VERSION,
     Options,
@@ -91,7 +92,7 @@ from llm_gate.agent.supervisor import (
 )
 from llm_gate.agent.trace import Trace
 from llm_gate.agent.webtools import WebJob
-from llm_gate.agent.workspace import Worktree, find_root
+from llm_gate.agent.workspace import Diff, WorkspaceError, Worktree, find_root
 from llm_gate.limits import amount, count
 from llm_gate.slots import Held, SlotBusy
 
@@ -109,6 +110,8 @@ CASCADE_EXIT = {
 
 #: Why a chain ended whose local rounds are used up.
 LOCAL_FAILED = "local levels could not make the checks pass"
+#: Why it ended when git could not tell what was changed. The worktree is then kept.
+WORK_LOST = "the changes could not be read"
 #: A worker's stop reason when it ran out of its own bounds, in words.
 RAN_OUT = {"max_steps": "steps ran out", "time_limit": "time ran out"}
 
@@ -684,6 +687,10 @@ class CascadeResult:
         return int(self.data["exit_code"])
 
 
+def workspace_cut(exc: WorkspaceError) -> dict[str, str]:
+    return {"kind": "workspace", "why": f"{exc}; the worktree was kept"[:600]}
+
+
 class _End(Exception):
     def __init__(self, level: str, reason: str, cut: dict[str, str] | None = None) -> None:
         super().__init__(reason)
@@ -866,7 +873,7 @@ class Cascade:
         try:
             return self._run(task, project, s, trace, wt, started)
         finally:
-            if not self.keep_worktree:
+            if not self.keep_worktree and not wt.broken:  # else the work is only there
                 wt.remove()
 
     def _policy(self, wt: Worktree, s: Settings) -> Policy:
@@ -1280,10 +1287,18 @@ class Cascade:
                 raise
             why = {"kind": "interrupted", "why": str(exc) or "stopped by a signal"}
             end = _End(local_levels[st.level_idx][0], "interrupted", why)
-        diff, files = wt.diff()
+        except WorkspaceError as exc:
+            end = _End(local_levels[st.level_idx][0], WORK_LOST, workspace_cut(exc))
+        diff, files = "", []
+        try:
+            diff, files = wt.diff()
+        except WorkspaceError as exc:
+            end = _End(end.level, WORK_LOST, workspace_cut(exc))
+        # The tasks of a ladder run side by side; it looks once, at its own end.
+        moved = "" if parent else wt.moved()
         final_checks = st.last_checks or results
         error = ""
-        stopped = ("slot", "interrupted", BASELINE_FAILED)
+        stopped = ("slot", "interrupted", "workspace", BASELINE_FAILED)
         if end.cut is not None and (st.gate_lost or end.cut["kind"] in stopped):
             ok, error = False, f"{end.reason}: {end.cut['why']}"
         elif not st.worked and not st.fixed_by_supervisor:
@@ -1307,6 +1322,9 @@ class Cascade:
             ok = bool(final_checks) and all_pass(final_checks) if checks else st.last_stop == "done"
         if end.cut is not None and end.cut["kind"] == "interrupted":
             status = "interrupted"
+            error = "; ".join(x for x in (error, moved) if x)
+        elif moved:
+            status, error = "failed", "; ".join(x for x in (error, moved) if x)
         elif not ok:
             status = "failed"
             error = error or end.reason
@@ -1361,7 +1379,7 @@ class Cascade:
             "final_from": st.final_from,
             "model": st.model,
             "project": str(project),
-            "worktree": {"path": str(root), "kept": self.keep_worktree},
+            "worktree": {"path": str(root), "kept": self.keep_worktree or bool(wt.broken)},
             "files_changed": files,
             "diff": diff,
             "commands": st.commands,
@@ -1544,18 +1562,11 @@ class _State:
 def apply_diff(project: Path, diff: str, *, reverse: bool = False) -> str:
     """``git apply`` the cascade's diff to the project's working tree (or take
     it back out); returns an error message, or ``""``."""
-    if not diff.strip():
+    whole = diff.patch if isinstance(diff, Diff) else diff
+    if not whole.strip():
         return ""
-    import subprocess
-
-    r = subprocess.run(  # bytes: text mode would change CRLF line ends
-        ["git", "apply", "--whitespace=nowarn", *(["-R"] if reverse else []), "-"],
-        cwd=project,
-        input=diff.encode("utf-8"),
-        capture_output=True,
-        check=False,
-        timeout=120,
-    )
+    args = ["apply", "--whitespace=nowarn", *(["-R"] if reverse else []), "-"]
+    r = run_git(project, args, stdin=whole.encode("utf-8"))
     err = r.stderr.decode("utf-8", "replace").strip()
     return "" if r.returncode == 0 else (err or f"git apply: exit {r.returncode}")
 

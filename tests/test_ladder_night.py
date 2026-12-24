@@ -251,6 +251,43 @@ def test_a_branch_made_in_the_meantime_is_not_overwritten(tmp_path: Path) -> Non
     assert any("was not written" in n for n in res["notices"])
 
 
+def test_a_ladder_that_moved_another_branch_fails(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj", GOOD)
+
+    def moves() -> Reply:
+        git(repo, "branch", "other")
+        return write("a.txt", "a\n")
+
+    with FakeModel(rules(("DO-a", moves))) as fake:
+        res = go(ladder(fake, repo, tmp_path), tmp_path, [task("a")], branch="n")
+    assert res["status"] == "failed" and "refs/heads/other" in res["error"]
+    assert "refs/heads/n" not in res["error"] and "+a" in res["diff"]
+
+
+def test_a_secret_looking_file_is_applied_but_not_shown(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj", GOOD)
+    with FakeModel(rules(("DO-a", write(".env.example", "KEY=changeme\n")))) as fake:
+        lad = ladder(fake, repo, tmp_path)
+        res = go(lad, tmp_path, [task("a")], branch="n", apply=True)
+    assert res["status"] == "ok" and res["applied"], res["error"]
+    assert "changeme" not in json.dumps(res) and "'.env.example'" in res["diff"]
+    assert (repo / ".env.example").read_text() == "KEY=changeme\n"
+    assert git(repo, "show", "n:.env.example") == "KEY=changeme"
+
+
+def test_no_branch_where_a_filter_rewrites_files(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj", GOOD)
+    (repo / ".gitattributes").write_text("*.bin filter=crypt\n")
+    (repo / "x.bin").write_text("plain\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "as the owner did")
+    git(repo, "config", "filter.crypt.clean", "tr a-z n-za-m")
+    with FakeModel(rules(*AB)) as fake:
+        res = go(ladder(fake, repo, tmp_path), tmp_path, [task("a")], branch="n", apply=True)
+    assert res["status"] == "ok" and res["applied"]
+    assert not res["branch"]["written"] and "x.bin" in res["branch"]["error"]
+
+
 def test_a_branch_in_a_repository_without_commits(tmp_path: Path) -> None:
     repo = make_repo(tmp_path / "proj", GOOD)
     git(repo, "update-ref", "-d", "HEAD")

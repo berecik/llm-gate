@@ -289,7 +289,10 @@ def _listed_projects(cc: Any) -> list[Path]:
 
 def _clean_path(policy: Policy, path: str | Path, cwd: Path) -> bool:
     """Inside the project, links followed, and not a secrets file."""
-    p = policy.resolve(path, cwd)
+    try:
+        p = policy.resolve(path, cwd)
+    except ValueError:  # not a path: the tool says so
+        return False
     if not policy.inside(p):
         return False
     rel = p.relative_to(policy.root)
@@ -351,7 +354,8 @@ def bash_stays_inside(command: str, policy: Policy) -> bool:
             return False
         if not all(_clean_path(policy, v, cwd) for v in values if v and v not in DEVICES):
             return False
-        if _moves(argv) and (c.nested or n != len(cmds) - 1):
+        beside = c.piped or any(o.after == "&" for o in cmds)  # with what stands before it
+        if _moves(argv) and (c.nested or beside or n != len(cmds) - 1):
             return False
         if argv[0] == "diff" and any(
             w.glob or policy.resolve(w.value, cwd).is_dir() for w in words[1:]
@@ -445,6 +449,10 @@ def _clean_word(w: shellparse.Word, policy: Policy, cwd: Path, moved: bool) -> b
         if any(f.startswith("-") or not _clean_path(policy, f, cwd) for f in found):
             return False
         v = re.split(r"[*?\[]", v, maxsplit=1)[0] or "."
+    # git's REV:PATH: a file of an older state, or of the index.
+    _, colon, inner = v.partition(":")
+    if colon and inner and not _clean_path(policy, inner.lstrip("0123:"), cwd):
+        return False
     return _clean_path(policy, v, cwd)
 
 

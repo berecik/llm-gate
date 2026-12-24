@@ -50,7 +50,7 @@ from llm_gate.agent.client import (
     ToolCall,
 )
 from llm_gate.agent.cloud import stays_inside
-from llm_gate.agent.permissions import Decision, allow_options
+from llm_gate.agent.permissions import BROKEN_RULES, Decision, allow_options
 from llm_gate.agent.session import Session, close_open_calls
 from llm_gate.agent.settings import Settings
 from llm_gate.agent.spec import SPEC_FILE
@@ -495,6 +495,19 @@ class Agent:
                             self._note_private(name, args)
                         asked = len(self.ctx.web.requests) if self.ctx.web else 0
                         result = self._run_tool(tool, args)
+                        if self.ctx.broken_rules:
+                            why, self.ctx.broken_rules = self.ctx.broken_rules, ""
+                            self.refused.append(
+                                self._clean(
+                                    {
+                                        "tool": name,
+                                        "target": target_of(args),
+                                        "verdict": "refused",
+                                        "reason": why,
+                                        "needs": [{"rule": BROKEN_RULES, "allow": ""}],
+                                    }
+                                )
+                            )
                         for rec in self.ctx.web.requests[asked:] if self.ctx.web else []:
                             self._log({"type": "web", **rec})
                         if self.ctx.private_seen or not stays_inside(name, args, self.ctx.policy):

@@ -24,14 +24,16 @@ import secrets
 import subprocess
 import time
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import contextmanager, suppress
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any
 from unicodedata import normalize
 from urllib.parse import unquote_plus, urlsplit
 
+from llm_gate.agent.childenv import child_env
+from llm_gate.agent.gitrun import run_git
+from llm_gate.agent.newfile import new_file
 from llm_gate.agent.permissions import (
     _PRINT_ENV,
     KEPT,
@@ -215,7 +217,7 @@ def _set(out: WebSettings, name: str, value: Any, key: str) -> None:
 def _git(*args: str) -> str:
     """One answer of git, without this process's ``GIT_*``; :class:`OSError` or
     :class:`subprocess.SubprocessError` when it has none to give."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env = {k: v for k, v in child_env().items() if not k.startswith("GIT_")}
     r = subprocess.run(
         ["git", *args], env=env, capture_output=True, text=True, timeout=20, check=False
     )
@@ -380,7 +382,7 @@ def is_material(tool: str, args: Mapping[str, Any], policy: Policy) -> bool:
     unknown program alone (``python x.py``) does not."""
     if tool != "bash":
         return True
-    plain = Policy(policy.root, links=policy.links)  # no rules: what would it ask about?
+    plain = policy.without_rules()  # what would it ask about?
     command = str(args.get("command") or "")
     d = plain.check_bash(command, policy.root)
     return (
@@ -1026,7 +1028,7 @@ def _download(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
             limit = min(limit, web.bytes_left())
             if answer.length is not None and answer.length > limit:
                 raise too_large
-            with _new_file(p) as (f, keep):
+            with new_file(p) as (f, keep):
                 for data in answer.chunks():
                     if answer.received > limit:
                         raise too_large
@@ -1068,59 +1070,9 @@ def _download(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     )
 
 
-@contextmanager
-def _new_file(p: Path) -> Iterator[tuple[IO[bytes], Callable[[Callable[[], None]], bool]]]:
-    """A temporary file next to ``p``, and ``keep(before)``, which gives it the name
-    ``p`` (``before`` is called just before that) unless the folder was moved or
-    replaced meanwhile. Nothing else stays: not the file, not a folder made for it. The
-    folder is held open, so the file is found again wherever its folder went."""
-    made = [d for d in p.parents if not d.exists()]
-    kept = False
-    folder = -1
-    part = f".{p.name[:100]}.{secrets.token_hex(4)}.part"
-
-    def keep(before: Callable[[], None]) -> bool:
-        nonlocal kept
-        f.flush()
-        try:
-            same = os.path.samestat(os.fstat(folder), os.stat(p.parent, follow_symlinks=False))
-        except OSError:
-            same = False
-        if same:
-            before()
-            os.replace(part, p.name, src_dir_fd=folder, dst_dir_fd=folder)
-            kept = True
-        return same
-
-    try:
-        p.parent.mkdir(parents=True, exist_ok=True)
-        folder = os.open(p.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        # A new file each time, so never an executable one.
-        fd = os.open(
-            part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=folder
-        )
-        with os.fdopen(fd, "wb") as f:
-            yield f, keep
-    finally:
-        if folder >= 0:
-            if not kept:
-                with suppress(OSError):
-                    os.unlink(part, dir_fd=folder)
-            os.close(folder)
-        for d in [] if kept else made:
-            with suppress(OSError):  # not empty: somebody else's now
-                d.rmdir()
-
-
 def _ignored(p: Path, root: Path) -> bool:
     try:
-        r = subprocess.run(
-            ["git", "check-ignore", "-q", "--", str(p)],
-            cwd=root,
-            capture_output=True,
-            timeout=20,
-            check=False,
-        )
+        r = run_git(root, ["check-ignore", "-q", "--", str(p)], timeout=20)
     except (OSError, subprocess.SubprocessError):
         return False
     return r.returncode == 0

@@ -26,7 +26,6 @@ task (:class:`~.cascade.Parent`).
 from __future__ import annotations
 
 import http.client
-import os
 import random
 import re
 import socket
@@ -76,6 +75,7 @@ from llm_gate.agent.checks import (
     run_checks,
 )
 from llm_gate.agent.client import ChatClient, GateAway, GateError
+from llm_gate.agent.gitrun import filtered, run_git
 from llm_gate.agent.headless import (
     RESULT_SCHEMA_VERSION,
     SetupError,
@@ -97,6 +97,7 @@ from llm_gate.agent.supervisor import (
 )
 from llm_gate.agent.trace import LEVELS, Trace, read, subscription_calls_today
 from llm_gate.agent.workspace import (
+    Diff,
     WorkspaceError,
     Worktree,
     find_root,
@@ -701,8 +702,12 @@ class Ladder:
         wt = Worktree.create(project, f"ladder-{trace.id}", link)
         try:
             return _Run(self, job, project, s, trace, wt, link).run()
+        except WorkspaceError as exc:
+            if wt.broken:
+                raise WorkspaceError(f"{exc}; the worktree was kept") from exc
+            raise
         finally:
-            if not self.keep_worktree:
+            if not self.keep_worktree and not wt.broken:  # else the work is only there
                 wt.remove()
 
 
@@ -1302,27 +1307,18 @@ class _Run:
         with tempfile.TemporaryDirectory(prefix="llm-gate-index-") as td:
             env = {"GIT_INDEX_FILE": str(Path(td) / "index")}
             git(root, "read-tree", before, env=env)
-            r = subprocess.run(
-                ["git", "apply", "--cached", "--whitespace=nowarn", "-"],
-                cwd=root,
-                input=diff.encode("utf-8"),
-                capture_output=True,
-                check=False,
-                timeout=120,
-                env={**os.environ, **env},
-            )
+            whole = diff.patch if isinstance(diff, Diff) else diff
+            args = ["apply", "--cached", "--whitespace=nowarn", "-"]
+            r = run_git(root, args, env=env, stdin=whole.encode("utf-8"))
             if r.returncode != 0:
                 return []
             after = git(root, "write-tree", env=env).stdout.strip()
 
         def blob(sha: str) -> bytes:
-            return subprocess.run(
-                ["git", "cat-file", "blob", sha],
-                cwd=root,
-                capture_output=True,
-                check=True,
-                timeout=120,
-            ).stdout
+            r = run_git(root, ["cat-file", "blob", sha])
+            if r.returncode != 0:
+                raise WorkspaceError(f"git cannot read {sha}")
+            return r.stdout
 
         # ":<mode> <mode> <sha> <sha> <status>" NUL path NUL, not quoted
         raw = git(root, "diff-tree", "-r", "-z", "--no-renames", before, after).stdout.split("\0")
@@ -1426,6 +1422,12 @@ class _Run:
             return out
         root = self.wt.path
         try:
+            if raw := filtered(self.project):
+                # The snapshots hold them as they are on the disk, git-crypt's decrypted.
+                raise WorkspaceError(
+                    f"a git filter rewrites {', '.join(raw[:3])} when they are committed, and "
+                    "llm-gate runs no filter; use --apply and commit yourself"
+                )
             who = _identity(self.project)
 
             def commit(tree: str, parent: str, *message: str) -> str:
@@ -1599,6 +1601,9 @@ class _Run:
         branch: dict[str, Any] | None,
     ) -> LadderResult:
         diff, files = self.wt.diff()
+        if moved := self.wt.moved(but=str((branch or {}).get("name") or "")):
+            status = status if status == "interrupted" else "failed"
+            error = "; ".join(x for x in (error, moved) if x)
         results = [r for o in self.outcomes for r in o.results]
         own = [r for r in read(self.trace.path) if r.get("type") == "hop"]
         by_level = _merge_levels([_by_level(own), *(r["by_level"] for r in results)])
@@ -1644,7 +1649,10 @@ class _Run:
             "final": "\n".join(f"[{o.task.id}] {o.task.title}: {o.status}" for o in self.outcomes),
             "model": ", ".join(dict.fromkeys(r["model"] for r in results if r["model"])),
             "project": str(self.project),
-            "worktree": {"path": str(self.wt.path), "kept": self.ladder.keep_worktree},
+            "worktree": {
+                "path": str(self.wt.path),
+                "kept": self.ladder.keep_worktree or bool(self.wt.broken),
+            },
             "files_changed": files,
             "diff": diff,
             "commands": [c for r in results for c in r["commands"]],
