@@ -70,6 +70,14 @@ tools:
     max_matches: 200
   glob:
     max_files: 300
+  # The most files and folders one call may touch in a folder.
+  move:
+    max_files: 1000
+  copy:
+    max_files: 1000
+    max_bytes: 50000000
+  delete:
+    max_files: 200            # with recursive: true
 
 # search_knowledge: through the gate's /v1/rag/search; when the gate does not
 # answer, straight from the local knowledge store (rag.yaml) if there is one.
@@ -147,6 +155,30 @@ permissions:
       - git branch
       - git stash list
       - git remote -v
+      - git worktree list
+      - git config --get
+      # git on this repository only. Known forms and options; what throws work away
+      # (reset --hard, restore/checkout of a folder, branch -D, stash drop, -f …), rewrites
+      # published commits, runs a program or skips the hooks still asks. In a run that
+      # returns a diff (--worktree, cascade, ladder) all that moves HEAD, a branch, a
+      # tag or the stash is refused. docs/CODING-AGENT.md §3.
+      - git add
+      - git commit
+      - git switch
+      - git checkout
+      - git restore
+      - git merge
+      - git rebase
+      - git cherry-pick
+      - git revert
+      - git tag
+      - git stash
+      - git mv
+      - git rm
+      - git reset
+      - git init
+      # git-network: clone, fetch, pull, ls-remote, submodule, remote add/set-url ask: no
+      # rule here names them (agent/gitwrites.py GIT_NETWORK lists them). push is denied.
       # tests
       - pytest
       - python -m pytest

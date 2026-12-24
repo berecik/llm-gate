@@ -101,7 +101,10 @@ Options:
 | `grep` | `pattern`, `path`, `glob`, `ignore_case` | `path:line: text`; an invalid regular expression is searched as literal text |
 | `edit` | `path`, `old_string`, `new_string`, `replace_all` | exact replacement; must occur once unless `replace_all` |
 | `write` | `path`, `content` | creates or replaces a whole file |
-| `delete` | `path` | removes one file (no folders, no links) |
+| `move` | `source`, `destination`, `overwrite` | moves or renames a file or a folder; into the destination when that is a folder or ends with `/` |
+| `copy` | `source`, `destination`, `overwrite` | the same for a copy; links are copied as links |
+| `mkdir` | `path` | a folder, with those above it |
+| `delete` | `path`, `recursive` | removes a file, an empty folder, or with `recursive` a folder with all in it |
 | `bash` | `command`, `timeout` | runs in the project root, output and exit code |
 | `search_knowledge` | `query`, `project`, `top_k` | passages from the knowledge base |
 | `todo` | `items` (`text`, `status`: `pending`/`in_progress`/`done`) | the task list |
@@ -110,6 +113,10 @@ Errors come back as text starting with `Error:` that says what to do next —
 for example a non-unique `edit` lists every match with its line number and
 suggests more context or `replace_all`; an `old_string` that is not found
 shows the closest lines and says whether only the whitespace differs.
+`move` and `copy` replace a file only with `overwrite: true`, and never a folder. All
+three stop at a number of files and folders (`tools.move.max_files`, `tools.copy.max_files`
+1000, `tools.delete.max_files` 200) and `copy` at `tools.copy.max_bytes` (50 MB). A link
+is moved, copied or removed itself; what it leads to stays.
 Common misspellings of tool and argument names (`read_file`, `file_path`,
 `old_str`, `str_replace`, `cmd`…) are accepted; arguments sent as a string
 inside a string are unpacked; tool calls that a model writes as
@@ -119,7 +126,9 @@ inside a string are unpacked; tool calls that a model writes as
 outlives the task's time limit, keeps the head and tail of long
 output, and does not pass the gate
 token or Claude/OpenAI API keys to the command. `PAGER` and `GIT_PAGER` are
-`cat`; git never prompts.
+`cat`; git never prompts and opens no editor (`GIT_EDITOR` is `true`: a message is given
+with `-m`). When git does not know who commits, the result tells the model to stop and
+report it, not to set a name.
 
 **Nothing a command started outlives it.** This holds for `bash`, the checks,
 setup commands and `claude`, after a normal end, a timeout and Ctrl-C: what is
@@ -156,10 +165,13 @@ Built in:
 * edits and new files inside the project are free; writes outside it are
   **denied**; writing `.llm-gate/**` (the agent's own permissions) is denied;
   writing `.git/**` asks;
-* `delete` counts as a write to that path, so every write rule holds for it. No
-  rule or answer lets it remove a file outside the project, in `.git` or in
-  `.llm-gate`. `rm` in `bash` stays a command that asks, so headless agents
-  remove files with `delete`;
+* `move`, `copy`, `mkdir` and `delete` count as a write to every path they change, so
+  every write rule holds, and the source of `move` and `copy` as a read. In a folder
+  every file counts: one that is protected refuses the whole call, by name. No rule or
+  answer lets them touch anything outside the project, in a `.git` or `.llm-gate`, the
+  project's root itself or a folder linked into a worktree, nor give a secret-shaped file
+  a name that does not look like one. `rm`, `mv` and `cp` in `bash` stay commands that
+  ask, so headless agents use the tools;
 * commands ask, unless a rule allows them. Two forms need no rule: `cd FOLDER` as
   the first command of a line, into a folder of the project that exists (`cd api &&
   pytest`; not in a subshell, a pipe or the background), and `sed -n 'A,Bp' FILE`
@@ -230,6 +242,62 @@ into one that writes or runs another program (`find -delete/-exec`, `sort -o`,
 `sort --compress-program`, `git branch -D`, `git diff --output`, `git blame --output`,
 `rg --pre`, …).
 
+### git
+
+Local git commands that change the repository run without asking, in the forms llm-gate
+knows (`agent/gitwrites.py`). Every command has a list of harmless options; any other one,
+also a shortened one, asks. So do words that are known only when the shell runs
+(`git add $F`, `-m "$(…)"`) and variables in front (`GIT_AUTHOR_NAME=…`, `SKIP=…`; not
+`LC_ALL`, `TZ`, …).
+
+| Command | Runs | Asks |
+|---|---|---|
+| `add` | files, folders, `-A`, `-u`, `-f` | `-p`, `-i`, `-e`; when a secret-shaped file comes along (below) |
+| `commit` | `-m`, `-a`, `-F FILE`, `--amend`, `--fixup`, … | `--no-verify`/`-n`, `-v`, `-p`, `--author`, `--date`; `--amend` of a published commit |
+| `switch`, `checkout BRANCH` | also `-c`/`-b NEW`, `--detach` | `-C`/`-B`, `-f`, `--discard-changes`, `-m`, `--orphan` |
+| `restore FILE`, `checkout [REV] -- FILE` | files named one by one; `restore --staged` with anything | a folder, `.`, a pattern: it throws away changes nobody named |
+| `merge`, `cherry-pick`, `revert` | also `--abort`, `--continue` | `-s STRATEGY`, `-e`, `-S` |
+| `rebase` | also `--onto`, `--abort`, `--continue` | `-i`, `-x`/`--exec`; when a commit it rewrites is on a remote-tracking branch, or that cannot be told |
+| `tag` | listing, a new tag | `-d`, `-f`, `-s` |
+| `stash` | `push`, `pop`, `apply`, `list` | `drop`, `clear`, `show`, `branch`, `push -p`/`-a` |
+| `mv`, `rm` | files and folders by name; the write rules hold for each | `-f`, patterns, the whole repository |
+| `reset` | `--soft`, `--mixed`, paths | `--hard`, `--merge`, `--keep`, `-p` |
+| `init` | where there is no repository yet | in one; `--template`, `--separate-git-dir`, `--bare` |
+| `config --get NAME`, `worktree list` | reading | `config --list`, a name that can hold a password or token (`remote.*.url`, `http.*.extraheader`, `credential.*`), everything else of `config` and `worktree` |
+
+* **Other commands ask as before**: `clean`, `branch NAME`/`-D`/`-f`, `update-ref`, `gc`, …
+  and what reaches another machine: `clone`, `fetch`, `pull`, `ls-remote`, `submodule`,
+  `remote add`/`set-url`. `push` is denied. To permit some of it, for you alone, in
+  `~/.config/llm-gate/permissions.yaml` (or for one run with `--allow 'bash:git fetch'`):
+
+  ```yaml
+  allow:
+    bash:
+      - git fetch
+      - git pull --ff-only
+      - git push origin my-branch     # and what follows, so also `… --force`
+  ```
+
+* **Secret-shaped files stay out of the history.** `git add` of one that git does not track
+  yet is denied. `git add -A`, `git add .` or `git stash -u` asks when one that is not
+  ignored comes along, and names it; so does `git commit -a` (and `git add`) when a tracked one
+  has changed. A line that changes files or `.gitignore` first is taken not to have
+  ignored anything.
+* **A commit runs the repository's hooks**, as `switch`, `merge` and `rebase` do: that is
+  the project's own code, with the same trust as its tests. A hook folder inside the
+  project (`core.hooksPath`) can be edited like any file.
+* To judge these commands llm-gate runs `git ls-files` and `git rev-list`, which change nothing.
+* The system prompt says to commit, switch or rewrite only when the task asks for it.
+
+**In a run that returns a diff** (`--worktree`, every round of a cascade, a ladder or
+`llm-gate new`) the worktree shares branches, tags and stashes with your repository. So
+all that moves `HEAD`, a branch, a tag or the stash is **denied**, and no rule lifts it:
+`commit`, `switch`, `checkout BRANCH`, `merge`, `rebase`, `cherry-pick`, `revert`, a new
+`tag`, `stash`, `reset REV`, `branch NAME`/`-f`/`-D`, `update-ref`, `worktree
+add`/`remove`/`prune`, `gc`, `init`, `pull`, … The refusal says that the changes belong in
+the files. What only touches files or the worktree's own index runs: `add`, `mv`, `rm`,
+`restore FILE`, `checkout -- FILE`, `reset`.
+
 ### Rules and files
 
 Rules are grouped by verdict and kind:
@@ -285,7 +353,11 @@ run the agent in it: an allowed test runner runs the repository's code.
   `sort`, `uniq`, `cut`, `tr`, `basename`, `dirname`, `realpath`, `date`,
   `true`, `false`, `find`, `jq`;
 * git, read-only: `git status`, `diff`, `log`, `show`, `blame`, `ls-files`,
-  `rev-parse`, `grep`, `branch` (listing), `stash list`, `remote -v`;
+  `rev-parse`, `grep`, `branch` (listing), `stash list`, `remote -v`, `worktree list`,
+  `config --get`;
+* git, on the repository itself, in the forms of the table above: `git add`, `commit`,
+  `switch`, `checkout`, `restore`, `merge`, `rebase`, `cherry-pick`, `revert`, `tag`,
+  `stash`, `mv`, `rm`, `reset`, `init`;
 * tests: `pytest`, `python -m pytest`, `uv run pytest`, `tox`, `make test`,
   `make check`, `make lint`, `npm test`, `npm run test`, `npm run lint`,
   `pnpm test`, `yarn test`, `cargo test`, `cargo check`, `cargo clippy`,
@@ -490,7 +562,9 @@ untracked files, minus `.gitignore` and Python caches) is written into a
 *temporary* index and stored as a tree before and after the task; the result
 is the diff between the two, so changes made by commands count too, and your
 own index and working tree are never touched (only objects are added to
-`.git`). Outside git it is the diff of the files the agent's tools changed.
+`.git`). Outside git it is the diff of the files the agent's tools changed (a link, a
+binary or a very big file as one line that stands for it).
+Commits and other branches make no difference: it is what changed in the files.
 
 **`--worktree`** snapshots the working tree as it is (uncommitted changes
 included) into an unreferenced commit, adds a detached worktree of it under
@@ -521,6 +595,7 @@ file in `/etc/llm-gate/` or `~/.config/llm-gate/` overrides what it lists.
 | `tools.bash.timeout_s`, `max_timeout_s`, `output_chars` | 120, 900, 30000 | |
 | `tools.read.max_lines`, `max_chars` | 2000, 120000 | |
 | `tools.grep.max_matches`, `tools.glob.max_files` | 200, 300 | |
+| `tools.move.max_files`, `tools.copy.max_files`, `max_bytes`, `tools.delete.max_files` | 1000, 1000, 50000000, 200 | files and folders in one call, §2 |
 | `knowledge.enabled`, `top_k`, `max_chars`, `include_private` | true, 6, 8000, true | §2 |
 | `worktree.link` | `[]` | §7 |
 | `permissions` | see §3 | the base layer |
@@ -609,6 +684,15 @@ the MCP tools `local_generate`, `local_fix` and `local_prepare` (off until
   (`${O%x}`, `${O:-…}`), a brace range (`{s..u}`) or a glob that matches a file of that
   name. `uniq IN OUT`, which writes `OUT`, asks; another allowed reader that takes a
   file to write to as a plain argument would not be seen.
+* The check of what `git add` would store (§3) reads names, not contents, as they are
+  before the line runs. A program in the same line that writes a secret file or changes
+  `.gitignore` is not seen; nor is a file that was staged before the run.
+* `git switch`, `merge`, `rebase`, `cherry-pick`, `revert`, `reset` and `stash` change files
+  that the line does not name, so the write rules are not held against them (outside a
+  worktree run, where they are denied). `git switch` replaces an ignored file when the
+  other branch tracks one of that name; that is git's own rule.
+* `git remote -v` prints the addresses in your git configuration, also a token that
+  someone wrote into one. (`git config --list` and reading such a value ask.)
 * Only the variables listed in the code count as changing what runs. Those that other
   programs read for options (`PYTEST_ADDOPTS`, `MAKEFLAGS`, …) do not.
 * Permission rules hold for what the agent asks to run; an allowed test runner

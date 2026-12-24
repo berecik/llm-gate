@@ -82,7 +82,9 @@ Everything happens in one *integration worktree*: a copy of the project's
 current state that collects the finished tasks.
 
 1. Tasks run in waves of up to `ladder.parallel` whose dependencies are done.
-   Each gets its own worktree, made from the integration worktree.
+   Each gets its own worktree, made from the integration worktree. A task leaves its
+   change in the files: git commands that commit or move a branch are refused there
+   ([CODING-AGENT.md](CODING-AGENT.md) §3).
 2. When the whole wave has ended, the changes are applied in task order. If
    another task of the wave went first, the checks run again on both together.
 3. A change that does not apply, or fails the checks together with the others,

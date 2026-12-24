@@ -23,7 +23,7 @@ from llm_gate import paths
 from llm_gate.agent.cascade import Cascade, LocalWorker, apply_diff, config_from
 from llm_gate.agent.cascade_cli import print_summary
 from llm_gate.agent.headless import Built, SetupError
-from llm_gate.agent.loop import Events, RunResult
+from llm_gate.agent.loop import Events, RunResult, target_of
 from llm_gate.agent.permissions import KINDS, Decision, Policy
 from llm_gate.agent.session import Session, list_sessions
 from llm_gate.agent.tools import ToolResult, render_todos
@@ -131,7 +131,7 @@ class TermEvents(Events):
 
     def tool_start(self, name: str, args: dict[str, Any]) -> None:
         self._nl()
-        target = args.get("command") or args.get("path") or args.get("pattern") or ""
+        target = target_of(args)
         if name == "search_knowledge":
             target = args.get("query", "")
         self._w(self.st.cyan(f"● {name}") + f" {str(target)[:300]}\n")

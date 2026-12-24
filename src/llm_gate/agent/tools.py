@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """The agent's tools: ``read``, ``glob``, ``grep``, ``edit``, ``write``,
-``delete``, ``bash``, ``search_knowledge``, ``todo``.
+``move``, ``copy``, ``mkdir``, ``delete``, ``bash``, ``search_knowledge``, ``todo``.
 
 Schemas are kept small and close to what local models already know. Errors
 are returned as text that starts with ``Error:`` and says what to do next, so a
@@ -13,9 +13,11 @@ from __future__ import annotations
 
 import difflib
 import fnmatch
+import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
 from collections.abc import Callable
@@ -24,8 +26,9 @@ from pathlib import Path
 from typing import Any
 
 from llm_gate.agent.client import ChatClient, GateError
-from llm_gate.agent.permissions import Decision, Policy, path_matches
+from llm_gate.agent.permissions import KEPT, Decision, Policy, path_matches, tree
 from llm_gate.agent.procgroup import drain, start_group, stop_group
+from llm_gate.agent.searches import TooMany
 from llm_gate.agent.settings import Settings
 from llm_gate.knowledge.secrets import is_forbidden
 
@@ -69,6 +72,19 @@ TOOL_ALIASES = {
     "remove": "delete",
     "rm": "delete",
     "unlink": "delete",
+    "rmdir": "delete",
+    "delete_folder": "delete",
+    "delete_directory": "delete",
+    "remove_directory": "delete",
+    "mv": "move",
+    "rename": "move",
+    "move_file": "move",
+    "rename_file": "move",
+    "cp": "copy",
+    "copy_file": "copy",
+    "make_directory": "mkdir",
+    "create_directory": "mkdir",
+    "create_folder": "mkdir",
     "shell": "bash",
     "run": "bash",
     "run_command": "bash",
@@ -83,7 +99,9 @@ TOOL_ALIASES = {
     "todos": "todo",
 }
 ARG_ALIASES = {
-    "path": ("file_path", "filename", "file", "filepath"),
+    "path": ("file_path", "filename", "file", "filepath", "directory", "folder", "dir"),
+    "source": ("src", "from", "old_path", "source_path", "from_path"),
+    "destination": ("dst", "dest", "to", "target", "new_path", "destination_path", "to_path"),
     "content": ("contents", "text", "file_text"),
     "old_string": ("old", "old_str", "search", "old_text"),
     "new_string": ("new", "new_str", "replacement", "new_text"),
@@ -191,7 +209,26 @@ def _read_text(p: Path) -> str:
 def _remember(ctx: ToolContext, p: Path) -> None:
     key = str(p)
     if key not in ctx.originals:
-        ctx.originals[key] = p.read_text(encoding="utf-8", errors="replace") if p.exists() else None
+        ctx.originals[key] = content_of(p)
+
+
+_SHOWN = 20_000_000  # bytes of a file whose text goes into a diff
+
+
+def content_of(p: Path) -> str | None:
+    """A file as a diff outside git shows it: its text, or one line that stands for a
+    link, a binary or a very big file. ``None`` = there is no file."""
+    if p.is_symlink():
+        return f"[a link to {os.readlink(p)}]\n"
+    if not p.is_file():
+        return None
+    size = p.stat().st_size
+    with p.open("rb") as f:
+        if size > _SHOWN or b"\0" in f.read(8192):
+            f.seek(0)
+            digest = hashlib.file_digest(f, "sha256").hexdigest()
+            return f"[{size} bytes, sha256 {digest}]\n"
+    return p.read_text(encoding="utf-8", errors="replace")
 
 
 def unified(old: str, new: str, name: str, *, context: int = 3) -> str:
@@ -471,35 +508,224 @@ def _check_write(args: dict[str, Any], ctx: ToolContext) -> Decision:
 
 # -- delete ----------------------------------------------------------------------------
 
-#: Folders in which nothing is ever deleted, whatever the write rules say.
-_KEPT = frozenset({".git", ".llm-gate"})
+
+def _yes(args: dict[str, Any], key: str) -> bool:
+    return args.get(key) in (True, "true", 1)
+
+
+def _entry(ctx: ToolContext, path: Any, key: str = "path") -> Path:
+    """The file or folder of this name; a link is the link itself."""
+    if not isinstance(path, str) or not path.strip():
+        raise ToolError(f"{key} must be a non-empty string (relative to the project root)")
+    return ctx.policy.entry(path.strip(), ctx.root)
+
+
+def _below(ctx: ToolContext, p: Path, limit: int, what: str) -> list[Path]:
+    """All that is in the folder ``p``; ``[]`` for a file."""
+    try:
+        return tree(p, limit)
+    except TooMany as exc:
+        raise ToolError(
+            f"{_rel(ctx, p)} holds more than {limit} files and folders; {what} smaller parts of it"
+        ) from exc
+
+
+def _never(ctx: ToolContext, paths: list[Path], done: str) -> Decision | None:
+    """What no rule or answer allows for these paths."""
+    root = ctx.policy.root
+    for p in paths:
+        why = ""
+        if not ctx.policy.inside(p):
+            why = f"{p} is outside the project"
+        elif p == root:
+            why = f"the project's root folder is not {done}"
+        elif KEPT.intersection(x.casefold() for x in p.relative_to(root).parts):
+            why = f"{_rel(ctx, p)}: nothing in .git or .llm-gate is {done}"
+        elif _rel(ctx, p) in ctx.policy.links:
+            why = f"{_rel(ctx, p)} is linked into this run for reading"
+        if why:
+            return Decision("deny", why, [str(p)], "write", str(p), [(why, "")])
+    return None
+
+
+def _deleted(args: dict[str, Any], ctx: ToolContext) -> tuple[Path, list[Path]]:
+    """What a ``delete`` would remove: the path, and what is in it."""
+    p = _entry(ctx, args.get("path"))
+    if not os.path.lexists(p):
+        raise ToolError(f"{_rel(ctx, p)} does not exist; nothing to delete")
+    limit = int(ctx.settings.tool("delete", "max_files", 200))
+    below = _below(ctx, p, limit, "delete")
+    if below and not _yes(args, "recursive"):
+        raise ToolError(
+            f"{_rel(ctx, p)} is a folder with {len(below)} files and folders in it; look at them "
+            "with glob, then set recursive to true to delete them all"
+        )
+    return p, below
 
 
 def _delete(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    p, below = _deleted(args, ctx)
+    if p.is_symlink() or not p.is_dir():
+        _remember(ctx, p)
+        p.unlink()
+        return ToolResult(f"Deleted {_rel(ctx, p)}.", changed=[_rel(ctx, p)])
+    files = [f for f in below if f.is_symlink() or not f.is_dir()]
+    for f in files:
+        _remember(ctx, f)
+    for f in reversed(below):  # what is in a folder comes after it
+        if f in files:
+            f.unlink()
+        else:
+            f.rmdir()
+    p.rmdir()
+    what = f"the folder {_rel(ctx, p)} with {len(files)} files" if below else _rel(ctx, p) + "/"
+    return ToolResult(f"Deleted {what}.", changed=[_rel(ctx, f) for f in files])
+
+
+def _seen(check: Callable[..., Decision]) -> Callable[[dict[str, Any], ToolContext], Decision]:
+    """``check``, refusing when a file or folder it has to look at cannot be read."""
+
+    def run(args: dict[str, Any], ctx: ToolContext) -> Decision:
+        try:
+            return check(args, ctx)
+        except OSError as exc:
+            why = f"cannot look at all of it ({exc.strerror or exc})"
+            return Decision("deny", why, kind="write", needs=[(why, "")])
+
+    return run
+
+
+@_seen
+def _check_delete(args: dict[str, Any], ctx: ToolContext) -> Decision:
+    """A delete is a write to every path it removes, and some no rule can allow."""
+    p = _entry(ctx, args.get("path"))
+    if no := _never(ctx, [p], "deleted"):
+        return no
+    if not (d := ctx.policy.check_change([p])).allowed:  # there or not
+        return d
+    p, below = _deleted(args, ctx)
+    return _never(ctx, below, "deleted") or ctx.policy.check_change([p, *below])
+
+
+# -- move / copy / mkdir ---------------------------------------------------------------
+
+
+def _ends(args: dict[str, Any], ctx: ToolContext) -> tuple[Path, Path]:
+    """The source, and the path it gets: in the destination when that is a folder."""
+    src = _entry(ctx, args.get("source"), "source")
+    _entry(ctx, args.get("destination"), "destination")
+    name = str(args["destination"]).strip()
+    folder = ctx.policy.resolve(name, ctx.root)
+    if folder.is_dir() or name.endswith("/"):
+        return src, folder / src.name
+    return src, ctx.policy.entry(name, ctx.root)
+
+
+def _transfer(args: dict[str, Any], ctx: ToolContext, verb: str) -> list[tuple[Path, Path]]:
+    """Every (source, destination) of a ``move`` or ``copy``, folders before what is
+    in them."""
+    src, dst = _ends(args, ctx)
+    if not os.path.lexists(src):
+        raise ToolError(f"{_rel(ctx, src)} does not exist; use glob to find the right path")
+    if dst == src:
+        raise ToolError("source and destination are the same; nothing to do")
+    folder = src.is_dir() and not src.is_symlink()
+    if folder and src in dst.parents:
+        raise ToolError(f"{_rel(ctx, src)} cannot go into itself; choose another destination")
+    # Where README and readme are one file, the one becomes the other.
+    renamed = verb == "move" and str(src).casefold() == str(dst).casefold()
+    if os.path.lexists(dst) and not (renamed and os.path.samefile(src, dst)):
+        if folder or dst.is_symlink() or not dst.is_file():
+            raise ToolError(
+                f"{_rel(ctx, dst)} exists already and is not replaced; choose another "
+                "destination, or delete it first"
+            )
+        if not _yes(args, "overwrite"):
+            raise ToolError(
+                f"{_rel(ctx, dst)} exists already; choose another destination, or set "
+                "overwrite to true if its content is not needed any more"
+            )
+    above = next(a for a in dst.parents if os.path.lexists(a))
+    if not above.is_dir():
+        raise ToolError(f"{_rel(ctx, above)} is a file, so nothing can be put into it")
+    below = _below(ctx, src, int(ctx.settings.tool(verb, "max_files", 1000)), verb)
+    size = 0
+    for p in (src, *below):
+        if p.is_symlink() or p.is_dir():
+            continue
+        if not p.is_file():
+            raise ToolError(f"{_rel(ctx, p)} is not a regular file")
+        size += p.stat().st_size
+    if verb == "copy" and size > int(ctx.settings.tool("copy", "max_bytes", 50_000_000)):
+        raise ToolError(
+            f"{_rel(ctx, src)} is too big to copy ({size} bytes); copy only what you need"
+        )
+    return [(p, dst / p.relative_to(src)) for p in (src, *below)]
+
+
+def _moved(ctx: ToolContext, pairs: list[tuple[Path, Path]], done: str) -> ToolResult:
+    (src, dst), files = pairs[0], [b for _, b in pairs if b.is_symlink() or not b.is_dir()]
+    many = f" ({len(files)} files)" if dst.is_dir() and not dst.is_symlink() else ""
+    gone = [_rel(ctx, a) for a, b in pairs if b in files] if done == "Moved" else []
+    return ToolResult(
+        f"{done} {_rel(ctx, src)} to {_rel(ctx, dst)}{many}."
+        + (" Use grep to find what still names the old path." if gone else ""),
+        changed=[*gone, *(_rel(ctx, b) for b in files)],
+    )
+
+
+def _move(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    pairs = _transfer(args, ctx, "move")
+    for a, b in pairs:
+        if a.is_symlink() or not a.is_dir():
+            _remember(ctx, a)
+            _remember(ctx, b)
+    src, dst = pairs[0]
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(src, dst)
+    return _moved(ctx, pairs, "Moved")
+
+
+def _copy(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    pairs = _transfer(args, ctx, "copy")
+    pairs[0][1].parent.mkdir(parents=True, exist_ok=True)
+    for a, b in pairs:
+        if a.is_dir() and not a.is_symlink():
+            b.mkdir()
+            continue
+        _remember(ctx, b)
+        shutil.copy2(a, b, follow_symlinks=False)
+    return _moved(ctx, pairs, "Copied")
+
+
+@_seen
+def _check_move(args: dict[str, Any], ctx: ToolContext) -> Decision:
+    return _check_transfer(args, ctx, "move", "moved")
+
+
+@_seen
+def _check_copy(args: dict[str, Any], ctx: ToolContext) -> Decision:
+    return _check_transfer(args, ctx, "copy", "copied")
+
+
+def _check_transfer(args: dict[str, Any], ctx: ToolContext, verb: str, done: str) -> Decision:
+    if no := _never(ctx, list(_ends(args, ctx)), done):
+        return no
+    pairs = _transfer(args, ctx, verb)
+    return _never(ctx, [p for pair in pairs for p in pair], done) or ctx.policy.check_move(
+        pairs, copy=verb == "copy"
+    )
+
+
+def _mkdir(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     p = _resolve(ctx, args.get("path"))
     if p.is_dir():
-        raise ToolError(f"{_rel(ctx, p)} is a folder; delete its files one by one")
-    if not p.is_file():
-        raise ToolError(f"{_rel(ctx, p)} does not exist; nothing to delete")
-    _remember(ctx, p)
-    p.unlink()
-    return ToolResult(f"Deleted {_rel(ctx, p)}.", changed=[_rel(ctx, p)])
-
-
-def _check_delete(args: dict[str, Any], ctx: ToolContext) -> Decision:
-    """A delete is a write to that path, and some deletes no rule can allow."""
-    p = _resolve(ctx, args.get("path"))
-    named = ctx.root / os.path.expanduser(str(args["path"]).strip())
-    why = ""
-    if not ctx.policy.inside(p):
-        why = f"{p} is outside the project"
-    elif _KEPT.intersection(x.casefold() for x in p.relative_to(ctx.policy.root).parts):
-        why = "nothing in .git or .llm-gate is deleted"
-    elif named.is_symlink():  # the rules see where a link leads, not the link
-        why = f"{named.name} is a link, and links are not deleted"
-    if why:
-        return Decision("deny", why, [str(p)], "write", str(p))
-    return ctx.policy.check_write(p)
+        return ToolResult(f"{_rel(ctx, p)} is there already.")
+    above = next(a for a in (p, *p.parents) if os.path.lexists(a))
+    if not above.is_dir():
+        raise ToolError(f"{_rel(ctx, above)} is a file; choose another path")
+    p.mkdir(parents=True)
+    return ToolResult(f"Created the folder {_rel(ctx, p)} (git keeps no empty folder).")
 
 
 # -- bash ------------------------------------------------------------------------------
@@ -522,6 +748,8 @@ def child_env() -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not is_secret_var(k)}
     env.pop("CDPATH", None)  # `cd x` means the folder x here, as the rules read it
     env.update({"PAGER": "cat", "GIT_PAGER": "cat", "GIT_TERMINAL_PROMPT": "0"})
+    # No one can type into an editor: git takes the message it has, or says it is empty.
+    env.update({"GIT_EDITOR": "true", "GIT_SEQUENCE_EDITOR": "true"})
     return env
 
 
@@ -530,6 +758,15 @@ def _shell() -> list[str]:
         if os.path.exists(sh):
             return [sh, "-c"]
     return ["sh", "-c"]
+
+
+#: What git suggests, in every language, when it does not know who commits.
+_NO_IDENTITY = re.compile(r"git config --global user\.(?:name|email)")
+NO_IDENTITY = (
+    "Error: git does not know who commits here (user.name and user.email are not set). Do not set "
+    "or invent them, and do not try another way: stop, and say in your final reply that the owner "
+    "has to set them."
+)
 
 
 def _bash(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
@@ -583,6 +820,8 @@ def _bash(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
             "(pass a larger timeout, or run something quicker).",
             ok=False,
         )
+    if proc.returncode and _NO_IDENTITY.search(text):
+        text = f"{text.rstrip()}\n{NO_IDENTITY}"
     return ToolResult(
         f"{text.rstrip()}\n[exit code {proc.returncode}]".lstrip(), ok=proc.returncode == 0
     )
@@ -797,9 +1036,44 @@ def all_tools(*, knowledge: bool = True) -> dict[str, Tool]:
             _check_write,
         ),
         Tool(
+            "move",
+            "Move or rename a file or a folder of the project. Use this, not mv in bash.",
+            {
+                "source": _S,
+                "destination": {**_S, "description": "the new path, or a folder to put it in"},
+                "overwrite": {**_B, "description": "replace a file that is there"},
+            },
+            ["source", "destination"],
+            _move,
+            _check_move,
+        ),
+        Tool(
+            "copy",
+            "Copy a file or a folder of the project. Use this, not cp in bash.",
+            {
+                "source": _S,
+                "destination": {**_S, "description": "the new path, or a folder to put it in"},
+                "overwrite": {**_B, "description": "replace a file that is there"},
+            },
+            ["source", "destination"],
+            _copy,
+            _check_copy,
+        ),
+        Tool(
+            "mkdir",
+            "Create a folder, with those above it. (write creates the folders it needs.)",
+            {"path": _S},
+            ["path"],
+            _mkdir,
+            _check_write,
+        ),
+        Tool(
             "delete",
-            "Delete one file of the project. Use this, not rm in bash.",
-            {"path": {**_S, "description": "file path, relative to the project root"}},
+            "Delete a file or a folder of the project. Use this, not rm in bash.",
+            {
+                "path": {**_S, "description": "relative to the project root"},
+                "recursive": {**_B, "description": "a folder with all that is in it"},
+            },
             ["path"],
             _delete,
             _check_delete,
@@ -839,7 +1113,7 @@ def all_tools(*, knowledge: bool = True) -> dict[str, Tool]:
     ]
     if knowledge:
         tools.insert(
-            7,
+            len(tools) - 1,
             Tool(
                 "search_knowledge",
                 "Search the owner's knowledge base (code, docs, past decisions) "
@@ -878,6 +1152,7 @@ __all__ = [
     "ToolResult",
     "all_tools",
     "child_env",
+    "content_of",
     "missing_required",
     "normalise_args",
     "project_files",

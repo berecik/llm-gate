@@ -175,6 +175,7 @@ def test_delete(ctx: ToolContext) -> None:
     assert r.ok and r.changed == ["src/calc.py"] and not p.exists()
     assert ctx.originals[str(p)] == before
     assert "nothing to delete" in run(ctx, "delete", path="src/calc.py").text
+    (ctx.root / "src" / "b.py").write_text("x")
     assert "is a folder" in run(ctx, "delete", path="src").text and (ctx.root / "src").is_dir()
     assert resolve_tool(TOOLS, "delete_file") is TOOLS["delete"]
 
@@ -188,8 +189,12 @@ def test_delete_never_leaves_the_project(ctx: ToolContext, tmp_path: Path) -> No
     (ctx.root / "inner").symlink_to(ctx.root / "README.md")
     ctx.policy.grant("write", "/**")  # a write rule cannot lift it
     ctx.policy.grant("write", "**")
-    for path in ("../out/mine.txt", str(out / "mine.txt"), "dir/mine.txt", "file", "inner"):
+    for path in ("../out/mine.txt", str(out / "mine.txt"), "dir/mine.txt"):
         assert may_delete(ctx, path) == "deny", path
+    for path in ("dir", "file", "inner"):  # the link goes, what it leads to stays
+        assert may_delete(ctx, path) == "allow", path
+        assert run(ctx, "delete", path=path).ok and not (ctx.root / path).is_symlink()
+    assert (out / "mine.txt").read_text() == "x" and (ctx.root / "README.md").is_file()
     for path in (".git/config", ".git", ".GIT/config", ".llm-gate/checks.yaml", "sub/.git/x"):
         assert may_delete(ctx, path) == "deny", path
 

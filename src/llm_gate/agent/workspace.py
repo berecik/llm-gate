@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from llm_gate import paths
-from llm_gate.agent.tools import unified
+from llm_gate.agent.tools import content_of, unified
 
 _GIT_ID = {
     "GIT_AUTHOR_NAME": "llm-gate code",
@@ -95,13 +95,16 @@ def _ignored(root: Path, entry: str, env: dict[str, str]) -> bool:
     return git(root, "check-ignore", "-q", "--", entry, env=env, check=False).returncode == 0
 
 
-def snapshot(root: Path, *, exclude: list[str] | None = None) -> str:
+def snapshot(root: Path, *, exclude: list[str] | None = None, base: str = "") -> str:
     """A tree object of the working tree as it is now (see the module doc),
-    without Python caches."""
+    without Python caches. An ignored file counts when git tracks it: in ``HEAD``, or
+    in the tree ``base``, for a later snapshot that is compared with that one (a task
+    may have committed or switched to another branch since)."""
     with tempfile.TemporaryDirectory(prefix="llm-gate-index-") as td:
         env = {"GIT_INDEX_FILE": str(Path(td) / "index")}
-        if git(root, "rev-parse", "--verify", "-q", "HEAD", check=False).returncode == 0:
-            git(root, "read-tree", "HEAD", env=env)
+        head = ["rev-parse", "--verify", "-q", "HEAD"]
+        if base or git(root, *head, check=False).returncode == 0:
+            git(root, "read-tree", base or "HEAD", env=env)
         # Git refuses a path it already ignores, even one named only to leave it
         # out (``.venv`` in .gitignore covers a linked folder; ``.venv/`` does not).
         left = [e for e in exclude or [] if not _ignored(root, e, env)]
@@ -135,7 +138,7 @@ def edits_diff(root: Path, originals: dict[str, str | None]) -> tuple[str, list[
         except ValueError:
             name = key
         before = originals[key]
-        after = p.read_text(encoding="utf-8", errors="replace") if p.exists() else None
+        after = content_of(p)
         if before == after:
             continue
         change = "added" if before is None else "deleted" if after is None else "modified"
@@ -160,7 +163,8 @@ class Tracker:
 
     def result(self, originals: dict[str, str | None]) -> tuple[str, list[dict[str, str]]]:
         if self.git and self.before:
-            return tree_diff(self.root, self.before, snapshot(self.root, exclude=self.exclude))
+            now = snapshot(self.root, exclude=self.exclude, base=self.before)
+            return tree_diff(self.root, self.before, now)
         return edits_diff(self.root, originals)
 
 
@@ -206,7 +210,7 @@ class Worktree:
 
     def tree(self) -> str:
         """The state now, as a tree object."""
-        return snapshot(self.path, exclude=self.linked)
+        return snapshot(self.path, exclude=self.linked, base=self.base_tree)
 
     def diff(self) -> tuple[str, list[dict[str, str]]]:
         return tree_diff(self.path, self.base_tree, self.tree())

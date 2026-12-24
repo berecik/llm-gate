@@ -202,7 +202,8 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   (`[gate-code]`); `limits` (`max_steps`, `max_wall_s`, `context_tokens`,
   `compact_at`, `keep_tool_results`, `max_output_tokens`, `stream_retries`);
   `timeouts`; `instructions` (`AGENTS.md` / `CLAUDE.md` from the project root,
-  capped); per-tool limits under `tools`; `knowledge` (`search_knowledge`,
+  capped); per-tool limits under `tools` (`bash`, `read`, `grep`, `glob`, `move`,
+  `copy`, `delete`; CODING-AGENT.md §8); `knowledge` (`search_knowledge`,
   private passages allowed for the local coding models); `worktree.link`; and
   `permissions`, the base allow / ask / deny rules (CODING-AGENT.md §3).
   Per-user rules live in a separate `~/.config/llm-gate/permissions.yaml`,

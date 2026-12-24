@@ -440,7 +440,7 @@ class Agent:
                         self.refused.append(
                             {
                                 "tool": name,
-                                "target": decision.target or _target(args),
+                                "target": decision.target or target_of(args),
                                 "verdict": "refused",
                                 "reason": decision.reason,
                                 "needs": [{"rule": r, "allow": a} for r, a in decision.needs],
@@ -607,11 +607,13 @@ def _example(tool: Tool) -> str:
     return json.dumps(ex, ensure_ascii=False)
 
 
-def _target(args: dict[str, Any]) -> str:
+def target_of(args: dict[str, Any]) -> str:
+    """What a call is about, in a word for the terminal and the log."""
     for k in ("command", "path", "pattern", "query"):
         if isinstance(args.get(k), str):
             return str(args[k])
-    return ""
+    ends = [args[k] for k in ("source", "destination") if isinstance(args.get(k), str)]
+    return " → ".join(ends)
 
 
 def text_tool_calls(content: str) -> tuple[list[ToolCall], str]:
@@ -637,4 +639,4 @@ def text_tool_calls(content: str) -> tuple[list[ToolCall], str]:
     return calls, _TEXT_CALL.sub("", content).strip()
 
 
-__all__ = ["STOP_REASONS", "Agent", "Events", "RunResult", "Totals", "text_tool_calls"]
+__all__ = ["STOP_REASONS", "Agent", "Events", "RunResult", "Totals", "target_of", "text_tool_calls"]

@@ -26,7 +26,7 @@ from typing import Any, NoReturn, TextIO
 
 from llm_gate.agent.client import ChatClient, Completion, GateAway
 from llm_gate.agent.cloud import fallback_allowed
-from llm_gate.agent.loop import Agent, Events, RunResult
+from llm_gate.agent.loop import Agent, Events, RunResult, target_of
 from llm_gate.agent.permissions import Decision, Policy, parse_rule, refused_by_rule
 from llm_gate.agent.prompt import system_prompt
 from llm_gate.agent.session import Session, list_sessions
@@ -112,6 +112,7 @@ class Options:
     worktree: bool = False
     keep_worktree: bool = False
     links: Mapping[str, Path] = field(default_factory=dict)  # Worktree.targets
+    returns_diff: bool = False  # cwd is a worktree made for this run (permissions.Policy)
 
 
 @dataclass
@@ -158,7 +159,13 @@ def build(
             raise SetupError(str(exc)) from exc
         client = ChatClient(s.url, s.token, **client_options(s))
     try:
-        policy = Policy.load(root, s.permissions, user_permissions_file(), links=opts.links)
+        policy = Policy.load(
+            root,
+            s.permissions,
+            user_permissions_file(),
+            links=opts.links,
+            returns_diff=opts.returns_diff,
+        )
     except ValueError as exc:
         raise SetupError(f"permissions: {exc}") from exc
     for verdict, rules in (("allow", opts.allow), ("deny", opts.deny)):
@@ -248,7 +255,7 @@ class StderrEvents(Events):
             self.out.write("\n")
 
     def tool_start(self, name: str, args: dict[str, Any]) -> None:
-        target = args.get("command") or args.get("path") or args.get("pattern") or ""
+        target = target_of(args)
         self.out.write(f"\n> {name} {str(target)[:200]}\n")
 
     def tool_end(
@@ -286,7 +293,7 @@ def run_headless(
             from llm_gate.agent.session import new_id
 
             wt = Worktree.create(project, f"wt-{new_id()}", s.worktree_link)
-            root, opts = wt.path, replace(opts, links=wt.targets)
+            root, opts = wt.path, replace(opts, links=wt.targets, returns_diff=True)
         else:
             root = project
         built = build(

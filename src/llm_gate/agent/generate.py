@@ -342,7 +342,8 @@ same formatter rewrite the same files and does nothing else; both leave .llm-gat
             """\
 Smoke tests: for every service at least one real test that it starts (or loads) and answers. \
 `make check` and `make smoke` must pass once they are written. Change the generated code \
-only as far as that needs.""",
+only as far as that needs. A test that starts a service waits at most 10 seconds for it to \
+answer and fails at once when its process has ended: the tests are run many times.""",
         ),
         ("the contracts", f"The contracts between the services: {contracts}."),
         (
@@ -353,7 +354,8 @@ check`. They look at the project from outside: they start the real program or se
 free port, use only commands and requests, and stop them again. They must not import the \
 project's code, so that they can load now. Cover every line of `acceptance` in the \
 specification. Every test's name holds the id of its feature ({ids}), for example \
-`test_{spec.features[0].id}_...`. They must run and FAIL now, because nothing is built. \
+`test_{spec.features[0].id}_...`. They must run and FAIL now, because nothing is built, and \
+fail fast: at most 10 seconds of waiting for a service, none when its process has ended. \
 HTTP header names are case-insensitive: compare them that way. If the tests read HTTP answers \
 through helpers, add one more test, of the helpers alone, that passes now: it starts a tiny \
 server of its own and gets the status, a header and the body back through them.""",

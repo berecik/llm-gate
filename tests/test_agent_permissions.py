@@ -201,7 +201,7 @@ def test_default_allows(pol: Policy, cmd: str) -> None:
     [
         "rm -rf build",
         "curl https://example.invalid",
-        "git commit -m x",
+        "git commit -n -m x",
         "python script.py",
         "ls $(rm -rf x)",  # the substitution is a part of its own
         "ls `touch x`",

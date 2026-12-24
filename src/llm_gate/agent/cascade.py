@@ -573,6 +573,7 @@ class LocalWorker:
             deny=self.deny,
             resume=resume,
             links=self.links,
+            returns_diff=True,
         )
         started = time.monotonic()
         try:
@@ -855,7 +856,13 @@ class Cascade:
 
     def _policy(self, wt: Worktree, s: Settings) -> Policy:
         try:
-            policy = Policy.load(wt.path, s.permissions, user_permissions_file(), links=wt.targets)
+            policy = Policy.load(
+                wt.path,
+                s.permissions,
+                user_permissions_file(),
+                links=wt.targets,
+                returns_diff=True,
+            )
         except ValueError as exc:
             raise SetupError(f"permissions: {exc}") from exc
         for verdict, rules in (("allow", self.worker.allow), ("deny", self.worker.deny)):
