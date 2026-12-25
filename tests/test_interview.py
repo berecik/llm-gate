@@ -177,3 +177,18 @@ def test_topics_by_kind() -> None:
     mobile = topics_for(["mobile"], [Topic("", "Which store?")])
     assert {"offline", "release", "platforms", "recipe-1"} <= {t.id for t in mobile}
     assert topic_of("How do people log in?", mobile) == "auth"
+
+
+def test_an_object_without_its_last_brace_is_not_taken_for_one_inside_it() -> None:
+    """A model that writes a long answer may drop the last brace. The first object that
+    parses is then one *inside* the answer, with no specification in it: found live, where
+    it made ``llm-gate add -p`` end with "the specification is not complete"."""
+    from llm_gate.agent.interview import find_object
+
+    whole = '{"message": "m", "ready": true, "spec": {"setup": [{"command": "c", "cwd": "."}]}}'
+    for cut in (whole[:-1], whole[:-2], f"```json\n{whole[:-1]}\n```", f"Here:\n{whole[:-1]}"):
+        got = find_object(cut)
+        assert got is not None and got["ready"] is True and got["spec"]["setup"], cut
+    assert find_object(f"words {whole} more") == find_object(whole)
+    assert find_object('{"a": {"b": [1, {"c": 2') is None  # too much is missing: no guess
+    assert find_object('first {bad then {"ready": false}') == {"ready": False}

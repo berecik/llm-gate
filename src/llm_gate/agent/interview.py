@@ -41,6 +41,7 @@ from llm_gate.agent.topics import Topic, kind_of, topic_of, topics_for
 
 #: Answers of one turn that may be sent back as unusable.
 _CORRECTIONS = 2
+_ANSWER_KEYS = frozenset({"message", "spec", "questions", "ready", "suggestions", "covered"})
 _PASSAGE_CHARS = 700
 _PASSAGES = 4
 #: Suggestions of the model that the person did not ask for, in one round.
@@ -214,14 +215,29 @@ def reader(
 
 
 def find_object(text: str) -> dict[str, Any] | None:
-    """The first JSON object in ``text`` (fences and prose around it allowed)."""
+    """The first JSON object in ``text`` (fences and prose around it allowed). A model
+    that writes a long object may leave out the last brace or two: those are added, so
+    that not an object *inside* the one that was meant is taken for it."""
     dec = json.JSONDecoder()
-    i = text.find("{")
+    i = first = text.find("{")
     while i != -1:
         try:
             obj, _ = dec.raw_decode(text, i)
         except ValueError:
+            if i == first and (whole := _closed(text[i:])) is not None:
+                return whole
             i = text.find("{", i + 1)
+            continue
+        return obj if isinstance(obj, dict) else None
+    return None
+
+
+def _closed(text: str) -> dict[str, Any] | None:
+    body = text.rstrip().removesuffix("```").rstrip()
+    for more in ("}", "}}", "]}", "}]}", "}}}"):
+        try:
+            obj = json.loads(body + more)
+        except ValueError:
             continue
         return obj if isinstance(obj, dict) else None
     return None
@@ -333,6 +349,9 @@ class Interview:
         obj = find_object(text)
         if obj is None:
             raise SpecError("there is no JSON object in it")
+        if not _ANSWER_KEYS & obj.keys():
+            keys = ", ".join(sorted(_ANSWER_KEYS))
+            raise SpecError(f"the JSON object has none of {keys}: is a brace missing at its end?")
         patch = obj.get("spec") or {}
         if not isinstance(patch, dict):
             raise SpecError('"spec" must be an object')
