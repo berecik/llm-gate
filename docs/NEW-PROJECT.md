@@ -25,6 +25,7 @@ llm-gate new shop --resume                       # go on after the last finished
 | `--privacy CLASS` | `private` (default), `client` or `shareable` (§5) |
 | `--resume` | go on after the last finished stage |
 | `--local-only` | never ask Claude in this run |
+| `--repair-tests MODE` | who may correct a wrong acceptance test: `off`, `local` or `supervised` (§4); default `new.repair_tests` |
 | `-m NAME`, `--deep-model NAME` | the local models, as for `--cascade` |
 | `--output json` | the result as JSON (§6) |
 
@@ -98,8 +99,8 @@ setup it goes on with the command that failed.
 | `setup` | your approved commands | every command succeeded |
 | `judge` | cascades write, one after the other, a root `Makefile` (`check`, `smoke`, `acceptance`), smoke tests, contracts and acceptance tests | the gate below |
 | `build` | a ladder ([LADDER.md](LADDER.md)) builds the features | its checks pass |
-| `accept` | the acceptance tests become checks; red ones get `new.accept_repairs` more ladders | all are green, the lock files fit |
-| `docs` | a cascade writes `README.md` and `AGENTS.md` | the make targets they name exist, all checks pass |
+| `accept` | the acceptance tests become checks; red ones get `new.accept_repairs` more ladders, and with `new.repair_tests` one look at the tests themselves | all are green, the lock files fit |
+| `docs` | a cascade writes `README.md` and `AGENTS.md`; what is wrong goes back once | the make targets they name exist ("there is no `make test`" names none), all checks pass |
 
 **The gate for the judge.** Tests that pass without testing anything are worse
 than none. So the judge counts only when `make check` is green, `make smoke` is
@@ -147,9 +148,48 @@ that it did.
 **When `accept` (or `build`) fails**, `error` has the last reply of the worker and
 the end of the output of every check that still fails. A worker that says it is done
 and has changed nothing is named as such (*the worker … changed nothing and says: …*):
-then the tests may be wrong, not the code, and no agent may change them. Read them,
-mend them yourself and use `--resume`. In `accept`, the level of such a worker is not
-asked a second time; the next level still is.
+then the tests may be wrong, not the code, and the builders may not change them. Read them,
+mend them yourself and use `--resume`, or see the next paragraph. In `accept`, the level
+of such a worker is not asked a second time; the next level still is. The builders are told
+not to bend the project to a test that contradicts the specification, but to stop and end
+with a line `WRONG TEST: <file>::<name> — <why>`; `error` repeats these lines.
+
+**Correcting a wrong acceptance test** (`new.repair_tests`, `--repair-tests`) is **off by
+default**. When it is on and `accept` ends with red acceptance tests, one more cascade is
+asked, once in the stage: a judge, not the builder. It gets the specification, the failing
+tests with their output and the builders' `WRONG TEST` lines, and decides for each test
+whether it contradicts the specification or itself. It may write the files of the failing
+tests and the helpers these import, nothing else.
+
+* `local`: a local model alone. The stage then ends `unreviewed` at best.
+* `supervised`: Claude must also approve the change. When Claude may not be asked (the
+  privacy class, `--local-only`, no calls left), no test is corrected.
+
+llm-gate takes the change only when it finds none of this, and otherwise throws all of it
+away and fails the stage as before, with the reason:
+
+* another file changed, or one was added or deleted; more than 60 lines, or more than
+  `new.repair_max_tests` tests and helpers changed (a changed helper counts as one, however
+  many tests use it);
+* a test that did not fail was changed, or one is gone, new or renamed; a feature that no
+  test names any more;
+* fewer assertions, one that is commented out or cannot fail (`assert True`, `x == x`), a new
+  `skip`, `xfail`, `only` or exit, a new `if`, `return` or `try` in a test, other decorators;
+* a corrected test that does not fail in the commit of `judge`, where nothing is built. When
+  a helper changed, every test that failed there before must still fail.
+
+Python tests are read by their syntax tree, JavaScript, TypeScript and Go by their text.
+Tests in other languages, and output in which no failing test can be recognised, are not
+corrected. A correction is a commit of its own (*llm-gate new: acceptance tests corrected*),
+and stays there when the stage fails later. A notice and the stage's `repairs` name each test.
+Then the acceptance tests run again; for what is still red, one more ladder may run (none with
+`accept_repairs: 0`).
+
+**The risk: a local model judges its own tests.** It is the same class of model that wrote
+the test and the program. It can call a right test wrong because the program does not pass
+it, and these rules cannot see that: an assertion may ask for *less* or for the *wrong
+thing* (`== 201` becomes `>= 200`) as long as the test still fails when nothing is built.
+Read the commit before you trust the result: `git -C DIR log -p --grep='tests corrected'`.
 
 **A formatter's complaint** needs no model. When a red `make check` is the only
 thing the gate finds wrong and the `Makefile` has a target `format`, llm-gate
@@ -298,6 +338,9 @@ SIGHUP; the JSON then has only `version`, `schema`, `kind`, `status`, `stop_reas
   an earlier run), `detail`, `seconds` (wall time), `commit`, `rounds`,
   `format` (the judge's `make format`, above: `{}` when it was not needed, else
   `ran`, `changed` with the file names, `detail`),
+  `repairs` (the disputed acceptance tests of `accept`, `[]` when there was no dispute:
+  `test`, empty for a helper, `file`, `verdict` `kept`, `corrected` or `refused` = the
+  change was thrown away, `reason`),
   `highest_level` (`0` checks, `1`, `1b`, `2`, `3`; empty when no agent ran),
   `tokens` (`prompt`, `completion`, `total`, of all levels), `tasks` and `runs`.
   `tasks` are those of the stage's ladders: `id`, `title`, `status`
@@ -341,6 +384,8 @@ agent.
 | `max_supervisor_calls` | 12 | Claude calls of the whole generation |
 | `judge_rounds` | 3 | tries to write a judge that passes the gate |
 | `accept_repairs` | 1 | ladders to mend red acceptance tests |
+| `repair_tests` | `"off"` | who may correct a wrong acceptance test: `off`, `local`, `supervised` (§4) |
+| `repair_max_tests` | 3 | tests and helpers that one correction may change |
 | `setup.timeout_s` | 900 | each setup command |
 | `setup.sandbox` | true | false = with all of your own rights |
 | `setup.tool_dirs` | `[]` | toolchains outside `/usr`, read-only in the sandbox |
@@ -369,7 +414,8 @@ bounds the `ladder:` keys.
 * The macOS sandbox has never run on a Mac (§4).
 * The same class of model writes the acceptance tests and the code. The gate
   proves that the tests run and can fail, not that they ask for the right
-  thing. Read `acceptance/` before you trust a green result.
+  thing. Read `acceptance/` before you trust a green result. `new.repair_tests` lets such a
+  model change a test as well (§4); it has not been run on live models yet.
 * Two runs of one specification give two different projects. Nothing keeps
   projects alike over time, as a shared template did.
 * Installs run third-party code. The sandbox keeps your files from them, not

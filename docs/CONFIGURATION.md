@@ -230,7 +230,9 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   `append_only`) names files that a ladder's tasks may not change (§10 there).
 * **New projects** (`new:`, read by `llm-gate new`): `max_turns` (12),
   `max_time_s` (21600), `max_supervisor_calls` (12), `judge_rounds` (3),
-  `accept_repairs` (1) and `setup` (`timeout_s` 900, `sandbox` true: bubblewrap, on
+  `accept_repairs` (1), `repair_tests` (`"off"`; `local` or `supervised`: who may correct
+  an acceptance test that contradicts the specification), `repair_max_tests` (3) and
+  `setup` (`timeout_s` 900, `sandbox` true: bubblewrap, on
   macOS `sandbox-exec`; `tool_dirs` `[]`). The classes chosen there are kept in
   `<state>/agent/privacy.jsonl`, the setup commands' downloads in
   `<state>/agent/package-cache`. See [NEW-PROJECT.md](NEW-PROJECT.md) §5–6.

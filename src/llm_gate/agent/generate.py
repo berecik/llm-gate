@@ -16,7 +16,9 @@ repository (never pushed); ``--resume`` goes on after the last one:
 4. **build** — a ladder (:mod:`.ladder`) builds the features. It may not touch
    the contracts, the acceptance tests, the lock files or the root Makefile.
 5. **accept** — the acceptance tests become checks; what is red gets one more
-   ladder.
+   ladder. With ``new.repair_tests`` (off by default) a judge of its own then
+   looks once whether a failing test contradicts the specification
+   (:meth:`Generator.dispute`, :mod:`.testguard`).
 6. **docs** — README and AGENTS.md, then every check once more.
 """
 
@@ -30,6 +32,7 @@ import os
 import re
 import secrets
 import shlex
+import shutil
 import subprocess
 import time
 import tokenize
@@ -56,6 +59,7 @@ from llm_gate.agent.cascade import (
     CascadeConfig,
     LocalWorker,
     Parent,
+    _diff_lines,
     apply_diff,
     classify_project,
     cloud_allowed,
@@ -86,6 +90,14 @@ from llm_gate.agent.setup_run import (
 )
 from llm_gate.agent.spec import SPEC_FILE, ProjectSpec
 from llm_gate.agent.supervisor import Supervisor
+from llm_gate.agent.testguard import (
+    Change,
+    failing_tests,
+    used_by,
+    verdicts,
+    weakened,
+    wrong_tests,
+)
 from llm_gate.agent.trace import LEVELS
 from llm_gate.agent.workspace import (
     _GIT_ID,
@@ -111,6 +123,13 @@ _MEND = "the whole judge"
 _CONTRACTS = "the contracts"
 #: Characters of a worker's last reply, and of each failing check, in the result.
 _FOUND_CHARS = 1500
+#: Who may correct a wrong acceptance test (``new.repair_tests``).
+REPAIRS = ("off", "local", "supervised")
+_DISPUTE = "the disputed tests"
+#: Changed lines of one correction, added and removed.
+_REPAIR_LINES = 60
+#: In the commit of a correction: who allowed it.
+_REPAIR_TRAILER = "llm-gate-repair"
 
 LOCKFILES = (
     ("uv.lock", "poetry.lock", "Pipfile.lock", "pdm.lock", "requirements.lock")
@@ -147,6 +166,14 @@ coverage/
 """
 
 
+def repair_mode(value: Any) -> str:
+    """``off`` without quotes is ``false`` in YAML."""
+    mode = "off" if value is False else value
+    if mode not in REPAIRS:
+        raise ValueError(f"new.repair_tests: {value!r} is not one of {', '.join(REPAIRS)}")
+    return str(mode)
+
+
 @dataclass
 class NewConfig:
     max_turns: int = 12
@@ -154,6 +181,8 @@ class NewConfig:
     max_supervisor_calls: int = 12
     judge_rounds: int = 3
     accept_repairs: int = 1
+    repair_tests: str = "off"
+    repair_max_tests: int = 3
     setup: SetupConfig = field(default_factory=SetupConfig)
 
     @classmethod
@@ -167,6 +196,10 @@ class NewConfig:
             ),
             judge_rounds=max(1, count(c.get("judge_rounds", cls.judge_rounds), "new.judge_rounds")),
             accept_repairs=count(c.get("accept_repairs", cls.accept_repairs), "new.accept_repairs"),
+            repair_tests=repair_mode(c.get("repair_tests", cls.repair_tests)),
+            repair_max_tests=count(
+                c.get("repair_max_tests", cls.repair_max_tests), "new.repair_max_tests"
+            ),
             setup=SetupConfig.from_config(c.get("setup")),
         )
 
@@ -250,6 +283,14 @@ def contract_problems(root: Path, spec: ProjectSpec) -> list[str]:
     return out
 
 
+def unnamed_features(spec: ProjectSpec, tests: str) -> list[str]:
+    return [
+        f"no acceptance test names the feature {f.id} (put the id into the test's name)"
+        for f in spec.features
+        if not re.search(rf"(?<![A-Za-z0-9]){re.escape(f.id)}(?![A-Za-z0-9])", tests)
+    ]
+
+
 def judge_gate(
     root: Path, spec: ProjectSpec, run: Callable[[list[Check]], list[CheckResult]]
 ) -> list[str]:
@@ -278,11 +319,7 @@ def judge_gate(
             f"tests of every service belong there, not into a service's folder{found}"
         )
         return [*out, where]
-    out += [
-        f"no acceptance test names the feature {f.id} (put the id into the test's name)"
-        for f in spec.features
-        if not re.search(rf"(?<![A-Za-z0-9]){re.escape(f.id)}(?![A-Za-z0-9])", tests)
-    ]
+    out += unnamed_features(spec, tests)
     if out:
         return out
     check, smoke, acceptance = run([CHECK, SMOKE, ACCEPTANCE])
@@ -460,6 +497,14 @@ def judge_steps(spec: ProjectSpec) -> list[str]:
     return out
 
 
+_IF_WRONG = """\
+- An acceptance test can be wrong itself: it contradicts the specification, or itself. Do not \
+bend the project to such a test. Do the rest of your work, then stop and end your final answer \
+with one line for each such test, exactly in this form:
+WRONG TEST: <file>::<name of the test> — <why, with the sentence of the specification>
+"""
+
+
 def build_job(spec: ProjectSpec) -> str:
     return f"""\
 Build the features of this new project. The services exist, but do nothing yet.
@@ -470,7 +515,7 @@ The specification:
 do not change them. `make acceptance` shows what is still missing; it is red until all is done.
 - Every feature needs unit tests of its own, run by `make check`, which must stay green.
 - Under `conventions` is how the owner usually builds; follow it where it fits.
-
+{_IF_WRONG}
 {_INSTALLED}"""
 
 
@@ -479,9 +524,47 @@ def accept_job(spec: ProjectSpec) -> str:
 The features of this new project are built, but `make acceptance` still fails. Find out why \
 and fix the project. The tests in acceptance/, the contracts and the root Makefile are given: \
 do not change them.
+{_IF_WRONG}
+The specification:
+{describe(spec)}
+{_INSTALLED}"""
+
+
+def dispute_job(
+    spec: ProjectSpec,
+    bad: Iterable[tuple[str, str]],
+    allowed: Iterable[str],
+    output: str,
+    said: str,
+) -> str:
+    contracts = ", ".join(c.path for c in spec.contracts)
+    more = f" and the contracts ({contracts})" if contracts else ""
+    return f"""\
+The features of this new project are built, and these acceptance tests fail:
+{chr(10).join(f"- {f}::{t}" for f, t in bad)}
+
+You are the judge, not the builder. For each of them decide from the specification{more} alone \
+whether the test or the product is wrong. The product is no evidence: that it behaves in some \
+way does not make that way right.
+- Change a test only when it contradicts the specification or itself, and change only what is \
+wrong in it. When the product is wrong, or you are not sure, keep the test as it is.
+- Never weaken a test to match the product. Never delete, rename, add or skip a test, and never \
+take an assertion out.
+- You may change only these files, and of the tests in them only the failing ones: \
+{", ".join(allowed)}. Product code, the Makefile, the contracts and .llm-gate/ are not yours.
+- What the builders say is the word of a party. It may be wrong.
+
+End your final answer with one line for each of the tests, exactly in this form:
+TEST <file>::<name of the test> — kept or corrected — <the sentence of the specification that decides>
 
 The specification:
 {describe(spec)}
+What the builders say:
+{said or "nothing"}
+
+The end of the output of `make acceptance`:
+{output}
+
 {_INSTALLED}"""
 
 
@@ -522,7 +605,8 @@ def docs_problems(root: Path) -> list[str]:
         if "make check" not in text:
             out.append(f"{name} is missing or does not name `make check`")
         code = "\n".join(re.findall(r"```.*?```", text, re.DOTALL))
-        named = re.findall(r"`make ([a-z][\w.-]*)", text)
+        # "There is no `make test`" is true, and good to know.
+        named = re.findall(r"(?<!\b[Nn]o\s)`make ([a-z][\w.-]*)", text)
         named += re.findall(r"^\s*(?:\$ )?make ([a-z][\w.-]*)", code, re.MULTILINE)
         if gone := sorted(set(named) - targets):
             out.append(f"{name} names make targets that do not exist: {', '.join(gone)}")
@@ -621,9 +705,10 @@ def _failing(checks: list[dict[str, Any]]) -> list[dict[str, str]]:
     ]
 
 
-def findings(res: Mapping[str, Any]) -> str:
-    """What a failed ladder leaves for the person: its worker's last reply and
-    the checks that still fail."""
+def findings(res: Mapping[str, Any], hint: str = "") -> str:
+    """What a failed ladder leaves for the person: its worker's last reply, the
+    tests it calls wrong (``hint``: what can be done about them) and the checks
+    that still fail."""
     tasks = [t for t in res["tasks"] if t["final"] or t["checks"]]
     bad = next((t for t in tasks if t["status"] in ("failed", "dropped")), None)
     task = bad or next((t for t in reversed(tasks) if t["final"]), None)
@@ -638,6 +723,10 @@ def findings(res: Mapping[str, Any]) -> str:
         )
         if failing and not by["changed"]:
             out.append("So the tests may be wrong, not the code: read what it says first.")
+    out += [
+        f"the worker says an acceptance test is wrong: {_end_of(line)}{hint}"
+        for line in dict.fromkeys(x for t in tasks for x in wrong_tests(t["final"]))
+    ]
     out += [f"still failing: {c['name']} ({c['status']})\n{c['output_tail']}" for c in failing]
     return "\n".join(out)
 
@@ -665,6 +754,8 @@ class Stage:
     runs: list[dict[str, Any]] = field(default_factory=list)
     # The judge's `make format`: {} = not tried, else ran, changed, detail.
     format: dict[str, Any] = field(default_factory=dict)
+    # Disputed acceptance tests: test, file, verdict (kept | corrected | refused), reason.
+    repairs: list[dict[str, str]] = field(default_factory=list)
 
     def add(self, res: Mapping[str, Any]) -> None:
         """Count one cascade or ladder."""
@@ -799,6 +890,8 @@ class Generator:
         self.privacy = ("private", "not decided yet")
         self.links: list[str] = []
         self._rules: Policy | None = None
+        self.red = ""  # what `make acceptance` said last
+        self.claims: list[str] = []  # the tests that the builders call wrong
 
     # -- the run -------------------------------------------------------------------------
     def run(self) -> GenerateResult:
@@ -919,12 +1012,28 @@ class Generator:
             raise WorkspaceError(f"cannot take back what the checks wrote: {err}")
         return res
 
-    def cascade(self, job: str, stage: Stage, *, judged: bool, task: str = "") -> dict[str, Any]:
+    def cascade(
+        self,
+        job: str,
+        stage: Stage,
+        *,
+        judged: bool,
+        task: str = "",
+        deny: tuple[str, ...] = (),
+        local_only: bool = False,
+        review: bool = False,
+    ) -> dict[str, Any]:
         """One cascade on the project. ``judged: False`` = the checks it is
         there to write do not exist yet, so none are looked for. ``task`` names
-        the job in the result."""
+        the job in the result. ``deny``: rules for this one alone. ``review``:
+        any change is reviewed, not only a large or a risky one."""
         parent = Parent("new", stage.name, self.root, self.privacy, (), "none")
         c = self.cascade_cfg
+        if review:
+            c = replace(c, review_enabled=True, review_lines=1)
+        worker = self.ruled()
+        if deny:
+            worker = replace(worker, deny=(*worker.deny, *deny))
         res = (
             Cascade(
                 self.root,
@@ -933,9 +1042,9 @@ class Generator:
                     max_supervisor_calls=min(c.max_supervisor_calls, self.calls_left),
                     max_time_s=max(1.0, min(c.max_time_s, self.remaining())),
                 ),
-                worker=self.ruled(),
+                worker=worker,
                 settings=self.settings,
-                local_only=self.local_only,
+                local_only=self.local_only or local_only,
                 plan=False,
                 supervisors=self.supervisors,
                 worktree_link=self.links,
@@ -990,6 +1099,12 @@ class Generator:
 
     def account(self, res: dict[str, Any], stage: Stage, task: str = "") -> None:
         stage.add(res)
+        self.claims += [
+            line
+            for t in res.get("tasks") or []
+            for line in wrong_tests(redact(t["final"]))
+            if line not in self.claims
+        ]
         self.calls_left -= int(res["supervisor_calls"])
         self.notices += [n for n in res["notices"] if n not in self.notices]
         self.by_rule = merge_by_rule([*self.by_rule, *res["refused_by_rule"]])
@@ -1320,32 +1435,257 @@ class Generator:
                 + ", ".join(self.refused_installs[:5])
                 + " (install them in the project yourself, then use --resume)"
             )
-        return f"{out}\n{findings(res)}".rstrip()
+        hint = "; see --repair-tests" if self.cfg.repair_tests == "off" else ""
+        return f"{out}\n{findings(res, hint)}".rstrip()
 
     def stage_accept(self, stage: Stage) -> None:
         checks_file = self.root / CHECKS_FILE
         before = checks_file.read_text(encoding="utf-8")
+        disputed = self.cfg.repair_tests == "off"
         try:
             self.write_checks([CHECK, SMOKE, ACCEPTANCE])
             left = self.cfg.accept_repairs
             while (problem := self.not_accepted()) or (stale := "\n".join(self.relock())):
                 what = "the acceptance tests fail" if problem else "a lock file is out of date"
                 if left <= 0:
-                    raise StageError(f"{what}:\n{problem or stale}")
-                left -= 1
-                stage.status, stage.detail = "ok", ""
-                job = accept_job(self.spec) if problem else lock_job(self.spec, stale)
-                res = self.ladder(job, stage, red=True)
-                if res["status"] not in _USABLE:
+                    error = f"{what}:\n{problem or stale}"
+                else:
+                    left -= 1
+                    stage.status, stage.detail = "ok", ""
+                    job = accept_job(self.spec) if problem else lock_job(self.spec, stale)
+                    res = self.ladder(job, stage, red=True)
+                    if res["status"] in _USABLE:
+                        self.take(res)
+                        continue
                     more = "" if problem else f"\n{stale}"
-                    raise StageError(f"{what}; {self.why(res)}{more}")
-                self.take(res)
+                    error = f"{what}; {self.why(res)}{more}"
+                if disputed or not problem:
+                    raise StageError(error)
+                disputed = True
+                if why := self.dispute(stage):
+                    raise StageError(f"{error}\nno acceptance test was corrected: {why}")
+                # What is still red then is the product's, and nobody could mend it so far.
+                left = max(left, min(1, self.cfg.accept_repairs))
         except BaseException:
             checks_file.write_text(before, encoding="utf-8")
             raise
+        if self.corrected_locally():
+            stage.status = "unreviewed"
+            stage.detail = stage.detail or (
+                "a local model corrected acceptance tests, and nobody reviewed that"
+            )
+
+    # -- is the test wrong? --------------------------------------------------------------
+    def dispute(self, stage: Stage) -> str:
+        """Ask a judge, not the builder, whether the failing acceptance tests or the
+        product is wrong, and take its correction when it weakens nothing. ``""``,
+        or why no test was corrected."""
+        mode = self.cfg.repair_tests
+        if mode == "supervised" and not self.cloud():
+            kept = "--local-only" if self.local_only else f"the class {self.privacy[0]}"
+            return f"new.repair_tests is `supervised`, and Claude may not be asked ({kept})"
+        if mode == "supervised" and self.calls_left <= 0:
+            return "new.repair_tests is `supervised`, and new.max_supervisor_calls is reached"
+        if self.remaining() <= 0:
+            return "no time is left"
+        try:
+            return self.disputed(stage, mode)
+        except (
+            *(SetupError, WorkspaceError, ChecksError),
+            *(OSError, ValueError, subprocess.SubprocessError),
+        ) as exc:
+            return str(exc)
+
+    def disputed(self, stage: Stage, mode: str) -> str:
+        files = self.acceptance_files()
+        bad = failing_tests(self.red, files)
+        if not bad:
+            return "the output of `make acceptance` names no failing test that llm-gate can read"
+        allowed = used_by(files, {f for f, _ in bad})
+        # An early refusal; the change itself is looked at in repair_problem(). `*` is
+        # every file at the top, a new one too.
+        names = git(self.root, "ls-files", "-coz", "--exclude-standard").stdout.split("\0")
+        folders = sorted({n.split("/")[0] for n in names if "/" in n} - {"acceptance"})
+        other = sorted(n for n in names if n.startswith("acceptance/") and n not in allowed)
+        keep = dict.fromkeys(
+            ["*", *(f"{d}/**" for d in folders), *other]
+            + [p for p in protected_paths(self.spec) if p != "acceptance/**"]
+        )
+        self.say("      the failing acceptance tests are held against the specification")
+        res = self.cascade(
+            dispute_job(
+                self.spec,
+                sorted(bad),
+                sorted(allowed),
+                redact(self.red)[-6000:],
+                "\n".join(_end_of(x) for x in self.claims[:10]),
+            ),
+            stage,
+            judged=False,
+            task=_DISPUTE,
+            deny=tuple(f"write:{p}" for p in keep),
+            local_only=mode == "local",
+            review=mode == "supervised",
+        )
+        said = verdicts(redact(res["final"]))
+
+        def rows(verdict: str, changed: Iterable[tuple[str, str]], reason: str = "") -> None:
+            changed = set(changed)
+            for f, t in sorted({*bad, *changed}):
+                own = said.get((Path(f).name, t), "")
+                stage.repairs.append(
+                    {
+                        "test": t,
+                        "file": f,
+                        "verdict": verdict if (f, t) in changed else "kept",
+                        "reason": _end_of((reason if (f, t) in changed else "") or own),
+                    }
+                )
+
+        if res["status"] == "no_change":
+            rows("kept", ())
+            why = "; ".join(
+                f"{t}: {said[Path(f).name, t]}" for f, t in sorted(bad) if (Path(f).name, t) in said
+            )
+            return "the judge keeps them all" + (f" ({_end_of(why)})" if why else "")
+        if res["status"] not in _USABLE:
+            return f"the judge did not come to an end: {res['error']}"
+        problem, changed = self.repair_problem(res, files, allowed, set(bad))
+        if not problem and mode == "supervised" and not res["review"]["done"]:
+            cut = ((res["chain_end"] or {}).get("cut") or {}).get("why") or "no answer"
+            problem = f"Claude did not approve the change: {cut}"
+        if problem:
+            rows("refused", changed, problem)
+            self.notices.append(f"a correction of acceptance tests was thrown away: {problem}")
+            return problem
+        if err := apply_diff(self.root, res["diff"]):
+            return f"the change cannot be applied: {err}"
+        try:
+            where = self.commit_repair(sorted({f["path"] for f in res["files_changed"]}), mode)
+        except BaseException:  # else --resume would take it without a word
+            apply_diff(self.root, res["diff"], reverse=True)
+            raise
+        rows("corrected", changed)
+        for f, t in sorted(changed):
+            own = said.get((Path(f).name, t)) or "the judge gave no reason"
+            by = "a local model" if mode == "local" else "a local model, approved by Claude"
+            name = f"the acceptance test {f}::{t}" if t else f"{f}, a helper of acceptance tests,"
+            self.notices.append(f"{name} was corrected by {by} (commit {where}): {_end_of(own)}")
+        return ""
+
+    def acceptance_files(self) -> dict[str, str]:
+        """What git knows below ``acceptance/``, as text; other files are left out."""
+        out = {}
+        for n in git(self.root, "ls-files", "-z", "--", "acceptance").stdout.split("\0"):
+            p = self.root / n
+            if n and p.is_file() and not p.is_symlink() and p.stat().st_size < 1_000_000:
+                try:
+                    out[n] = p.read_bytes().decode("utf-8")
+                except UnicodeDecodeError:
+                    continue
+        return out
+
+    def repair_problem(
+        self,
+        res: Mapping[str, Any],
+        files: Mapping[str, str],
+        allowed: set[str],
+        bad: set[tuple[str, str]],
+    ) -> tuple[str, list[tuple[str, str]]]:
+        """Why a correction may not be taken (``""`` = it may), and what it changed:
+        (file, test), without a test for what is outside of them."""
+        touched = res["files_changed"]
+        if other := [f["path"] for f in touched if f["path"] not in allowed]:
+            what = "it changes files that no failing test uses"
+            return f"{what}: {', '.join(other[:5])}", []
+        if gone := [f["path"] for f in touched if f["change"] != "modified"]:
+            return f"it adds or deletes files: {', '.join(gone[:5])}", []
+        lines = sum(map(len, _diff_lines(res["diff"])))
+        if lines > _REPAIR_LINES:
+            return f"it changes {lines} lines; {_REPAIR_LINES} are the most", []
+        tree = Worktree.create(self.root, f"repair-{secrets.token_hex(6)}", self.links)
+        try:
+            if err := apply_diff(tree.path, res["diff"]):
+                return f"it cannot be applied: {err}", []
+            new = dict(files)
+            changes: dict[str, Change] = {}
+            for name in (f["path"] for f in touched):
+                was, now = self.root / name, tree.path / name
+                if now.is_symlink() or now.stat().st_mode != was.stat().st_mode:
+                    return f"it changes the kind or the mode of {name}", []
+                new[name] = now.read_bytes().decode("utf-8")
+                failing = {t for f, t in bad if f == name}
+                changes[name] = weakened(name, files[name], new[name], failing)
+            changed = [(n, t) for n, c in changes.items() for t in c.tests]
+            shared = [(n, "") for n, c in changes.items() if c.shared]
+            every = [*changed, *shared]
+            found = [p for c in changes.values() for p in c.problems]
+            found += unnamed_features(self.spec, "\n".join(new.values()))
+            if found:
+                return "; ".join(found[:5]), every
+            if len(every) > self.cfg.repair_max_tests:
+                most = f"new.repair_max_tests is {self.cfg.repair_max_tests}"
+                return f"it changes {len(every)} tests and helpers; {most}", every
+            return self.proves_nothing(tree, files, new, changed, bool(shared)), every
+        finally:
+            tree.remove()
+
+    def proves_nothing(
+        self,
+        tree: Worktree,
+        old: Mapping[str, str],
+        new: Mapping[str, str],
+        changed: list[tuple[str, str]],
+        shared: bool,
+    ) -> str:
+        """Run the acceptance tests where nothing is built: the judge's own commit, in
+        ``tree``. A corrected test must fail there. When a helper changed, so must
+        every test that failed there before."""
+        commit = stage_commit(self.root, "judge")
+        if not commit:
+            return "the commit of the judge is not there to try it on"
+        git(tree.path, "read-tree", "-u", "--reset", commit)
+        policy = self.rules().for_run(tree.path, links=tree.targets, returns_diff=True)
+        policy.grant("bash", ACCEPTANCE.command)
+
+        def failing(files: Mapping[str, str]) -> set[tuple[str, str]]:
+            for name, text in files.items():
+                p = tree.path / name
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(text.encode("utf-8"))
+            # Python would take a compiled file of the same second and size for the new one.
+            for cache in list((tree.path / "acceptance").rglob("__pycache__")):
+                shutil.rmtree(cache, ignore_errors=True)
+            (r,) = run_checks(
+                [ACCEPTANCE], tree.path, policy, output_chars=_GATE_OUTPUT, deadline=self.deadline
+            )
+            if r.status not in ("pass", "fail"):
+                raise WorkspaceError(
+                    f"`{r.command}` where nothing is built: {r.status}\n{r.output[-500:]}"
+                )
+            return {k for k, itself in failing_tests(r.output, files).items() if itself}
+
+        must = set(changed) | (failing(old) if shared else set())
+        if passes := sorted(must - failing(new)):
+            names = ", ".join(f"{f}::{t}" for f, t in passes[:5])
+            return f"where nothing is built, these tests do not fail any more: {names}"
+        return ""
+
+    def commit_repair(self, files: list[str], mode: str) -> str:
+        """A commit of its own, with nothing else in it."""
+        git(self.root, "add", "--", *files)
+        message = f"llm-gate new: acceptance tests corrected\n\n{_REPAIR_TRAILER}: {mode}"
+        git(self.root, "commit", "--no-gpg-sign", "-q", "-m", message, env=_GIT_ID)
+        return git(self.root, "rev-parse", "--short", "HEAD").stdout.strip()
+
+    def corrected_locally(self) -> bool:
+        """Did a local model alone correct a test, in this run or an earlier one?"""
+        r = git(self.root, "log", "-1", "--format=%H", f"--grep=^{_REPAIR_TRAILER}: local$")
+        return bool(r.stdout.strip())
 
     def not_accepted(self) -> str:
         res = self.checks([CHECK, SMOKE, ACCEPTANCE])
+        self.red = res[-1].output
         if bad := [r for r in res if not r.ok]:
             return "\n".join(f"`{r.command}`: {r.status}\n{r.output[-2000:]}" for r in bad)
         passed, _ = count_tests(res[-1].output)
@@ -1386,6 +1726,7 @@ class Generator:
 __all__ = [
     "NEW_SCHEMA",
     "PROJECT_RULES",
+    "REPAIRS",
     "STAGES",
     "GenerateResult",
     "Generator",

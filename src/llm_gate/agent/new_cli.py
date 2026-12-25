@@ -33,6 +33,7 @@ from llm_gate.agent.cascade import (
 from llm_gate.agent.client import GateAway
 from llm_gate.agent.generate import (
     NEW_SCHEMA,
+    REPAIRS,
     RESULT_VERSION,
     GenerateResult,
     Generator,
@@ -150,6 +151,13 @@ def parser() -> ResultParser:
         "--privacy", choices=PRIVACY, help="the project's privacy class (default: private)"
     )
     p.add_argument("--local-only", action="store_true", help="never ask Claude in this run")
+    p.add_argument(
+        "--repair-tests",
+        choices=REPAIRS,
+        help="who may correct an acceptance test that contradicts the specification: nobody "
+        "(off), a local model (local), or one whose change Claude approves (supervised); "
+        "default: new.repair_tests",
+    )
     p.add_argument("-m", "--model", default="", metavar="NAME", help="the fast local model")
     p.add_argument(
         "--deep-model", default=None, metavar="NAME", help="the deep local model ('' = none)"
@@ -172,6 +180,8 @@ class NewCommand:
         a = self.args
         self.root = Path(os.path.realpath(os.path.expanduser(a.dir)))
         self.cfg = NewConfig.from_config(self.settings.raw.get("new"))
+        if a.repair_tests:
+            self.cfg.repair_tests = a.repair_tests
         self.cascade_cfg: CascadeConfig = config_from(self.settings)
         if a.model:
             self.cascade_cfg.fast_model = a.model
