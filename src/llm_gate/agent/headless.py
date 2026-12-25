@@ -141,12 +141,14 @@ def build(
     privacy: str = "",
     web_job: WebJob | None = None,
     rules: Policy | None = None,
+    job: str = "",
 ) -> Built:
     """``rules``: those of the whole job, read before its first run; else the files are
     read now. ``project``: whose privacy class counts, and whose passages are searched,
     when ``root`` is a worktree of it.
     ``privacy``: that class, where the caller has decided it already. ``web_job``: what
     this agent shares with the others of a cascade or ladder.
+    ``job``: an addition to the system prompt.
     ``cloud=False``: never let the gate fall back to Claude, whatever the class.
     :class:`GateAway` when no gate came back in time (``gate_wait_s``)."""
     s = settings or load_settings()
@@ -202,6 +204,7 @@ def build(
             max_chars=s.instructions_max_chars,
             knowledge=bool(s.knowledge.get("enabled", True)),
             web=guidance(web) if web is not None else "",
+            job=job,
         ),
         session=session,
         events=events,

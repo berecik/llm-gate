@@ -154,6 +154,7 @@ What llm-gate's own clients send:
 | Client | `allow` when |
 |---|---|
 | `llm-gate code` | the project's class is `shareable` or listed in `cascade.privacy.allow_cloud`, nothing private has entered the session, and it is on its last model ([CODING-AGENT.md](CODING-AGENT.md) §6) |
+| `llm-gate do` | never, unless `do.cloud` is true; then as `llm-gate code` ([DO.md](DO.md) §8) |
 | `llm-gate code --claude` | the same class rule, in a new session without `--add-dir` ([CLAUDE-CODE.md](CLAUDE-CODE.md) §2) |
 | Local levels of the cascade and the ladder (its planner too), `/cascade`, MCP worker tools | never: a "local" step is never silently Claude |
 | `llm-gate-eval` | never for a local model; the cloud arm only on tasks from repositories whose manifest id and source folder are both `shareable` |

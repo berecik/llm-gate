@@ -214,6 +214,10 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   `permissions`, the base allow / ask / deny rules (CODING-AGENT.md §3).
   Per-user rules live in a separate `~/.config/llm-gate/permissions.yaml`,
   per-project rules in the project's `.llm-gate/permissions.yaml`.
+* **Small jobs** (`do:`, `llm-gate do`): `model` (empty = the agent's), `max_steps` (30),
+  `max_time_s` (300), `knowledge` and `cloud` (both false: no knowledge search, no
+  fallback to Claude), and the undo journal: `undo.keep_runs` (20; 0 = none),
+  `undo.keep_days` (14; 0 = any age), `undo.max_mb` (200 per run). [DO.md](DO.md) §9.
 * **The cascade** (`cascade:`): models per level, rounds and escalation,
   review triggers, the supervisors (`claude -p` on the subscription; the API
   backup off by default, with its ledger purpose `cascade` and daily cap),

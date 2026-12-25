@@ -16,6 +16,9 @@ puts this agent inside the cascade — checks first, the local models, Claude
 only when they are stuck or the change is risky ([CASCADE.md](CASCADE.md)).
 Everything below is about llm-gate's own agent.
 
+For a small job in any folder ("rename every txt file …") there is `llm-gate do WORDS…`:
+the same agent for one request, held to the current folder, with undo ([DO.md](DO.md)).
+
 ## 1. Use
 
 ```sh
@@ -709,6 +712,7 @@ file in `/etc/llm-gate/` or `~/.config/llm-gate/` overrides what it lists.
 | `web.*` | off | the internet tools, §11 |
 | `worktree.link` | `[]` | §7 |
 | `permissions` | see §3 | the base layer |
+| `do.*` | see [DO.md](DO.md) §9 | `llm-gate do` |
 | `cascade.*` | see [CASCADE.md](CASCADE.md) §5 | levels, triggers, supervisors, privacy, MCP worker tools |
 
 Environment: `LLM_GATE_URL`, `LLM_GATE_TOKEN` (legacy `BLAZEN_GATEWAY_TOKEN`;

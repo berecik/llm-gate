@@ -87,8 +87,10 @@ def system_prompt(
     max_chars: int,
     knowledge: bool = True,
     web: str = "",
+    job: str = "",
 ) -> str:
-    """``web``: the lines about the internet tools, when there are any."""
+    """``web``: the lines about the internet tools, when there are any. ``job``: what is
+    special about this run (``llm-gate do``)."""
     text = BASE.format(
         root=root,
         knowledge=KNOWLEDGE_LINE if knowledge else "",
@@ -97,6 +99,7 @@ def system_prompt(
         today=date.today().isoformat(),
         git=git_summary(root),
     )
+    text += job
     if ins := project_instructions(root, instruction_files, max_chars):
         text += (
             "\n\n# Project instructions\n\nThe project's own instructions follow. "
