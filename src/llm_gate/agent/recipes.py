@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import itertools
 import json
 import os
 import re
@@ -46,7 +47,7 @@ KINDS = ("backend", "web", "mobile", "worker", "cli", "library")
 UNTRUSTED = ("project", "dependency")
 MAX_FILE = 32_000  # bytes; a longer file is no recipe
 MAX_TEXT = 4_000  # characters of one recipe that a model gets
-MAX_SELECTED = 3
+MAX_SELECTED = 4
 _MAX_FILES = 200
 _KEYS = ("name", "kind", "applies_when", "setup", "test", "topics", "traps")
 _WHEN = ("files", "dependencies", "stack")
@@ -184,7 +185,9 @@ class Catalog:
         stack: str = "",
     ) -> list[Recipe]:
         """Those that fit: a file of the project, a dependency, or a word of the stack.
-        At most :data:`MAX_SELECTED`, in the order of their places."""
+        At most :data:`MAX_SELECTED`: the first of every kind in the order of their places,
+        then the second of every kind, and so on. So the recipes of one package do not
+        push out the only one of another kind."""
         names, deps = list(files), {d.lower() for d in dependencies}
 
         def fits(r: Recipe) -> bool:
@@ -195,7 +198,12 @@ class Catalog:
                 or any(fnmatch.fnmatchcase(n, g) for g in r.files for n in names)
             )
 
-        return [r for r in self.recipes if fits(r)][:MAX_SELECTED]
+        by_kind: dict[str, list[Recipe]] = {}
+        for r in self.recipes:
+            if fits(r):
+                by_kind.setdefault(r.kind, []).append(r)
+        rounds = itertools.zip_longest(*by_kind.values())
+        return [r for row in rounds for r in row if r is not None][:MAX_SELECTED]
 
 
 def user_folder() -> Path:

@@ -5,7 +5,8 @@ Agents may not install packages. Here the *person* approves command lines, and
 llm-gate runs exactly those, in bubblewrap (on macOS ``sandbox-exec``,
 :mod:`.setup_macos`) with the network: a command sees the
 system read-only, the project, and a package cache of llm-gate's own
-(``<state>/agent/package-cache``), not the home directory. The project's
+(``<state>/agent/package-cache``), not the home directory; it may write besides in
+the folders of ``new.setup.writable_dirs`` (:mod:`.setup_writable`). The project's
 ``.git`` and ``.llm-gate`` are read-only, so an install script can leave no git
 hook or permission rule behind.
 
@@ -30,7 +31,7 @@ from typing import Any
 import yaml
 
 from llm_gate import paths
-from llm_gate.agent import setup_macos, shellparse
+from llm_gate.agent import setup_macos, setup_writable, shellparse
 from llm_gate.agent.permissions import Policy, RuleSet
 from llm_gate.agent.procgroup import start_group, stop_group
 from llm_gate.agent.spec import SetupStep
@@ -61,6 +62,7 @@ class SetupConfig:
     timeout_s: float = 900.0
     sandbox: bool = True
     tool_dirs: list[str] = field(default_factory=list)  # toolchains outside /usr, read-only
+    writable_dirs: list[str] = field(default_factory=list)  # outside the project
 
     @classmethod
     def from_config(cls, cfg: Mapping[str, Any] | None) -> SetupConfig:
@@ -69,10 +71,31 @@ class SetupConfig:
             timeout_s=amount(c.get("timeout_s", cls.timeout_s), "new.setup.timeout_s"),
             sandbox=bool(c.get("sandbox", cls.sandbox)),
             tool_dirs=[str(x) for x in c.get("tool_dirs") or []],
+            writable_dirs=setup_writable.parse(c.get("writable_dirs")),
         )
 
     def dirs(self) -> list[Path]:
         return [p for d in self.tool_dirs if (p := Path(os.path.expanduser(d))).is_dir()]
+
+    def writable(self) -> list[Path]:
+        """The folders of ``writable_dirs`` that are there, links followed."""
+        found = [Path(os.path.expanduser(d)).resolve() for d in self.writable_dirs]
+        return list(dict.fromkeys(p for p in found if p.is_dir()))
+
+    def writable_problem(self, root: Path) -> str:
+        """Why one of them may not be opened for the project in ``root``."""
+        for p in self.writable():
+            if why := setup_writable.refused(p, root):
+                return f"{setup_writable.SETTING}: {setup_writable.shown(p)} {why}"
+        return ""
+
+    def notices(self) -> list[str]:
+        return [
+            f"{setup_writable.SETTING}: {setup_writable.shown(Path(d))} is not a folder on this "
+            "machine; it is left out"
+            for d in self.writable_dirs
+            if not Path(os.path.expanduser(d)).is_dir()
+        ]
 
     def path(self) -> str:
         """``PATH`` as a setup command sees it."""
@@ -122,19 +145,24 @@ def refusal(command: str, root: Path, base: Mapping[str, Any], user_file: Path) 
     return ""
 
 
-def missing_programs(steps: list[SetupStep], cfg: SetupConfig) -> list[str]:
-    """Programs the commands name that a setup command would not find."""
+def programs(steps: list[SetupStep]) -> list[str]:
+    """The programs that the commands name, each once."""
     out: list[str] = []
     for s in steps:
         try:
-            names = [c.words[0].value for c in shellparse.parse(s.command) if c.words]
+            out += [c.words[0].value for c in shellparse.parse(s.command) if c.words]
         except shellparse.ParseError:
             continue  # refusal() says so
-        for n in names:
-            known = "/" in n or n in _BUILTINS or n in out
-            if not known and shutil.which(n, path=cfg.path()) is None:
-                out.append(n)
-    return out
+    return list(dict.fromkeys(out))
+
+
+def missing_programs(steps: list[SetupStep], cfg: SetupConfig) -> list[str]:
+    """Programs the commands name that a setup command would not find."""
+    return [
+        n
+        for n in programs(steps)
+        if "/" not in n and n not in _BUILTINS and shutil.which(n, path=cfg.path()) is None
+    ]
 
 
 def sandbox_backend() -> str:
@@ -189,6 +217,9 @@ def _sandbox_env(cache: Path, cfg: SetupConfig) -> dict[str, str]:
         "CARGO_HOME": str(cache / "cargo"),
         "GOPATH": str(cache / "go"),
         "PUB_CACHE": str(cache / "pub"),
+        # What Flutter keeps in a home folder goes to the sandbox's own; CI (above) makes
+        # it a bot, without a first-run message.
+        "FLUTTER_SUPPRESS_ANALYTICS": "true",
     }
     if rustup := next((d for d in cfg.dirs() if (d / "toolchains").is_dir()), None):
         env["RUSTUP_HOME"] = str(rustup)
@@ -197,13 +228,20 @@ def _sandbox_env(cache: Path, cfg: SetupConfig) -> dict[str, str]:
 
 def sandbox_argv(root: Path, cwd: Path, command: str, cfg: SetupConfig) -> list[str]:
     """The bwrap command line: the harness's sandbox with the network, plus the
-    package cache (writable) and the project's own rules and git (read-only)."""
+    package cache and ``writable_dirs`` (writable) and the project's own rules and git
+    (read-only)."""
     root = root.resolve()
     cache = _cache()
     dirs = cfg.dirs()
     env = _sandbox_env(cache, cfg)
     argv = sandbox.argv(root, ["/bin/bash", "-c", command], ro=dirs, env=env, cwd=cwd, network=True)
-    more = ["--bind", str(cache), str(cache)]
+    more: list[str] = []
+    for w in cfg.writable():
+        more += ["--bind", str(w), str(w)]
+        for d in dirs:  # a tool folder given through a link is there under that name too
+            if d != (real := d.resolve()) and w.is_relative_to(real):
+                more += ["--bind", str(w), str(d.absolute() / w.relative_to(real))]
+    more += ["--bind", str(cache), str(cache)]
     for own in (root / ".git", root / ".llm-gate"):
         if own.exists():
             more += ["--ro-bind", str(own), str(own)]
@@ -218,18 +256,31 @@ def run_step(step: SetupStep, root: Path, cfg: SetupConfig, deadline: float) -> 
     cwd = root / step.cwd
     if not cwd.resolve().is_relative_to(root.resolve()):
         return SetupResult(step.command, step.cwd, "refused", output="cwd is outside the project")
+    if cfg.sandbox and (why := cfg.writable_problem(root)):
+        return SetupResult(step.command, step.cwd, "refused", output=why)
     cwd.mkdir(parents=True, exist_ok=True)
+
+    def hint(output: str) -> str:
+        return setup_writable.hint(output, root.resolve(), [_cache(), *cfg.writable()])
+
     if cfg.sandbox and sandbox_backend() == "sandbox-exec":
         cache = _cache()
         # bubblewrap gives each command an empty /tmp and home; here it is a folder.
         with tempfile.TemporaryDirectory(dir=cache, prefix="tmp-", ignore_cleanup_errors=True) as t:
             env = _sandbox_env(cache, cfg)
             argv = setup_macos.argv(
-                root.resolve(), cache, Path(t), step.command, ro=cfg.dirs(), env=env
+                root.resolve(),
+                cache,
+                Path(t),
+                step.command,
+                ro=cfg.dirs(),
+                rw=cfg.writable(),
+                env=env,
             )
-            return _execute(step, cwd, argv, None, cfg, deadline)
+            return _execute(step, cwd, argv, None, cfg, deadline, hint)
     if cfg.sandbox:
-        return _execute(step, cwd, sandbox_argv(root, cwd, step.command, cfg), None, cfg, deadline)
+        argv = sandbox_argv(root, cwd, step.command, cfg)
+        return _execute(step, cwd, argv, None, cfg, deadline, hint)
     return _execute(step, cwd, [*_shell(), step.command], child_env(), cfg, deadline)
 
 
@@ -263,7 +314,9 @@ def _execute(
     env: dict[str, str] | None,
     cfg: SetupConfig,
     deadline: float,
+    hint: Callable[[str], str] = lambda _output: "",
 ) -> SetupResult:
+    """``hint``: a last line for the output of a command that failed, made from all of it."""
     timeout = max(1.0, min(cfg.timeout_s, deadline - time.monotonic()))
     started = time.monotonic()
     try:
@@ -288,13 +341,17 @@ def _execute(
         _kill(proc)
         raise
     status = "timeout" if timed_out else "ok" if proc.returncode == 0 else "failed"
+    text = out.decode("utf-8", errors="replace")
+    shown = _cap(text, _OUTPUT).strip()
+    if status != "ok" and (more := hint(text)):
+        shown = f"{shown}\n{more}".strip()
     return SetupResult(
         step.command,
         step.cwd,
         status,
         None if timed_out else proc.returncode,
         round(time.monotonic() - started, 2),
-        _cap(out.decode("utf-8", errors="replace"), _OUTPUT).strip(),
+        shown,
     )
 
 
@@ -404,6 +461,7 @@ __all__ = [
     "dependency_dirs",
     "drop_nested_repos",
     "missing_programs",
+    "programs",
     "refusal",
     "run_offline",
     "run_setup",

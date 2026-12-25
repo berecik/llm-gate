@@ -1,16 +1,19 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """The setup sandbox on macOS: ``sandbox-exec`` with a profile of our own.
 
-**Written from documentation, not yet run on a Mac.** ``sandbox-exec(1)`` calls
-itself deprecated, and Apple does not document the profile language for others.
-It still ships, and other coding agents use it the same way.
+**Written from documentation, and hardly run.** In one live run on macOS (Apple silicon,
+December 2026) the system accepted the profile, and a write outside the project was denied.
+Everything else here is still untested live. ``sandbox-exec(1)`` calls itself deprecated,
+and Apple does not document the profile language for others. It still ships, and other
+coding agents use it the same way.
 
 The profile denies everything, then allows what a package manager needs:
 
 * reading the system, but not ``/Users``, ``/Volumes`` or the shared temporary
-  folders, apart from the project, the package cache and ``new.setup.tool_dirs``;
-* writing in the project and the package cache, except the project's ``.git``
-  and ``.llm-gate``;
+  folders, apart from the project, the package cache, ``new.setup.tool_dirs`` and
+  ``new.setup.writable_dirs``;
+* writing in the project, the package cache and ``new.setup.writable_dirs``,
+  except the project's ``.git`` and ``.llm-gate``;
 * TCP and UDP to anywhere. Of the Unix sockets only the resolver's: a container
   engine listens on one, and whoever reaches it has all of the user's files.
 
@@ -53,10 +56,12 @@ def available() -> bool:
     return sys.platform == "darwin" and os.access(SANDBOX_EXEC, os.X_OK)
 
 
-def profile(n_readonly: int, n_parents: int) -> str:
+def profile(n_readonly: int, n_parents: int, n_writable: int = 0) -> str:
     """The profile's text. Paths come in as parameters (``-D``), never as text.
     The last rule that matches wins, so the order counts."""
     readonly = "".join(f' (subpath (param "RO_{i}"))' for i in range(n_readonly))
+    writable = "".join(f' (subpath (param "RW_{i}"))' for i in range(n_writable))
+    kept = "".join(f' (literal (param "RW_{i}"))' for i in range(n_writable))
     parents = "".join(f' (literal (param "PARENT_{i}"))' for i in range(n_parents))
     hidden = " ".join(f'(subpath "{p}")' for p in HIDDEN)
     services = " ".join(f'(global-name "{s}")' for s in _SERVICES)
@@ -74,10 +79,10 @@ def profile(n_readonly: int, n_parents: int) -> str:
 (allow file-read* file-map-executable)
 (deny file-read* {hidden} (subpath (param "HOME_DIR")))
 (allow file-read-metadata{parents})
-(allow file-read* (subpath (param "PROJECT")) (subpath (param "CACHE")){readonly})
-(allow file-write* (subpath (param "PROJECT")) (subpath (param "CACHE")))
+(allow file-read* (subpath (param "PROJECT")) (subpath (param "CACHE")){readonly}{writable})
+(allow file-write* (subpath (param "PROJECT")) (subpath (param "CACHE")){writable})
 (deny file-write* (subpath (param "GIT")) (subpath (param "RULES")))
-(deny file-write-unlink (literal (param "PROJECT")) (literal (param "CACHE")))
+(deny file-write-unlink (literal (param "PROJECT")) (literal (param "CACHE")){kept})
 (allow file-write-data file-ioctl (literal "/dev/null") (literal "/dev/zero"))
 (allow system-socket (require-all (socket-domain AF_SYSTEM) (socket-protocol 2)))
 (allow network-outbound (remote ip "*:*"))
@@ -94,15 +99,18 @@ def argv(
     command: str,
     *,
     ro: Sequence[Path] = (),
+    rw: Sequence[Path] = (),
     env: Mapping[str, str] | None = None,
     home: Path | None = None,
 ) -> list[str]:
     """The ``sandbox-exec`` command line. ``root``, ``cache`` and ``tmp`` (an
     empty folder in the cache, the command's home and temporary folder) are
-    real paths: the sandbox compares paths after links are followed."""
+    real paths: the sandbox compares paths after links are followed. ``ro`` and ``rw`` are
+    more folders it may read, and read and write."""
     readonly = [p.resolve() for p in ro]
+    writable = [p.resolve() for p in rw]
     # Programs look at each folder above the one they work in.
-    parents = sorted({q for p in (root, cache, *readonly) for q in p.parents})
+    parents = sorted({q for p in (root, cache, *readonly, *writable) for q in p.parents})
     params = {
         "PROJECT": root,
         "CACHE": cache,
@@ -110,9 +118,10 @@ def argv(
         "RULES": root / ".llm-gate",
         "HOME_DIR": (home or Path.home()).resolve(),
         **{f"RO_{i}": p for i, p in enumerate(readonly)},
+        **{f"RW_{i}": p for i, p in enumerate(writable)},
         **{f"PARENT_{i}": p for i, p in enumerate(parents)},
     }
-    out = [SANDBOX_EXEC, "-p", profile(len(readonly), len(parents))]
+    out = [SANDBOX_EXEC, "-p", profile(len(readonly), len(parents), len(writable))]
     for k, v in params.items():
         out += ["-D", f"{k}={v}"]
     base = {

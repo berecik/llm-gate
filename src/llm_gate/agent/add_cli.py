@@ -102,7 +102,10 @@ environment keys. In a web or mobile client only public values exist: never a se
 "reason": "why the module needs it", "without": "what does not work when it is refused"}}]. Each \
 change to what EXISTS that the module needs: an allowed CORS origin, a missing endpoint, the \
 address a server listens on, a compose entry. Look in the code whether it is needed. The person \
-decides on each one
+decides on each one. List a patch ONLY when a file of an existing service must change for the \
+features above; when nothing must change, leave the list empty and never write a patch that says \
+"none". An idea for later, or a change that only another choice would need, is a sentence under \
+"assumptions"
 - "constraints", "assumptions": lists of sentences
 - "setup": [{{"command": "…", "cwd": ".", "why": "…"}}]. The commands that create the empty \
 module and install EVERY dependency, development tools included: nothing can be installed later. \
@@ -253,6 +256,8 @@ class AddCommand(NewCommand):
         if not is_repo(self.root):
             raise Usage(f"{self.root} is not in a git repository; `llm-gate new` makes a project")
         self.root = find_root(self.root)
+        if why := self.cfg.setup.writable_problem(self.root):
+            raise Usage(why)
         if git(self.root, "rev-parse", "--verify", "-q", "HEAD", check=False).returncode != 0:
             raise Usage(f"{self.root} has no commit yet")
         for name in ("git", "make"):
@@ -429,7 +434,7 @@ class AddCommand(NewCommand):
             "setup": [f"[{s.cwd}] {s.command}" for s in spec.setup],
             "toolchain": self.lacking(spec),
             "recipes": [r.row() for r in self.module_recipes(spec)],
-            "notices": self.notes,
+            "notices": [*self.notes, *self.setup_notes(spec.setup)],
             "plan": spec.as_dict(),
             "map": self.map.as_dict(),
         }
@@ -447,6 +452,8 @@ class AddCommand(NewCommand):
             say(f"It needs {len(spec.patches)} change(s) to what exists; you decide on each one.")
         for x in plan["toolchain"]:
             say(f"  ! {x}")
+        for x in self.setup_notes(spec.setup):
+            say(f"  note: {x}")
         cls, why = classify_project(self.root, self.cascade_cfg)
         say(f"Privacy: {cls} ({why})")
         if not cloud_allowed(cls, self.cascade_cfg):

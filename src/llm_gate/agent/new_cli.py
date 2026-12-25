@@ -58,7 +58,7 @@ from llm_gate.agent.spec import (
     load_spec,
     missing,
 )
-from llm_gate.agent.toolchain import missing_toolchain
+from llm_gate.agent.toolchain import closed_sdk, missing_toolchain
 from llm_gate.agent.topics import INTERVIEWS
 from llm_gate.agent.webtext import printable
 from llm_gate.agent.workspace import WorkspaceError
@@ -191,6 +191,8 @@ class NewCommand:
             self.cfg.repair_tests = a.repair_tests
         if a.interview:
             self.cfg.interview = a.interview
+        if why := self.cfg.setup.writable_problem(self.root):
+            raise Usage(why)
         self.cascade_cfg: CascadeConfig = config_from(self.settings)
         if a.model:
             self.cascade_cfg.fast_model = a.model
@@ -389,6 +391,11 @@ class NewCommand:
         ]
         return [x for x in out if x]
 
+    def setup_notes(self, steps: list[SetupStep]) -> list[str]:
+        """What the person should know before the commands run; nothing of it stops them."""
+        setup = self.cfg.setup
+        return [*setup.notices(), *closed_sdk(steps, setup)] if steps else []
+
     def approve(self, spec: ProjectSpec, already: list[str]) -> tuple[ProjectSpec, list[str]]:
         """The setup commands, shown in full; only what the person approves runs."""
         while True:
@@ -400,6 +407,8 @@ class NewCommand:
                     self.term.say(f"  [{s.cwd}] {s.command}" + (f"    # {s.why}" if s.why else ""))
             for p in problems:
                 self.term.say(f"  ! {p}")
+            for n in self.setup_notes(new):
+                self.term.say(f"  note: {n}")
             if problems and not self.interactive:
                 raise Usage("the setup commands cannot run: " + "; ".join(problems))
             if not new:

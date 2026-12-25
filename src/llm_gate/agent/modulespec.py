@@ -22,6 +22,7 @@ from llm_gate.agent.projectmap import ProjectMap, env_key, is_example_env, propo
 from llm_gate.agent.projectmap import propose_port as _port_for
 from llm_gate.agent.recipes import KINDS
 from llm_gate.agent.spec import (
+    _TEXT,
     Contract,
     ProjectSpec,
     SpecError,
@@ -117,6 +118,28 @@ def map_file(module: str) -> str:
     return f"{MODULES}/{module}.map.yaml"
 
 
+#: How the `change` of a patch begins that changes nothing …
+_NO_CHANGE = re.compile(
+    r"[\W_]*(?:none(?! of\b)|no changes?|nothing|n/a|not needed|not required)(?![\w-])",
+    re.IGNORECASE,
+)
+#: … unless its first sentence takes that back ("nothing but the CORS origin").
+_YET = re.compile(r"\b(?:but|except|other than|apart from)\b", re.IGNORECASE)
+
+
+def _no_change(change: str) -> bool:
+    first = re.split(r"[.!?](?:\s|$)|\n", change.lstrip(" \t\n.*_-"), maxsplit=1)[0]
+    return not change or bool(_NO_CHANGE.match(change) and not _YET.search(first))
+
+
+def _as_notes(service: str, texts: list[str]) -> list[str]:
+    """What a patch without a change said, whole, for the assumptions of the plan."""
+    head = f"no change to {service or 'the project'} is needed"
+    body = " ".join(t for t in texts if t)
+    size = _TEXT - len(head) - 2
+    return [f"{head}: {body[i : i + size]}" for i in range(0, len(body), size)] or [head]
+
+
 def _flag(v: Any, where: str) -> bool:
     if not isinstance(v, bool):
         raise SpecError(f"{where} must be true or false")
@@ -179,9 +202,22 @@ def parse_module(data: Any, m: ProjectMap, *, default_id: str = "") -> ModuleSpe
         env.append(EnvKey(name, public, _text(e.get("why"), f"env[{i}].why", 300), example))
     _unique([e.name for e in env], "env")
 
-    patches = []
+    patches: list[Patch] = []
     known = tuple(k for k in Patch.__dataclass_fields__)
     for i, p in enumerate(_items(own["patches"], "patches", known), 1):
+        of, change, reason, without = (
+            _text(p.get(k), f"patches[{i}].{k}", limit)
+            for k, limit in (
+                ("service", 60),
+                ("change", _TEXT),
+                ("reason", _TEXT),
+                ("without", _TEXT),
+            )
+        )
+        if _no_change(change):
+            said = _as_notes(of, [change, reason, without])
+            base.assumptions += [x for x in said if x not in base.assumptions]
+            continue
         files = [
             _path(f, f"patches[{i}].files", dot=False)
             for f in _texts(p.get("files"), f"patches[{i}].files")
@@ -189,11 +225,11 @@ def parse_module(data: Any, m: ProjectMap, *, default_id: str = "") -> ModuleSpe
         patches.append(
             Patch(
                 _id(p.get("id") or f"p{i}", f"patches[{i}].id"),
-                _text(p.get("service"), f"patches[{i}].service", 60),
+                of,
                 files,
-                _text(p.get("change"), f"patches[{i}].change"),
-                _text(p.get("reason"), f"patches[{i}].reason"),
-                _text(p.get("without"), f"patches[{i}].without"),
+                change,
+                reason,
+                without,
             )
         )
     _unique([p.id for p in patches], "patches")

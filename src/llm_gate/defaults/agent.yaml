@@ -447,6 +447,8 @@ new:
     timeout_s: 900            # of each setup command
     sandbox: true             # bubblewrap, on macOS sandbox-exec; false = run them with all of your own rights
     tool_dirs: []             # toolchains outside /usr (read-only in the sandbox, on PATH)
+    writable_dirs: []         # folders outside the project that setup may WRITE (the Flutter SDK: its
+                              # bin/cache). Code from the network can then change them (docs/NEW-PROJECT.md §4)
 
 # llm-gate-eval: the evaluation harness (docs/EVAL.md). It measures a served
 # coding model on tasks mined from your own held-out repositories.

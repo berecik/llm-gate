@@ -370,6 +370,94 @@ def test_a_missing_toolchain_is_said_before_anything_is_built(
     assert code == 0 and "flutter is not installed" in r["toolchain"][0]
 
 
+def test_a_closed_flutter_sdk_is_said_with_the_plan_and_before_setup(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root, sdk = make_project(tmp_path / "p"), tmp_path / "sdk"
+    for d in ("bin/cache", "bin/internal"):
+        (sdk / d).mkdir(parents=True)
+    (sdk / "bin" / "flutter").write_text("#!/bin/sh\n")
+    (sdk / "bin" / "flutter").chmod(0o755)
+    spec = {
+        **SPEC,
+        "module": {**SPEC["module"], "stack": "Flutter, Dart"},
+        "setup": [{"command": "flutter create apps/mobile"}],
+    }
+    raw = {"setup": {"tool_dirs": [str(sdk)], "writable_dirs": [str(tmp_path / "gone")]}}
+    with FakeModel([]) as fake:
+        code, r = add(fake, root, tmp_path, "--plan-only", spec=spec, raw=raw)
+        assert code == 0 and r["toolchain"] == []
+        said = "\n".join(r["notices"])
+        assert "gone is not a folder" in said and f"does not let it write {sdk}/bin/cache" in said
+        capsys.readouterr()
+        code, r = add(fake, root, tmp_path, spec=spec, raw=raw)  # stops at the approval
+    assert code == 2 and "flutter writes into its own SDK" in capsys.readouterr().err
+    with FakeModel([]) as fake:
+        raw["setup"]["writable_dirs"] = [str(root / "apps")]
+        code, r = add(fake, root, tmp_path, "--plan-only", spec=spec, raw=raw)
+    assert code == 2 and "the project" in r["error"]
+
+
+NO_PATCH = [
+    "None. The mobile module needs no change to the api service, as its routes are enough.",
+    "None required for the agreed list-only scope. If you choose the details screen, add GET /x/{id}.",
+    "",
+    "No change",
+    "no changes needed.",
+    "**N/A** - the routes are there",
+    "- nothing: it only reads",
+    "Not needed",
+    "(not required)",
+]
+
+
+@pytest.mark.parametrize("change", NO_PATCH)
+def test_a_patch_that_changes_nothing_becomes_a_note(tmp_path: Path, change: str) -> None:
+    root = make_project(tmp_path / "p")
+    m = inspect_project(root)
+    row = {**SPEC["patches"][0], "change": change, "files": [], "reason": "for later"}
+    data = {**SPEC, "assumptions": ["one user"], "patches": [row, *SPEC["patches"]]}
+    data["patches"][1] = {**data["patches"][1], "id": "p2"}
+    spec = parse_module(data, m)
+    assert [p.id for p in spec.patches] == ["p2"]
+    first, note = spec.assumptions
+    assert first == "one user" and note.startswith("no change to api is needed: ")
+    assert change in note and "for later" in note
+    assert parse_module(spec.as_dict(), m).assumptions == spec.assumptions
+    assert parse_module({**data, "assumptions": spec.assumptions}, m) == spec  # said once
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "Allow the origin of the app; the list of origins is none at the moment.",
+        "Add GET /items/{id}. No change to the others.",
+        "None of the routes allows the origin of the app: add it.",
+        "Nothing but the CORS origin: add http://localhost:5174.",
+        "No change to the routes, but the server must listen on 0.0.0.0.",
+        "Nonexistent items must give 404.",
+    ],
+)
+def test_a_real_patch_is_kept(tmp_path: Path, change: str) -> None:
+    m = inspect_project(make_project(tmp_path / "p"))
+    spec = parse_module({**SPEC, "patches": [{**SPEC["patches"][0], "change": change}]}, m)
+    assert [p.change for p in spec.patches] == [change] and spec.assumptions == []
+
+
+def test_a_long_note_is_kept_whole(tmp_path: Path) -> None:
+    m = inspect_project(make_project(tmp_path / "p"))
+    row = {**SPEC["patches"][0], "change": "None. " + "x" * 1900, "reason": "y" * 1900}
+    spec = parse_module({**SPEC, "patches": [row]}, m)
+    said = "".join(spec.assumptions)
+    assert said.count("x") == 1900 and said.count("y") == 1900
+    assert parse_module(spec.as_dict(), m).assumptions == spec.assumptions
+
+
+def test_the_planner_is_told_what_a_patch_is() -> None:
+    text = " ".join(add_cli.START.split())
+    assert "ONLY when a file of an existing service must change" in text
+
+
 @pytest.mark.parametrize(
     ("argv", "said"),
     [

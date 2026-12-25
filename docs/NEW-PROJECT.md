@@ -288,10 +288,52 @@ and `.llm-gate` are read-only. Toolchains outside `/usr` go into
 `new.setup.tool_dirs` (for Rust from rustup: `~/.rustup`). Without bubblewrap nothing runs, unless you set
 `new.setup.sandbox: false`: the commands then have all of your rights.
 
+**Tools that write into their own installation.** The Flutter tool writes into
+`<sdk>/bin/cache` whenever it starts, so `flutter create` fails in the sandbox
+when the SDK is read-only there. llm-gate says so beside the setup commands,
+before anything runs, and opens nothing by itself. There are two ways out:
+
+* **A copy of the SDK for this purpose**, which you use for nothing else: its
+  folder in `new.setup.tool_dirs`, its `bin/cache` in `new.setup.writable_dirs`.
+  What setup does to it stays there. This is the safer way.
+* The SDK you work with, opened with `new.setup.writable_dirs`:
+
+  ```yaml
+  new:
+    setup:
+      tool_dirs: [~/sdk/flutter]
+      writable_dirs: [~/sdk/flutter/bin/cache]   # the narrowest folder that is enough
+  ```
+
+**What `writable_dirs` opens:** setup runs code from the network (packages, their
+install scripts), and that code can then read, change and delete everything in the
+folder. `bin/cache` holds the Dart program and the Flutter tool itself. Whoever changes
+them has their code run **outside the sandbox, with your rights**, the next time you or a
+check starts `flutter`. It holds for every setup command of every project, not only
+for `flutter`. List a folder only if you accept that.
+
+Links are followed first, and these are refused with an error when the settings are read:
+`/`, your home folder and what holds it, folders for keys and settings (`~/.ssh`,
+`~/.gnupg`, `~/.config`, … and a folder that has one of them directly in it), anything in a `.git` or
+`.llm-gate`, and what holds or is in llm-gate's state or configuration. So is the project,
+once it is known. A folder that is not there is left out with a notice, so one
+configuration can serve two machines. The setting counts for setup commands only, not
+for the runs without network (`make format`, `uv lock`).
+
+When a setup command fails and its output names a folder outside the project that it
+could not write, the message ends with a line that names the folder and this setting. It is read
+from the output, so it is a guess: a command that was refused a *read* there gets it too.
+
+Files that tools keep in a home folder (`~/.config/flutter`, `~/.flutter`) go to
+an empty one that is gone after the command. The packages go to `PUB_CACHE` in llm-gate's
+cache; `CI` and `FLUTTER_SUPPRESS_ANALYTICS=true` are set.
+
 On macOS the same commands run under `sandbox-exec`. **This is written from
-documentation and has not yet been run on a Mac.** The profile allows the
-network, and writes only in the project (not its `.git` and `.llm-gate`) and
-the package cache; home folders, other disks and shared temporary folders
+documentation and hardly tested.** In one live run (Apple silicon, December 2026) macOS
+accepted the profile, and a write outside the project was denied; `flutter create` failed
+there, because the SDK was read-only. Everything else about it is untested live. The profile allows the
+network, and writes only in the project (not its `.git` and `.llm-gate`),
+the package cache and `new.setup.writable_dirs`; home folders, other disks and shared temporary folders
 cannot be read. It differs from bubblewrap in three ways: the rest of the
 system stays readable, a process that a command leaves in the background is
 stopped with it only while it stays in the command's process group, and the keychain service is out of reach, which a tool
@@ -409,6 +451,7 @@ agent.
 | `setup.timeout_s` | 900 | each setup command |
 | `setup.sandbox` | true | false = with all of your own rights |
 | `setup.tool_dirs` | `[]` | toolchains outside `/usr`, read-only in the sandbox |
+| `setup.writable_dirs` | `[]` | folders outside the project that setup commands may write (§4: what that opens) |
 
 Models, privacy and review thresholds are the `cascade:` keys, the ladder's
 bounds the `ladder:` keys.
@@ -432,7 +475,7 @@ bounds the `ladder:` keys.
   How good a project a local model builds from nothing is **hardly measured**.
   The defaults are guesses.
 * The conversation (§1) has been tested with a scripted model only.
-* The macOS sandbox has never run on a Mac (§4).
+* The macOS sandbox has run on a Mac once, and little of it was tested (§4).
 * The same class of model writes the acceptance tests and the code. The gate
   proves that the tests run and can fail, not that they ask for the right
   thing. Read `acceptance/` before you trust a green result. `new.repair_tests` lets such a
@@ -519,9 +562,12 @@ setup:
   specification at the question about the setup commands, you are asked again about each patch that is
   no longer the same. The plan says what
   will not work without it, and the result says `applied`, `not made` (allowed, but not
-  needed) or `refused`.
+  needed) or `refused`. A patch whose `change` is empty or begins with "none", "no change",
+  "nothing", "n/a", "not needed" or "not required" is no patch: you are not asked, and its text goes to
+  `assumptions` ("no change to api is needed: …").
 * Programs that the stack needs and that are not installed are named while you talk, with
-  how to install them. `--plan-only` works without them.
+  how to install them. `--plan-only` works without them. When the sandbox will not let
+  `flutter` write into its own SDK, the plan says so (§4).
 
 **The stages** are those of §4, on a new branch in a git worktree under
 `<state>/agent/worktrees`. Your files, index and other branches stay as they are. When
@@ -567,8 +613,9 @@ changed, or when a file that git ignores is in the way.
 
 **Limits**
 
-* **Not run live yet**, neither with real models nor with real `flutter` or `npm`. It is
-  tested with a scripted model and small Python projects.
+* **Hardly run live.** The first live run on macOS, a Flutter app for a project with a FastAPI
+  backend and a React page, got as far as `flutter create`, which failed in the sandbox (§4). It is
+  otherwise tested with a scripted model and small Python projects.
 * The checks run in a worktree, without files git ignores. A check that needs your
   `.env` is red there, and the run stops at `init`.
 * A project installed into its own `.venv` (an editable install) tests the code of your working

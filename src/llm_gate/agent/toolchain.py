@@ -7,8 +7,11 @@ from __future__ import annotations
 import os
 import re
 import shutil
+from pathlib import Path
 
-from llm_gate.agent.setup_run import SetupConfig
+from llm_gate.agent.setup_run import SetupConfig, cache_dir, programs
+from llm_gate.agent.setup_writable import SETTING, shown, within
+from llm_gate.agent.spec import SetupStep
 
 #: (words of a stack, programs: one of each group is enough, how to get them)
 _NEEDS: tuple[tuple[str, tuple[tuple[str, ...], ...], str], ...] = (
@@ -58,4 +61,32 @@ def missing_toolchain(stack: str, cfg: SetupConfig) -> list[str]:
     return out
 
 
-__all__ = ["missing_toolchain"]
+def closed_sdk(steps: list[SetupStep], cfg: SetupConfig) -> list[str]:
+    """What to know before setup runs: Flutter (and the ``dart`` that comes with it) writes
+    into its own SDK whenever it starts, and the sandbox may not let it."""
+    used = [p for p in programs(steps) if os.path.basename(p) in ("flutter", "dart")]
+    if not cfg.sandbox or not used:
+        return []
+    for program in used:
+        found = shutil.which(program, path=cfg.path())
+        sdk = Path(os.path.realpath(found)).parent.parent if found else None
+        if sdk is None or not (sdk / "bin" / "internal").is_dir():
+            continue  # not there, or not a Flutter SDK as we know it
+        cache = (sdk / "bin" / "cache").resolve()
+        if any(within(cache, d) for d in (cache_dir().resolve(), *cfg.writable())):
+            continue
+        text = (
+            f"{os.path.basename(program)} writes into its own SDK when it starts, and the sandbox "
+            f"does not let it write {shown(cache)}: setup will probably fail. "
+        )
+        if cache.is_dir() and os.access(cache, os.W_OK):
+            text += f"If you trust that, add this folder to {SETTING}, or use a copy of the SDK"
+        elif cache.is_dir():
+            text += "You may not write there yourself, so use a copy of the SDK"
+        else:
+            text += f"It is not there yet: start flutter once, then add it to {SETTING}"
+        return [f"{text} (docs/NEW-PROJECT.md §4)"]
+    return []
+
+
+__all__ = ["closed_sdk", "missing_toolchain"]

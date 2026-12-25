@@ -53,7 +53,7 @@ Put handlers in `handlers/`, one file for each resource. …
 | the text | how the framework wants to be used |
 
 Needed besides are a text or `traps`. A file has at most 32 000 bytes; a model gets at
-most 4000 characters of a recipe and three recipes at a time. An SPDX comment may stand
+most 4000 characters of a recipe and four recipes at a time: the first of every kind in the order of the places below, then the second of every kind, so that one package with several recipes does not push out the only one of another kind. An SPDX comment may stand
 before the first `---`.
 
 ## 2. Where they are found

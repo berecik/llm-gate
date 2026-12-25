@@ -19,6 +19,7 @@ traps:
   - "Android and iOS refuse plain HTTP. Allow it for debug builds only (src/debug/AndroidManifest.xml, a network security configuration; NSAllowsLocalNetworking), never in the release manifest."
   - "The release manifest of Android needs the INTERNET permission itself; the template has it only for debug and profile."
   - "Mobile requests have no Origin header, so they need no CORS; a Flutter *web* build does."
+  - "The Flutter tool writes into its own SDK (`bin/cache`) whenever it starts, which the sandbox for setup commands may refuse. llm-gate tells the owner what to set; never propose a command that changes the SDK or its permissions."
 ---
 The address of the backend is one setting, `String.fromEnvironment('API_URL')`, with a default
 chosen by platform for development. Tokens go into `flutter_secure_storage`, never into shared

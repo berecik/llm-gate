@@ -154,3 +154,21 @@ def test_the_command_line(tmp_path: Path, capsys: pytest.CaptureFixture[str]) ->
     out = io.StringIO()
     assert rec.main(["show", "none", "--output", "json"], out=out) == 1
     assert "no recipe" in json.loads(out.getvalue())["error"]
+
+
+def test_the_recipes_of_one_package_do_not_push_out_another_kind() -> None:
+    """A package may ship several recipes for one stack. Those that are taken are the first
+    of every kind, then the second of every kind: llm-gate's own recipe of another kind
+    stays among them."""
+
+    def made(name: str, kind: str, source: str) -> rec.Recipe:
+        text = f"---\nname: {name}\nkind: {kind}\napplies_when: {{stack: [django]}}\n---\nBody.\n"
+        return rec.parse(text, source=source, path=name)
+
+    theirs = [made(f"pkg-{i}", "backend", "dependency") for i in range(4)]
+    ours = [made("django", "backend", "shipped"), made("flutter", "mobile", "shipped")]
+    got = [r.name for r in rec.Catalog([*theirs, *ours]).select(stack="Django")]
+    assert got == ["pkg-0", "flutter", "pkg-1", "pkg-2"]
+    assert len(got) == rec.MAX_SELECTED
+    one_kind = [r.name for r in rec.Catalog(theirs).select(stack="django")]
+    assert one_kind == ["pkg-0", "pkg-1", "pkg-2", "pkg-3"]
