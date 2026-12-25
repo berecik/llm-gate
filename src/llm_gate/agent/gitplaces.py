@@ -79,6 +79,23 @@ def registered(of: Repository | None, root: Path) -> dict[Path, tuple[Any, ...]]
     return out
 
 
+def main_checkout(at: Path) -> tuple[Path, str]:
+    """The folder that ``at`` stands for in the repository's main checkout, when it is in
+    a linked worktree (else ``at`` itself), and the name of the repository's top folder."""
+    found = repository(at)
+    if found is None:
+        return at, at.name
+    top = found[0]
+    try:
+        if (top / ".git").is_file():
+            common = Path(os.path.realpath(_common(top)))
+            if common.name == ".git":  # else a submodule, or a worktree of a bare repository
+                return common.parent / at.relative_to(top), common.parent.name
+    except (OSError, ValueError):
+        pass
+    return at, top.name
+
+
 def _common(top: Path) -> Path:
     """The folder that all worktrees of the repository share."""
     git = top / ".git"
@@ -91,4 +108,4 @@ def _common(top: Path) -> Path:
     return git / note.read_text(encoding="utf-8").strip() if note.is_file() else git
 
 
-__all__ = ["Repository", "registered", "repository"]
+__all__ = ["Repository", "main_checkout", "registered", "repository"]

@@ -48,6 +48,7 @@ class FakeModel:
         self.headers: list[dict[str, str]] = []
         self.rag_bodies: list[dict[str, Any]] = []
         self.rag_status = 200
+        self.rag_scope: list[str] | None = ["demo"]  # None = a gate that does not know scopes
         self.rag_hits: list[dict[str, Any]] = [
             {
                 "project": "demo",
@@ -87,7 +88,10 @@ class FakeModel:
                     if state.rag_status != 200:
                         self._send(state.rag_status, {"error": {"message": "off"}})
                     else:
-                        self._send(200, {"object": "list", "data": state.rag_hits})
+                        told = {"scope": state.rag_scope} if "project_path" in body else {}
+                        if state.rag_scope is None:
+                            told = {}
+                        self._send(200, {"object": "list", "data": state.rag_hits, **told})
                     return
                 with state.lock:
                     state.bodies.append(body)

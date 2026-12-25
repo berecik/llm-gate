@@ -221,6 +221,20 @@ curl -s http://127.0.0.1:18100/v1/rag/search -H "Authorization: Bearer $T" \
 
 Private sources are returned only with `"include_private": true`.
 
+**The project of a folder.** A program that works in a folder and does not know what its
+project is called here sends `"project_path": "/path/of/the/folder"` instead of
+`project`. The gate looks for the indexed project whose own folder is that one or the
+nearest above it: by `project_from` (§2.1), a top-level folder of a root (`children`),
+or the root itself (`root`, `manifest`). When two sources give one folder two names,
+each name that has passages is searched. `"project_name"` (optional) is for a caller on
+another machine: when the path gives nothing, the one project with that name (upper and
+lower case alike) is taken. The answer then has `"scope"`: the projects searched, or
+`[]` when none is known or it has no passage this caller may see, and everything was
+searched. The filter is the project's name, so two projects with one name are searched
+together. The coding agent's `search_knowledge` works this way
+([CODING-AGENT.md](CODING-AGENT.md) §2); the MCP tool of the same name (§4.1) searches
+everything unless `project` is given.
+
 ### 4.1 In an IDE or agent
 
 | Door | For | Auth | Private sources |

@@ -32,6 +32,7 @@ from llm_gate.limits import amount, count
 from llm_gate.net import refuse_redirects
 
 DEFAULT_PORT = 18100
+KNOWLEDGE_SCOPES = ("project", "all")  # knowledge.scope
 
 
 def _merge(dst: dict[str, Any], src: dict[str, Any]) -> dict[str, Any]:
@@ -327,6 +328,12 @@ class Settings:
         ins = c.get("instructions") or {}
         temp = c.get("temperature")
         limits = _limits(lim)
+        knowledge = dict(c.get("knowledge") or {})
+        if (scope := knowledge.get("scope", "project")) not in KNOWLEDGE_SCOPES:
+            raise GateConfigError(
+                f"agent.yaml: knowledge.scope is {scope!r}, not one of "
+                + ", ".join(KNOWLEDGE_SCOPES)
+            )
         try:
             for key in ("timeout_s", "max_timeout_s"):  # read where they are used
                 amount(((c.get("tools") or {}).get("bash") or {}).get(key, 0), f"tools.bash.{key}")
@@ -349,7 +356,7 @@ class Settings:
             instruction_files=[str(f) for f in (ins.get("files") or [])],
             instructions_max_chars=int(ins.get("max_chars", 12000)),
             tools={str(k): dict(v or {}) for k, v in (c.get("tools") or {}).items()},
-            knowledge=dict(c.get("knowledge") or {}),
+            knowledge=knowledge,
             worktree_link=[str(x) for x in ((c.get("worktree") or {}).get("link") or [])],
             permissions=dict(c.get("permissions") or {}),
             web=c.get("web") or {},

@@ -15,7 +15,7 @@ import fnmatch
 import logging
 import os
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -111,6 +111,34 @@ class Source:
         if self.project_from == "children" and "/" in rel:
             return rel.split("/", 1)[1]
         return rel
+
+
+def projects_containing(sources: Iterable[Source], path: str | Path) -> list[str]:
+    """The projects that the folder ``path`` is, or lies in, by the sources' own
+    folders: those whose top folder is the longest (two sources may give one folder
+    two names). Links are followed on both sides."""
+    at = Path(os.path.realpath(path))
+    deepest, names = 0, list[str]()
+    for src in sources:
+        if not src.enabled or not src.project_from:
+            continue
+        for root in src.roots:
+            top = Path(os.path.realpath(root))
+            if top != at and top not in at.parents:
+                continue
+            if src.project_from == "children":
+                if top == at:
+                    continue  # the folder of all the projects is none of them
+                top /= at.relative_to(top).parts[0]
+                name = top.name
+            else:
+                name = src.project_of(root, "")
+            depth = len(top.parts)
+            if depth > deepest:
+                deepest, names = depth, []
+            if depth == deepest and name and name not in names:
+                names.append(name)
+    return names
 
 
 @dataclass
@@ -275,4 +303,11 @@ def iter_files(
                 yield root, path
 
 
-__all__ = ["DEFAULT_EXCLUDES", "SizeSkips", "Source", "iter_files", "load_sources"]
+__all__ = [
+    "DEFAULT_EXCLUDES",
+    "SizeSkips",
+    "Source",
+    "iter_files",
+    "load_sources",
+    "projects_containing",
+]

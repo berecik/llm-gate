@@ -261,7 +261,9 @@ def test_search_knowledge_through_the_gate(ctx: ToolContext) -> None:
             "include_private": True,
             "project": "demo",
         }
-    assert r.text.startswith("[1] demo/src/calc.py:1-3 (add)") and "return a + b" in r.text
+    head, first, *_ = r.text.splitlines()
+    assert head == "Searched project demo." and first == "[1] demo/src/calc.py:1-3 (add)"
+    assert "return a + b" in r.text
 
 
 def test_search_knowledge_gate_off_and_no_local_store(ctx: ToolContext) -> None:
@@ -279,14 +281,15 @@ def test_search_knowledge_falls_back_to_the_local_store(
 
     seen: list[Any] = []
 
-    def local(query: str, project: str, top_k: int, private: bool) -> list[dict[str, Any]]:
-        seen.append((query, project, top_k, private))
-        return [{"path": "/x/notes.md", "lines": [1, 2], "text": "local passage"}]
+    def local(body: dict[str, Any]) -> dict[str, Any]:
+        seen.append(body)
+        return {"data": [{"path": "/x/notes.md", "lines": [1, 2], "text": "local passage"}]}
 
     monkeypatch.setattr(tools_mod, "_local_search", local)
     ctx.client = None
     r = run(ctx, "search_knowledge", query="q")
-    assert "local passage" in r.text and seen == [("q", "", 6, True)]
+    want = {"query": "q", "top_k": 6, "include_private": True, "project_path": str(ctx.root)}
+    assert "local passage" in r.text and seen == [want]
 
 
 def test_render_hits_caps() -> None:

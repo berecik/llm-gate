@@ -187,7 +187,11 @@ class Agent:
         self.tools = (
             tools
             if tools is not None
-            else all_tools(knowledge=bool(settings.knowledge.get("enabled", True)), web=ctx.web)
+            else all_tools(
+                knowledge=bool(settings.knowledge.get("enabled", True)),
+                web=ctx.web,
+                scope=str(settings.knowledge.get("scope", "project")),
+            )
         )
         self.clock = clock
         self.models = settings.models()

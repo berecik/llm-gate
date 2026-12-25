@@ -37,7 +37,13 @@ from llm_gate.knowledge.chunker import (
 )
 from llm_gate.knowledge.code_chunker import chunk_code, language_of
 from llm_gate.knowledge.secrets import redact
-from llm_gate.knowledge.sources import SizeSkips, Source, iter_files, load_sources
+from llm_gate.knowledge.sources import (
+    SizeSkips,
+    Source,
+    iter_files,
+    load_sources,
+    projects_containing,
+)
 from llm_gate.knowledge.store import Filters, Hit, Store
 from llm_gate.paths import state_root
 
@@ -402,6 +408,30 @@ class Knowledge:
             return frozenset()
         on = {s.name for s in self.sources if s.enabled}
         return frozenset(s for s in self.store.sources() if s not in on)
+
+    def projects_at(self, path: str, name: str = "", *, include_private: bool = True) -> list[str]:
+        """The projects to search for somebody who works in the folder ``path``: those
+        whose folder it is or lies in, if they have chunks the caller may see. ``name``
+        (for a folder of another machine, whose paths say nothing here): else the one
+        project of that name. Empty = not known."""
+
+        def seen(project: str) -> bool:
+            return self.store.has_project(
+                project,
+                include_private=include_private,
+                private_sources=self.private_sources(),
+                hidden_sources=self._hidden_sources(),
+            )
+
+        try:
+            found = [p for p in projects_containing(self.sources, path) if seen(p)]
+            if found or not name:
+                return found
+            same = [p for p in self.store.project_names() if p.casefold() == name.casefold()]
+            same = [p for p in same if seen(p)]
+        except ValueError:  # a null character, or half of a surrogate pair
+            return []
+        return same if len(same) == 1 else []
 
     def search(
         self,

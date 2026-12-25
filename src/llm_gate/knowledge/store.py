@@ -429,6 +429,26 @@ class Store:
                 out[int(i)] = float(v @ q)
         return out
 
+    def project_names(self) -> list[str]:
+        """Every project that has chunks."""
+        rows = self.db.execute("SELECT DISTINCT project FROM chunks WHERE project != ''")
+        return [str(r[0]) for r in rows]
+
+    def has_project(
+        self,
+        project: str,
+        *,
+        include_private: bool = True,
+        private_sources: Collection[str] = (),
+        hidden_sources: Collection[str] = (),
+    ) -> bool:
+        """Has ``project`` a chunk that :meth:`search` may return with the same arguments?"""
+        out = sorted({*hidden_sources, *(() if include_private else private_sources)})
+        sql = f"SELECT 1 FROM chunks WHERE project=? AND source NOT IN ({','.join('?' * len(out))})"
+        if not include_private:
+            sql += " AND private=0"
+        return self.db.execute(sql + " LIMIT 1", (project, *out)).fetchone() is not None
+
     def search(
         self,
         query: str,

@@ -205,8 +205,9 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   `stream_retries`);
   `timeouts`; `instructions` (`AGENTS.md` / `CLAUDE.md` from the project root,
   capped); per-tool limits under `tools` (`bash`, `read`, `grep`, `glob`, `move`,
-  `copy`, `delete`; CODING-AGENT.md §8); `knowledge` (`search_knowledge`,
-  private passages allowed for the local coding models); `web` (the internet tools
+  `copy`, `delete`; CODING-AGENT.md §8); `knowledge` (`search_knowledge`:
+  `scope`, `project` (default: the project the agent works in) or `all`; `top_k`,
+  `max_chars`; private passages allowed for the local coding models); `web` (the internet tools
   `web_search`, `web_fetch`, `download`: off; provider, hosts, caps, `allow_private`,
   `project_rules`, `mcp_workers`;
   CODING-AGENT.md §11); `worktree.link`; and

@@ -143,7 +143,8 @@ def build(
     rules: Policy | None = None,
 ) -> Built:
     """``rules``: those of the whole job, read before its first run; else the files are
-    read now. ``project``: whose privacy class counts, when ``root`` is a worktree of it.
+    read now. ``project``: whose privacy class counts, and whose passages are searched,
+    when ``root`` is a worktree of it.
     ``privacy``: that class, where the caller has decided it already. ``web_job``: what
     this agent shares with the others of a cascade or ladder.
     ``cloud=False``: never let the gate fall back to Claude, whatever the class.
@@ -189,7 +190,7 @@ def build(
             except ValueError as exc:
                 raise SetupError(str(exc)) from exc
             (policy.grant if verdict == "allow" else policy.forbid)(kind, pattern)
-    ctx = ToolContext(root, policy, s, client, web=web)
+    ctx = ToolContext(root, policy, s, client, web=web, project=project)
     session, resumed = _session(opts, root, s.model, session_dir)
     agent = Agent(
         s,

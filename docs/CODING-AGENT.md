@@ -106,7 +106,7 @@ Options:
 | `mkdir` | `path` | a folder, with those above it |
 | `delete` | `path`, `recursive` | removes a file, an empty folder, or with `recursive` a folder with all in it |
 | `bash` | `command`, `timeout` | runs in the project root, output and exit code |
-| `search_knowledge` | `query`, `project`, `top_k` | passages from the knowledge base |
+| `search_knowledge` | `query`, `project`, `top_k` | passages from the knowledge base: of the current project, or of the one named, or of all with `project: "*"` |
 | `web_search` | `query`, `max_results` | search results from the internet; the web tools are **off** until you switch them on (§11) |
 | `web_fetch` | `url`, `max_chars`, `offset` | a page or text file from the internet as text, in parts |
 | `download` | `url`, `path`, `sha256`, `overwrite` | saves a file from the internet in the project |
@@ -157,10 +157,23 @@ running yourself outside the agent.
 
 `search_knowledge` asks the gate (`POST /v1/rag/search`); when the gate does
 not answer it reads the local knowledge store directly (if `rag.yaml` enables
-one on this machine). Private passages are included by default because the
-coding models run on local upstreams, and a session that received one is never
-sent to Claude (§6); set `agent.knowledge.include_private: false` if you point
-the agent at anything else.
+one on this machine).
+
+**It searches the project the agent works in** unless the model names another one, or
+`"*"` for all. The first line of the answer says what was searched. When the current
+project is not in the knowledge base, everything is searched and that line says so; when
+nothing is found in it, the answer names `"*"` and the model decides. A git worktree
+counts as its repository, so a cascade, a ladder and `--worktree` search the real
+project; `llm-gate new` and the workers of the MCP tools use the same tool. The agent
+sends the project's folder to your own gate, which knows the indexed folders
+([KNOWLEDGE.md](KNOWLEDGE.md) §4). A gate on another machine has other paths: there the
+name of the repository's folder counts too, if just one indexed project has it.
+`knowledge.scope: all` searches everything by default.
+
+Private passages are included by default because the coding models run on local
+upstreams, and a session that received one is never sent to Claude (§6); set
+`agent.knowledge.include_private: false` if you point the agent at anything
+else.
 
 ## 3. Permissions
 
@@ -692,7 +705,7 @@ file in `/etc/llm-gate/` or `~/.config/llm-gate/` overrides what it lists.
 | `tools.read.max_lines`, `max_chars` | 2000, 120000 | |
 | `tools.grep.max_matches`, `tools.glob.max_files` | 200, 300 | |
 | `tools.move.max_files`, `tools.copy.max_files`, `max_bytes`, `tools.delete.max_files` | 1000, 1000, 50000000, 200 | files and folders in one call, §2 |
-| `knowledge.enabled`, `top_k`, `max_chars`, `include_private` | true, 6, 8000, true | §2 |
+| `knowledge.enabled`, `scope`, `top_k`, `max_chars`, `include_private` | true, `project`, 6, 8000, true | §2; `scope`: `project` or `all` |
 | `web.*` | off | the internet tools, §11 |
 | `worktree.link` | `[]` | §7 |
 | `permissions` | see §3 | the base layer |

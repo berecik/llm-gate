@@ -84,6 +84,9 @@ tools:
 # answer, straight from the local knowledge store (rag.yaml) if there is one.
 knowledge:
   enabled: true
+  # Where it looks when the model names no project: `project` = the one the agent works
+  # in (a worktree counts as its repository), `all` = the whole knowledge base.
+  scope: project
   top_k: 6
   max_chars: 8000
   # The coding models run on local upstreams, so private passages may be shown to

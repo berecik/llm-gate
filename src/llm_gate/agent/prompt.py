@@ -38,9 +38,9 @@ the project.
 Environment: {system}, today is {today}.{git}"""
 
 KNOWLEDGE_LINE = (
-    "- search_knowledge finds passages in the owner's knowledge base (code of other "
-    "projects, documents, earlier decisions); use it when the project itself does "
-    "not answer a question.\n"
+    "- search_knowledge finds passages in the owner's knowledge base (code, documents, "
+    'earlier decisions; project "*" = those of all projects); use it when the files '
+    "here do not answer a question.\n"
 )
 
 

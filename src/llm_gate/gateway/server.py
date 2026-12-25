@@ -323,7 +323,11 @@ class Gateway:
     # -- knowledge for any project -----------------------------------------------------
     def rag_search(self, body: dict[str, Any]) -> dict[str, Any]:
         """``POST /v1/rag/search`` — the knowledge base for any project.
-        Private sources only when ``include_private: true`` is asked for."""
+        Private sources only when ``include_private: true`` is asked for.
+
+        ``project_path`` (and ``project_name``) instead of ``project``: the folder the
+        caller works in. The search is then for its project, else for everything, and
+        ``scope`` in the answer names the projects searched (empty = everything)."""
         if self.knowledge is None:
             raise GatewayError(404, "the knowledge base is off on this host")
         query = body.get("query")
@@ -337,14 +341,25 @@ class Gateway:
             isinstance(sources, list) and all(isinstance(x, str) for x in sources)
         ):
             raise GatewayError(400, "sources must be a list of names")
+        include_private = bool(body.get("include_private", False))
+        filters = _rag_filters(body)
+        folder, name = (_short_text(body, k) for k in ("project_path", "project_name"))
+        scope: list[str] | None = None
+        if folder and "project" not in filters:
+            if not folder.startswith("/"):
+                raise GatewayError(400, "project_path must be an absolute path")
+            scope = self.knowledge.projects_at(folder, name, include_private=include_private)
+            if scope:
+                filters["project"] = scope
         hits = self.knowledge.search(
             query,
             top_k=top_k,
             sources=sources or None,
-            include_private=bool(body.get("include_private", False)),
-            **_rag_filters(body),
+            include_private=include_private,
+            **filters,
         )
-        return {"object": "list", "data": [h.as_dict() for h in hits]}
+        told = {} if scope is None else {"scope": scope}
+        return {"object": "list", "data": [h.as_dict() for h in hits], **told}
 
     # -- MCP ---------------------------------------------------------------------------
     def mcp(self, msg: Any) -> dict[str, Any] | None:
@@ -517,6 +532,15 @@ def _rag_filters(body: dict[str, Any]) -> dict[str, Any]:
             raise GatewayError(400, f"{name} must be a string or a list of strings")
         out[name] = v
     return out
+
+
+def _short_text(body: dict[str, Any], key: str) -> str:
+    v = body.get(key)
+    if v is None:
+        return ""
+    if not isinstance(v, str) or len(v) > 4096:
+        raise GatewayError(400, f"{key} must be a string of at most 4096 characters")
+    return v
 
 
 def _rpc_result(rid: Any, result: dict[str, Any]) -> dict[str, Any]:

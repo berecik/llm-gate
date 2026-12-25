@@ -28,9 +28,11 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from llm_gate.agent.childenv import SECRET_ENV, child_env, is_secret_var
 from llm_gate.agent.client import ChatClient, GateError
+from llm_gate.agent.gitplaces import main_checkout
 from llm_gate.agent.gitrun import run_git
 from llm_gate.agent.newfile import new_file
 from llm_gate.agent.permissions import KEPT, Decision, Policy, path_matches, tree, worst
@@ -38,6 +40,7 @@ from llm_gate.agent.procgroup import drain, start_group, stop_group
 from llm_gate.agent.searches import TooMany
 from llm_gate.agent.settings import Settings
 from llm_gate.knowledge.secrets import is_forbidden
+from llm_gate.mesh import own_address
 
 if TYPE_CHECKING:
     from llm_gate.agent.webtools import Web
@@ -149,6 +152,8 @@ class ToolContext:
     web: Web | None = None  # the internet tools (webtools.py), None = off
     # what git changed although no tool may: the run then ends with a refusal
     broken_rules: str = ""
+    # the real project, when ``root`` is a worktree made for a run
+    project: Path | None = None
 
 
 class ToolError(Exception):
@@ -978,6 +983,8 @@ def _check_bash(args: dict[str, Any], ctx: ToolContext) -> Decision:
 
 # -- knowledge -------------------------------------------------------------------------
 
+EVERYWHERE = "*"  # as the project of a search: all of them
+
 
 def _knowledge(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     query = args.get("query")
@@ -997,35 +1004,65 @@ def default_knowledge_search(ctx: ToolContext) -> Callable[[str, str, int], str]
     include_private = bool(kcfg.get("include_private", True))
     max_chars = int(kcfg.get("max_chars", 8000))
 
+    scoped = str(kcfg.get("scope", "project")) == "project"
+
     def search(query: str, project: str, top_k: int) -> str:
+        project = project.strip()
         body: dict[str, Any] = {"query": query, "top_k": top_k, "include_private": include_private}
-        if project:
+        folder, name = Path(), ""
+        if project and project != EVERYWHERE:
             body["project"] = project
-        hits: list[dict[str, Any]] | None = None
+        elif scoped and not project:
+            folder, name = main_checkout(ctx.project or ctx.root)
+            body["project_path"] = str(folder)
+        found: dict[str, Any] | None = None
         why = ""
         if ctx.client is not None:
+            asked = dict(body)
+            if "project_path" in body and not _on_this_machine(ctx.client):
+                asked["project_name"] = name  # its paths may be other ones
             try:
-                got = ctx.client.post_json("/v1/rag/search", body)
-                hits = list(got.get("data") or []) if isinstance(got, dict) else []
+                got = ctx.client.post_json("/v1/rag/search", asked)
+                found = got if isinstance(got, dict) else {}
             except GateError as exc:
                 why = str(exc)
-        if hits is None:
-            hits = _local_search(query, project, top_k, include_private)
-            if hits is None:
+        if found is None:
+            found = _local_search(body)
+            if found is None:
                 raise ToolError(
                     f"the knowledge base is not reachable ({why or 'no gate'}) and there is "
                     "no local store; search the files with grep instead"
                 )
+        hits: list[dict[str, Any]] = list(found.get("data") or [])
         if any(h.get("private") is not False for h in hits):
             ctx.private_seen = True
-        return render_hits(hits, max_chars)
+        wide = False
+        if "project" in body:
+            head = f"Searched project {project}."
+        elif "project_path" not in body:
+            wide, head = True, "Searched all projects."
+        elif scope := found.get("scope"):
+            head = f"Searched the current project ({', '.join(map(str, scope))})."
+        elif scope is None:  # a gate from before `project_path`
+            wide, head = True, "The gate cannot tell the current project; searched all projects."
+        else:
+            wide = True
+            seen = "" if include_private else ", or only with private passages"
+            head = f"Project {name} is not in the knowledge base{seen}; searched all projects."
+        text = render_hits(hits, max_chars)
+        if not hits and not wide:
+            text += f'; project "{EVERYWHERE}" searches all projects'
+        return f"{head}\n{text}"
 
     return search
 
 
-def _local_search(
-    query: str, project: str, top_k: int, include_private: bool
-) -> list[dict[str, Any]] | None:
+def _on_this_machine(client: ChatClient) -> bool:
+    return own_address(urlsplit(client.base_url).hostname or "")
+
+
+def _local_search(body: dict[str, Any]) -> dict[str, Any] | None:
+    """What the gate would answer, from the store of this machine; ``None`` = it has none."""
     try:
         from llm_gate.config import load
 
@@ -1036,14 +1073,18 @@ def _local_search(
         k = Knowledge()
         if not (k.root / "rag.db").exists():
             return None
+        private = bool(body["include_private"])
+        project, scope = body.get("project"), None
+        if "project_path" in body:
+            scope = k.projects_at(body["project_path"], include_private=private)
         hits = k.search(
-            query,
-            top_k=top_k,
-            include_private=include_private,
-            project=project or None,
+            body["query"],
+            top_k=body["top_k"],
+            include_private=private,
+            project=project or scope or None,
             caller="agent",
         )
-        return [h.as_dict() for h in hits]
+        return {"data": [h.as_dict() for h in hits], "scope": scope}
     except Exception:  # noqa: BLE001 — no local store is a normal state
         return None
 
@@ -1114,7 +1155,9 @@ _I = {"type": "integer"}
 _B = {"type": "boolean"}
 
 
-def all_tools(*, knowledge: bool = True, web: Web | None = None) -> dict[str, Tool]:
+def all_tools(
+    *, knowledge: bool = True, web: Web | None = None, scope: str = "project"
+) -> dict[str, Tool]:
     tools = [
         Tool(
             "read",
@@ -1253,10 +1296,15 @@ def all_tools(*, knowledge: bool = True, web: Web | None = None) -> dict[str, To
             Tool(
                 "search_knowledge",
                 "Search the owner's knowledge base (code, docs, past decisions) "
-                "for passages relevant to a question.",
+                "for passages relevant to a question. "
+                + (
+                    "Searches the project you work in unless you say otherwise."
+                    if scope == "project"
+                    else "Searches all projects unless you say otherwise."
+                ),
                 {
                     "query": _S,
-                    "project": {**_S, "description": "limit to one project (optional)"},
+                    "project": {**_S, "description": f'a project name, or "{EVERYWHERE}" for all'},
                     "top_k": _I,
                 },
                 ["query"],
