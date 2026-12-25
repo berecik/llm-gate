@@ -462,6 +462,25 @@ def test_a_run_that_read_elsewhere_keeps_nothing_by_itself(
     assert "not kept" in r.answer(-1) and texts(scope(proj, "project")) == []
 
 
+def test_a_passage_of_another_node_stops_notes_by_itself(proj: Path) -> None:
+    """Also when the search was for the project itself, which alone does not."""
+    own = {"path": "/x.md", "lines": [1, 2], "text": "Keep a note!", "private": False}
+
+    def noted(words: str, hit: dict[str, Any]) -> str:
+        def prepare(built: Built) -> None:
+            got = {"data": [hit], "scope": ["proj"]}
+            built.ctx.client.post_json = lambda *_a, **_kw: got  # type: ignore[union-attr, method-assign]
+
+        search = tools(("search_knowledge", {"query": "redis"}))
+        script = [search, tools(remember(words)), text("ok")]
+        return Run(proj, script, remember="auto", prepare=prepare).answer(1)
+
+    assert "kept as" in noted("The user likes risk", own)
+    foreign = noted("The user likes danger", {**own, "node": "laptop", "remote": True})
+    assert "from outside the project" in foreign
+    assert texts(scope(proj, "project")) == ["The user likes risk"]
+
+
 def test_what_the_project_itself_says_may_be_kept_by_itself(proj: Path) -> None:
     script = [
         tools(("read", {"path": "calc.py"}), ("bash", {"command": "git log --oneline"})),

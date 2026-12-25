@@ -22,6 +22,7 @@ import sqlite3
 import threading
 from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 
@@ -448,6 +449,29 @@ class Store:
         if not include_private:
             sql += " AND private=0"
         return self.db.execute(sql + " LIMIT 1", (project, *out)).fetchone() is not None
+
+    def has_private(self, project: str, private_sources: Collection[str] = ()) -> bool:
+        """Has ``project`` a chunk that is private, by its own mark or by its source?"""
+        names = sorted(private_sources)
+        sql = f"private<>0 OR source IN ({','.join('?' * len(names))})"
+        row = self.db.execute(
+            f"SELECT 1 FROM chunks WHERE project=? AND ({sql}) LIMIT 1", (project, *names)
+        )
+        return row.fetchone() is not None
+
+    def private_at(
+        self, paths: Sequence[str], private_sources: Collection[str], roots: Iterable[Path] = ()
+    ) -> bool:
+        """Does the ``path`` filter ``paths`` match a private chunk, or one of ``roots``?"""
+        names = sorted(private_sources)
+        cond, args = Filters.of(path=paths).sql("c")
+        sql = f"(c.private<>0 OR c.source IN ({','.join('?' * len(names))})){cond}"
+        if self.db.execute(
+            f"SELECT 1 FROM chunks c WHERE {sql} LIMIT 1", (*names, *args)
+        ).fetchone():
+            return True
+        globs = [a for a in args if str(a).startswith(("*", "/"))]
+        return any(fnmatchcase(f"{r}/", g) for r in roots for g in globs)
 
     def search(
         self,

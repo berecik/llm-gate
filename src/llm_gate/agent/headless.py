@@ -208,7 +208,7 @@ def build(
     if root.resolve() in (notes := memory_dir().resolve()).parents:
         for kind in ("read", "write"):
             policy.forbid(kind, f"{notes}/**")
-    ctx = ToolContext(root, policy, s, client, web=web, project=project)
+    ctx = ToolContext(root, policy, s, client, web=web, project=project, privacy=privacy)
     session, resumed = _session(opts, root, s.model, session_dir)
     cloud = cloud and _cloud_allowed(project or root, root, s)
     memory = None

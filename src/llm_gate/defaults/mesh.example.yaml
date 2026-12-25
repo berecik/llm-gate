@@ -5,13 +5,15 @@
 #
 # Categories:
 #   llm    chat models. kind: openai (an OpenAI-compatible server: llama-server,
-#          vLLM, mlx_lm.server, another llm-gate) or ollama. Usable as a routing
-#          backend by name, and as a coding-model upstream (kind: openai only).
+#          vLLM, mlx_lm.server), ollama, or gate (another llm-gate, with a token of
+#          kind peer from it: docs/CLIENTS.md §5). Usable as a routing
+#          backend by name, and as a coding-model upstream (not ollama).
 #   embed  embedding workers of the compute pool (kind: ollama, model bge-m3).
 #
-# Attributes: url, fallback_urls (tried in order), model (the served alias),
+# Attributes: url, fallback_urls (more addresses of the same machine, tried in order), model (the served alias),
 # token_env (the environment variable holding a bearer token), cloud: true
-# (refused as a coding upstream), when (embed: always | idle | night |
+# (refused as a coding upstream), private: true (only for kind: gate: that machine is
+# yours and may see private material; without it nothing private goes there), when (embed: always | idle | night |
 # reachable; idle and night only for a worker on the machine that runs the index,
 # named by `self:` or known by its address), slot (a name for the GPU it runs on, the same for every server on
 # that GPU: big jobs take turns, docs/SLOTS.md).
@@ -44,6 +46,13 @@ nodes:
           url: "http://198.51.100.2:12000"          # a direct cable first
           fallback_urls: ["http://192.0.2.20:12000"] # then the LAN / VPN address
           model: coder-big
+        # laptop-gate:                              # its gateway, instead of its server
+        #   kind: gate
+        #   url: "http://192.0.2.20:18100"          # without /v1
+        #   model: gate-code                        # the name there
+        #   token_env: LAPTOP_GATE_TOKEN
+        #   private: true
+        #   when: reachable
       embed:
         laptop-bge-m3:
           kind: ollama

@@ -24,7 +24,8 @@ remove the client and add it anew.
 | `--notices-per-hour N` | 4 | notices and questions together, at most 60; 0 = none. For the doors `notify` and `ask`, see §2 |
 | `--from CIDR…` | anywhere | addresses or networks, on top of `gateway.allow_from` |
 | `--expires DATE` | never | the last day it works |
-| `--kind client\|peer` | `client` | `peer` = another gateway. Only stored and shown for now |
+| `--kind client\|peer` | `client` | `peer` = another gateway, see §5 |
+| `--peers` | off | its requests may go on to other gateways, on this gateway's account there, see §5 |
 
 | Command | |
 |---|---|
@@ -56,6 +57,7 @@ clients:
     notices_per_hour: 4
     expires: 2030-12-31
     disabled: false
+    peers: false
 ```
 
 It is layered like every configuration file ([CONFIGURATION.md](CONFIGURATION.md) §1): an
@@ -97,9 +99,11 @@ not among its models.
 * a tool that runs commands or reads files on the gateway's machine (`local_generate`,
   `local_fix`, `local_prepare`);
 * a paid model. The cloud backends of a chain are skipped, `cloud_fallback` and
-  `gateway.cloud_models` are closed, and `X-LLM-Gate-Cloud` is ignored. There is no key to
-  change that;
-* the name or address of a model server from the gateway: no `X-LLM-Gate-Upstream`, no `x_engine`,
+  `gateway.cloud_models` are closed. There is no key to change that;
+* another gateway that is not marked `private: true`, or a search on another node, unless its
+  entry has `peers: true` and the request itself says that it may (§5);
+* the name or address of a model server from the gateway (a passage found on another node
+  does carry the name of that node): no `X-LLM-Gate-Upstream`, no `x_engine`,
   and when none answers only `no model server answered`. The log has the details. What a model
   server writes into its own answer (its `model` field, the text of an error) goes through.
 
@@ -114,9 +118,13 @@ here: a glob such as `*` includes it. List names if you have one.
 | 403 | another address than `from` | `from` |
 | 403 | a door it does not have | `door` |
 | 404 | a route that belongs to no door | `door` |
+| 400 | a client that sends `X-LLM-Gate-Hop`; so do your own tokens (not in the ledger) | `hop` |
+| 403 | a peer that does not send it (§5) | `hop` |
 | 403 | a model it does not have; the answer names those it has | `model` |
 | 429 with `Retry-After` (seconds to the next local midnight) | a daily limit is reached | `limit` |
 | 503 | it has a daily limit and the ledger cannot be read or written | – |
+
+Each of these answers has the word in the header `X-LLM-Gate-Refused` too.
 
 An MCP tool it may not use is an MCP error with status 200 (`tool`).
 
@@ -167,7 +175,91 @@ curl -s $LLM_GATE_URL/v1/models -H "Authorization: Bearer $LLM_GATE_TOKEN"
   goes as `x-api-key` or as `Bearer`.
 * **Any OpenAI client**: base URL `http://gpu-box:18100/v1`, API key = the token.
 
-## 5. What it does not protect against
+## 5. Another gateway: `--kind peer`
+
+Two machines with a gateway each can use each other's models and knowledge. Nothing is
+discovered: each side lists the other by hand. Step by step: [OPERATIONS.md](OPERATIONS.md) §8.
+
+* **The side that gives** (B) makes a client of kind `peer`. All of this page holds for it:
+  models, doors, limits, the ledger, nothing private and nothing paid.
+* **The side that asks** (A) has B in its `mesh.yaml` as an `llm` resource:
+
+  ```yaml
+  nodes:
+    laptop:
+      host: 192.0.2.20
+      resources:
+        llm:
+          laptop-gate:
+            kind: gate
+            url: "http://192.0.2.20:18100"      # without /v1; fallback_urls as usual
+            token_env: LAPTOP_GATE_TOKEN        # the variable with B's token
+            model: gate-code                    # the name at B; left out = the name here
+            private: true                       # only if B is yours: see below
+  ```
+
+  Then it is named like a model server: in `upstreams` of a coding model, in a chain of
+  `routing.tasks` (`model` is needed there), and in `rag.yaml peers` for the knowledge search
+  ([KNOWLEDGE.md](KNOWLEDGE.md) §5). For two models of B make two resources.
+
+**The header `X-LLM-Gate-Hop`** is on every request that a gateway sends to a `kind: gate`.
+A token of kind `peer` works only with it, and every other token (yours, and those of kind
+`client`) is refused with it. So a token taken from A's settings is no use in an ordinary
+program, though whoever has it can write the header too: it is no protection against theft.
+
+**No request goes further than one gateway.** What came from a peer is answered by B's own
+model servers and B's own index. When the only way would be a third gateway (or A again), B
+answers 503 and says so. `GET /v1/models` lists such a model all the same.
+This holds for `kind: gate` alone. A gateway entered as `kind: openai`, with a token of kind
+`client`, still works as before: A takes it for a model server of yours, which may see private
+material, and two that name each other so can loop.
+
+**What A sends to B.** The request and B's token. Nothing of the caller's own headers: no
+token, no cookie, no `X-LLM-Gate-Cloud`. The fields `user`, `metadata` and `safety_identifier`
+of the request are left out. The full rule is in [PRIVACY.md](PRIVACY.md) §2.
+
+**Who may use B through A.** B counts all of it as A's, so a client of A spends A's allowance
+at B. When B is marked `private: true` at A, it is one of your servers: whoever may use the
+model at A gets it. When it is not:
+
+| Caller of A | A coding model (`code_models`) | A conversation model (a chain of `routing.tasks`) |
+|---|---|---|
+| `LLM_GATE_TOKEN` | with `X-LLM-Gate-Cloud: allow` | without the header, or with `allow`: that you put B into the chain is the word |
+| the shareable token | with `allow` | with `allow` |
+| a client | with `allow`, and `peers: true` in its entry | the same |
+| the Ollama port | – | like `LLM_GATE_TOKEN` from an address in `private_from`, else with `allow` |
+
+Any other value of the header, such as `never`, keeps a request of every caller on your
+machines: model servers and gateways with `private: true`. For the conversation models that
+closes the paid backends of the chain too. What is private stays there whatever the header
+says. `peers: true` is also what a client needs for its searches to go to other nodes
+([KNOWLEDGE.md](KNOWLEDGE.md) §5). In the entry of a `peer` it does nothing.
+
+**Passages.** A decides about them and sends the plain name of the model, never `NAME+rag`. B
+adds none to a request that a gateway sent, whatever its model's `rag` says. So a client of A
+without the door `rag` gets nothing from the knowledge base of either.
+
+**When B says no** (401, 403, 404, 429, 5xx, or any answer with `X-LLM-Gate-Refused`), A takes the
+next upstream for this request. After 401, 403 and 429, which are about A's token, A does not ask
+B for that model for as long as `Retry-After` says (1 s to 5 minutes; without it `down_ttl_s`,
+for a conversation model 30 s). Any other error counts for the one request only. A gateway has
+no answer of its own for "a game is running": B's model
+server is stopped or refuses then, which B passes on as 503. The caller of A hears B's reason only
+with your own tokens. Other errors, such as a request that is too long, go to the caller.
+
+**What A takes from B** has bounds: 64 MB for an answer (8 MB for a conversation model), 2 MB for
+a line of a stream. B's token counts go into the ledger of a client of A only as far as they are
+near A's own estimate (a token per 3 characters): at least a quarter of it, at most four times
+of it and 200 more. A count that was changed is marked as estimated.
+
+B's requests from A count as a person's for its GPU slots, also when a job on A made them.
+
+A model with `private_weights` at B must have that mark at A as well, or A does not take its
+answers. The conversation models never take them. B says it for its conversation models as
+well, in the answer and in `/v1/models` (there when any server of the chain has such a model).
+`llm-gate health` says which mark is missing.
+
+## 6. What it does not protect against
 
 * **A token is a password.** Whoever has it is the client. `from` helps against a token that
   leaks, not against one used on the right machine.

@@ -52,6 +52,7 @@ from llm_gate.gateway.passthrough import (
     code_models_from_config,
     knowledge_context,
 )
+from llm_gate.gateway.peers import LOCAL_NODE, PeerSearch
 from llm_gate.gateway.server import (
     CODE_HEADER,
     CODE_MAX_CHARS,
@@ -141,9 +142,12 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001 — the gateway runs without it
         log.warning("knowledge base unavailable: %s", exc)
     lang = str(cfg.get("language", "pl"))
+    peers, node = _peers(knowledge)
     gateway = Gateway(
         ModelRouter(),
         knowledge,
+        peers=peers,
+        node=node,
         knowledge_header=msg("prompts.knowledge_context.header", lang),
         code=_code_models(cfg, knowledge, reserved=list(served)),
         models=served,
@@ -207,6 +211,21 @@ def main(argv: list[str] | None = None) -> int:
 def _token(which: str) -> str:
     """``LLM_GATE_TOKEN_PREVIOUS`` / ``LLM_GATE_TOKEN_SHAREABLE`` (optional)."""
     return env.get_str(f"TOKEN_{which}", legacy=f"BLAZEN_GATEWAY_TOKEN_{which}").strip()
+
+
+def _peers(knowledge: Any) -> tuple[PeerSearch | None, str]:
+    """The other gateways of ``rag.yaml peers``, and the name of this node."""
+    if knowledge is None:
+        return None, LOCAL_NODE
+    try:
+        from llm_gate.mesh import Mesh
+
+        mesh = Mesh.load()
+        node = str(mesh.self_node or LOCAL_NODE)
+        return PeerSearch.from_config(load("rag"), mesh), node
+    except Exception as exc:  # noqa: BLE001 — a search of this node alone still works
+        log.error("gateway: rag.yaml peers cannot be used (%s): no other node is searched", exc)
+        return None, LOCAL_NODE
 
 
 def _code_models(cfg: dict[str, Any], knowledge: Any, *, reserved: list[str]) -> Passthrough | None:

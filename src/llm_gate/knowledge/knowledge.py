@@ -40,6 +40,7 @@ from llm_gate.knowledge.secrets import redact
 from llm_gate.knowledge.sources import (
     SizeSkips,
     Source,
+    folders_of,
     iter_files,
     load_sources,
     projects_containing,
@@ -432,6 +433,34 @@ class Knowledge:
         except ValueError:  # a null character, or half of a surrogate pair
             return []
         return same if len(same) == 1 else []
+
+    def standing(self, project: str) -> str:
+        """``private`` when any passage of ``project`` is, whatever the case of its letters,
+        ``shareable`` when it has others only, ``""`` when it is not known here."""
+        same = [p for p in self.store.project_names() if p.casefold() == project.casefold()]
+        if any(self.store.has_private(p, self.private_sources()) for p in same):
+            return "private"
+        known = self.store.has_project(project, hidden_sources=self._hidden_sources())
+        return "shareable" if known else ""
+
+    def folders_of(self, project: str) -> list[Path]:
+        """The folders on this machine that are ``project``."""
+        return folders_of(self.sources, project)
+
+    def private_at(self, paths: Sequence[str]) -> bool:
+        """Does the ``path`` filter of a search match anything private?"""
+        roots = [r for s in self.sources if s.private for r in s.roots]
+        return self.store.private_at(paths, self.private_sources(), roots)
+
+    def in_private_source(self, folder: str | Path) -> bool:
+        """Is ``folder`` in a private source, by the source whose folder is the nearest above
+        it, or is one inside it? Sources that are switched off count."""
+        at = Path(os.path.realpath(folder))
+        tops = [(Path(os.path.realpath(r)), s.private) for s in self.sources for r in s.roots]
+        if any(private and at in top.parents for top, private in tops):
+            return True
+        above = [(len(t.parts), private) for t, private in tops if t == at or t in at.parents]
+        return bool(above) and max(above)[1]  # of two alike the private one
 
     def search(
         self,

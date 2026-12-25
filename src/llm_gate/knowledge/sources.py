@@ -141,6 +141,22 @@ def projects_containing(sources: Iterable[Source], path: str | Path) -> list[str
     return names
 
 
+def folders_of(sources: Iterable[Source], project: str) -> list[Path]:
+    """The folders on this machine that the sources know as ``project``."""
+    out: list[Path] = []
+    for src in sources:
+        if not src.enabled or not src.project_from:
+            continue
+        for root in src.roots:
+            if src.project_from != "children":
+                found = root if src.project_of(root, "") == project else None
+            else:
+                found = root / project if "/" not in project and project not in ("", "..") else None
+            if found is not None and found.is_dir() and found not in out:
+                out.append(found)
+    return out
+
+
 @dataclass
 class SizeSkips:
     """Files of a source left out for size during one walk (reported once per

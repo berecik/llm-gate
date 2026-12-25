@@ -147,7 +147,8 @@ one, *shareable* is `LLM_GATE_TOKEN_SHAREABLE`, a *client* has a token of
 **The doors on 18100.** Each needs one of the tokens, as `Authorization: Bearer` or
 `x-api-key` (`gateway/server.py`, `Handler._authorized`). The table is about your two tokens.
 A client has the doors, models and addresses of its entry and nothing private, paid or that
-runs here (`gateway/clients.py`); by default there is none.
+runs here (`gateway/clients.py`); by default there is none. A client of kind `peer` is another
+gateway, and what it asks is never sent on to a third (§8).
 
 | Door | By default | Private passages | Decided in |
 |---|---|---|---|
@@ -171,6 +172,7 @@ requests from web pages get 403 (`server.py` `make_ollama_handler`, `web_page`).
 
 | | Who may reach it |
 |---|---|
+| other gateways (`kind: gate` in `mesh.yaml`) | this one only connects to them, with the token they gave it; what may go there: [PRIVACY.md](PRIVACY.md) §2 |
 | the model servers in `mesh.yaml` | their own setting. llm-gate only connects to them; an Ollama or llama-server on `0.0.0.0` is open to your network whatever this page says |
 | slots, notice spool | your user: files in `$XDG_RUNTIME_DIR/llm-gate` |
 | `llm-gate health`, the index, the ladder | open no port (`health.py` only sends requests) |
@@ -328,8 +330,13 @@ looks at another state directory. "Log" is
 | `WARN listen … NO token, allow_from is empty` | whoever reaches the Ollama door may use the models, paid ones included | `gateway.allow_from`; a narrower `gateway.listen` (§3) |
 | `WARN files …` | the `token_file`, `gate.env`, `agent.env` or the state directory is open to group or others | the `chmod` it names |
 | `WARN clients … open to other users` | others can read `clients.yaml`: the hashes and who may do what | `chmod 600` |
-| `WARN clients … the Ollama port is on` | that port asks for no token, so no limit of a client holds there | `gateway.ollama.enabled: false`, or `gateway.allow_from` ([CLIENTS.md](CLIENTS.md) §5) |
+| `WARN clients … the Ollama port is on` | that port asks for no token, so no limit of a client holds there | `gateway.ollama.enabled: false`, or `gateway.allow_from` ([CLIENTS.md](CLIENTS.md) §6) |
 | `FAIL clients … no client token is accepted` | `clients.yaml` has a mistake; the gateway would not start with it | the key or line it names |
+| `WARN peers … no token for it` | the mesh entry has no `token_env`, or the variable is not set in health's environment | the variable in `gate.env`; run health with it set |
+| `WARN peers … refuses our token` / `HTTP 400` | the token is wrong, revoked or bound to another address, or it is not of kind `peer` there | `llm-gate clients` on that machine (§8) |
+| `WARN peers … does not offer us` | the `model` of the mesh entry is not among the models of our token there | `--models` there, or `model` here |
+| `WARN peers … plain http to a public address` | the token and what is asked cross the internet unencrypted. An address of this machine, a private network or a tailnet (100.64.0.0/10) is fine | `https`, or the address in your VPN |
+| `WARN peers … has private_weights there` | its answers are refused until our model is marked too | `private_weights: true` ([PRIVACY.md](PRIVACY.md) §2) |
 | `clients … disabled`, `expired` | information, never a warning | `llm-gate clients remove NAME` when you no longer need the record |
 | `privacy …` | how many projects have a class. `WARN`: a manifest you use is missing or has damaged lines, or the registry cannot be read (then what could go to Claude stays local). `FAIL`: the manifest cannot be read. A lost class counts as `unknown`, which may go to Claude unless `cascade.privacy.local_only` names it | restore the files (§4) before any cascade or ladder runs |
 | `slots NAME held by …` | information, never a warning | after a crash the slot is free within two minutes |
@@ -337,3 +344,49 @@ looks at another state directory. "Log" is
 
 Units with other names are looked at only when `health.units` lists them. When each
 timer fires next: `systemctl --user list-timers 'llm-gate*'`.
+
+## 8. Two gateways that use each other
+
+A asks, B gives. For both directions do it twice. What the parts mean: [CLIENTS.md](CLIENTS.md) §5.
+
+1. **On B**: it must listen on an address that A reaches (`gateway.listen`, §3), and
+   `gateway.allow_from`, if set, must have A. Then make the token:
+
+   ```sh
+   llm-gate clients add node-a --kind peer --models gate-code --doors chat,messages,rag \
+     --from 192.0.2.10
+   ```
+
+   `rag` lets A search B's shareable passages. A sends model requests to `chat` only. No restart.
+2. **On A**, the token into `gate.env` (mode 600), under a name of your choice:
+   `GPU_BOX_GATE_TOKEN=lgc_…`
+3. **On A**, in `mesh.yaml`:
+
+   ```yaml
+   self: laptop                  # the name that passages of this node carry
+   nodes:
+     gpu-box:
+       host: 192.0.2.11
+       resources:
+         llm:
+           gpu-box-gate:
+             kind: gate
+             url: "http://192.0.2.11:18100"
+             token_env: GPU_BOX_GATE_TOKEN
+             model: gate-code
+             private: true       # only when B is yours and may see private material
+   ```
+   `fallback_urls` may list more addresses, **all of the same machine**: they get the same token.
+   `llm-gate health` sends it to the first one that answers, and so does the gateway.
+4. **On A**, use it: `gateway.code_models.gate-code.upstreams: [laptop-coder, gpu-box-gate]` in
+   `llm.yaml`, and `peers: [gpu-box-gate]` in `rag.yaml`. A client of A needs `peers: true` in its entry
+   (`llm-gate clients add … --peers`) for searches there, and for models when B is not `private`.
+5. Restart A's gateway (these files and the environment are read at the start), then look, with
+   the variables of `gate.env` set:
+
+   ```text
+   OK    peers    gpu-box-gate up, offers gate-code (may see private)
+   ```
+
+To end it: `llm-gate clients revoke node-a` on B counts at the next request. On B,
+`llm-gate clients usage node-a` shows what A used. A new token: §6.

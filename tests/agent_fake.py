@@ -49,6 +49,7 @@ class FakeModel:
         self.rag_bodies: list[dict[str, Any]] = []
         self.rag_status = 200
         self.rag_scope: list[str] | None = ["demo"]  # None = a gate that does not know scopes
+        self.rag_peers: list[dict[str, Any]] = []  # how other nodes answered
         self.rag_hits: list[dict[str, Any]] = [
             {
                 "project": "demo",
@@ -97,6 +98,8 @@ class FakeModel:
                         told = {"scope": state.rag_scope} if "project_path" in body else {}
                         if state.rag_scope is None:
                             told = {}
+                        if state.rag_peers:
+                            told["peers"] = state.rag_peers
                         self._send(200, {"object": "list", "data": state.rag_hits, **told})
                     return
                 if self.path == "/v1/notify":

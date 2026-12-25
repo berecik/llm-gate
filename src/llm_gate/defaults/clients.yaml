@@ -8,7 +8,7 @@
 # clients:
 #   tablet:
 #     token_sha256: <64 hex digits>
-#     kind: client             # client | peer (a peer is only stored and shown for now)
+#     kind: client             # client | peer (peer = another gateway)
 #     models: [gate-chat, "gate-code*"]   # names or globs; empty = none
 #     doors: [chat, messages]  # of chat, messages, rag, notify, ask, mcp
 #     from: [192.168.1.0/24]   # addresses or networks; empty = whatever allow_from lets in
@@ -17,6 +17,7 @@
 #     notices_per_hour: 4      # notices and questions, at most 60; 0 = none
 #     expires: 2030-12-31      # the last day it works; leave out = never
 #     disabled: false
+#     peers: false             # true = its requests may go on to other gateways
 
 version: 1
 clients: {}

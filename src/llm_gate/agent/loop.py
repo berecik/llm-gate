@@ -220,6 +220,7 @@ class Agent:
         if session is not None:
             ctx.private_material = session.private_material(ctx.root)
             ctx.outside = session.outside(ctx.root)
+        ctx.may_leave = lambda: not self.private
         self.private_notes = False  # did the system prompt get private notes (memory_run.py)?
         self.cloud_answers = 0
         self._logged = 0  # messages already written to the session

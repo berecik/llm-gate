@@ -180,6 +180,10 @@ sends the project's folder to your own gate, which knows the indexed folders
 name of the repository's folder counts too, if just one indexed project has it.
 `knowledge.scope: all` searches everything by default.
 
+With other nodes configured at the gate (`rag.yaml peers`), their passages come with the name of the
+node, between marks, and count as text from outside the project. They are asked only with
+`include_private: false` and in a project that Claude may see (§6) ([KNOWLEDGE.md](KNOWLEDGE.md) §5).
+
 Private passages are included by default because the coding models run on local
 upstreams, and a session that received one is never sent to Claude (§6); set
 `agent.knowledge.include_private: false` if you point the agent at anything

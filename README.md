@@ -83,6 +83,10 @@ product: one maintainer, no stability promises yet.
 * **Tokens for other machines.** `llm-gate clients add NAME` makes a token that opens only
   the doors and models you list, with daily limits, and never private passages, paid models
   or tools on the gateway's machine. See [docs/CLIENTS.md](docs/CLIENTS.md).
+* **Gateways that share.** Two machines with a gateway each can use each other's models and
+  search each other's shareable knowledge. Both sides are listed by hand, nothing private goes to a
+  machine you did not mark as yours, and a request goes one gateway far. See
+  [docs/CLIENTS.md](docs/CLIENTS.md) §5.
 * **Notices and questions.** Agents and scripts can `notify_owner` and
   `ask_owner` (MCP or HTTP). llm-gate writes them to a spool directory that a
   voice assistant or any other program can speak; answers come back by voice
@@ -187,7 +191,7 @@ read. Hardened example units, backup and upgrades:
 * [docs/SLOTS.md](docs/SLOTS.md) — `llm-gate slot`: one big job at a time on a GPU
 * [docs/OPERATIONS.md](docs/OPERATIONS.md) — installing, systemd units, who can reach what, backup and restore, upgrades, token rotation
 * [docs/PRIVACY.md](docs/PRIVACY.md) — what may go where
-* [docs/CLIENTS.md](docs/CLIENTS.md) — `llm-gate clients`: a token for each machine or person, with limits
+* [docs/CLIENTS.md](docs/CLIENTS.md) — `llm-gate clients`: a token for each machine, person or other gateway, with limits
 * [docs/OWNER-NOTICES.md](docs/OWNER-NOTICES.md) — notices, questions and the spool interface
 * [docs/MIGRATING.md](docs/MIGRATING.md) — compatibility with the earlier embedded version
 * [docs/ROADMAP.md](docs/ROADMAP.md) — what is planned

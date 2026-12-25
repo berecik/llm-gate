@@ -40,13 +40,14 @@ from urllib.parse import urlsplit
 
 from llm_gate import env
 from llm_gate.config import PACKAGE_DEFAULTS, default_roots, files_of, load
-from llm_gate.net import refuse_redirects
+from llm_gate.net import NetSet, refuse_redirects
 from llm_gate.paths import state_root
 from llm_gate.slots import Slots, configured
 
 OK, WARN, FAIL, OFF = "ok", "warn", "fail", "off"
 PROBE_TIMEOUT_S = 3.0
 _LOOPBACK = {"127.0.0.1", "::1", "localhost"}
+_TAILNET = NetSet(["100.64.0.0/10"])
 
 
 @dataclass(frozen=True)
@@ -79,6 +80,37 @@ def tcp_open(host: str, port: int, timeout: float = PROBE_TIMEOUT_S) -> bool:
             return True
     except OSError:
         return False
+
+
+def gate_offer(url: str, token: str) -> tuple[int, list[str], frozenset[str]]:
+    """What another gateway says to our token: the HTTP status (0 = no answer), the models
+    it lets us use, and which of them are tuned on private material."""
+    from llm_gate.agent.gate import probe
+    from llm_gate.gateway.logtext import shown
+
+    got = probe(url, token, PROBE_TIMEOUT_S, hop=True)
+    # Another machine wrote these names, and they go to a terminal.
+    return got.status, [shown(n) for n in got.names or []], got.private
+
+
+def in_the_open(url: str) -> bool:
+    """Would a token for ``url`` cross the internet unencrypted: plain http to an address that
+    is not of this machine, a private network or a tailnet (100.64.0.0/10)? A name counts by
+    what it stands for; one that is not known now says nothing."""
+    at = urlsplit(url)
+    if at.scheme != "http" or not at.hostname:
+        return False
+    try:
+        found = {str(i[4][0]).split("%")[0] for i in socket.getaddrinfo(at.hostname, None)}
+    except (OSError, UnicodeError):
+        return False
+    return any(not _near(ipaddress.ip_address(a)) for a in found)
+
+
+def _near(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return ip.is_loopback or ip.is_link_local or ip.is_private or str(ip) in _TAILNET
 
 
 def _run(argv: list[str]) -> str:
@@ -148,6 +180,7 @@ class Health:
         token: str = "",
         probe: Callable[..., int] = http_status,
         connect: Callable[[str, int], bool] = tcp_open,
+        offer: Callable[[str, str], tuple[int, list[str], frozenset[str]]] = gate_offer,
         run: Callable[[list[str]], str] = _run,
         now: Callable[[], datetime] = datetime.now,
         environ: Mapping[str, str] | None = None,
@@ -168,7 +201,7 @@ class Health:
         self.mesh = mesh
         self.state = state or state_root()
         self.token, self.probe, self.run, self.now = token, probe, run, now
-        self.connect = connect
+        self.connect, self.offer = connect, offer
         self.environ = os.environ if environ is None else environ
         self.ismount, self.free_bytes = ismount, free_bytes
         self.cfg: dict[str, Any] = dict(self.llm.get("health", {}) or {})
@@ -180,6 +213,9 @@ class Health:
         """(state, words) of one model server: ok, away, down, unknown, refused (it
         wants another token) or untested (it wants one that is not known here)."""
         res = self.mesh.resource(category, name)
+        if res is not None and res.is_gate and category == "llm":
+            state, words, _names, _tuned = self._gateway(res)
+            return state, words
         attrs = {} if res is None else res.attrs
         # The router's Ollama backend (model_router.py): the mesh, else the environment.
         ollama = category == "llm" and name == "ollama-11b"
@@ -213,6 +249,70 @@ class Health:
                 return "refused", "up, but wants a token and the gateway sends it none"
         # `reachable` = a machine that sleeps and travels.
         return ("away", "away") if attrs.get("when") == "reachable" else ("down", "DOWN")
+
+    def _gateway(self, res: Any) -> tuple[str, str, list[str], frozenset[str]]:
+        """(state, words) of another gateway, the models it offers us, and the tuned ones."""
+        name = str(res.attrs.get("token_env") or "")
+        token = res.token(self.environ)
+        if not token:
+            why = f"{name} is not set here" if name else "its mesh entry has no token_env"
+            return "untested", f"no token for it: {why}", [], frozenset()
+        for url in res.urls:
+            code, names, tuned = self.offer(url, token)
+            if code == 200:
+                return "ok", "up", names, tuned
+            if code:
+                said = "refuses our token" if code in (401, 403) else f"HTTP {code}"
+                hint = " (is it of kind peer there?)" if code in (400, 401, 403) else ""
+                return "refused", f"up, but {said}{hint}", [], frozenset()
+        away = res.attrs.get("when") == "reachable"
+        return ("away", "away", [], frozenset()) if away else ("down", "DOWN", [], frozenset())
+
+    def _gates(self) -> list[Any]:
+        return [r for r in self.mesh.resources("llm") if r.is_gate]
+
+    def _uses(self, name: str) -> list[tuple[str, bool]]:
+        """The names under which our coding models ask the gateway ``name``, when it has no
+        ``model`` of its own, and whether each is marked as tuned."""
+        models = (self.gateway.get("code_models") or {}).items()
+        return [
+            (str(n), (m or {}).get("private_weights") not in (None, False))
+            for n, m in models
+            if name in ((m or {}).get("upstreams") or ())
+        ]
+
+    def peers(self) -> Check:
+        """The other gateways: do they answer and take our token, and what do they offer?"""
+        bad, texts = False, []
+        gates = self._gates()
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            answers = list(ex.map(self._gateway, gates))
+        for res, (state, words, names, tuned) in zip(gates, answers, strict=True):
+            wrong = [] if state in ("ok", "away") else [words]
+            if exposed := [u for u in res.urls if in_the_open(u)]:
+                plain = (
+                    f"plain http to a public address ({urlsplit(exposed[0]).hostname}): the token "
+                    "and the questions can be read on the way; use https or a VPN"
+                )
+                wrong.append(plain)
+                words = f"{words}; {plain}"
+            if state == "ok":
+                words = f"up, offers {', '.join(names) or 'no model'}"
+                for ours, marked in self._uses(res.name):
+                    asked = str(res.attrs.get("model") or ours)
+                    if asked not in names:
+                        wrong.append(f"{ours} asks it for {asked}, which it does not offer us")
+                    elif asked in tuned and not marked:
+                        wrong.append(f"{asked} has private_weights there: mark {ours} here too")
+                words = "; ".join([words, *wrong])
+            bad |= bool(wrong)
+            texts.append(f"{res.name} {words}" + (" (may see private)" if res.private else ""))
+        listed = [str(p) for p in self.rag.get("peers") or []]
+        for name in listed:
+            if name not in {r.name for r in gates}:
+                bad = True
+                texts.append(f"rag.yaml peers: {name} is no `kind: gate` in the mesh")
+        return Check("peers", WARN if bad else OK, ", ".join(texts))
 
     def _ollama_url(self) -> str:
         return env.get_str("OLLAMA_URL", legacy="BLAZEN_LLM_OLLAMA_URL", environ=self.environ)
@@ -666,6 +766,8 @@ class Health:
             self.clients,
             self.privacy,
         ]
+        if self._gates() or self.rag.get("peers"):
+            checks.append(self.peers)
         if self._slots():
             checks.append(self.slots)
         if load("loop").get("enabled") is True:

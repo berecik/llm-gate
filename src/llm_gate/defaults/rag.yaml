@@ -36,6 +36,14 @@ search:
   # question or passage text.
   log_usage: false
 
+# Other gateways to search too: names of `kind: gate` resources of mesh.yaml. They get the
+# text of a question only when the caller says that it is not private or its project is
+# `shareable`, and answer with shareable passages only (docs/KNOWLEDGE.md §5). Read at the start of the gateway.
+peers: []
+peer_search:
+  timeout_s: 2.0             # for all of them together
+  max_hits: 3                # passages of one answer that may come from them (at most half)
+
 index:
   chunk_chars: 2400
   max_chunks_per_run: 200000 # a huge first index finishes over several runs

@@ -25,6 +25,12 @@ and a stream must reach the client chunk by chunk.
   to that message, and remembered, so every later turn of the session sends the
   same bytes in the same place and the upstream's prompt cache keeps its prefix.
   Agents should prefer the MCP tool ``search_knowledge``.
+* **Another gateway** (``kind: gate``) can be an upstream. Its requests carry
+  ``X-LLM-Gate-Hop``, a request that came with it is never sent to one, and one that is
+  private, or whose caller did not send ``X-LLM-Gate-Cloud: allow``, goes only to a
+  gateway marked ``private: true``. Its refusals (busy, a limit, a wrong token) count as
+  no answer; after one of :data:`~llm_gate.mesh.SHUT_STATUS` it is left alone for a while.
+  What it sends is bounded.
 * **Privacy**: upstreams are local machines (a mesh resource marked ``cloud:
   true`` is refused). Private passages are added only when the model allows it
   (``rag_private: true``) *and* the caller is in ``gateway.private_from``.
@@ -73,7 +79,14 @@ from llm_gate.gateway.cloud_code import (
 from llm_gate.gateway.logtext import MESSAGE_CHARS, shown
 from llm_gate.gateway.private_work import PrivateWork, answer_message, answer_text, strings
 from llm_gate.gateway.usage_log import ToolCalls, UsageLog
-from llm_gate.mesh import own_address
+from llm_gate.mesh import (
+    GATE,
+    HOP_HEADER,
+    REFUSED_HEADER,
+    SHUT_STATUS,
+    own_address,
+    shut_for,
+)
 from llm_gate.slots import PRIORITY_HEADER, Slots, slot_of
 
 log = logging.getLogger("llm_gate.gateway")
@@ -83,16 +96,29 @@ PRIVATE_WEIGHTS_HEADER = "X-LLM-Gate-Private-Weights"  # on answers of such a mo
 RAG_MODES = ("off", "first")
 # 404 = a model alias missing mid-switch, 408/429 = busy, 5xx = loading / broken.
 FAILOVER_STATUS = frozenset({404, 408, 429, 500, 502, 503, 504})
+# Another gateway: also 401/403, which are about our token and not about the caller's.
+GATE_FAILOVER_STATUS = FAILOVER_STATUS | {401, 403}
 CHAT_PATH = "/v1/chat/completions"
+_REFUSAL_BYTES = 10_000  # read of the refusal of another gateway
+GATE_MAX_ANSWER = 64 * 1024 * 1024  # bytes that another gateway may send, streamed or not
+GATE_MAX_LINE = 2 * 1024 * 1024  # bytes of one line of its stream
+# What a request may say about the person behind it. A model server of one's own may know.
+PERSONAL_FIELDS = ("user", "metadata", "safety_identifier")
 WANT_EVERY_S = 10.0  # between two marks that a person needs a GPU
 NO_SERVER = "no model server answered"  # all that a named client is told
+NOT_ON = "; a request from another gateway is not sent on to a third"
 # Characters per token where nothing was reported, as for a cloud stream that broke off
 # (llm/anthropic_llm.py).
 CHARS_PER_TOKEN = 3
 
 
 class NoUpstream(Exception):
-    """No upstream of a code model answered (→ HTTP 503)."""
+    """No upstream of a code model answered (→ HTTP 503). ``not_on``: another gateway was
+    left out because the request came from one."""
+
+    def __init__(self, message: str, *, not_on: bool = False) -> None:
+        super().__init__(message)
+        self.not_on = not_on
 
 
 @dataclass(frozen=True)
@@ -105,6 +131,8 @@ class Upstream:
     token: str = field(default="", repr=False)
     slot: str = ""  # its GPU's slot (llm_gate.slots)
     node: str = ""  # its machine in the mesh
+    gate: bool = False  # another llm-gate
+    private: bool = False  # a gate that may see private material (a model server may)
 
 
 @dataclass(frozen=True)
@@ -150,7 +178,7 @@ def code_models_from_config(
 ) -> dict[str, CodeModel]:
     """``gateway.code_models`` + the mesh registry → served code models.
 
-    An upstream must be a mesh ``llm`` resource with ``kind: openai`` and a URL;
+    An upstream must be a mesh ``llm`` resource with ``kind: openai`` or ``gate`` and a URL;
     one marked ``cloud: true`` is refused (this path never leaves the owner's
     machines). A model whose upstreams all fail to resolve is left out."""
     environ = os.environ if env is None else env
@@ -168,9 +196,12 @@ def code_models_from_config(
             except Exception:  # noqa: BLE001 — a bad mesh = no upstream
                 res = None
             attrs: dict[str, Any] = dict(getattr(res, "attrs", {}) or {}) if res else {}
-            if res is None or getattr(res, "kind", "") != "openai" or not getattr(res, "url", ""):
+            kind = getattr(res, "kind", "")
+            if res is None or kind not in ("openai", GATE) or not getattr(res, "url", ""):
                 log.warning(
-                    "gateway: %s: upstream %s is not a mesh llm/openai resource", name, uname
+                    "gateway: %s: upstream %s is not a mesh llm resource of kind openai or gate",
+                    name,
+                    uname,
                 )
                 continue
             if attrs.get("cloud"):
@@ -178,14 +209,19 @@ def code_models_from_config(
                 continue
             urls = (str(res.url), *(str(u) for u in attrs.get("fallback_urls") or ()))
             token_env = str(attrs.get("token_env", "") or "")
+            token = environ.get(token_env, "") if token_env else ""
+            if kind == GATE and not token:
+                log.warning("gateway: %s: no token for the gateway %s (token_env)", name, uname)
             ups.append(
                 Upstream(
                     str(uname),
                     tuple(u.rstrip("/") for u in urls),
                     model=str(attrs.get("model", "") or ""),
-                    token=environ.get(token_env, "") if token_env else "",
+                    token=token,
                     slot=slot_of(attrs),
                     node=str(getattr(res, "node", "") or ""),
+                    gate=kind == GATE,
+                    private=kind == GATE and attrs.get("private") is True,
                 )
             )
         if not ups:
@@ -396,14 +432,37 @@ class Reply:
 
     def lines(self) -> Iterator[bytes]:
         """The streamed answer, line by line, starting with ``first``."""
-        line = self.first or self.resp.readline()
+        line, size = self.first or self.readline(), 0
         while line:
+            size += len(line)
+            if self.upstream.gate and size > GATE_MAX_ANSWER:
+                raise TooLong
             if self.remember is not None or self.record is not None:
                 self._sent.append(line)
                 if line.strip() == b"data: [DONE]":
                     self.note()  # before the client can send it back
             yield line
-            line = self.resp.readline()
+            line = self.readline()
+
+    def readline(self) -> bytes:
+        """The next line; :class:`TooLong` for one of another gateway without an end."""
+        if not self.upstream.gate:
+            return self.resp.readline()
+        line = self.resp.readline(GATE_MAX_LINE + 1)
+        if len(line) > GATE_MAX_LINE:
+            raise TooLong
+        return line
+
+    def read(self) -> bytes:
+        """The whole answer; :class:`TooLong` as for :meth:`readline`."""
+        if not self.upstream.gate:
+            return self.resp.read()
+        raw = self.resp.read(GATE_MAX_ANSWER + 1)
+        if len(raw) > GATE_MAX_ANSWER:
+            raise TooLong
+        if self.resp.length:  # with a limit, http.client does not say that some is missing
+            raise http.client.IncompleteRead(raw, self.resp.length)
+        return raw
 
     def note(self) -> None:
         """Hand the answer so far to ``remember`` and ``record``, once."""
@@ -424,10 +483,19 @@ class Reply:
             pass
 
 
+class TooLong(http.client.HTTPException):
+    """Another gateway sends more than an answer can be."""
+
+
 class _Failed(Exception):
-    def __init__(self, why: str, *, mark_down: bool) -> None:
+    """``refused``: another gateway answered, and will not serve this request. ``shut_s``:
+    nor another one for the same model, for so many seconds."""
+
+    def __init__(
+        self, why: str, *, mark_down: bool, refused: bool = False, shut_s: float = 0.0
+    ) -> None:
         super().__init__(why)
-        self.mark_down = mark_down
+        self.mark_down, self.refused, self.shut_s = mark_down, refused, shut_s
 
 
 def _connect(url: str, timeout: float) -> tuple[http.client.HTTPConnection, str]:
@@ -456,6 +524,10 @@ class Passthrough:
         #: what is private in a conversation; the gateway's other doors ask it too
         self.work = PrivateWork(tuned=any(m.private_weights for m in self.models.values()))
         self._tuned_backends: dict[tuple[str, str], bool] = {}
+        #: may a conversation leave the owner's machines without going to a paid model?
+        self.open_gates = any(
+            up.gate and not up.private for m in self.models.values() for up in m.upstreams
+        )
         #: counts and timings per request (usage_log.py); None = not kept
         self.usage_log: UsageLog | None = None
         self.cloud = cloud
@@ -596,17 +668,22 @@ class Passthrough:
             seen = self._others_seen.setdefault(guest, PrivateSeen(clock=self._clock))
         return seen.note(conv, private or self._private_seen.private(conv), unknown=unknown)
 
-    def cloud_ok(self, headers: Any, body: Mapping[str, Any], private: bool) -> bool:
-        """May this request go to Claude? The caller said so, its conversation got
+    def may_leave(self, headers: Any, body: Mapping[str, Any], private: bool) -> bool:
+        """May this request leave the owner's machines: go to Claude, or to a gateway that
+        is not marked ``private``? The caller said so, its conversation got
         no private passage and no answer of a model with ``private_weights``, and it
         quotes no answer made from one, also not in a tool result or in a tool call's
         arguments."""
-        if self.cloud is None or private or not header_allows(headers):
+        if (self.cloud is None and not self.open_gates) or private or not header_allows(headers):
             return False
         if why := self.work.why_local(body.get("messages"), code=True):
-            log.info("gateway: %s — not to the cloud", why)
+            log.info("gateway: %s — it stays on the owner's machines", why)
             return False
         return True
+
+    def cloud_ok(self, headers: Any, body: Mapping[str, Any], private: bool) -> bool:
+        """:meth:`may_leave`, and there is a Claude to go to."""
+        return self.cloud is not None and self.may_leave(headers, body, private)
 
     # -- forwarding ----------------------------------------------------------------------
     def _is_down(self, url: str) -> bool:
@@ -614,9 +691,9 @@ class Passthrough:
             until = self._down.get(url, 0.0)
         return self._clock() < until
 
-    def _mark_down(self, url: str) -> None:
+    def _mark_down(self, url: str, seconds: float | None = None) -> None:
         with self._down_lock:
-            self._down[url] = self._clock() + self.timeouts.down_ttl_s
+            self._down[url] = self._clock() + (seconds or self.timeouts.down_ttl_s)
 
     def _mark_wanted(self, slot: str) -> None:
         """Note that a person needs the GPU of ``slot``. In a thread of its own and
@@ -638,7 +715,11 @@ class Passthrough:
         except RuntimeError as exc:
             log.debug("gateway: slot %s not marked as wanted (%s)", slot, exc)
 
-    def _try(self, up: Upstream, url: str, payload: bytes, stream: bool) -> Reply:
+    def _try(
+        self, up: Upstream, url: str, payload: bytes, stream: bool, *, tuned: bool = False
+    ) -> Reply:
+        """One request. Nothing of the caller's own headers is in it. ``tuned``: the model
+        is known to have ``private_weights``."""
         t = self.timeouts
         try:
             conn, prefix = _connect(url, t.connect_s)
@@ -650,27 +731,36 @@ class Passthrough:
         }
         if up.token:
             headers["Authorization"] = f"Bearer {up.token}"
+        if up.gate:
+            headers[HOP_HEADER] = "1"
         try:
             if conn.sock is not None:
                 conn.sock.settimeout(t.first_byte_s)
             conn.request("POST", prefix + CHAT_PATH, body=payload, headers=headers)
             resp = conn.getresponse()
             reply = Reply(up, url, conn, resp)
+            if up.gate and (why := _gate_refusal(resp, tuned)):
+                shut = resp.status in SHUT_STATUS
+                wait = shut_for(resp.getheader("Retry-After"), t.down_ttl_s) if shut else 0.0
+                raise _Failed(why, mark_down=False, refused=True, shut_s=wait)
             if resp.status in FAILOVER_STATUS:
                 resp.read()
                 raise _Failed(f"HTTP {resp.status}", mark_down=False)
             if 200 <= resp.status < 300 and stream:
-                reply.first = resp.readline()
+                reply.first = reply.readline()
                 if not reply.first:
                     raise _Failed("empty stream", mark_down=False)
             else:
-                reply.body = resp.read()
+                reply.body = reply.read()
             if conn.sock is not None:
                 conn.sock.settimeout(t.idle_s)
             return reply
         except _Failed:
             conn.close()
             raise
+        except TooLong as exc:
+            conn.close()
+            raise _Failed("its answer is too long", mark_down=False, refused=True) from exc
         except (OSError, http.client.HTTPException) as exc:
             conn.close()
             # A refused/reset connection marks the URL down; a slow first byte
@@ -687,6 +777,8 @@ class Passthrough:
         *,
         stream: bool,
         cloud_ok: bool = False,
+        may_leave: bool = False,
+        forwarded: bool = False,
         private: bool = False,
         limit_usd: float | None = None,
         batch: bool = False,
@@ -694,7 +786,9 @@ class Passthrough:
     ) -> Reply | CloudReply:
         """The first upstream URL that accepts the request (failover happens
         only here, before anything reached the client). With none left, Claude,
-        if the model has the fallback and :meth:`cloud_ok` agreed. ``private``:
+        if the model has the fallback and :meth:`cloud_ok` agreed. ``may_leave``: what
+        :meth:`may_leave` said; without it no gateway is asked but a ``private`` one.
+        ``forwarded``: another gateway sent this request, so none is asked. ``private``:
         remember the answer as made from private passages. ``limit_usd``: the
         most a cloud call may cost. ``batch``: a job asks, not a person. ``asked``: the
         messages as the client sent them; the answer is remembered with them."""
@@ -714,11 +808,29 @@ class Passthrough:
             direct = self.cloud.open(body, stream=stream, route=model.cloud, limit_usd=limit_usd)
             return direct.recorded(record)
         tried: list[str] = []
+        not_on = False
         for up in model.upstreams:
+            if up.gate and forwarded:
+                not_on = True
+                tried.append(f"{up.name}: not asked (the request came from another gateway)")
+                continue
+            if up.gate and not up.private and not may_leave:
+                tried.append(f"{up.name}: not asked (private, or not said to be shareable)")
+                continue
             fwd = dict(body)
             if up.model:
                 fwd["model"] = up.model
+            if up.gate:
+                # The passages are in the messages by now: the other gateway adds none.
+                fwd["model"] = (up.model or model.name).removesuffix(RAG_SUFFIX)
+                for key in PERSONAL_FIELDS:
+                    fwd.pop(key, None)
             payload = json.dumps(fwd, ensure_ascii=False).encode("utf-8")
+            # A gateway that refuses our token for one model may well serve another.
+            busy = f"{up.name} {fwd.get('model')}" if up.gate else ""
+            if busy and self._is_down(busy):
+                tried.append(f"{up.name}: refused a moment ago")
+                continue
             for url in up.urls:
                 if self._is_down(url):
                     tried.append(f"{up.name}@{_host(url)}: down")
@@ -726,7 +838,7 @@ class Passthrough:
                 if up.slot and not batch:
                     self._mark_wanted(up.slot)
                 try:
-                    reply = self._try(up, url, payload, stream)
+                    reply = self._try(up, url, payload, stream, tuned=model.private_weights)
                 except _Failed as exc:
                     if exc.mark_down:
                         self._mark_down(url)
@@ -737,11 +849,15 @@ class Passthrough:
                         _host(url),
                         exc,
                     )
+                    if exc.refused:  # its other addresses are the same gateway
+                        if exc.shut_s:
+                            self._mark_down(busy, exc.shut_s)
+                        break
                     continue
                 reply.tried = tried
                 if model.private_weights:
                     reply.remember = self.work.weights.add  # every door looks there
-                elif private and self.cloud is not None:
+                elif private and (self.cloud is not None or self.open_gates):
                     reply.remember = self.remember
                 if 200 <= reply.status < 300:
                     reply.record = record
@@ -758,7 +874,27 @@ class Passthrough:
             else:
                 answer.tried = tried
                 return answer.recorded(record)
-        raise NoUpstream(f"no upstream answered for {model.name} ({'; '.join(tried)})")
+        raise NoUpstream(
+            f"no upstream answered for {model.name} ({'; '.join(tried)})", not_on=not_on
+        )
+
+
+def _gate_refusal(resp: http.client.HTTPResponse, tuned: bool) -> str:
+    """Why the answer of another gateway is none to give to the caller; ``""`` = it is one.
+    Its other errors (a request it cannot read) are about the request itself."""
+    if resp.getheader(PRIVATE_WEIGHTS_HEADER) and not tuned:
+        return "its model has private_weights; mark the model here too"
+    if resp.status not in GATE_FAILOVER_STATUS and resp.getheader(REFUSED_HEADER) is None:
+        return ""
+    data = parsed(resp.read(_REFUSAL_BYTES))
+    err = data.get("error") if isinstance(data, dict) else None
+    text = str(err.get("message") or "") if isinstance(err, dict) else ""
+    return f"HTTP {resp.status}" + (f": {shown(text, MESSAGE_CHARS)}" if text else "")
+
+
+def told_guest(exc: Exception) -> str:
+    """What a named client hears when nothing answered."""
+    return NO_SERVER + (NOT_ON if getattr(exc, "not_on", False) else "")
 
 
 def _host(url: str) -> str:
@@ -856,18 +992,20 @@ def said_chars(data: Any) -> int:
     return n
 
 
-#: takes the reported usage of an answer and an estimate of the tokens generated
-Spent = Callable[[Mapping[str, Any], int], None]
+#: takes the reported usage of an answer and an estimate of the tokens generated; with
+#: ``foreign=True`` when another gateway reported it (clients.Charge)
+Spent = Callable[..., None]
 
 
 class Settle:
     """Watches one answer for a named client and hands what it used to ``spent``, once: just
     before the client sees the end of it, so that its next request meets the new count, or
     when it broke off. Without ``spent`` it does nothing. ``sse`` False: the answer is JSON
-    in one piece, whatever was asked for; its usage is read here, into ``usage``."""
+    in one piece, whatever was asked for; its usage is read here, into ``usage``.
+    ``foreign``: it comes from another gateway."""
 
-    def __init__(self, spent: Spent | None, *, sse: bool) -> None:
-        self._spent, self._sse = spent, sse
+    def __init__(self, spent: Spent | None, *, sse: bool, foreign: bool = False) -> None:
+        self._spent, self._sse, self._foreign = spent, sse, foreign
         self._raw: list[bytes] = []
         self._chars = self._chunks = 0
 
@@ -890,7 +1028,8 @@ class Settle:
             usage.update(usage_of(data))
             self._chars = len(raw) if data is None else said_chars(data)
         # A model server sends about one token per chunk.
-        spent(usage, max(math.ceil(self._chars / CHARS_PER_TOKEN), self._chunks))
+        guess = max(math.ceil(self._chars / CHARS_PER_TOKEN), self._chunks)
+        spent(usage, guess, **({"foreign": True} if self._foreign else {}))
 
 
 # -- HTTP relay ---------------------------------------------------------------------------
@@ -912,6 +1051,8 @@ def relay(
     guest: str = "",
     knowledge: bool = True,
     spent: Spent | None = None,
+    forwarded: bool = False,
+    abroad: bool = True,
 ) -> None:
     """Answer one chat-completions request for a code model on handler ``h``.
     Errors in the request itself propagate (the caller turns them into 4xx).
@@ -919,7 +1060,9 @@ def relay(
     ``guest``: the named client that asks (clients.py). Its request never goes to a cloud
     model, the upstream of a stream is told to report the usage, and the answer does not say
     which server gave it. ``spent`` gets what the answer used. ``knowledge`` False: no
-    passages, whatever is asked."""
+    passages, whatever is asked. ``forwarded``: another gateway sent it, so it is served by
+    this one's own model servers or not at all. ``abroad`` False: whatever it says, it goes
+    to no gateway that is not marked ``private``."""
     started = time.monotonic()
     name = str(body.get("model") or "").removesuffix(":latest")
     direct = pt.resolve_cloud(name)
@@ -939,12 +1082,14 @@ def relay(
         hide_usage = asked.get("include_usage") is not True
         fwd["stream_options"] = {**asked, "include_usage": True}
     try:
-        ok = not guest and pt.cloud_ok(h.headers, body, private)
+        leave = pt.may_leave(h.headers, body, private)
         reply = pt.open(
             model,
             fwd,
             stream=stream,
-            cloud_ok=ok,
+            cloud_ok=leave and not guest and pt.cloud is not None,
+            may_leave=leave and abroad,
+            forwarded=forwarded,
             private=private,
             limit_usd=max_usd(h.headers),
             batch=str(h.headers.get(PRIORITY_HEADER) or "").strip().lower() == "batch",
@@ -954,7 +1099,7 @@ def relay(
         log.info("gateway %s %s → 503 (%s)", client, model.name, shown(exc, MESSAGE_CHARS))
         pt.count("openai", model, 503, time.monotonic() - started)
         data = json.dumps(
-            {"error": {"message": NO_SERVER if guest else str(exc), "code": 503}}
+            {"error": {"message": told_guest(exc) if guest else str(exc), "code": 503}}
         ).encode()
         h.close_connection = True
         h.send_response(503)
@@ -969,7 +1114,7 @@ def relay(
     usage: dict[str, Any] = {}
     calls = ToolCalls()
     sse = stream and reply.content_type.lower().startswith("text/event-stream")
-    settle = Settle(spent, sse=sse)
+    settle = Settle(spent, sse=sse, foreign=reply.upstream.gate)
     outcome = "ok"
     try:
         h.send_response(reply.status)
@@ -1082,6 +1227,7 @@ __all__ = [
     "knowledge_context",
     "relay",
     "sse_usage",
+    "told_guest",
     "usage_of",
     "with_block",
 ]

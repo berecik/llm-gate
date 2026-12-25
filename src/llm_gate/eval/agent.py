@@ -208,7 +208,7 @@ class Gateway:
         return self._post("/chat/completions", body)
 
     def rag_search(self, query: str, top_k: int = 8) -> list[dict[str, Any]]:
-        d, _ = self._post("/rag/search", {"query": query, "top_k": top_k})
+        d, _ = self._post("/rag/search", {"query": query, "top_k": top_k, "peers": False})
         return [h for h in d.get("data", []) if isinstance(h, dict)]
 
 

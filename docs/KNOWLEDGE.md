@@ -236,6 +236,9 @@ together. The coding agent's `search_knowledge` works this way
 ([CODING-AGENT.md](CODING-AGENT.md) §2); the MCP tool of the same name (§4.1) searches
 everything unless `project` is given.
 
+Each passage has `node`, the name of this machine (`self:` in `mesh.yaml`, else `local`).
+Other nodes can be searched too, see §5.
+
 ### 4.1 In an IDE or agent
 
 | Door | For | Auth | Private sources |
@@ -245,7 +248,7 @@ everything unless `project` is given.
 | Ollama `http://<gate>:11500`, model `gate-rag` | any Ollama client | none | only for `gateway.ollama.private_from` callers |
 
 MCP tools: `search_knowledge(query, top_k?, sources?, project?, language?, path?,
-kind?)` and `knowledge_status()`. Claude Code:
+kind?, peers?)` and `knowledge_status()`. Claude Code:
 `claude mcp add --transport http knowledge http://<gate>:18100/mcp --header "Authorization: Bearer <T>"`.
 
 The RAG model answers on the `code` chain with up to 8 passages (8000
@@ -267,7 +270,8 @@ as it was sent, so code models are served on a second path
   ([CLIENTS.md](CLIENTS.md)) a streamed request always asks for the usage, and the
   chunk with it is left out unless the client asked too. `stream` must be a boolean or
   `null`; anything else is a 400 for every caller.
-- **Upstreams**: mesh `llm` resources of `kind: openai`, in the model's order,
+- **Upstreams**: mesh `llm` resources of `kind: openai`, or `kind: gate` for another
+  gateway ([CLIENTS.md](CLIENTS.md) §5), in the model's order,
   each with `url` and `fallback_urls`. A `cloud: true` resource is refused. With
   `cloud_fallback: true`, Claude may answer after the last of them
   ([PRIVACY.md](PRIVACY.md) §2): tools and streaming work; a forced `tool_choice`
@@ -353,3 +357,86 @@ checks the door's model mapping and starts `claude` with
 `ANTHROPIC_AUTH_TOKEN`, for that one child process only (paid keys removed
 from its environment). By hand, `ANTHROPIC_AUTH_TOKEN=<gateway token>` (or
 `ANTHROPIC_API_KEY`; the door accepts both headers) with the same base URL.
+
+## 5. Search across nodes
+
+Each node has its own index. With `peers` in `rag.yaml`, a search here asks other gateways too:
+
+```yaml
+peers: [laptop-gate]        # `kind: gate` resources of mesh.yaml (CLIENTS.md §5)
+peer_search: { timeout_s: 2.0, max_hits: 3 }
+```
+
+The other side needs nothing but a client of kind `peer` with the door `rag` for this gateway.
+Peers are searched for `POST /v1/rag/search` and the MCP tool `search_knowledge`, not for the passages
+that the gateway itself adds to a question for a model.
+
+**What happens.** After the local search all peers are asked at once, for at most `timeout_s`
+together. They get the question, `top_k` and the filters `language`, `kind` and `path`. They
+do not get a folder or the names in `project` and `sources`: those are yours, so this gateway
+asks for more passages (50) and picks by the names itself. A search that came from a peer is
+answered from the local index alone.
+
+**How they are merged.** By rank, not by score: the best passage here, the best one of the
+peers, the second one here, and so on; several peers take turns. Scores of two indexes cannot
+be compared, and a peer could claim any number. At most `max_hits` are from peers, and at most
+half of `top_k` as long as anything was found here (with `top_k: 1` none). The same text
+counts once, and the local copy is kept. `data` is in this order; `score` is what each node said.
+
+**What the answer says:**
+
+| Field | |
+|---|---|
+| `data[].node` | the node that the passage is from; `remote: true` when it is another one |
+| `nodes` | the nodes that answered, this one first |
+| `peers` | per peer `name` (in `mesh.yaml`), `node`, `status` and `hits` (the passages it gave, before merging). `[]` = none was asked |
+
+`status` is `ok`, `timeout`, `refused` (400, 401, 403, 429) or `error`. A peer that failed is never an error
+for the caller; it is not asked for 30 seconds then, and has the same status meanwhile. The
+MCP tool says in its first line which nodes were searched. Without `peers` there are
+neither `nodes` nor `peers`.
+
+**When a peer is asked.** Two things are needed. First, somebody says that the question is not
+private:
+
+* the caller, with `"peers": true`; or
+* the class of what it is about: every project in `project`, and the folder in `project_path`,
+  is `shareable` ([CASCADE.md](CASCADE.md) §4), also what lies inside. `unknown` and `unmarked`
+  are not enough, and `cascade.privacy.allow_cloud` does not count here. A folder of another
+  machine has no class here, so it needs `"peers": true`.
+
+**A search that names no project and does not say `"peers": true` stays here.** For the MCP tool
+the default is `false` as well.
+
+Second, nothing says that it is private. Each of these keeps it here, also against `"peers": true`:
+
+* it asks for `include_private`, whether the token may have it or not;
+* it is about a private source, or a project with a private passage here;
+* its folder, or that of its project, is in a private source or has one inside;
+* the class of the folder or a project is `private`, `client` or one of
+  `cascade.privacy.local_only`, or cannot be read; also when a project inside is of such a class;
+* the `path` filter is absolute (`/…`, `~`, `C:`), holds your home folder, or matches anything in
+  a private source, in whatever project (so a wide one, `*.md` or `src/`, often does);
+* the question or a filter holds something that looks like a secret;
+* it quotes an answer made from private passages;
+* the caller says so: `"peers": false`, or an `X-LLM-Gate-Cloud` header other than `allow`
+  (`allow` alone does not send a search: it is a word about models);
+* the caller is a client without `peers: true` in its entry ([CLIENTS.md](CLIENTS.md) §5).
+
+The folder and each project are judged by themselves, with all that this node knows, also what
+the caller may not see. This holds whether the peer is marked `private: true` or not.
+
+**What a peer gets from here** has no absolute path: `path` is the place in the project (or in
+the source), and `source` is the name you gave it in `rag.yaml`. Its `path` filter is held
+against that alone, and a `project_path` it sends is ignored.
+
+**Passages of another node are foreign text.** The gateway takes only those marked shareable,
+checks each field, redacts what looks like a secret and removes control, direction and
+invisible characters. The MCP tool puts them between marks with a random word that is new for each
+answer, so a passage cannot end itself and pass for one of yours.
+
+**The coding agent** says `"peers": true` only with `knowledge.include_private: false`, in a project
+that Claude may see ([PRIVACY.md](PRIVACY.md) §2), and while its session has read nothing private
+or from outside the project through a file or command. By default it includes private passages, so **no peer is asked**.
+It shows the node of such a passage, puts it between marks as it does with web text, and keeps
+no note by itself afterwards ([MEMORY.md](MEMORY.md)).

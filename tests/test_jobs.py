@@ -60,7 +60,8 @@ class Site:
         self.write("agent", cascade=cascade, gate_wait_s=0, **data)
 
     def notices(self) -> None:
-        self.write("notify", enabled=True, quiet_hours={})
+        # start == end: never quiet, whatever the hour the tests run at
+        self.write("notify", enabled=True, quiet_hours={"start": "00:00", "end": "00:00"})
 
 
 @pytest.fixture(autouse=True)

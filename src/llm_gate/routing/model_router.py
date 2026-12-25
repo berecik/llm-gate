@@ -21,6 +21,8 @@ Built-in backend names:
   Built generically from the resource's URL + model tag; unreachable peers fail
   their probe and drop out, so a peer is strict-improvement and never a
   precondition.
+* **another llm-gate**: such a resource with ``kind: gate``. Unless it is marked
+  ``private: true`` it counts as a cloud backend for whatever is private.
 
 All backends satisfy the :class:`llm_gate.llm.localllm.Llm` protocol
 (``available`` / ``chat`` / ``chat_stream``).
@@ -42,7 +44,7 @@ from typing import TYPE_CHECKING, Any
 
 from llm_gate.config import load
 from llm_gate.llm.localllm import LocalLlm
-from llm_gate.mesh import deployed_path
+from llm_gate.mesh import GATE, deployed_path
 
 if TYPE_CHECKING:
     from llm_gate.llm.localllm import Llm
@@ -168,9 +170,36 @@ class ModelRouter:
         return str(self._backend_entry(name).get("model", ""))
 
     def is_cloud(self, name: str) -> bool:
-        """Whether ``name`` sends the conversation off-site: a built-in cloud
-        backend, or one marked ``cloud: true`` in llm.yaml or on its mesh
-        resource (e.g. another gateway that may pass the conversation on to
+        """Whether ``name`` sends the conversation off the owner's machines, so that it
+        gets nothing private: :meth:`is_paid`, or another gateway that is not marked
+        ``private: true``."""
+        if self.is_paid(name):
+            return True
+        res = self._gate(name)
+        return res is not None and not res.private
+
+    def is_gate(self, name: str) -> bool:
+        """Is ``name`` another gateway, whoever's?"""
+        return self._gate(name) is not None
+
+    def addresses(self, task: Task | str) -> dict[str, tuple[str, ...]]:
+        """Every backend of ``task`` and where it is, without asking or building one."""
+        out: dict[str, tuple[str, ...]] = {}
+        for name in self._tasks.get(task.value if isinstance(task, Task) else str(task), []):
+            res = None if self.is_paid(name) or name in _LOCAL else self._mesh_resource("llm", name)
+            urls = tuple(getattr(res, "urls", ()))
+            if not urls and (url := getattr(self._built.get(name), "url", "")):
+                urls = (str(url),)
+            if not urls and name == "ollama-11b":
+                from llm_gate.llm.ollama import OllamaLlm
+
+                urls = (OllamaLlm().url,)
+            out[name] = urls
+        return out
+
+    def is_paid(self, name: str) -> bool:
+        """A built-in cloud backend, or one marked ``cloud: true`` in llm.yaml or on its
+        mesh resource (e.g. another gateway that may pass the conversation on to
         Claude/ChatGPT)."""
         if (
             name in _CLOUD
@@ -182,6 +211,13 @@ class ModelRouter:
             return False
         res = self._mesh_resource("llm", name)
         return bool(res is not None and (getattr(res, "attrs", None) or {}).get("cloud", False))
+
+    def _gate(self, name: str) -> Any:
+        """The mesh resource of ``name`` when that is another gateway, else None."""
+        if name in _CLOUD or name in _LOCAL or self._is_claude(name):
+            return None
+        res = self._mesh_resource("llm", name)
+        return res if res is not None and getattr(res, "kind", "") == GATE else None
 
     def _is_claude(self, name: str) -> bool:
         """``claude`` itself, or any entry with ``kind: claude`` (its own
@@ -267,16 +303,23 @@ class ModelRouter:
                 # laptop's llama-server). The mesh supplies the URL +
                 # served model tag; an offline peer just fails its probe and drops.
                 res = self._mesh_resource("llm", name)
-                if res is not None and res.kind == "openai" and res.url:
+                if res is not None and res.kind in ("openai", GATE) and res.url:
                     from llm_gate.llm.mesh_openai import (
                         MeshOpenAiLlm,
                     )
 
                     token_env = str(res.attrs.get("token_env", "") or "")
+                    gate = res.kind == GATE
+                    model = str(res.attrs.get("model", ""))
+                    if gate and not model:
+                        log.warning("backend %s: a gateway in a chain needs `model`", name)
                     inst = MeshOpenAiLlm(
                         url=res.url,
-                        model=str(res.attrs.get("model", "")),
+                        # The other gateway adds no passages: this one has decided.
+                        model=model.removesuffix("+rag") if gate else model,
                         token=os.environ.get(token_env, "") if token_env else "",
+                        gate=gate,
+                        fallback_urls=res.urls[1:] if gate else (),
                     )
                 else:
                     log.warning("unknown backend %r in routing config", name)
@@ -319,17 +362,32 @@ class ModelRouter:
         self._active_local = name
 
     # -- public ------------------------------------------------------------
-    def route(self, task: Task | str, *, local_only: bool = False) -> Iterator[tuple[str, Llm]]:
+    def route(
+        self,
+        task: Task | str,
+        *,
+        local_only: bool = False,
+        paid: bool = True,
+        gates: bool = True,
+        open_gates: bool = True,
+    ) -> Iterator[tuple[str, Llm]]:
         """Yield ``(name, backend)`` for the available backends of ``task`` in
         configured order, so the caller can try each and log which answered.
         ``local_only`` drops every cloud backend (a turn whose evidence is the
-        owner's private notes/documents — the knowledge base's privacy rule)."""
+        owner's private notes/documents — the knowledge base's privacy rule).
+        ``paid`` False: no :meth:`is_paid` backend (a named client asks). ``gates`` False:
+        no other gateway (the request came from one). ``open_gates`` False: none that is not
+        marked ``private``. A gateway is yielded without a probe: callers may hold a lock
+        here, and it finds out by itself, quickly, when it is asked."""
         key = task.value if isinstance(task, Task) else str(task)
         for name in self._tasks.get(key, []):
-            if local_only and self.is_cloud(name):
+            if (local_only and self.is_cloud(name)) or (not paid and self.is_paid(name)):
+                continue
+            gate = self._gate(name)
+            if gate is not None and not (gates and (open_gates or gate.private)):
                 continue
             inst = self._build(name)
-            if inst is None or not self._available(name, inst):
+            if inst is None or (gate is None and not self._available(name, inst)):
                 continue
             yield name, (_LocalSlot(name, inst, self) if name in _LOCAL else inst)
 

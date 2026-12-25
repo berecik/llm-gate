@@ -401,6 +401,7 @@ class _Call:
 @dataclass(frozen=True)
 class CloudUpstream:
     name: str
+    gate: bool = False  # as passthrough.Upstream
 
 
 @dataclass

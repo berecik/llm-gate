@@ -4,7 +4,7 @@
 llm-gate clients [list] [--json]
 llm-gate clients add NAME [--models M…] [--doors D…] [--daily-requests N]
                  [--daily-tokens N] [--notices-per-hour N] [--from CIDR…]
-                 [--expires DATE] [--kind client|peer]
+                 [--expires DATE] [--kind client|peer] [--peers]
 llm-gate clients revoke NAME               refuse it, keep the record
 llm-gate clients remove NAME               forget the entry
 llm-gate clients usage [NAME] [--days N] [--json]
@@ -122,6 +122,10 @@ def add(a: argparse.Namespace, today: date) -> tuple[str, Path, Client]:
         entry["notices_per_hour"] = a.notices_per_hour
     if a.expires is not None:
         entry["expires"] = a.expires
+    if a.peers:
+        if a.kind == "peer":
+            raise Usage("--peers is for a client: what a gateway asks is never sent on")
+        entry["peers"] = True
     client = parse_client(a.name, entry)
     if client.expires is not None:
         if client.expires < today:
@@ -170,6 +174,7 @@ def as_dict(c: Client, today: date) -> dict[str, Any]:
         "daily_tokens": c.daily_tokens,
         "notices_per_hour": c.notices_per_hour,
         "expires": c.expires.isoformat() if c.expires else None,
+        "peers": c.peers,
     }
 
 
@@ -188,7 +193,7 @@ def table(clients: tuple[Client, ...], today: date) -> str:
         rows.append(
             [
                 c.name,
-                c.kind,
+                c.kind + (" (peers)" if c.peers and not c.is_peer else ""),
                 c.state(today),
                 ",".join(c.doors) or "none",
                 ",".join(c.models) or "none",
@@ -248,7 +253,7 @@ def ollama_open(gateway: Any) -> str:
 
 def _warn_ollama(err: TextIO) -> None:
     if text := ollama_open(load("llm").get("gateway")):
-        err.write(f"WARN: {text} (docs/CLIENTS.md §5)\n")
+        err.write(f"WARN: {text} (docs/CLIENTS.md §6)\n")
 
 
 # -- the command ---------------------------------------------------------------------------
@@ -286,7 +291,14 @@ def parser() -> argparse.ArgumentParser:
     )
     c.add_argument("--from", nargs="+", metavar="CIDR", help="addresses or networks")
     c.add_argument("--expires", metavar="DATE", help="the last day it works, YYYY-MM-DD")
-    c.add_argument("--kind", choices=KINDS, default="client")
+    c.add_argument(
+        "--kind", choices=KINDS, default="client", help="peer = another gateway (kind: gate there)"
+    )
+    c.add_argument(
+        "--peers",
+        action="store_true",
+        help="its requests may go on to other gateways, on this node's account there",
+    )
     c = command("revoke", "refuse a client from now on; the entry stays")
     c.add_argument("name")
     c = command("remove", "take a client out of the file")

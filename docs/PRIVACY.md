@@ -26,6 +26,7 @@ Every knowledge source is either shareable or private (`private: true`).
 | MCP `search_knowledge` (token) | yes | **never** (its results go into a cloud agent's context) |
 | Coding models answered by Claude (`cloud_fallback`, `gateway.cloud_models`) | when RAG is on | **never**: see "The cloud fallback" below |
 | Any door, with the token of a named client ([CLIENTS.md](CLIENTS.md)) | only with its door `rag` | **never** |
+| Another gateway that asks (kind `peer`) | only with its door `rag` | **never**, whatever it asks for |
 | Ollama port (no token) | yes | only for callers in `gateway.ollama.private_from` |
 | Spend ledger, usage log | — | no text at all: model, tokens, cost; salted question hashes and chunk ids |
 
@@ -47,8 +48,8 @@ What else holds:
   forgets it, a sentence under 24 letters is not recognised, and neither is text
   that was re-worded. An answer that a coding model made from private passages
   counts for the coding models only (code repeats whole lines everywhere); one by a
-  model with `private_weights` counts for every model. Other gateways are not part
-  of this.
+  model with `private_weights` counts for every model. Another gateway does not know of it:
+  what goes there is decided here.
 * **A private project's code stays away from Claude in the cascade, the ladder
   and `llm-gate new`.** The class comes from `cascade.privacy.projects`, else
   from the manifest and the choice made in `llm-gate new`. `private` or `client`
@@ -179,6 +180,51 @@ options and paths. **Test, lint and build runs do not end a session**, although 
 project's own code runs in them and may print something from outside the project;
 that is a stated limit, not a check.
 
+### Other gateways
+
+A mesh resource of `kind: gate` is another llm-gate ([CLIENTS.md](CLIENTS.md) §5). `private: true`
+on it is your word that the machine is yours and may see private material, as your own model
+servers do. Anything but a plain `true` means no.
+
+1. **Nothing private goes to a gateway without `private: true`.** For a coding model that
+   means: the caller sent `X-LLM-Gate-Cloud: allow`, and rules 2 and 3 of the cloud fallback
+   hold (no private passage in the conversation, no answer of a model with `private_weights`, no
+   quoted private answer, nothing the gate cannot vouch for). Without the header the request
+   stays on your machines, because the gate cannot know what a client's files are. A
+   conversation model gives such a gateway what a cloud backend of the chain gets: shareable
+   passages only, and nothing at all when the best passage or the conversation is private.
+   **Who must send the header there:** a named client and the shareable token, `allow` exactly
+   (a client also needs `peers: true` in its entry). With `LLM_GATE_TOKEN` and no header the
+   rule is that of the cloud backends: a backend that you put into the chain is your word that
+   conversations may go there. Any other value of the header keeps the request of every caller on
+   your machines, and from the paid backends of the chain ([CLIENTS.md](CLIENTS.md) §5).
+2. **Private passages of this gate go only to a gateway with `private: true`**, and then as part
+   of the question to a model, never through the knowledge search.
+3. **A gateway never gives a private passage to another**, whatever that one asks for
+   (`include_private`, a project, `"*"`), and also when both are yours. It adds no passage at all
+   to a model request that another gateway sent. In what it finds for one there is no
+   absolute path and no name of your user from a path; the text of a passage is as you
+   wrote it.
+4. **A search goes to another node only when somebody says that the question is not private**: the
+   caller (`"peers": true`), or the class `shareable` of the project and folder it names. A
+   question that names no project stays here. Whatever marks it as private wins over both, for a
+   node with `private: true` too. The list: [KNOWLEDGE.md](KNOWLEDGE.md) §5. What goes is the
+   question, `top_k`, `language`, `kind` and a relative `path`; never a folder or the names of
+   your projects and sources.
+5. **A request goes one gateway far.** What came from one is never sent on to a third.
+6. **Nothing about the caller is passed on**: no header (token, cookie, `X-LLM-Gate-Cloud`), and
+   not the fields `user`, `metadata` and `safety_identifier`. The other gateway calls no paid
+   model for a peer.
+7. A resource with `cloud: true` stays refused as a coding upstream and as a peer of the search,
+   whatever its `private` says.
+
+Limits: with `private: true` you trust the other machine, its owner and its logs. The gate
+cannot check it. Rule 1 does not hold for a gateway that is entered as `kind: openai`: that
+counts as a model server of yours. What a gateway sends back is text from another machine;
+an answer is not marked as private because of what is private over there, except for
+`private_weights`: such answers are refused unless the model is marked here too, and always by the
+conversation models.
+
 ### The coding agent's internet tools
 
 Off by default (`agent.yaml web.enabled`). When on, a search query goes to the
@@ -260,7 +306,7 @@ the end counts ([JOBS.md](JOBS.md) §5).
   and POST) are refused: a foreign `Origin`, or a `Host` that is a public DNS name (DNS
   rebinding). `gateway.ollama.allow_hosts` lists names of your own that need it.
 * Coding-model upstreams marked `cloud: true` are refused: the pass-through
-  path only reaches your own model servers. Claude is reached from it only
+  path only reaches your own model servers, and other gateways by the rules in §2. Claude is reached from it only
   through `cloud_fallback` and `cloud_models` (§2).
 
 ## 4. Money

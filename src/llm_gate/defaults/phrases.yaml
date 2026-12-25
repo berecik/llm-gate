@@ -106,6 +106,9 @@ messages:
   health.notices:
     pl: "powiadomienia"
     en: "notices"
+  health.peers:
+    pl: "inne bramki"
+    en: "the other gateways"
   health.slots:
     pl: "przydział karty graficznej"
     en: "the GPU slots"

@@ -53,13 +53,13 @@ from typing import Any
 from llm_gate.gateway.cloud_code import COST_HEADER, CloudReply, max_usd
 from llm_gate.gateway.logtext import MESSAGE_CHARS, shown
 from llm_gate.gateway.passthrough import (
-    NO_SERVER,
     PRIVATE_WEIGHTS_HEADER,
     NoUpstream,
     Passthrough,
     Settle,
     Spent,
     _host,
+    told_guest,
     usage_of,
 )
 from llm_gate.gateway.usage_log import ToolCalls
@@ -740,9 +740,12 @@ def serve(
     guest: str = "",
     knowledge: bool = True,
     spent: Spent | None = None,
+    forwarded: bool = False,
+    abroad: bool = True,
 ) -> None:
     """Answer ``POST /v1/messages`` or ``/v1/messages/count_tokens`` on ``h``.
-    ``guest``, ``knowledge``, ``spent``: as for :func:`.passthrough.relay`."""
+    ``guest``, ``knowledge``, ``spent``, ``forwarded``, ``abroad``: as for
+    :func:`.passthrough.relay`."""
     rid = new_request_id()
     started = time.monotonic()
     try:
@@ -785,12 +788,14 @@ def serve(
         oai, model, rag=rag, trusted=trusted, query_of=query_of, guest=guest
     )
     try:
-        ok = not guest and pt.cloud_ok(h.headers, oai, private)
+        leave = pt.may_leave(h.headers, oai, private)
         reply = pt.open(
             model,
             fwd,
             stream=stream,
-            cloud_ok=ok,
+            cloud_ok=leave and not guest and pt.cloud is not None,
+            may_leave=leave and abroad,
+            forwarded=forwarded,
             private=private,
             limit_usd=max_usd(h.headers),
             asked=oai.get("messages"),
@@ -798,14 +803,14 @@ def serve(
     except NoUpstream as exc:
         log.info("gateway %s anthropic %s → 503 (%s)", client, model.name, exc)
         pt.count("anthropic", model, 503, time.monotonic() - started)
-        send_error(h, 503, NO_SERVER if guest else str(exc), rid)
+        send_error(h, 503, told_guest(exc) if guest else str(exc), rid)
         return
     ttfb = time.monotonic() - started
     outcome = "ok"
     usage: dict[str, Any] = {}
     calls = ToolCalls()
     sse = stream and reply.content_type.lower().startswith("text/event-stream")
-    settle = Settle(spent, sse=sse)
+    settle = Settle(spent, sse=sse, foreign=reply.upstream.gate)
     try:
         if not 200 <= reply.status < 300:
             msg = _upstream_message(reply.body)

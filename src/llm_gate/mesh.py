@@ -16,7 +16,7 @@ from __future__ import annotations
 import ipaddress
 import os
 import socket
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -26,6 +26,20 @@ import yaml
 
 from llm_gate import env
 from llm_gate.paths import host_path
+
+#: ``kind`` of an ``llm`` resource that is another llm-gate (docs/CLIENTS.md §5)
+GATE = "gate"
+#: On every request that one gateway sends to another. It only ever closes doors: the
+#: other gateway serves such a request itself or refuses it, and never sends it on.
+HOP_HEADER = "X-LLM-Gate-Hop"
+#: On the refusals of a gateway: the word for the reason, as in its ledger.
+REFUSED_HEADER = "X-LLM-Gate-Refused"
+#: The refusals that are about our token at a gateway (wrong, not allowed, used up). Only
+#: these keep it from being asked again for a while. Any other error may be the doing of one
+#: request, and must not decide where the next caller's goes.
+SHUT_STATUS = frozenset({401, 403, 429})
+SHUT_S = 30.0  # how long, when it does not say
+SHUT_MAX_S = 300.0  # the most it can ask for with Retry-After
 
 SYSTEM_PATH = Path("/etc/llm-gate/mesh.yaml")
 
@@ -49,6 +63,14 @@ def deployed_path() -> Path | None:
         if p2.is_file():
             return p2
     return None
+
+
+def shut_for(retry_after: str | None, default: float = SHUT_S) -> float:
+    """Seconds to leave a gateway alone that refused, by its ``Retry-After``."""
+    text = (retry_after or "").strip()
+    if not (text.isascii() and text.isdigit()):  # a date, or nothing that can be read
+        return default
+    return min(SHUT_MAX_S, max(1.0, float(text[:9])))
 
 
 def own_address(host: str) -> bool:
@@ -86,6 +108,28 @@ class Resource:
     @property
     def reachable_url(self) -> str | None:
         return self.url
+
+    @property
+    def is_gate(self) -> bool:
+        """Another llm-gate, not a model server."""
+        return self.kind == GATE
+
+    @property
+    def private(self) -> bool:
+        """A gateway on a machine of the owner's, which may see private material. Only a
+        plain ``true`` counts."""
+        return self.attrs.get("private") is True
+
+    @property
+    def urls(self) -> tuple[str, ...]:
+        """Its addresses in the order they are tried."""
+        more = self.attrs.get("fallback_urls") or ()
+        return tuple(str(u).rstrip("/") for u in (self.url, *more) if u)
+
+    def token(self, environ: Mapping[str, str]) -> str:
+        """The bearer token that is sent there: the variable named by ``token_env``."""
+        name = str(self.attrs.get("token_env") or "")
+        return environ.get(name, "") if name else ""
 
 
 class Mesh:
@@ -146,4 +190,13 @@ class Mesh:
         return next((r for r in self._iter(category) if r.name == name), None)
 
 
-__all__ = ["Mesh", "Resource", "own_address"]
+__all__ = [
+    "GATE",
+    "HOP_HEADER",
+    "REFUSED_HEADER",
+    "SHUT_STATUS",
+    "Mesh",
+    "Resource",
+    "own_address",
+    "shut_for",
+]

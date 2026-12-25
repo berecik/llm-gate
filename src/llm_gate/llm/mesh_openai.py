@@ -9,7 +9,12 @@ route to any such peer by name without a hardcoded adapter per model.
 
 Same surface as :class:`~llm_gate.llm.ollama.OllamaLlm`
 (``available`` / ``chat`` / ``chat_stream``) so the router treats it identically.
-It is **keyless** (a trusted LAN peer, not a cloud service) and **strict-improvement**:
+With ``gate`` the peer is another llm-gate: its requests carry ``X-LLM-Gate-Hop``, its
+addresses are tried in turn (one that takes no connection is left out for ``DOWN_S``), a
+refusal of our token (:data:`~llm_gate.mesh.SHUT_STATUS`) keeps it out for a while, and an
+answer of a model that it marks as tuned on private material is not taken, because nothing
+here would know. No proxy of the environment sees a request or the token.
+Otherwise it is **keyless** (a trusted LAN peer, not a cloud service) and **strict-improvement**:
 ``available`` is a cheap reachability probe, so an offline peer just drops out and
 routing falls through to the next backend of the chain. It never reaches a
 cloud endpoint — only the ``url`` the mesh resolved for that peer.
@@ -17,13 +22,22 @@ cloud endpoint — only the ``url`` the mesh resolved for that peer.
 
 from __future__ import annotations
 
+import http.client
 import json
+import socket
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Iterator, Sequence
+from urllib.parse import urlsplit
 
 from llm_gate.llm.localllm import LlmError
+from llm_gate.mesh import HOP_HEADER, SHUT_STATUS, shut_for
 from llm_gate.net import refuse_redirects
+
+CONNECT_S = 3.0  # for a gateway: a laptop that sleeps must not cost the whole timeout
+DOWN_S = 30.0  # how long an address of it that takes no connection is left out
+MAX_ANSWER = 8 * 1024 * 1024  # bytes
 
 
 class MeshOpenAiError(LlmError):
@@ -43,31 +57,62 @@ class MeshOpenAiLlm:
     """
 
     def __init__(
-        self, url: str, *, model: str = "", timeout: float = 120.0, token: str = ""
+        self,
+        url: str,
+        *,
+        model: str = "",
+        timeout: float = 120.0,
+        token: str = "",
+        gate: bool = False,
+        fallback_urls: Sequence[str] = (),
     ) -> None:
         self.url = url.rstrip("/")
         self.model = model
         self.timeout = timeout
         # Bearer token for an authenticated peer (e.g. another llm-gate).
         self.token = token
+        self.gate = gate
+        #: the addresses of the one gateway, in the order they are tried
+        self.urls = (self.url, *(u.rstrip("/") for u in fallback_urls))
+        self._busy_until = 0.0
+        self._down: dict[str, float] = {}
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def _headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
         headers = dict(extra or {})
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
+        if self.gate:
+            headers[HOP_HEADER] = "1"
         return headers
 
     @property
     def available(self) -> bool:
         """True when the peer's OpenAI server is reachable (cheap ``/v1/models``)."""
-        if not self.url:
-            return False
+        return any(self._answers(url) for url in self.urls if url)
+
+    def _answers(self, url: str) -> bool:
         try:
-            probe = urllib.request.Request(f"{self.url}/v1/models", headers=self._headers())
-            with urllib.request.urlopen(refuse_redirects(probe), timeout=3) as resp:
+            probe = urllib.request.Request(f"{url}/v1/models", headers=self._headers())
+            with self._opener.open(refuse_redirects(probe), timeout=3) as resp:
                 return bool(getattr(resp, "status", 200) == 200)
-        except (urllib.error.URLError, OSError):
+        except (urllib.error.URLError, OSError, http.client.HTTPException):
             return False
+
+    def _reached(self) -> str:
+        """The first address of the gateway that takes a connection now."""
+        for url in self.urls:
+            if time.monotonic() < self._down.get(url, 0.0):
+                continue
+            at = urlsplit(url)
+            port = at.port or (443 if at.scheme == "https" else 80)
+            try:
+                socket.create_connection((at.hostname or "", port), timeout=CONNECT_S).close()
+            except OSError:
+                self._down[url] = time.monotonic() + DOWN_S
+                continue
+            return url
+        raise MeshOpenAiError("the gateway is away")
 
     def _messages(
         self,
@@ -94,6 +139,7 @@ class MeshOpenAiLlm:
         user: str,
         system: str | None,
         history: Sequence[tuple[str, str]] | None = None,
+        url: str = "",
     ) -> urllib.request.Request:
         body = json.dumps(
             {
@@ -103,7 +149,7 @@ class MeshOpenAiLlm:
             }
         ).encode("utf-8")
         req = urllib.request.Request(
-            f"{self.url}/v1/chat/completions",
+            f"{url or self.url}/v1/chat/completions",
             data=body,
             headers=self._headers({"Content-Type": "application/json"}),
         )
@@ -117,13 +163,27 @@ class MeshOpenAiLlm:
         history: Sequence[tuple[str, str]] | None = None,
     ) -> str:
         """One-shot reply (non-streaming)."""
+        if self.gate and time.monotonic() < self._busy_until:
+            raise MeshOpenAiError("the gateway refused a moment ago")
+        url = self._reached() if self.gate else self.url
         try:
-            with urllib.request.urlopen(
-                self._request(stream=False, user=user, system=system, history=history),
+            with self._opener.open(
+                self._request(stream=False, user=user, system=system, history=history, url=url),
                 timeout=self.timeout,
             ) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-        except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
+                if self.gate and resp.headers.get("X-LLM-Gate-Private-Weights"):
+                    raise MeshOpenAiError("the gateway's model has private_weights")
+                raw = resp.read(MAX_ANSWER + 1)
+                if len(raw) > MAX_ANSWER:
+                    raise MeshOpenAiError("mesh openai chat failed: the answer is too long")
+                data = json.loads(raw.decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            with exc:
+                if self.gate and exc.code in SHUT_STATUS:
+                    wait = shut_for(exc.headers.get("Retry-After"))
+                    self._busy_until = time.monotonic() + wait
+                raise MeshOpenAiError(f"mesh openai chat failed: {exc}") from exc
+        except (OSError, http.client.HTTPException, ValueError, RecursionError) as exc:
             raise MeshOpenAiError(f"mesh openai chat failed: {exc}") from exc
         try:
             return str(data["choices"][0]["message"]["content"]).strip()

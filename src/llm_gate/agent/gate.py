@@ -34,6 +34,7 @@ import urllib.request
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 
+from llm_gate.mesh import HOP_HEADER
 from llm_gate.net import refuse_redirects
 
 #: How often one request is sent again because the gate went away under it. A
@@ -139,13 +140,18 @@ class Probe:
     private: frozenset[str] = frozenset()  # of ``names``: tuned on private material
 
 
-def probe(url: str, token: str, timeout: float, *, proxies: bool = False) -> Probe:
+def probe(
+    url: str, token: str, timeout: float, *, proxies: bool = False, hop: bool = False
+) -> Probe:
     """``GET /v1/models``. ``proxies``: through the environment's HTTP proxy,
-    for a caller whose requests go that way too (the agent's do not). A redirect
+    for a caller whose requests go that way too (the agent's do not). ``hop``: as one
+    gateway asks another. A redirect
     is an answer that is not followed: the token is for this address only."""
     req = urllib.request.Request(url.rstrip("/") + "/v1/models", method="GET")
     if token:
         req.add_header("Authorization", f"Bearer {token}")
+    if hop:
+        req.add_header(HOP_HEADER, "1")
     opener = urllib.request.build_opener(*([] if proxies else [urllib.request.ProxyHandler({})]))
     try:
         with opener.open(refuse_redirects(req), timeout=timeout) as resp:  # http(s) only

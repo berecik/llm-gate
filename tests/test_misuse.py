@@ -426,10 +426,10 @@ def test_errors_never_carry_a_models_words(monkeypatch):
         def __exit__(self, *_a: object) -> None:
             return None
 
-        def read(self) -> bytes:
+        def read(self, _most: int = -1) -> bytes:
             return json.dumps(odd).encode()
 
-    monkeypatch.setattr("urllib.request.urlopen", lambda *_a, **_k: _Resp())
+    monkeypatch.setattr("urllib.request.OpenerDirector.open", lambda *_a, **_k: _Resp())
     with pytest.raises(MeshOpenAiError) as e2:
         MeshOpenAiLlm("http://192.0.2.1").chat("x")
     assert "furtki" not in str(e1.value) + str(e2.value) and "output_text" in str(e1.value)

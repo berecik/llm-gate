@@ -583,6 +583,7 @@ class Interview:
                 "query": f"{svc.stack} {svc.role}: project layout, tests, linters"[:500],
                 "top_k": _PASSAGES,
                 "include_private": False,
+                "peers": False,  # the class of this project is not decided yet
             }
             try:
                 client = self._built.ctx.client

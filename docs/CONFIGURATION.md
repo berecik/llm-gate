@@ -113,7 +113,7 @@ The commented shipped file is the reference; the important parts:
 * **`gateway.code_models`** — coding models forwarded untouched to OpenAI-
   compatible upstreams from the mesh, with failover before the first byte and
   opt-in RAG (see [KNOWLEDGE.md](KNOWLEDGE.md) §4.2). Each entry:
-  `upstreams` (mesh resource names, in order), `rag: off | first`,
+  `upstreams` (mesh resources of `kind: openai` or `gate`, by name, in order), `rag: off | first`,
   `rag_private`, and `cloud_fallback` (default `false`): Claude answers when no
   upstream does, for requests sent with `X-LLM-Gate-Cloud: allow` that hold
   nothing private ([PRIVACY.md](PRIVACY.md) §2). Needs a `budget` block,
@@ -159,7 +159,7 @@ One line per part: the gate, the conversation, coding and embedding model server
 the age of the index, the last complete evaluation and its held-out lock, the spend
 with its caps and open reservations, disk and mounts, units and timers, notices, the
 listen addresses and who may use them, the modes of the secret files and the state
-directory, the named clients, the project classes; and who holds which GPU slot, when there are any, and one for the nightly loop, when it is on.
+directory, the named clients, the project classes; the other gateways with what they offer, when there are any; and who holds which GPU slot, when there are any, and one for the nightly loop, when it is on.
 Exit code 1 when something needs you; `--json` for a
 program, `--sentence [--lang pl|en]` for one sentence a voice assistant can say.
 It asks no model anything and spends nothing. A server that systemd starts on
@@ -173,6 +173,16 @@ See [KNOWLEDGE.md](KNOWLEDGE.md). Every source has `enabled`, `private`,
 (`hourly` / `nightly`) and optionally `code`, `project_from`, `git_history`,
 `git_authors`, `format: transcripts`, `manifest` + `select` + `host_roots`,
 or `collect: system` + `units` + `report_dirs` + `private_dirs`.
+
+| Key | Default | |
+|---|---|---|
+| `peers` | `[]` | `kind: gate` resources of `mesh.yaml` whose knowledge is searched too ([KNOWLEDGE.md](KNOWLEDGE.md) §5). Read when the gateway starts |
+| `peer_search.timeout_s` | 2.0 | for all of them together |
+| `peer_search.max_hits` | 3 | passages of one answer that may come from them, and at most half of `top_k`; 0 = none |
+
+**`mesh.yaml`**, an `llm` resource of `kind: gate` (another llm-gate, [CLIENTS.md](CLIENTS.md) §5): `url` (without
+`/v1`), `fallback_urls` (more addresses of the same machine), `token_env`, `model` (the name there), `when: reachable` (may be away),
+and `private` (default `false`; `true` = that machine is yours and may see private material).
 
 ## 5. `notify.yaml`
 
@@ -312,7 +322,7 @@ See [CLIENTS.md](CLIENTS.md).
 | Key of a client | Default | |
 |---|---|---|
 | `token_sha256` | – | needed: the SHA-256 of the token, in hex |
-| `kind` | `client` | or `peer` (only stored and shown for now) |
+| `kind` | `client` | or `peer`: another gateway ([CLIENTS.md](CLIENTS.md) §5) |
 | `models` | `[]` | served names or globs; empty = none |
 | `doors` | `[chat, messages]` | of `chat`, `messages`, `rag`, `notify`, `ask`, `mcp` |
 | `from` | `[]` | addresses or networks, on top of `gateway.allow_from`; empty = no limit of its own |
@@ -320,3 +330,4 @@ See [CLIENTS.md](CLIENTS.md).
 | `notices_per_hour` | 4 | notices and questions, 0-60; 0 = none |
 | `expires` | – | a date, the last day the token works |
 | `disabled` | false | true = refused |
+| `peers` | false | true = its searches, and its model requests with `X-LLM-Gate-Cloud: allow`, may go on to other gateways ([CLIENTS.md](CLIENTS.md) §5) |

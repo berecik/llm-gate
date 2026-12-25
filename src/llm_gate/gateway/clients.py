@@ -40,13 +40,16 @@ import yaml
 from llm_gate import config
 from llm_gate.gateway.logtext import quoted
 from llm_gate.limits import count
+from llm_gate.mesh import HOP_HEADER
 from llm_gate.net import NetSet
 from llm_gate.paths import state_root
 
 log = logging.getLogger("llm_gate.gateway")
 
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
-KINDS = ("client", "peer")  # a peer is only stored and shown for now
+#: ``peer`` = another gateway. Its requests must carry :data:`~llm_gate.mesh.HOP_HEADER`, and
+#: no other token's may; they are never sent on to a third gateway.
+KINDS = ("client", "peer")
 #: door → what it opens. ``GET /v1/models`` is open to every client.
 DOORS: dict[str, str] = {
     "chat": "POST /v1/chat/completions",
@@ -91,6 +94,7 @@ KEYS = frozenset(
         "notices_per_hour",
         "expires",
         "disabled",
+        "peers",
     }
 )
 
@@ -119,12 +123,19 @@ class Client:
     notices_per_hour: int = NOTICES_PER_HOUR  # notices and questions together; 0 = none
     expires: date | None = None  # the last day it works
     disabled: bool = False
+    # may its requests go on to other gateways, with this node's tokens there: searches, and
+    # model requests to one that is not marked ``private``? Nothing for a client of kind peer.
+    peers: bool = False
+
+    @property
+    def is_peer(self) -> bool:
+        return self.kind == "peer"
 
     def may_use(self, model: str) -> bool:
         """Is the served ``model`` one of this client's? ``NAME+rag`` goes with NAME,
-        for a client with the ``rag`` door."""
+        for a client with the ``rag`` door that is no peer: a gateway adds passages itself."""
         base = model.removesuffix(RAG_SUFFIX)
-        if base != model and "rag" not in self.doors:
+        if base != model and (self.is_peer or "rag" not in self.doors):
             return False
         return any(fnmatch.fnmatchcase(m, p) for m in (model, base) for p in self.models)
 
@@ -146,6 +157,12 @@ class Refusal:
     reason: str
     message: str
     retry_after: int = 0
+
+
+#: for every token but that of a peer
+NO_PEER = Refusal(
+    400, "hop", f"{HOP_HEADER} is for gateways: only a token of kind peer may send it"
+)
 
 
 # -- the file ------------------------------------------------------------------------------
@@ -213,6 +230,9 @@ def parse_client(name: Any, entry: Any) -> Client:
     disabled = entry.get("disabled", False)
     if not isinstance(disabled, bool):  # a typo must not leave a token open
         raise ClientsError(f"{at}.disabled must be true or false")
+    peers = entry.get("peers", False)
+    if not isinstance(peers, bool):
+        raise ClientsError(f"{at}.peers must be true or false")
     return Client(
         name=name,
         token_sha256=digest.lower(),
@@ -225,6 +245,7 @@ def parse_client(name: Any, entry: Any) -> Client:
         notices_per_hour=notices,
         expires=_date(entry["expires"], f"{at}.expires") if "expires" in entry else None,
         disabled=disabled,
+        peers=peers,
     )
 
 
@@ -428,16 +449,26 @@ class ClientUsage:
             log.warning("gateway: a refusal of client %s is not counted (%s)", name, exc)
 
 
+#: How far the numbers of another gateway may be from the estimate here: a factor both ways,
+#: and as many tokens more for what a chat template adds.
+FOREIGN_FACTOR = 4
+FOREIGN_SLACK = 200
+
+
 class Charge:
     """One admitted request of a client. Called with the answer's usage, as far as the
     model server reported it, and an estimate of the tokens that were generated; what was
-    not reported is estimated. ``close`` gives back what is held when there was no answer."""
+    not reported is estimated. ``foreign``: another gateway reported it, so it counts only
+    as far as it is near the estimate. ``close`` gives back what is held when there was no
+    answer."""
 
     def __init__(self, ledger: ClientUsage, name: str, day: date, prompt: int, held: int) -> None:
         self._ledger, self._name, self._day = ledger, name, day
         self._prompt, self._held, self._open = prompt, held, True
 
-    def __call__(self, reported: Mapping[str, Any], generated: int) -> None:
+    def __call__(
+        self, reported: Mapping[str, Any], generated: int, *, foreign: bool = False
+    ) -> None:
         if not self._open:
             return
         self._open = False
@@ -446,6 +477,9 @@ class Charge:
             n = reported.get(key)
             if not isinstance(n, int) or n < 0 or (n == 0 and guess > 0):
                 n, estimated = guess, True
+            elif foreign:
+                near = min(guess * FOREIGN_FACTOR + FOREIGN_SLACK, max(guess // FOREIGN_FACTOR, n))
+                n, estimated = near, estimated or near != n
             used[key] = n
         self._ledger.spent(self._name, self._day, used, held=self._held, estimated=estimated)
 
@@ -518,14 +552,26 @@ class Clients:
                     found = c
         return found
 
-    def check(self, c: Client, address: str, door: str | None) -> Refusal | None:
+    def check(
+        self, c: Client, address: str, door: str | None, *, hop: bool = False
+    ) -> Refusal | None:
         """May ``c`` come from ``address`` through ``door`` today? ``""`` is a route that
-        is open to every client, None one that belongs to no door: nobody's."""
+        is open to every client, None one that belongs to no door: nobody's. ``hop``: the
+        request says that a gateway sent it."""
         state = c.state(self.usage.now().date())
         if state != "ok":
             return Refusal(401, state, f"this client token is {state}")
         if c.allow and address not in NetSet(c.allow):
             return Refusal(403, "from", "this client token may not be used from this address")
+        if hop and not c.is_peer:
+            return NO_PEER
+        if c.is_peer and not hop:
+            return Refusal(
+                403,
+                "hop",
+                "this token is for another gateway (kind: gate in its mesh.yaml); a person or "
+                "a program needs a client of kind client",
+            )
         if door is None:
             return Refusal(404, "door", "not found")
         if door and door not in c.doors:
@@ -555,6 +601,7 @@ __all__ = [
     "KEEP_DAYS",
     "KINDS",
     "NOTICES_PER_HOUR",
+    "NO_PEER",
     "RAG_SUFFIX",
     "Charge",
     "Client",

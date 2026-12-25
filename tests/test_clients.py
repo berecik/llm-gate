@@ -559,6 +559,7 @@ def test_a_later_directory_wins_key_by_key(tmp_path, monkeypatch):
         ({"daily_tokens": float("nan")}, "daily_tokens"),
         ({"expires": "soon"}, "expires"),
         ({"disabled": "yes"}, "disabled must be true or false"),
+        ({"peers": "yes"}, "peers must be true or false"),
     ],
 )
 def test_a_wrong_entry_is_an_error_that_names_the_key(change, word):
@@ -615,6 +616,15 @@ def test_add_shows_the_token_once_and_keeps_only_its_hash(site, gate):
         assert token not in got[1] and c.token_sha256 not in got[1] and "tablet" in got[1]
     code, out, err = run("add", "tablet")
     assert code == 2 and out == "" and "already" in err
+
+
+def test_a_client_may_use_other_gateways_only_when_that_is_said(site):
+    assert run("add", "tablet")[0] == run("add", "phone", "--peers")[0] == 0
+    assert {c.name: c.peers for c in cl.load_clients()} == {"tablet": False, "phone": True}
+    assert "phone   client (peers)" in run("list")[1]
+    assert [c["peers"] for c in json.loads(run("list", "--json")[1])] == [False, True]
+    code, _out, err = run("add", "node-b", "--kind", "peer", "--peers")
+    assert code == 2 and "never sent on" in err and len(cl.load_clients()) == 2
 
 
 def test_add_through_the_dispatcher(site, capsys):
