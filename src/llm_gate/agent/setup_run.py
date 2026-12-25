@@ -46,7 +46,11 @@ INSTALLERS = (
     + ("cargo", "go", "gem")
 )
 #: Programs the interview is told about when they are there.
-PROBED = (*INSTALLERS, "npx", "poetry", "composer", "dotnet", "mvn", "gradle", "java", "docker")
+PROBED = (*INSTALLERS, "npx", "poetry", "composer", "dotnet", "mvn", "gradle", "java", "docker") + (
+    "node",
+    "flutter",
+    "dart",
+)
 SANDBOX_PATH = ("/usr/local/bin", "/usr/bin", "/bin")
 _BUILTINS = frozenset({"cd", "echo", "true", "false", "test", "[", "export", "set", "pwd"})
 _OUTPUT = 6000
@@ -184,6 +188,7 @@ def _sandbox_env(cache: Path, cfg: SetupConfig) -> dict[str, str]:
         "npm_config_yes": "true",
         "CARGO_HOME": str(cache / "cargo"),
         "GOPATH": str(cache / "go"),
+        "PUB_CACHE": str(cache / "pub"),
     }
     if rustup := next((d for d in cfg.dirs() if (d / "toolchains").is_dir()), None):
         env["RUSTUP_HOME"] = str(rustup)
@@ -329,11 +334,12 @@ def run_setup(
 # -- what the commands left behind -----------------------------------------------------------
 
 
-def drop_nested_repos(root: Path) -> list[str]:
+def drop_nested_repos(root: Path, within: Path | None = None) -> list[str]:
     """Some generators start a repository of their own. In a project that began
-    empty those are leftovers: the project is one repository."""
+    empty those are leftovers: the project is one repository. ``within``: only
+    this folder of it began empty."""
     gone = []
-    for folder, dirs, files in os.walk(root):
+    for folder, dirs, files in os.walk(within or root):
         here = Path(folder)
         if here != root and (".git" in dirs or ".git" in files):
             p = here / ".git"
@@ -347,15 +353,15 @@ def drop_nested_repos(root: Path) -> list[str]:
 
 
 def dependency_dirs(root: Path) -> list[str]:
-    """Installed dependencies (``.venv``, ``node_modules``), to be linked into
-    the worktrees the agents work in."""
+    """Installed dependencies (``.venv``, ``node_modules``, ``.dart_tool`` of a Dart or
+    Flutter package), to be linked into the worktrees the agents work in."""
     out = []
-    for folder, dirs, _ in os.walk(root):
+    for folder, dirs, files in os.walk(root):
         here = Path(folder)
-        out += [
-            (here / d).relative_to(root).as_posix() for d in dirs if d in (".venv", "node_modules")
-        ]
-        dirs[:] = [d for d in dirs if d not in (".git", ".venv", "node_modules", "target")]
+        names = (".venv", "node_modules", *([".dart_tool"] if "pubspec.yaml" in files else []))
+        out += [(here / d).relative_to(root).as_posix() for d in dirs if d in names]
+        skipped = (".git", ".venv", "node_modules", ".dart_tool", "target")
+        dirs[:] = [d for d in dirs if d not in skipped]
     return sorted(out)
 
 

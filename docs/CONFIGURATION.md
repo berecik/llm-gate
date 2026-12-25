@@ -245,7 +245,8 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   Models, privacy and review thresholds are the cascade's. See
   [LADDER.md](LADDER.md) §5. In a project, `.llm-gate/protected.yaml` (`never`,
   `append_only`) names files that a ladder's tasks may not change (§10 there).
-* **New projects** (`new:`, read by `llm-gate new`): `max_turns` (12),
+* **New projects and modules** (`new:`, read by `llm-gate new` and `llm-gate add`):
+  `interview` (`adaptive`; `thorough` or `brief`: how far the conversation goes), `max_turns` (12),
   `max_time_s` (21600), `max_supervisor_calls` (12), `judge_rounds` (3),
   `accept_repairs` (1), `repair_tests` (`"off"`; `local` or `supervised`: who may correct
   an acceptance test that contradicts the specification), `repair_max_tests` (3) and
@@ -253,6 +254,7 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   macOS `sandbox-exec`; `tool_dirs` `[]`). The classes chosen there are kept in
   `<state>/agent/privacy.jsonl`, the setup commands' downloads in
   `<state>/agent/package-cache`. See [NEW-PROJECT.md](NEW-PROJECT.md) §5–6.
+  Your own recipes are in `~/.config/llm-gate/recipes/*.md` ([RECIPES.md](RECIPES.md)).
 * **The evaluation harness** (`eval:`, read by `llm-gate-eval`): `models`
   (the served names a run may measure, `[gate-code-fast, gate-code]`),
   `cloud` (`{models: [], max_usd_per_run: 0}`, the cloud reference arm: off),

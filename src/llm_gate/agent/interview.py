@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""The conversation of ``llm-gate new``: a local model asks, the person
-answers, and a specification (:mod:`.spec`) comes out.
+"""The conversation of ``llm-gate new`` and ``llm-gate add``: a local model asks,
+the person answers, and a specification (:mod:`.spec`, :mod:`.modulespec`) comes out.
 
 There is no list of questions. Each turn the model answers with one JSON object:
 what to say, the parts of the specification it now knows, and the questions that
@@ -8,6 +8,12 @@ are still open. Code checks the parts and says what is missing; the model
 decides what to ask about. The conversation ends when the model is ready and
 nothing is missing, when the person says ``/done``, or after ``max_turns``.
 Questions nobody answered become assumptions the person can read.
+
+How far it goes is ``new.interview``. ``brief``: only that. ``adaptive``: first what
+shapes the build, then the person is offered what they did not mention. ``thorough``:
+all of it, without the offer. Code keeps the list of topics (:mod:`.topics`) and ticks
+them off; a topic counts as settled by the person's own words only when the model
+quotes them. What the project already says (``settled``) is never asked.
 
 Always a local coding model: the deep one, else the fast one. The knowledge base
 is searched for shareable passages only, because the person chooses the privacy
@@ -18,22 +24,29 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from llm_gate.agent import recipes as rec
 from llm_gate.agent.client import ChatClient, GateAway, GateError
 from llm_gate.agent.headless import Built, Options, build
 from llm_gate.agent.loop import Events
 from llm_gate.agent.settings import Settings
 from llm_gate.agent.spec import ProjectSpec, SpecError, missing, parse_spec
+from llm_gate.agent.topics import Topic, kind_of, topic_of, topics_for
 
 #: Answers of one turn that may be sent back as unusable.
 _CORRECTIONS = 2
 _PASSAGE_CHARS = 700
 _PASSAGES = 4
+#: Suggestions of the model that the person did not ask for, in one round.
+MAX_SUGGESTIONS = 3
+#: What an empty answer means.
+NO_PREFERENCE = "No preference: decide yourself."
 
 START = """\
 You are preparing a NEW software project with the person who wants it. Nothing exists yet \
@@ -75,9 +88,37 @@ Set "ready" to true when the specification is complete and no question is open.
 
 Programs found on this machine: {tools}.
 The project folder will be called {name!r}.
-
+{more}
 The person says:
 {text}"""
+
+#: Added to the first prompt, unless the conversation is ``brief``.
+METHOD = """
+How to talk. Take the initiative: think of what this person will need and did not say.
+- Give each question as an object: {"topic": "id from the list below", "question": "…", \
+"options": ["two to four real choices"], "recommend": "the one you would take, and why, in a \
+few words"}.
+- When the person's own words already settle a topic, do not ask: add it to \
+"covered": {"topic id": "their words, copied exactly"}.
+- You may add "suggestions": [{"text": "a feature they did not name", "why": "…"}], at most \
+three. They are optional: put one into "spec" only after the person said yes to it.
+"""
+
+ROUND_TWO = """\
+The specification is complete enough to build. The person now wants to settle these topics \
+too:
+{topics}
+{words}
+Ask about them, at most three at a time, each with options and your recommendation. Leave out \
+what makes no difference here. Put every answer into "spec" (features, constraints, …), and set \
+"ready" to true when these topics are settled."""
+
+REST = """\
+Nobody discussed these topics with you, and the person does not want to:
+{topics}
+Decide each as a careful engineer would for a project of this size: usually the simplest thing \
+that is not wrong. Write each decision as one sentence under "assumptions" (keep those that are \
+there), change nothing else, and answer with "ready": true and no questions."""
 
 DONE = """\
 The person answers no more questions. Decide everything that is still open yourself, write \
@@ -99,10 +140,77 @@ class InterviewError(Exception):
 
 
 @dataclass
+class Question:
+    text: str
+    topic: str = ""
+    options: list[str] = field(default_factory=list)
+    recommend: str = ""
+
+    def shown(self) -> str:
+        out = [self.text]
+        out += [f"     {chr(97 + i)}) {o}" for i, o in enumerate(self.options)]
+        if self.recommend:
+            out.append(f"     I would take: {self.recommend}")
+        return "\n".join(out)
+
+
+@dataclass
 class Turn:
     message: str
-    questions: list[str]
+    questions: list[Question]
     ready: bool
+    suggestions: list[str] = field(default_factory=list)
+
+
+def _question(v: Any) -> Question | None:
+    if not isinstance(v, Mapping):
+        return Question(str(v).strip()) if str(v).strip() else None
+    text = str(v.get("question") or "").strip()
+    options = v.get("options") or []
+    options = options if isinstance(options, list) else [options]
+    return (
+        text
+        and Question(
+            text,
+            str(v.get("topic") or "").strip(),
+            [str(o).strip() for o in options if str(o).strip()][:6],
+            str(v.get("recommend") or "").strip(),
+        )
+        or None
+    )
+
+
+def _words(text: str) -> str:
+    return " ".join(re.findall(r"\w+", text.casefold()))
+
+
+def reader(
+    settings: Settings,
+    models: list[str],
+    root: Path,
+    *,
+    events: Events | None = None,
+    client: ChatClient | None = None,
+    session_dir: Path | None = None,
+    project: Path | None = None,
+) -> Built:
+    """A local agent that reads and answers: it writes no file, runs no command, uses no
+    internet and no private passages, and Claude never answers in its place."""
+    s = copy.deepcopy(settings)
+    s.model, s.fallback_models = models[0], models[1:]
+    s.knowledge = {**s.knowledge, "include_private": False}
+    s.web = {}  # the person has not chosen a privacy class yet
+    return build(
+        Options(cwd=root, deny=("write:**", "bash:*")),
+        root,
+        interactive=False,
+        events=events,
+        settings=s,
+        client=client,
+        session_dir=session_dir,
+        project=project,
+        cloud=False,
+    )
 
 
 def find_object(text: str) -> dict[str, Any] | None:
@@ -135,18 +243,53 @@ class Interview:
     client: ChatClient | None = None
     session_dir: Path | None = None
     draft: dict[str, Any] = field(default_factory=dict)
+    mode: str = "brief"  # new.interview
+    start: str = START  # with {tools}, {name}, {more} and {text}
+    more_text: str = ""  # what the first prompt says besides
+    parse: Callable[[Any], ProjectSpec] = parse_spec
+    gaps: Callable[[ProjectSpec], list[str]] = missing
+    root: Path | None = None  # the project it may read; None = an empty folder
+    settled: dict[str, str] = field(default_factory=dict)  # topic -> what the project says
+    catalog: rec.Catalog = field(default_factory=rec.Catalog)
+    #: What cannot be built here, for the stack of a specification.
+    lacking: Callable[[ProjectSpec], list[str]] = lambda _s: []
+    covered: set[str] = field(default_factory=set)
+    recipes: list[rec.Recipe] = field(default_factory=list)  # those the model was given
     _built: Built | None = None
     _folder: Any = None
     _sources: set[str] = field(default_factory=set)
+    _heard: list[str] = field(default_factory=list)  # the person's own words
+    _told: set[str] = field(default_factory=set)  # suggestions and missing programs
+    _turns: int = 0
+    _suggested: int = 0
 
     def run(self, text: str) -> ProjectSpec:
         """The first conversation, then the search for conventions."""
-        self.draft = {"name": self.name}
-        # An empty folder to work in; it lives as long as the conversation.
-        self._folder = tempfile.TemporaryDirectory(prefix="llm-gate-new-")
-        self._built = self._agent(Path(self._folder.name).resolve())
+        self.draft = {"name": self.name, **self.draft}
+        root = self.root
+        if root is None:
+            # An empty folder to work in; it lives as long as the conversation.
+            self._folder = tempfile.TemporaryDirectory(prefix="llm-gate-new-")
+            root = Path(self._folder.name).resolve()
+        self._built = reader(
+            self.settings,
+            self.models,
+            root,
+            events=self.events,
+            client=self.client,
+            session_dir=self.session_dir,
+            project=self.root,
+        )
+        self._turns = self.max_turns
+        self._heard = [text]
         tools = ", ".join(self.tools) or "unknown"
-        self._talk(START.format(tools=tools, name=self.name, text=text.strip()))
+        more = self.more_text
+        if self.mode != "brief":
+            more += METHOD
+        prompt = self.start.format(tools=tools, name=self.name, more=more, text=text.strip())
+        done = self._talk(prompt + self._advice() + self._open_core())
+        if self.mode != "brief":
+            self._second_round(done)
         self._conventions()
         return self.spec()
 
@@ -154,32 +297,19 @@ class Interview:
         """The person wants to change something after they saw the result."""
         if self._built is None:
             raise InterviewError("there is no conversation to continue")
+        self._turns = self.max_turns
+        self._heard.append(text)
         current = json.dumps(self.spec().as_dict(), ensure_ascii=False)
         self._talk(f"The specification now:\n{current}\n\nThe person says:\n{text.strip()}")
         return self.spec()
 
     def spec(self) -> ProjectSpec:
-        spec = parse_spec(self.draft)
-        if gaps := missing(spec):
+        spec = self.parse(self.draft)
+        if gaps := self.gaps(spec):
             raise InterviewError("the specification is not complete: " + "; ".join(gaps))
         return spec
 
     # -- the model -----------------------------------------------------------------------
-    def _agent(self, root: Path) -> Built:
-        s = copy.deepcopy(self.settings)
-        s.model, s.fallback_models = self.models[0], self.models[1:]
-        s.knowledge = {**s.knowledge, "include_private": False}
-        s.web = {}  # the person has not chosen a privacy class yet
-        return build(
-            Options(cwd=root, deny=("write:**", "bash:*")),
-            root,
-            interactive=False,
-            events=self.events,
-            settings=s,
-            client=self.client,
-            session_dir=self.session_dir,
-        )
-
     def _turn(self, prompt: str) -> Turn:
         assert self._built is not None
         for _ in range(_CORRECTIONS + 1):
@@ -214,52 +344,204 @@ class Interview:
                 c for c in cited if isinstance(c, dict) and c.get("source") in self._sources
             ]
         merged = {**self.draft, **patch}
-        parse_spec(merged)
+        self.parse(merged)
         self.draft = merged
         questions = obj.get("questions") or []
         if not isinstance(questions, list):
             questions = [questions]
-        return Turn(
+        turn = Turn(
             str(obj.get("message") or "").strip(),
-            [str(q).strip() for q in questions if str(q).strip()],
+            [q for x in questions if (q := _question(x))],
             obj.get("ready") is True,
         )
+        if self.mode != "brief":
+            self._tick(obj.get("covered"))
+            turn.suggestions = self._new_suggestions(obj.get("suggestions"))
+        return turn
+
+    # -- the topics ----------------------------------------------------------------------
+    def topics(self) -> list[Topic]:
+        spec = self.parse(self.draft)
+        kinds = [getattr(spec, "kind", "") or kind_of(f"{s.stack} {s.role}") for s in spec.services]
+        return topics_for(kinds, (t for r in self.recipes for t in r.topics))
+
+    def open_topics(self, *, core: bool | None = None) -> list[Topic]:
+        """What neither the person, nor the project, nor the specification has settled."""
+        spec = self.parse(self.draft)
+        there = {"features"} if spec.features else set()
+        there |= {"stack"} if any(s.stack for s in spec.services) else set()
+        done = self.covered | set(self.settled) | there
+        return [t for t in self.topics() if t.id not in done and (core is None or t.core == core)]
+
+    def _open_core(self) -> str:
+        if self.mode == "brief":
+            return ""
+        out = "\n\nllm-gate keeps the list of topics. "
+        if self.settled:
+            known = "".join(f"\n- {k}: {v}" for k, v in self.settled.items())
+            out += f"The project answers these already, so never ask about them:{known}\n"
+        core = "".join(f"\n- {t.id}: {t.title}" for t in self.open_topics(core=True))
+        out += f"Still open, ask about these first:{core or ' nothing'}"
+        if self.mode == "adaptive":
+            later = ", ".join(f"{t.id} ({t.title})" for t in self.open_topics(core=False))
+            out += f"\nDo not ask about these yet, llm-gate offers them later: {later}"
+        return out
+
+    def _tick(self, said: Any) -> None:
+        """Topics the person settled in their own words: only with a quote that is there."""
+        heard = f" {_words(' '.join(self._heard))} "
+        ids = {t.id for t in self.topics()}
+        for tid, quote in said.items() if isinstance(said, dict) else ():
+            words = _words(str(quote))
+            if tid in ids and len(words) > 2 and f" {words} " in heard:
+                self.covered.add(tid)
+
+    def _new_suggestions(self, given: Any) -> list[str]:
+        out = []
+        for x in given if isinstance(given, list) else ():
+            text = str(x.get("text") or "") if isinstance(x, Mapping) else str(x)
+            why = str(x.get("why") or "") if isinstance(x, Mapping) else ""
+            text = " ".join(text.split())
+            if not text or text in self._told or self._suggested >= MAX_SUGGESTIONS:
+                continue
+            self._suggested += 1
+            self._told.add(text)
+            out.append(f"{text} ({' '.join(why.split())})" if why else text)
+        return out
+
+    def _advice(self) -> str:
+        """The recipes that fit the stack as it is now and were not shown yet."""
+        spec = self.parse(self.draft)
+        stack = " ".join(f"{s.stack} {s.role}" for s in spec.services)
+        have = {r.name for r in self.recipes}
+        new = [r for r in self.catalog.select(stack=stack) if r.name not in have]
+        new = new[: max(0, rec.MAX_SELECTED - len(have))]
+        self.recipes += new
+        return f"\n\n{rec.for_model(new)}" if new else ""
+
+    def _check_programs(self) -> str:
+        """Said to both as soon as the stack is known: this cannot be built here yet."""
+        new = [x for x in self.lacking(self.parse(self.draft)) if x not in self._told]
+        for x in new:
+            self._told.add(x)
+            self.say(f"Before this can be built: {x}")
+        return "\n\nThe person was told: " + "; ".join(new) if new else ""
 
     # -- the conversation ----------------------------------------------------------------
-    def _talk(self, prompt: str) -> None:
+    def _talk(self, prompt: str) -> bool:
+        """``False`` = it was cut short: the person is done, or there are no turns left."""
         turn = Turn("", [], False)
-        for _ in range(self.max_turns):
+        while self._turns > 0:
+            self._turns -= 1
             turn = self._turn(prompt)
-            gaps = missing(parse_spec(self.draft))
-            if not turn.questions and not gaps and turn.ready:
-                if turn.message:
-                    self.say(turn.message)
-                return
-            if turn.ready and not turn.questions:
-                prompt = "Not ready yet; still missing: " + "; ".join(gaps)
+            gaps = self.gaps(self.parse(self.draft))
+            ids = self.topics() if self.mode != "brief" or self.settled else []
+            for q in turn.questions:
+                q.topic = q.topic if any(t.id == q.topic for t in ids) else topic_of(q.text, ids)
+            known = {q.topic for q in turn.questions if q.topic in self.settled}
+            turn.questions = [q for q in turn.questions if q.topic not in known]
+            more = self._check_programs()
+            if turn.ready and not turn.questions and not turn.suggestions:
+                if not gaps:
+                    if turn.message:
+                        self.say(turn.message)
+                    return True
+                prompt = "Not ready yet; still missing: " + "; ".join(gaps) + more
                 continue
-            answer = self.ask(turn.message, turn.questions)
+            if known and not turn.questions and not turn.suggestions:
+                prompt = "The project answers that already:" + "".join(
+                    f"\n- {k}: {self.settled[k]}" for k in sorted(known)
+                )
+                prompt += "\nDo not ask about it. Go on." + more
+                continue
+            message = turn.message
+            if turn.suggestions:
+                listed = "".join(f"\n  + {x}" for x in turn.suggestions)
+                message += f"\nOptional, you did not ask for it (say which you want):{listed}"
+            answer = self.ask(message.strip(), [q.shown() for q in turn.questions])
             if answer is None:
                 break
+            self.covered |= {q.topic for q in turn.questions if q.topic}
+            if answer != NO_PREFERENCE:
+                self._heard.append(answer)
             prompt = f"The person answers:\n{answer.strip()}"
             if gaps:
                 prompt += "\n\nStill missing in the specification: " + "; ".join(gaps)
-        self._close(turn.questions)
+            if self.mode != "brief" and (left := self.open_topics(core=True)):
+                prompt += "\n\nTopics still open: " + ", ".join(t.id for t in left)
+            prompt += more + self._advice()
+        self._close([q.text for q in turn.questions])
+        return False
+
+    def _second_round(self, talking: bool) -> None:
+        """What the person did not mention: offered, or in a thorough conversation gone
+        through. What stays open is decided and written down."""
+        left = self.open_topics()
+        if talking and left:
+            chosen, words = (left, "") if self.mode == "thorough" else self._offer(left)
+            if chosen and self._turns > 0:
+                self._suggested = 0
+                said = f'They add: "{words}"\n' if words else ""
+                talking = self._talk(
+                    ROUND_TWO.format(topics=_listed(chosen), words=said) + self._advice()
+                )
+            chosen_ids = {t.id for t in chosen}
+            left = self.open_topics()
+            if talking and (rest := [t for t in left if t.id not in chosen_ids]):
+                self._decide(rest)
+        self._assume(f"Not discussed, decided by the model: {t.title}" for t in left)
+
+    def _offer(self, left: list[Topic]) -> tuple[list[Topic], str]:
+        """(the topics to go through, what the person said besides)"""
+        many = f"There are {len(left)} more things" if len(left) > 1 else "There is one more thing"
+        listed = "".join(f"\n  {n}. {t.title}" for n, t in enumerate(left, 1))
+        text = f"{many} a careful build would settle:{listed}\nGo through them? [yes | pick | no]"
+        for _ in range(3):
+            answer = self.ask(text, [])
+            low = (answer or "").strip().lower()
+            if answer is None or answer == NO_PREFERENCE or low in ("n", "no", "none", "nie"):
+                return [], ""
+            if low in ("y", "yes", "all", "a", "tak", "t"):
+                return left, ""
+            if low in ("p", "pick"):
+                text = "Which ones? Their numbers, for example 1 3"
+                continue
+            if re.fullmatch(r"(pick\s+)?\d+([\s,]+\d+)*", low):
+                picked = {int(n) for n in re.findall(r"\d+", low)}
+                if got := [t for n, t in enumerate(left, 1) if n in picked]:
+                    return got, ""
+                text = f"Numbers from 1 to {len(left)}, please"
+                continue
+            self._heard.append(answer)  # they began to talk about it
+            return left, answer
+        return [], ""
+
+    def _decide(self, rest: list[Topic]) -> None:
+        before = dict(self.draft)
+        try:
+            self._turn(REST.format(topics=_listed(rest)))
+            wrong = bool(self.gaps(self.parse(self.draft)))
+        except InterviewError:
+            wrong = True
+        if wrong:
+            self.draft = before
+        else:  # only what it was asked for
+            self.draft = {**before, "assumptions": self.draft.get("assumptions") or []}
+
+    def _assume(self, lines: Iterable[str]) -> None:
+        self.draft["assumptions"] = [*(self.draft.get("assumptions") or []), *lines]
 
     def _close(self, unanswered: list[str]) -> None:
         """Nobody answers any more: the model decides the rest."""
         prompt = DONE
         for _ in range(2):
-            gaps = missing(parse_spec(self.draft))
+            gaps = self.gaps(self.parse(self.draft))
             turn = self._turn(prompt + (f"\n\nStill missing: {'; '.join(gaps)}" if gaps else ""))
             if turn.message:
                 self.say(turn.message)
-            if not missing(parse_spec(self.draft)):
+            if not self.gaps(self.parse(self.draft)):
                 break
-        known = list(self.draft.get("assumptions") or [])
-        self.draft["assumptions"] = known + [
-            f"Not answered, decided by the model: {q}" for q in unanswered
-        ]
+        self._assume(f"Not answered, decided by the model: {q}" for q in unanswered)
 
     # -- how the person builds such things -----------------------------------------------
     def _conventions(self) -> None:
@@ -267,7 +549,7 @@ class Interview:
         if not self.settings.knowledge.get("enabled", True):
             return
         found: dict[str, str] = {}
-        for svc in parse_spec(self.draft).services:
+        for svc in self.parse(self.draft).services:
             body = {
                 "query": f"{svc.stack} {svc.role}: project layout, tests, linters"[:500],
                 "top_k": _PASSAGES,
@@ -290,11 +572,23 @@ class Interview:
         before = dict(self.draft)
         try:
             self._turn(CONVENTIONS.format(passages=passages))
-            if missing(parse_spec(self.draft)):
+            if self.gaps(self.parse(self.draft)):
                 self.draft = before
         except (InterviewError, GateAway) as exc:
             self.draft = before
             self.say(f"No conventions were taken from the knowledge base ({exc}).")
 
 
-__all__ = ["Interview", "InterviewError", "Turn", "find_object"]
+def _listed(topics: Iterable[Topic]) -> str:
+    return "\n".join(f"- {t.id}: {t.title}" for t in topics)
+
+
+__all__ = [
+    "NO_PREFERENCE",
+    "Interview",
+    "InterviewError",
+    "Question",
+    "Turn",
+    "find_object",
+    "reader",
+]

@@ -1,0 +1,95 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+# Recipes: what a framework tells llm-gate
+
+A recipe is a Markdown file that says how a stack wants to be started, tested and
+used, and what goes wrong with it. `llm-gate new` and `llm-gate add`
+([NEW-PROJECT.md](NEW-PROJECT.md)) give the ones that fit to the model that talks
+with you, to the judge and to the builders.
+
+**A recipe is advice, not a rule.** It is text for a model. It grants no permission,
+approves no setup command, opens no protected file and runs no code. Keys such as
+`approved` or `allow` mean nothing and are ignored.
+
+```sh
+llm-gate recipes                       # what would be read in this project, and from where
+llm-gate recipes show flutter          # the text a model gets
+llm-gate recipes check my-recipe.md    # is it well formed?
+```
+
+`-C DIR` names another project, `--output json` prints JSON. Exit codes: 0, 1 (no such
+recipe, or a bad file), 2 (bad options).
+
+## 1. The format
+
+```markdown
+---
+name: acme-api
+kind: backend
+applies_when:
+  files: ["acme.toml", "*/acme.toml"]
+  dependencies: [acme]
+  stack: [acme]
+setup:
+  - uv init --bare --no-workspace --name NAME
+  - uv add acme
+test: .venv/bin/python -m pytest -q
+topics:
+  - "One database for each tenant, or one for all?"
+traps:
+  - "Handlers run in a thread: do not keep a connection in a global."
+---
+Put handlers in `handlers/`, one file for each resource. …
+```
+
+| Key | |
+|---|---|
+| `name` | needed; lower-case letters, digits, `-`, `_`, `.` |
+| `kind` | needed; `backend`, `web`, `mobile`, `worker`, `cli` or `library` |
+| `applies_when` | one hit is enough: `files` (globs of the project's files; `*` also matches `/`), `dependencies` (names in a manifest), `stack` (words in the described stack). Without it a recipe is never chosen |
+| `setup` | commands to propose; you approve each one as always |
+| `test` | the usual test command |
+| `topics` | questions for the second round of the conversation |
+| `traps` | what goes wrong, one sentence each. The most useful part |
+| the text | how the framework wants to be used |
+
+Needed besides are a text or `traps`. A file has at most 32 000 bytes; a model gets at
+most 4000 characters of a recipe and three recipes at a time. An SPDX comment may stand
+before the first `---`.
+
+## 2. Where they are found
+
+The first place wins for a name, so a project can replace a shipped recipe.
+
+1. `.llm-gate/recipes/*.md` in the project.
+2. Its installed packages, read as plain files. Nothing is imported or run:
+   * Python: `<package>/llm_gate_recipes/*.md` in the `site-packages` of a `.venv` in the
+     project;
+   * npm: `<package>/llm-gate/recipes/*.md` in a `node_modules`.
+3. Your own: `~/.config/llm-gate/recipes/*.md` (beside `permissions.yaml`).
+4. Those of llm-gate: `fastapi`, `django`, `react-vite`, `flutter`, `go-service`,
+   `library-cli`.
+
+`llm-gate new` starts without a project, so it reads 3 and 4 only.
+
+The first two may be written by somebody you do not know. Their text goes to a model as
+text from the internet does: control characters and look-alike marks are made harmless, it
+stands between marks that it cannot forge, and the model is told whose words they are.
+**That lowers the risk that a model obeys a hostile recipe; it does not remove it.** What
+holds in any case are the permission rules, your approval of setup commands and patches,
+and the protected files. A link that leads out of its place is not read. The result of a
+run lists the recipes it used, with source and path, under `recipes`.
+
+## 3. For authors of a framework
+
+* Ship the file as package data (`acme/llm_gate_recipes/acme-api.md`). Installing your
+  package is then enough for `llm-gate add`.
+* Write what a good developer gets wrong the first time. A model knows the rest.
+* One recipe for each kind of part. A framework with a client library ships two.
+* Commands must run without prompts, leave a lock file and stay in the new folder.
+* Run `llm-gate recipes check` on it in your tests.
+
+## 4. Limits
+
+* Packages of Go, Rust, Dart, Ruby and PHP are not searched, nor a Python environment
+  that is not a `.venv` in the project.
+* How much recipes improve a result has not been measured.

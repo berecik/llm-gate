@@ -6,7 +6,7 @@ project as ``.llm-gate/project.yaml``. The format: docs/NEW-PROJECT.md §3."""
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, field
 from pathlib import PurePosixPath
 from typing import Any
@@ -148,9 +148,10 @@ def _unique(ids: list[str], where: str) -> None:
         raise SpecError(f"{where}: ids are not unique")
 
 
-def parse_spec(data: Any) -> ProjectSpec:
+def parse_spec(data: Any, *, there: Iterable[str] = ()) -> ProjectSpec:
     """A specification from YAML or JSON data. What is there must be right
-    (:class:`SpecError`); what is still open is told by :func:`missing`."""
+    (:class:`SpecError`); what is still open is told by :func:`missing`.
+    ``there``: services that exist already and may be named."""
     if not isinstance(data, Mapping):
         raise SpecError("the specification must be a mapping")
     known = tuple(ProjectSpec.__dataclass_fields__)
@@ -195,7 +196,7 @@ def parse_spec(data: Any) -> ProjectSpec:
     named = [(f"service {s.id}", d) for s in services for d in s.depends_on]
     named += [(f"contract {c.path}", x) for c in contracts for x in (c.provider, *c.consumers) if x]
     for who, ref in named:
-        if ref not in ids:
+        if ref not in (*ids, *there):
             raise SpecError(f"{who} names an unknown service: {ref!r}")
     features = [
         Feature(

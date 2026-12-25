@@ -19,6 +19,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, TextIO
 
+from llm_gate.agent import recipes as rec
 from llm_gate.agent.cascade import (
     CASCADE_EXIT,
     CascadeConfig,
@@ -42,7 +43,7 @@ from llm_gate.agent.generate import (
     stages_done,
 )
 from llm_gate.agent.headless import ResultParser, SetupError, load_settings, wants_json
-from llm_gate.agent.interview import Interview, InterviewError
+from llm_gate.agent.interview import NO_PREFERENCE, Interview, InterviewError
 from llm_gate.agent.ladder import LadderConfig
 from llm_gate.agent.procgroup import orderly_stop
 from llm_gate.agent.repl import TermEvents
@@ -57,6 +58,8 @@ from llm_gate.agent.spec import (
     load_spec,
     missing,
 )
+from llm_gate.agent.toolchain import missing_toolchain
+from llm_gate.agent.topics import INTERVIEWS
 from llm_gate.agent.workspace import WorkspaceError
 
 PRIVATE_COST = (
@@ -115,7 +118,7 @@ class Terminal:
             return None
         if answer == "/quit":
             raise Quit
-        return None if answer == "/done" else answer or "No preference: decide yourself."
+        return None if answer == "/done" else answer or NO_PREFERENCE
 
 
 def parser() -> ResultParser:
@@ -152,6 +155,12 @@ def parser() -> ResultParser:
     )
     p.add_argument("--local-only", action="store_true", help="never ask Claude in this run")
     p.add_argument(
+        "--interview",
+        choices=INTERVIEWS,
+        help="how far the conversation goes: what shapes the build and an offer of more "
+        "(adaptive), all of it (thorough), or only what is missing (brief); default: new.interview",
+    )
+    p.add_argument(
         "--repair-tests",
         choices=REPAIRS,
         help="who may correct an acceptance test that contradicts the specification: nobody "
@@ -182,6 +191,8 @@ class NewCommand:
         self.cfg = NewConfig.from_config(self.settings.raw.get("new"))
         if a.repair_tests:
             self.cfg.repair_tests = a.repair_tests
+        if a.interview:
+            self.cfg.interview = a.interview
         self.cascade_cfg: CascadeConfig = config_from(self.settings)
         if a.model:
             self.cascade_cfg.fast_model = a.model
@@ -270,6 +281,11 @@ class NewCommand:
             tools=tuple(t for t in PROBED if shutil.which(t, path=self.cfg.setup.path())),
             events=_Events(self.term.out),
             session_dir=self.session_dir,
+            mode=self.cfg.interview,
+            catalog=rec.load(None),
+            lacking=lambda spec: missing_toolchain(
+                " ".join(s.stack for s in spec.services), self.cfg.setup
+            ),
         )
         return self.interview.run(text)
 
@@ -341,10 +357,7 @@ class NewCommand:
             while True:
                 try:
                     subprocess.run([*shlex.split(editor), str(p)], check=True)
-                    new = load_spec(p.read_text(encoding="utf-8"))
-                    if gaps := missing(new):
-                        raise SpecError("; ".join(gaps))
-                    return new
+                    return self.read_edited(p.read_text(encoding="utf-8"))
                 except (OSError, subprocess.CalledProcessError) as exc:
                     self.term.say(f"The editor did not work ({exc}); nothing is changed.")
                     return spec
@@ -352,6 +365,12 @@ class NewCommand:
                     self.term.say(f"This cannot be used: {exc}")
                     if self.term.choose("Edit again? [yes | no] > ").lower() not in ("y", "yes"):
                         return spec
+
+    def read_edited(self, text: str) -> ProjectSpec:
+        new = load_spec(text)
+        if gaps := missing(new):
+            raise SpecError("; ".join(gaps))
+        return new
 
     def setup_problems(self, steps: list[SetupStep]) -> list[str]:
         if not steps:
@@ -423,6 +442,9 @@ class NewCommand:
             confirmed=self.confirmed,
             local_only=self.args.local_only,
             say=self.term.say,
+            recipes=rec.load(None).select(
+                stack=" ".join(f"{s.stack} {s.role}" for s in spec.services)
+            ),
             **(self.generator or {}),
         ).run()
 
@@ -541,13 +563,15 @@ def main(
     return got.exit_code
 
 
-def _usage(message: str, output: str, out: TextIO, reason: str = "usage") -> int:
+def _usage(
+    message: str, output: str, out: TextIO, reason: str = "usage", *, kind: str = "new"
+) -> int:
     code = CASCADE_EXIT[reason]
     if output == "json":
         row = {
             "version": RESULT_VERSION,
             "schema": NEW_SCHEMA,
-            "kind": "new",
+            "kind": kind,
             "status": "error" if reason == "usage" else reason,
             "stop_reason": reason,
             "exit_code": code,
@@ -555,7 +579,7 @@ def _usage(message: str, output: str, out: TextIO, reason: str = "usage") -> int
         }
         out.write(json.dumps(row) + "\n")
     else:
-        print(f"llm-gate new: {message}", file=sys.stderr)
+        print(f"llm-gate {kind}: {message}", file=sys.stderr)
     return code
 
 

@@ -68,6 +68,11 @@ product: one maintainer, no stability promises yet.
   build, without templates or fixed questions, and builds it from the
   specification you confirm: checks and acceptance tests first, then the
   features. See [docs/NEW-PROJECT.md](docs/NEW-PROJECT.md).
+* **New modules.** `llm-gate add` looks at an existing project, asks only what it
+  does not answer, and builds another part (a mobile app beside the API, say) on a
+  branch, while the project's own checks stay green. Changes to existing services
+  need your yes, one by one. Frameworks can ship recipes for it:
+  [docs/RECIPES.md](docs/RECIPES.md).
 * **An evaluation harness.** `llm-gate-eval` measures a served model on tasks
   mined from your own held-out repositories (commit reproduction, function
   completion, project questions), with tests run in a bubblewrap sandbox and
@@ -98,6 +103,7 @@ Polish is the first language of the built-in sentences; English is included.
 | Ladder `llm-gate code --ladder` | built; unit-tested with a fake model server and scripted supervisors, not yet run live |
 | Evaluation harness `llm-gate-eval` (held-out lock, mined tasks, sandboxed tests) | built; runners for Python, Rust, Go and JavaScript/TypeScript commits, function and question tasks Python only, cloud reference arm and the benchmark of generated projects (`generate`) built but not yet run; an example timer |
 | New projects `llm-gate new` | built; unit-tested with a fake model server on two tiny specifications, not yet run live |
+| New modules `llm-gate add`, recipes | built; tested with a fake model server on a small two-service project, not yet run live |
 | Training datasets `llm-gate-dataset` (commits, functions, checked questions, session logs) | built; it trains nothing, names of people are not detected |
 | systemd units and timers (examples), operations guide | built; checked with `systemd-analyze verify`, not yet run as shipped |
 | Fine-tune experiment | planned |
@@ -169,7 +175,8 @@ read. Hardened example units, backup and upgrades:
 * [docs/CLAUDE-CODE.md](docs/CLAUDE-CODE.md) — `llm-gate code --claude`: Claude Code on the gate
 * [docs/CASCADE.md](docs/CASCADE.md) — the cascade: levels, policy, privacy, costs, MCP worker tools
 * [docs/LADDER.md](docs/LADDER.md) — the ladder: a job split into tasks, one cascade each
-* [docs/NEW-PROJECT.md](docs/NEW-PROJECT.md) — `llm-gate new`: a new project after a conversation
+* [docs/NEW-PROJECT.md](docs/NEW-PROJECT.md) — `llm-gate new` and `llm-gate add`: a new project, or a new module, after a conversation
+* [docs/RECIPES.md](docs/RECIPES.md) — recipes: what a framework tells llm-gate about its stack
 * [docs/EVAL.md](docs/EVAL.md) — `llm-gate-eval`: held-out lock, tasks, the fixed loop, result files
 * [docs/DATASET.md](docs/DATASET.md) — `llm-gate-dataset`: what may be trained on, example types, format, the held-out and secret gates
 * [docs/LOOP.md](docs/LOOP.md) — `llm-gate-loop`: the nightly loop, the contract of your training commands, when a new model is taken

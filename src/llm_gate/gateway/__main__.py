@@ -23,7 +23,9 @@ clients (``POST /v1/messages``) — see ``anthropic.py``.
 ``llm-gate do …`` does a small job in the current folder (:mod:`llm_gate.agent.do_cli`),
 ``llm-gate job …`` works in the background (:mod:`llm_gate.agent.job_cli`),
 ``llm-gate memory …`` shows and changes the agent's notes (:mod:`llm_gate.agent.memory_cli`),
-``llm-gate new …`` makes a new project (:mod:`llm_gate.agent.new_cli`) and
+``llm-gate new …`` makes a new project (:mod:`llm_gate.agent.new_cli`),
+``llm-gate add …`` adds a module to an existing one (:mod:`llm_gate.agent.add_cli`),
+``llm-gate recipes …`` shows what both know about stacks (:mod:`llm_gate.agent.recipes`) and
 ``llm-gate health`` is the health check (:mod:`llm_gate.health`), not the gateway;
 every other invocation starts the gateway as before.
 """
@@ -89,6 +91,14 @@ def main(argv: list[str] | None = None) -> int:
         from llm_gate.agent.new_cli import main as new_main
 
         return new_main(list(args[1:]))
+    if args[:1] == ["add"]:  # `llm-gate add [DIR]` — a module for an existing project
+        from llm_gate.agent.add_cli import main as add_main
+
+        return add_main(list(args[1:]))
+    if args[:1] == ["recipes"]:  # `llm-gate recipes …` — advice about stacks, as data
+        from llm_gate.agent.recipes import main as recipes_main
+
+        return recipes_main(list(args[1:]))
     if args[:1] == ["health"]:  # `llm-gate health` — look at the running stack
         from llm_gate.health import main as health_main
 

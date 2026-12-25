@@ -820,7 +820,7 @@ def test_format_is_tried_once_and_only_for_a_red_check(
     root.mkdir(parents=True)
     (root / "Makefile").write_text(FORMATTED)
     runs: list[int] = []
-    red = f"{generate._CHECK_RED}\nwould reformat"
+    red = f"`make check` {generate._CHECK_RED}\nwould reformat"
     with FakeModel(CLI) as fake:
         gen = generator(fake, tmp_path, spec_of("cli-tool"))
     monkeypatch.setattr(gen, "run_format", lambda: runs.append(1) or (True, [], "changed nothing"))
@@ -1397,7 +1397,7 @@ def cli(
         **s.raw["cascade"],
         "privacy": {"manifest": str(tmp_path / "none.jsonl")},
     }
-    s.raw["new"] = {"setup": {"sandbox": False}}
+    s.raw["new"] = {"setup": {"sandbox": False}, "interview": "brief"}
     kw: dict[str, Any] = {"reader": read} if answers is not None else {}
     code = main(
         [str(tmp_path / "work" / "p"), *argv],
@@ -1444,7 +1444,7 @@ def talk(
     left, out = list(answers), io.StringIO()
     with FakeModel(list(turns)) as fake:
         s = settings_for(fake.url)
-        s.raw["new"] = {"max_turns": max_turns}
+        s.raw["new"] = {"max_turns": max_turns, "interview": "brief"}
         code = main(
             [str(tmp_path / "p"), "--spec-only", *argv],
             out=out,

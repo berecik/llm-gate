@@ -74,9 +74,9 @@ when needed, on the subscription first; one policy for `llm-gate code
 ([LADDER.md](LADDER.md)) is built: `llm-gate code --ladder` has a planner split
 a job into tasks, runs each as a cascade, and checks and reviews the whole.
 On top of both, `llm-gate new` ([NEW-PROJECT.md](NEW-PROJECT.md)) is built: a
-new project after a conversation. To come there: a first live run of its
-benchmark (§1), a command to add a service, and approving new dependencies
-during the build.
+new project after a conversation, or with `llm-gate add` a new module in an
+existing one. To come there: a first live run of its benchmark (§1) and of
+`llm-gate add`, and approving new dependencies during the build.
 Still to come: measuring how well jobs are split, by Claude and by a local
 model; measuring it live against
 Claude alone on the same tasks, tuning the thresholds from those

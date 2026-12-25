@@ -439,6 +439,8 @@ new:
   accept_repairs: 1           # ladders to mend red acceptance tests
   repair_tests: "off"         # who may correct a wrong acceptance test: off | local | supervised
   repair_max_tests: 3         # tests and helpers that one correction may change
+  interview: adaptive         # adaptive: what shapes the build, then an offer of the rest |
+                              # thorough: all of it | brief: only what is missing
   setup:
     timeout_s: 900            # of each setup command
     sandbox: true             # bubblewrap, on macOS sandbox-exec; false = run them with all of your own rights

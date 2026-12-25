@@ -40,7 +40,7 @@ def check_branch(project: Path, name: str, force: bool) -> None:
             raise SetupError(f"--branch: {name!r} cannot exist beside the branch {other!r}")
 
 
-def _identity(project: Path, kind: str) -> dict[str, str]:
+def identity(project: Path, kind: str) -> dict[str, str]:
     """The project's git identity for the commits, else a name of llm-gate's own."""
     name, email = (
         git(project, "config", "--get", f"user.{k}", check=False).stdout.strip()
@@ -103,7 +103,7 @@ def write(
                 f"a git filter rewrites {', '.join(raw[:3])} when they are committed, and "
                 "llm-gate runs no filter; use --apply and commit yourself"
             )
-        who = _identity(project, kind)
+        who = identity(project, kind)
 
         def commit(tree: str, parent: str, *message: str) -> str:
             args = [x for m in message for x in ("-m", m)] + (["-p", parent] if parent else [])

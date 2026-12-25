@@ -44,6 +44,7 @@ from typing import Any
 import yaml
 
 from llm_gate.agent import privacy_registry
+from llm_gate.agent import recipes as rec
 from llm_gate.agent.artifacts import (
     MANIFESTS,
     UV_LOCK,
@@ -98,6 +99,7 @@ from llm_gate.agent.testguard import (
     weakened,
     wrong_tests,
 )
+from llm_gate.agent.topics import INTERVIEWS
 from llm_gate.agent.trace import LEVELS
 from llm_gate.agent.workspace import (
     _GIT_ID,
@@ -174,6 +176,12 @@ def repair_mode(value: Any) -> str:
     return str(mode)
 
 
+def interview_mode(value: Any) -> str:
+    if value not in INTERVIEWS:
+        raise ValueError(f"new.interview: {value!r} is not one of {', '.join(INTERVIEWS)}")
+    return str(value)
+
+
 @dataclass
 class NewConfig:
     max_turns: int = 12
@@ -183,6 +191,7 @@ class NewConfig:
     accept_repairs: int = 1
     repair_tests: str = "off"
     repair_max_tests: int = 3
+    interview: str = "adaptive"
     setup: SetupConfig = field(default_factory=SetupConfig)
 
     @classmethod
@@ -200,6 +209,7 @@ class NewConfig:
             repair_max_tests=count(
                 c.get("repair_max_tests", cls.repair_max_tests), "new.repair_max_tests"
             ),
+            interview=interview_mode(c.get("interview", cls.interview)),
             setup=SetupConfig.from_config(c.get("setup")),
         )
 
@@ -244,12 +254,45 @@ def count_tests(output: str) -> tuple[int, int]:
     return passed, failed
 
 
-SMOKE = Check("smoke", "make smoke", _CHECK_TIMEOUT_S)
-CHECK = Check("check", "make check", _CHECK_TIMEOUT_S)
-ACCEPTANCE = Check("acceptance", "make acceptance", _CHECK_TIMEOUT_S)
-FORMAT = "make format"
+@dataclass(frozen=True)
+class Place:
+    """Where a judge is: its makefile, its acceptance tests, and what its checks are
+    called. A module of an existing project has one of its own (:mod:`.addmodule`)."""
+
+    makefile: str = "Makefile"
+    tests: str = "acceptance"
+    make: str = "make"
+    label: str = ""  # behind the names of the checks
+
+    def _check(self, target: str) -> Check:
+        name = f"{self.label}-{target}" if self.label else target
+        return Check(name, f"{self.make} {target}", _CHECK_TIMEOUT_S)
+
+    @property
+    def smoke(self) -> Check:
+        return self._check("smoke")
+
+    @property
+    def check(self) -> Check:
+        return self._check("check")
+
+    @property
+    def acceptance(self) -> Check:
+        return self._check("acceptance")
+
+    @property
+    def format(self) -> str:
+        return f"{self.make} format"
+
+    def all(self) -> list[Check]:
+        return [self.check, self.smoke, self.acceptance]
+
+
+ROOT_PLACE = Place()
+SMOKE, CHECK, ACCEPTANCE = ROOT_PLACE.smoke, ROOT_PLACE.check, ROOT_PLACE.acceptance
+FORMAT = ROOT_PLACE.format
 _FORMAT_TIMEOUT_S = 300.0
-_CHECK_RED = "`make check` must be green before the features are built:"
+_CHECK_RED = "must be green before the features are built:"
 #: What a generated project's own rules allow: prefixes, like every rule. They
 #: lift no deny. No ``make *``: later targets (a deployment) are not meant.
 PROJECT_RULES = (
@@ -292,20 +335,26 @@ def unnamed_features(spec: ProjectSpec, tests: str) -> list[str]:
 
 
 def judge_gate(
-    root: Path, spec: ProjectSpec, run: Callable[[list[Check]], list[CheckResult]]
+    root: Path,
+    spec: ProjectSpec,
+    run: Callable[[list[Check]], list[CheckResult]],
+    place: Place = ROOT_PLACE,
 ) -> list[str]:
     """What is wrong with the judge, before anything is built; ``[]`` = good."""
-    makefile = root / "Makefile"
+    makefile = root / place.makefile
     text = makefile.read_text(encoding="utf-8", errors="replace") if makefile.is_file() else ""
     targets = set(_MAKE_TARGET.findall(text))
     if gone := [t for t in ("check", "smoke", "acceptance") if t not in targets]:
-        return [f"the root Makefile has no target {', '.join(gone)}"]
+        which = "the root Makefile" if place is ROOT_PLACE else place.makefile
+        return [f"{which} has no target {', '.join(gone)}"]
     out = contract_problems(root, spec)
     tests = "\n".join(
         p.read_text(encoding="utf-8", errors="replace")
-        for p in sorted((root / "acceptance").rglob("*"))
+        for p in sorted((root / place.tests).rglob("*"))
         if p.is_file() and p.stat().st_size < 1_000_000 and "__pycache__" not in p.parts
     )
+    if not tests.strip() and place is not ROOT_PLACE:
+        return [*out, f"the folder {place.tests}/ holds no acceptance test"]
     if not tests.strip():
         # A worker that puts them into a service's folder is told where, not what to name.
         there = sorted(
@@ -322,7 +371,7 @@ def judge_gate(
     out += unnamed_features(spec, tests)
     if out:
         return out
-    check, smoke, acceptance = run([CHECK, SMOKE, ACCEPTANCE])
+    check, smoke, acceptance = run(place.all())
     for r in (check, smoke, acceptance):
         if "is up to date" in r.output and r.ok:
             out.append(f"`{r.command}` ran nothing: declare the target .PHONY in the Makefile")
@@ -333,23 +382,23 @@ def judge_gate(
     passed, failed = count_tests(smoke.output)
     need = max(1, len(spec.services))
     if not smoke.ok or failed:
-        out.append(f"`make smoke` must be green:\n{smoke.output[-3000:]}")
+        out.append(f"`{smoke.command}` must be green:\n{smoke.output[-3000:]}")
     elif passed < need:
         out.append(
-            f"`make smoke` shows {passed} passed test(s); at least {need} must run (one for each "
+            f"`{smoke.command}` shows {passed} passed test(s); at least {need} must run (one for each "
             "service), and the test runner's own summary must be in the output"
         )
     if not check.ok:
-        out.append(f"{_CHECK_RED}\n{check.output[-3000:]}")
+        out.append(f"`{check.command}` {_CHECK_RED}\n{check.output[-3000:]}")
     passed, failed = count_tests(acceptance.output)
     if acceptance.ok:
         out.append(
-            "`make acceptance` is green although nothing is built yet: its tests prove nothing, "
+            f"`{acceptance.command}` is green although nothing is built yet: its tests prove nothing, "
             "or make hides their exit code"
         )
     elif failed < len(spec.features):
         out.append(
-            f"`make acceptance` shows {failed} failed test(s), {passed} passed; every one of the "
+            f"`{acceptance.command}` shows {failed} failed test(s), {passed} passed; every one of the "
             f"{len(spec.features)} features needs a test that runs and fails now. A test file that "
             f"cannot be loaded does not count:\n{acceptance.output[-3000:]}"
         )
@@ -369,7 +418,13 @@ def describe(spec: ProjectSpec) -> str:
     )
 
 
-_INSTALLED = (
+def installed(commands: Iterable[str]) -> str:
+    """What every agent is told about packages and the commands it may run."""
+    listed = ", ".join(f"`{c}`" for c in commands)
+    return f"{_NOTHING_NEW}{listed}{_ONE_LINE}"
+
+
+_NOTHING_NEW = (
     "All dependencies are installed already, and nothing can be installed now. If you need "
     "something that is not there, do without it or say so in your final reply.\n"
     ".venv and node_modules may be links to a shared folder: never change what is in them, and "
@@ -377,10 +432,12 @@ _INSTALLED = (
     "that synchronise first (`uv run` needs --no-sync).\n"
     "Nobody can be asked for permission. Besides tools that only read (`ls`, `cat`, `grep`, "
     "`git diff`), these commands run: "
-    + ", ".join(f"`{c}`" for c in (CHECK.command, *PROJECT_RULES))
-    + ". python3 counts as python. Every command of a line must be allowed; `| head` and "
+)
+_ONE_LINE = (
+    ". python3 counts as python. Every command of a line must be allowed; `| head` and "
     "`| tail` are."
 )
+_INSTALLED = installed((CHECK.command, *PROJECT_RULES))
 
 
 def _judge_parts(spec: ProjectSpec) -> list[tuple[str, str]]:
@@ -536,11 +593,14 @@ def dispute_job(
     allowed: Iterable[str],
     output: str,
     said: str,
+    place: Place = ROOT_PLACE,
+    commands: str = "",
 ) -> str:
     contracts = ", ".join(c.path for c in spec.contracts)
     more = f" and the contracts ({contracts})" if contracts else ""
     return f"""\
-The features of this new project are built, and these acceptance tests fail:
+The features of {"this new project" if place is ROOT_PLACE else "the new module"} are built, \
+and these acceptance tests fail:
 {chr(10).join(f"- {f}::{t}" for f, t in bad)}
 
 You are the judge, not the builder. For each of them decide from the specification{more} alone \
@@ -562,10 +622,10 @@ The specification:
 What the builders say:
 {said or "nothing"}
 
-The end of the output of `make acceptance`:
+The end of the output of `{place.acceptance.command}`:
 {output}
 
-{_INSTALLED}"""
+{commands or _INSTALLED}"""
 
 
 def lock_job(spec: ProjectSpec, problem: str) -> str:
@@ -672,7 +732,8 @@ def _meaning(name: str, text: str) -> Any:
 def only_layout(name: str, before: Path, after: Path) -> bool:
     """Whether a changed file says the same as before. The project's `format`
     target is written by an agent, so it could just as well mend a test."""
-    if Path(name).name in ("Makefile", "GNUmakefile", "makefile") or name.startswith(".llm-gate/"):
+    makefile = Path(name).name in ("Makefile", "GNUmakefile", "makefile") or name.endswith(".mk")
+    if makefile or name.startswith(".llm-gate/"):
         return False
     if not all(p.is_file() and not p.is_symlink() for p in (before, after)):
         return False
@@ -807,7 +868,10 @@ def protected_paths(spec: ProjectSpec) -> tuple[str, ...]:
 def state_file(root: Path) -> Path:
     """What a resumed run must know and the project need not: the commands the
     person approved, and which of them have run."""
-    return root / ".git" / "llm-gate" / "new.json"
+    git_dir = root / ".git"
+    if git_dir.is_file():  # a worktree has a folder of its own in the repository's
+        git_dir = Path(git(root, "rev-parse", "--absolute-git-dir").stdout.rstrip("\n"))
+    return git_dir / "llm-gate" / "new.json"
 
 
 def read_state(root: Path) -> dict[str, list[str]]:
@@ -824,11 +888,12 @@ def write_state(root: Path, state: dict[str, list[str]]) -> None:
     p.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def stages_done(root: Path) -> list[str]:
+def stages_done(root: Path, since: str = "") -> list[str]:
+    """``since``: a commit; only what came after it counts."""
     if not (root / ".git").exists():
         return []
     fmt = f"--format=%(trailers:key={_TRAILER},valueonly)"
-    r = git(root, "log", fmt, check=False)
+    r = git(root, "log", fmt, f"{since}..HEAD" if since else "HEAD", check=False)
     found = set(r.stdout.split())
     return [s for s in STAGES if s in found]
 
@@ -851,9 +916,10 @@ def wants_install(command: str) -> bool:
     return False
 
 
-def stage_commit(root: Path, name: str) -> str:
+def stage_commit(root: Path, name: str, since: str = "") -> str:
     """The commit of a finished stage; ``""`` when there is none."""
-    r = git(root, "log", "-1", "--format=%H", f"--grep=^{_TRAILER}: {name}$", check=False)
+    where = f"{since}..HEAD" if since else "HEAD"
+    r = git(root, "log", "-1", "--format=%H", f"--grep=^{_TRAILER}: {name}$", where, check=False)
     return r.stdout.strip()
 
 
@@ -876,6 +942,14 @@ class Generator:
     say: Callable[[str], None] = lambda _t: None
     supervisors: dict[str, list[Supervisor]] | None = None
     setup_runner: Runner = run_step
+    #: The recipes that fit; judge and builders read them (docs/RECIPES.md).
+    recipes: list[rec.Recipe] = field(default_factory=list)
+
+    kind = "new"
+    #: Where the judge is; the commit after which a stage counts as this run's.
+    place = ROOT_PLACE
+    base = ""
+    not_yours = "the change touched .llm-gate/"
 
     def __post_init__(self) -> None:
         self.root = Path(os.path.realpath(self.root))
@@ -895,14 +969,9 @@ class Generator:
 
     # -- the run -------------------------------------------------------------------------
     def run(self) -> GenerateResult:
-        done = stages_done(self.root)
-        if "init" not in done or self.confirmed:
-            # Before anything else: an unlisted project may reach the cloud.
-            if not self.confirmed and cloud_allowed(self.spec.privacy, self.cascade_cfg):
-                self.spec = replace(self.spec, privacy="private")
-            privacy_registry.record(self.root, self.spec.privacy, confirmed=self.confirmed)
-        self.privacy = classify_project(self.root, self.cascade_cfg)
-        allow = ("bash:make check", "bash:make smoke", "bash:make acceptance")
+        done = stages_done(self.root, self.base)
+        self.classify(done)
+        allow = tuple(f"bash:{c.command}" for c in self.place.all())
         # Code written after private passages could reach Claude in a diff.
         private = False if cloud_allowed(self.privacy[0], self.cascade_cfg) else None
         self.worker = replace(
@@ -938,6 +1007,47 @@ class Generator:
                 break
         return self.result(error)
 
+    def classify(self, done: list[str]) -> None:
+        """Decide the privacy class, and write it down for a project that no list knows."""
+        if "init" not in done or self.confirmed:
+            # Before anything else: an unlisted project may reach the cloud.
+            if not self.confirmed and cloud_allowed(self.spec.privacy, self.cascade_cfg):
+                self.spec = replace(self.spec, privacy="private")
+            privacy_registry.record(self.root, self.spec.privacy, confirmed=self.confirmed)
+        self.privacy = classify_project(self.root, self.cascade_cfg)
+
+    # -- what each agent is told; a module of an existing project says it otherwise ------
+    def advice(self) -> str:
+        text = rec.for_model(self.recipes)
+        return f"\n\nAbout the stack:\n{text}" if text else ""
+
+    def judge_jobs(self) -> list[tuple[str, str]]:
+        names = [name for name, _ in _judge_parts(self.spec)]
+        return list(zip(names, judge_steps(self.spec), strict=True))
+
+    def mend_text(self, problems: list[str]) -> str:
+        return mend_job(self.spec, problems)
+
+    def build_text(self) -> str:
+        return build_job(self.spec)
+
+    def accept_text(self) -> str:
+        return accept_job(self.spec)
+
+    def lock_text(self, stale: str) -> str:
+        return lock_job(self.spec, stale)
+
+    def commands_text(self) -> str:
+        return _INSTALLED
+
+    def protected(self) -> tuple[str, ...]:
+        """What the builders may not change."""
+        return protected_paths(self.spec)
+
+    def outside(self, files: Iterable[Mapping[str, str]]) -> list[str]:
+        """The changed files that this run may not change at all."""
+        return []
+
     def cloud(self) -> bool:
         return not self.local_only and cloud_allowed(self.privacy[0], self.cascade_cfg)
 
@@ -952,7 +1062,7 @@ class Generator:
             {
                 "version": RESULT_VERSION,
                 "schema": NEW_SCHEMA,
-                "kind": "new",
+                "kind": self.kind,
                 "status": status,
                 "exit_code": CASCADE_EXIT[status],
                 "error": error,
@@ -969,6 +1079,7 @@ class Generator:
                 "refused_by_rule": self.by_rule,
                 "refused_installs": self.refused_installs,
                 "notices": self.notices,
+                "recipes": [r.row() for r in self.recipes],
                 "wall_s": round(time.monotonic() - self.started, 2),
             }
         )
@@ -998,10 +1109,11 @@ class Generator:
             return self.worker
         return replace(self.worker, rules=self.rules())
 
-    def checks(self, checks: list[Check]) -> list[CheckResult]:
-        """Run checks in the project; files they leave behind are taken out."""
+    def checks(self, checks: list[Check], *, grant: bool = True) -> list[CheckResult]:
+        """Run checks in the project; files they leave behind are taken out.
+        ``grant``: they are llm-gate's own, so no rule has to name them."""
         policy = self.rules().for_run(self.root)
-        for c in checks:
+        for c in checks if grant else ():
             policy.grant("bash", c.command)
         before = snapshot(self.root)
         res = run_checks(
@@ -1077,7 +1189,7 @@ class Generator:
                 local_only=self.local_only,
                 supervisors=self.supervisors,
                 worktree_link=self.links,
-                protected=protected_paths(self.spec),
+                protected=self.protected(),
                 fix_baseline=red,
                 climb_unchanged=red,
             )
@@ -1151,7 +1263,7 @@ class Generator:
         """What is wrong with the lock files whose manifest (or which themselves)
         changed after the setup. A ``uv.lock`` is renewed when that needs no
         network and no new package; nothing else is installed or fetched."""
-        base = stage_commit(self.root, "setup")
+        base = stage_commit(self.root, "setup", self.base)
         diff = git(self.root, "diff", "--name-only", "-z", base, snapshot(self.root)).stdout
         changed = [Path(n) for n in diff.split("\0") if n]
         names = git(self.root, "ls-files", "-coz", "--exclude-standard").stdout.split("\0")
@@ -1266,7 +1378,7 @@ class Generator:
         if results and results[-1].status != "ok":
             r = results[-1]
             raise StageError(f"`{r.command}` in {r.cwd}: {r.status}\n{r.output[-2000:]}")
-        for where in drop_nested_repos(self.root):
+        for where in self.drop_repositories():
             self.notices.append(f"a generator started its own git repository in {where}; removed")
         self.links = dependency_dirs(self.root)
         if stale := stale_sources(self.root, self.links):
@@ -1279,27 +1391,32 @@ class Generator:
         if self.spec.setup and not any(Path(n).name in LOCKFILES for n in names):
             self.notices.append("setup left no lock file: the dependencies' versions are not fixed")
 
+    def drop_repositories(self) -> list[str]:
+        return drop_nested_repos(self.root)
+
     def stage_judge(self, stage: Stage) -> None:
-        problems = [] if not (self.root / "Makefile").is_file() else self.formatted(stage)
-        if (self.root / "Makefile").is_file() and not problems:
+        there = (self.root / self.place.makefile).is_file()
+        problems = self.formatted(stage) if there else []
+        if there and not problems:
             stage.detail = "the judge was there already"
         else:
             self.write_judge(stage, problems)
-        self.write_checks([CHECK, SMOKE])
+        self.write_checks([self.place.check, self.place.smoke])
 
     def gate(self) -> list[str]:
-        return judge_gate(self.root, self.spec, self.checks) or self.relock()
+        return judge_gate(self.root, self.spec, self.checks, self.place) or self.relock()
 
     def formatted(self, stage: Stage) -> list[str]:
         """The gate. When a red `make check` is all that is wrong and the
         project has a `format` target, that runs once and the gate looks again:
         no model is needed to add a blank line."""
         problems = self.gate()
-        text = (self.root / "Makefile").read_text(encoding="utf-8", errors="replace")
+        makefile = self.root / self.place.makefile
+        text = makefile.read_text(encoding="utf-8", errors="replace") if makefile.is_file() else ""
         if (
             stage.format
             or len(problems) != 1
-            or not problems[0].startswith(_CHECK_RED)
+            or not problems[0].startswith(f"`{self.place.check.command}` {_CHECK_RED}")
             or "format" not in _MAKE_TARGET.findall(text)
         ):
             return problems
@@ -1308,7 +1425,7 @@ class Generator:
         except (WorkspaceError, OSError, ValueError, subprocess.SubprocessError) as exc:
             ran, changed, detail = False, [], f"failed: {exc}"
         stage.format = {"ran": ran, "changed": changed, "detail": detail}
-        said = f"`{FORMAT}` after a red `make check`: {detail}"
+        said = f"`{self.place.format}` after a red `{self.place.check.command}`: {detail}"
         self.notices.append(said)
         self.say(f"      {said}")
         return self.gate() if changed else problems
@@ -1320,13 +1437,15 @@ class Generator:
         tree = Worktree.create(self.root, f"format-{secrets.token_hex(6)}", self.links)
         try:
             deadline = min(self.deadline, time.monotonic() + _FORMAT_TIMEOUT_S)
-            res = run_offline(FORMAT, tree.path, self.cfg.setup, deadline, ro=links)
+            res = run_offline(self.place.format, tree.path, self.cfg.setup, deadline, ro=links)
             if res.status == "refused":
                 return False, [], f"skipped, it runs only in the sandbox: {res.output}"
             if res.status != "ok":
                 return True, [], f"{res.status}, nothing taken over: {res.output[-300:]}"
             diff, files = tree.diff()
             names = [f["path"] for f in files]
+            if foreign := self.outside(files):
+                return True, [], f"nothing taken over: it changed {', '.join(foreign[:5])}"
             if other := [n for n in names if not only_layout(n, self.root / n, tree.path / n)]:
                 why = f"it changed more than the layout of {', '.join(other[:5])}"
                 return True, [], f"nothing taken over: {why}"
@@ -1367,8 +1486,10 @@ class Generator:
 
     def judge_part(self, name: str, job: str, stage: Stage) -> bool:
         """One cascade of the judge; False = its change was not taken."""
+        job += self.advice()
         res = self.cascade(job, stage, judged=False, task=name)
         rules = any(f["path"].startswith(".llm-gate/") for f in res["files_changed"])
+        rules = rules or bool(self.outside(res["files_changed"]))
         # A change of the rules alone is asked for again, without it.
         status = res["rules_changed"].get("status", res["status"])
         if status not in (*_USABLE, "no_change") and (
@@ -1385,29 +1506,28 @@ class Generator:
         the gate found. A resumed run does the parts again unless the last one is
         there. A contract that cannot be read is mended before the next part."""
         steps = []
-        if not any((self.root / "acceptance").glob("*")):
-            names = [name for name, _ in _judge_parts(self.spec)]
-            steps = list(zip(names, judge_steps(self.spec), strict=True))
+        if not any((self.root / self.place.tests).glob("*")):
+            steps = self.judge_jobs()
         for _ in range(self.cfg.judge_rounds):
             if self.remaining() <= 0:
                 break
             if not steps:
                 problems = problems or self.gate()
             taken = True
-            for name, job in list(steps) or [(_MEND, mend_job(self.spec, problems))]:
+            for name, job in list(steps) or [(_MEND, self.mend_text(problems))]:
                 if steps and problems:
                     job += "\n\nSome of it is there already, but this is wrong:\n" + "\n".join(
                         f"- {p}" for p in problems
                     )
                 taken = self.judge_part(name, job, stage)
                 if not taken:
-                    note = "the change touched .llm-gate/, so none of it was taken"
+                    note = f"{self.not_yours}, so none of it was taken"
                     problems = [note, *(p for p in problems if p != note)]
                     break
                 steps = steps[1:]
                 if name == _CONTRACTS and (bad := contract_problems(self.root, self.spec)):
                     # Once; what is still wrong then, the gate reports.
-                    self.judge_part(name, mend_job(self.spec, bad), stage)
+                    self.judge_part(name, self.mend_text(bad), stage)
             if not taken:
                 continue
             problems = self.formatted(stage)
@@ -1419,7 +1539,7 @@ class Generator:
         )
 
     def stage_build(self, stage: Stage) -> None:
-        res = self.ladder(build_job(self.spec), stage)
+        res = self.ladder(self.build_text() + self.advice(), stage)
         if res["status"] not in _USABLE:
             raise StageError(self.why(res))
         self.take(res)
@@ -1443,7 +1563,7 @@ class Generator:
         before = checks_file.read_text(encoding="utf-8")
         disputed = self.cfg.repair_tests == "off"
         try:
-            self.write_checks([CHECK, SMOKE, ACCEPTANCE])
+            self.write_checks(self.place.all())
             left = self.cfg.accept_repairs
             while (problem := self.not_accepted()) or (stale := "\n".join(self.relock())):
                 what = "the acceptance tests fail" if problem else "a lock file is out of date"
@@ -1452,7 +1572,7 @@ class Generator:
                 else:
                     left -= 1
                     stage.status, stage.detail = "ok", ""
-                    job = accept_job(self.spec) if problem else lock_job(self.spec, stale)
+                    job = self.accept_text() if problem else self.lock_text(stale)
                     res = self.ladder(job, stage, red=True)
                     if res["status"] in _USABLE:
                         self.take(res)
@@ -1509,7 +1629,7 @@ class Generator:
         other = sorted(n for n in names if n.startswith("acceptance/") and n not in allowed)
         keep = dict.fromkeys(
             ["*", *(f"{d}/**" for d in folders), *other]
-            + [p for p in protected_paths(self.spec) if p != "acceptance/**"]
+            + [p for p in self.protected() if p != "acceptance/**"]
         )
         self.say("      the failing acceptance tests are held against the specification")
         res = self.cascade(
@@ -1519,11 +1639,13 @@ class Generator:
                 sorted(allowed),
                 redact(self.red)[-6000:],
                 "\n".join(_end_of(x) for x in self.claims[:10]),
+                self.place,
+                self.commands_text(),
             ),
             stage,
             judged=False,
             task=_DISPUTE,
-            deny=tuple(f"write:{p}" for p in keep),
+            deny=tuple(f"write:{p}" for p in self.dispute_closed(keep)),
             local_only=mode == "local",
             review=mode == "supervised",
         )
@@ -1573,10 +1695,14 @@ class Generator:
             self.notices.append(f"{name} was corrected by {by} (commit {where}): {_end_of(own)}")
         return ""
 
+    def dispute_closed(self, keep: Iterable[str]) -> Iterable[str]:
+        """What the judge of a dispute is refused at once."""
+        return keep
+
     def acceptance_files(self) -> dict[str, str]:
         """What git knows below ``acceptance/``, as text; other files are left out."""
         out = {}
-        for n in git(self.root, "ls-files", "-z", "--", "acceptance").stdout.split("\0"):
+        for n in git(self.root, "ls-files", "-z", "--", self.place.tests).stdout.split("\0"):
             p = self.root / n
             if n and p.is_file() and not p.is_symlink() and p.stat().st_size < 1_000_000:
                 try:
@@ -1641,12 +1767,12 @@ class Generator:
         """Run the acceptance tests where nothing is built: the judge's own commit, in
         ``tree``. A corrected test must fail there. When a helper changed, so must
         every test that failed there before."""
-        commit = stage_commit(self.root, "judge")
+        commit = stage_commit(self.root, "judge", self.base)
         if not commit:
             return "the commit of the judge is not there to try it on"
         git(tree.path, "read-tree", "-u", "--reset", commit)
         policy = self.rules().for_run(tree.path, links=tree.targets, returns_diff=True)
-        policy.grant("bash", ACCEPTANCE.command)
+        policy.grant("bash", self.place.acceptance.command)
 
         def failing(files: Mapping[str, str]) -> set[tuple[str, str]]:
             for name, text in files.items():
@@ -1654,10 +1780,14 @@ class Generator:
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_bytes(text.encode("utf-8"))
             # Python would take a compiled file of the same second and size for the new one.
-            for cache in list((tree.path / "acceptance").rglob("__pycache__")):
+            for cache in list((tree.path / self.place.tests).rglob("__pycache__")):
                 shutil.rmtree(cache, ignore_errors=True)
             (r,) = run_checks(
-                [ACCEPTANCE], tree.path, policy, output_chars=_GATE_OUTPUT, deadline=self.deadline
+                [self.place.acceptance],
+                tree.path,
+                policy,
+                output_chars=_GATE_OUTPUT,
+                deadline=self.deadline,
             )
             if r.status not in ("pass", "fail"):
                 raise WorkspaceError(
@@ -1680,17 +1810,19 @@ class Generator:
 
     def corrected_locally(self) -> bool:
         """Did a local model alone correct a test, in this run or an earlier one?"""
-        r = git(self.root, "log", "-1", "--format=%H", f"--grep=^{_REPAIR_TRAILER}: local$")
+        where = f"{self.base}..HEAD" if self.base else "HEAD"
+        grep = f"--grep=^{_REPAIR_TRAILER}: local$"
+        r = git(self.root, "log", "-1", "--format=%H", grep, where)
         return bool(r.stdout.strip())
 
     def not_accepted(self) -> str:
-        res = self.checks([CHECK, SMOKE, ACCEPTANCE])
+        res = self.checks(self.place.all())
         self.red = res[-1].output
         if bad := [r for r in res if not r.ok]:
             return "\n".join(f"`{r.command}`: {r.status}\n{r.output[-2000:]}" for r in bad)
         passed, _ = count_tests(res[-1].output)
         if passed < len(self.spec.features):
-            return f"`make acceptance` shows only {passed} passed test(s)"
+            return f"`{res[-1].command}` shows only {passed} passed test(s)"
         return ""
 
     def stage_docs(self, stage: Stage) -> None:
@@ -1727,14 +1859,18 @@ __all__ = [
     "NEW_SCHEMA",
     "PROJECT_RULES",
     "REPAIRS",
+    "ROOT_PLACE",
     "STAGES",
     "GenerateResult",
     "Generator",
     "NewConfig",
+    "Place",
+    "Stage",
     "StageError",
     "count_tests",
     "docs_problems",
     "highest_level",
+    "installed",
     "judge_gate",
     "only_layout",
     "protected_paths",

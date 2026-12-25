@@ -191,12 +191,12 @@ def main(argv: list[str] | None = None) -> int:
         ]
     ):
         wrong = f"{', '.join(given)} needs --ladder"
-    if a.background:
-        return _background(a, task, wrong)
     if (a.ladder or a.cascade) and (a.no_memory or a.remember):
         wrong = "--no-memory and --remember are not for --cascade and --ladder (memory.workers)"
     if a.no_memory and a.remember:
         wrong = "--no-memory keeps nothing, so it takes no --remember"
+    if a.background:
+        return _background(a, task, wrong)
     if a.ladder:
         from llm_gate.agent.ladder_cli import run_ladder
         from llm_gate.agent.ladder_cli import usage as ladder_usage

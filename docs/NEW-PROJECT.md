@@ -15,6 +15,8 @@ llm-gate new shop --spec shop.yaml --allow-setup # build from a file, unattended
 llm-gate new shop --resume                       # go on after the last finished stage
 ```
 
+To add a part to a project that exists, use `llm-gate add` (§9).
+
 | Option | |
 |---|---|
 | `DIR` | the project's folder; it must not exist yet, or be empty |
@@ -23,6 +25,7 @@ llm-gate new shop --resume                       # go on after the last finished
 | `--spec-only` | print the specification and create nothing |
 | `--allow-setup` | approve all setup commands; needed when nobody can be asked |
 | `--privacy CLASS` | `private` (default), `client` or `shareable` (§5) |
+| `--interview MODE` | `adaptive`, `thorough` or `brief` (§1); default `new.interview` |
 | `--resume` | go on after the last finished stage |
 | `--local-only` | never ask Claude in this run |
 | `--repair-tests MODE` | who may correct a wrong acceptance test: `off`, `local` or `supervised` (§4); default `new.repair_tests` |
@@ -44,6 +47,22 @@ parts and tells the model what is missing. The conversation ends when nothing
 is missing and nothing is open, when you answer `/done`, or after
 `new.max_turns`. Then the model decides the rest; every question you did not
 answer is listed under `assumptions`. `/quit` leaves; nothing is created.
+
+**How far it goes** is `new.interview`, or `--interview`:
+
+* `adaptive` (default): first what shapes the build, such as features, stack, data and login.
+  Then you see a list of what you did not mention (deployment, logs, offline use, …) and
+  answer `yes`, `no`, `pick` or the numbers.
+* `thorough`: goes through that list without asking first.
+* `brief`: asks only for what the specification needs.
+
+Code keeps the list of topics for each kind of part. A topic counts as settled when you
+were asked about it, or when the model quotes words that you really said. Topics you leave out are decided and
+listed under `assumptions`. Questions come with options and a recommendation; an empty
+answer means that the model decides. The model may suggest up to three features a round
+that you did not name, marked as optional. It gets the recipes that fit the stack
+([RECIPES.md](RECIPES.md)), and tells you at once when a program the stack needs is not
+installed.
 
 Then the knowledge base is searched for how you usually build this kind of
 service. What the model finds goes into `conventions` as one sentence with its
@@ -333,7 +352,7 @@ SIGHUP; the JSON then has only `version`, `schema`, `kind`, `status`, `stop_reas
 
 * `schema`: the version of this result, now 1; `kind: "new"`, `status`,
   `exit_code`, `error`, `project`, `name`, `privacy`, `supervisor_calls`,
-  `notices`, `wall_s`, `resume`;
+  `notices`, `wall_s`, `resume`, `recipes` (those the agents were given);
 * `stages`, each with `name`, `status` (`ok`, `unreviewed`, `failed`, `done` = in
   an earlier run), `detail`, `seconds` (wall time), `commit`, `rounds`,
   `format` (the judge's `make format`, above: `{}` when it was not needed, else
@@ -386,6 +405,7 @@ agent.
 | `accept_repairs` | 1 | ladders to mend red acceptance tests |
 | `repair_tests` | `"off"` | who may correct a wrong acceptance test: `off`, `local`, `supervised` (§4) |
 | `repair_max_tests` | 3 | tests and helpers that one correction may change |
+| `interview` | `adaptive` | how far the conversation goes: `adaptive`, `thorough`, `brief` (§1) |
 | `setup.timeout_s` | 900 | each setup command |
 | `setup.sandbox` | true | false = with all of your own rights |
 | `setup.tool_dirs` | `[]` | toolchains outside `/usr`, read-only in the sandbox |
@@ -400,7 +420,8 @@ bounds the `ladder:` keys.
 | pick a template and answer its questions | describe the project; stacks are free text |
 | keep house rules in the templates | the knowledge base finds them in your projects; add what must hold to `constraints` |
 | ask a service's own agent | `llm-gate code -C DIR/api`, or `llm-gate code --cascade -p "…"` |
-| add a service | install its dependencies yourself, then `llm-gate code --ladder -p "add a service …"` in the project |
+| add a service | `llm-gate add` in the project (§9) |
+| keep a framework's know-how in its generator | ship a recipe with the framework ([RECIPES.md](RECIPES.md)) |
 | upgrade a project to a newer template | there is no template to follow: `llm-gate code --ladder -p "bring the project to …"` |
 | carry a change back into the template | nothing to do: once indexed, the project is an example for the next one |
 
@@ -425,8 +446,8 @@ bounds the `ladder:` keys.
 * Agents cannot install a package that turns out to be missing. The run says
   which ones they wanted; install them yourself and resume.
 * Counting tests relies on the runners' summaries and can be fooled.
-* Not there yet: adding a service as a command of its own, deployment files,
-  development containers, mobile stacks, several tasks at once, approving new
+* Not there yet: deployment files,
+  development containers, several tasks at once, approving new
   dependencies during the build.
 
 **Measuring it.** `llm-gate-eval generate` ([EVAL.md](EVAL.md) §8) builds projects
@@ -434,3 +455,120 @@ from five synthetic specifications and judges them by *hidden* black-box checks:
 how many pass, how far that is from what the project's own checks say, whether
 those notice a broken program, the time, and the highest level that was needed.
 Only its smallest case has been run on live models, once.
+
+## 9. A module for an existing project: `llm-gate add`
+
+```sh
+cd shop && llm-gate add                          # look, talk, confirm, build on a branch
+llm-gate add shop -p "a Flutter app" --plan-only # what it would do; writes nothing
+llm-gate add shop --spec app.yaml --allow-setup --allow-patches p1   # unattended
+llm-gate add shop --resume                       # go on after the last finished stage
+```
+
+One run adds one module: a service, a web page, a mobile app, a worker, a command-line
+tool or a library. The project must be a git repository with a commit and a clean tree.
+
+| Option | |
+|---|---|
+| `DIR` | the project (default: the current folder) |
+| `-p TEXT`, `--spec FILE`, `--spec-only`, `--allow-setup`, `--resume`, `--local-only`, `--repair-tests`, `-m`, `--deep-model`, `--output json` | as for `llm-gate new` |
+| `--interview MODE` | how far the conversation goes (§1) |
+| `--plan-only` | print the map, the specification and the plan; write nothing in the project |
+| `--allow-patches IDS` | approve changes to existing services: ids with commas, or `all` (default: none) |
+| `--allow KIND:PATTERN` | a permission for this run, for a check of the project that would be refused: `'bash:make verify'` |
+| `--allow-dirty` | start although the tree has changes. The branch begins at the last commit, *without* them |
+| `--branch NAME` | default `add/<module>`; it must not exist |
+| `--apply` | move your branch forward to the result when every check passed |
+
+There is no `--privacy`: the project's own class counts, found as a cascade finds it
+([CASCADE.md](CASCADE.md) §4), and it holds for the worktree of the run as well.
+
+**The map.** First llm-gate reads the project, without a model: services and their stacks,
+contracts, names of the keys in example environment files, ports, compose services, make
+targets, checks, instruction files. Then a local agent that can only read adds how clients
+reach the backend and log in. Values of a `.env` are never in the map. The conversation, the judge and the builders get it, and nobody
+asks you what it answers. It is kept as `.llm-gate/modules/<id>.map.yaml`.
+
+**The specification** is like §3, with one `module` in place of `services`:
+
+```yaml
+version: 1
+summary: The to-do list on a phone.
+module: {id: mobile, path: apps/mobile, kind: mobile, stack: "Flutter, Dart", role: the app, depends_on: [api]}
+contracts:
+- {path: contracts/api.yaml, provider: api, consumers: [mobile]}
+features:
+- {id: f1, text: Log in and add a to-do., acceptance: [an added to-do is in the list]}
+env:
+- {name: MOBILE_API_URL, public: true, why: where the API is, example: "http://10.0.2.2:8000"}
+patches:
+- {id: p1, service: api, files: [apps/api/main.py], change: allow the origin of the app,
+   reason: a browser refuses it otherwise, without: the web build cannot log in}
+setup:
+- {command: flutter create --empty mobile, cwd: apps, why: the empty app}
+```
+
+* The **folder** follows the project (`apps/x` where the others are in `apps/`), a **port** is
+  one that is free. You can change both.
+* The **contract** is the backend's own file. When there is none, the routes are read from
+  its code, and a file marked `derived` is written. A route whose path is not in the source
+  file it names is dropped; request and answer are the model's reading, so look at them.
+* Each **patch** is a change to what exists. You say yes or no to each one, and without
+  anybody to ask all are refused. An `approved` in a file counts for nothing. The plan says what
+  will not work without it, and the result says `applied`, `not made` (allowed, but not
+  needed) or `refused`.
+* Programs that the stack needs and that are not installed are named while you talk, with
+  how to install them. `--plan-only` works without them.
+
+**The stages** are those of §4, on a new branch in a git worktree under
+`<state>/agent/worktrees`. Your files, index and other branches stay as they are. When
+something else in the repository changed meanwhile (a commit, a new branch, the index), the run
+fails, because llm-gate cannot tell who did it: **do not commit or stage there while it runs.**
+
+| Stage | What is different |
+|---|---|
+| `init` | the project's own checks must be green first |
+| `setup` | a command that changes anything outside the module's folder fails the stage |
+| `judge` | writes `acceptance/<id>.mk` (`check`, `smoke`, `acceptance`) and `acceptance/<id>/`. At least one test with `live` in its name must start the real service on a free port and drive the module's own client code: log in, then create, read, change, delete |
+| `build` | everything but the module's folder and the files of approved patches is protected |
+| `accept` | the project's own checks must be green too |
+| `docs` | an agent writes the module's `README.md` only |
+
+The project's checks run after `judge`, for every task of `build`, in `accept` and at the
+end. When one goes red, the run fails.
+
+**Shared files** are changed by llm-gate itself, not by a model, one marked section each
+(`>>> llm-gate add: <id> >>>`), and the rest of the file stays byte for byte: the
+`Makefile` (its `check`, else `test`, runs the module too), `.env.example`, `README.md`,
+`AGENTS.md` and `.llm-gate/checks.yaml`. A compose file is changed only by a patch you
+approved.
+
+**Secrets and clients.** Whoever has a web or mobile app can read all of it. So for these
+kinds only keys marked `public` may be in the module. After `judge`, `build` and `accept` the
+module's files are searched for the values of the secret keys of your real `.env` files
+(read by code only, never shown to a model; values of eight characters or more), for an
+environment file, and for a `pubspec.yaml` that bundles one. A hit fails the run and names
+the key and the file, not the value.
+
+**The result** is the branch. `--output json` prints what §6 lists, with `kind: "add"` and
+besides `branch` (`name`, `base`, `commit`, `files`, `worktree`, `written`), `plan`, `patches`
+(with `status`), `shared`, `map`, `recipes` and `applied`. `--plan-only` prints `status:
+"plan"` with `new`, `shared`, `patches`, `setup`, `toolchain`, `recipes`, `notices`, `plan`
+and `map`. A failed run keeps its worktree for `--resume`; one that finished no stage leaves
+nothing. `--apply` is `git merge --ff-only`; it does nothing when your tree or branch
+changed, or when a file that git ignores is in the way.
+
+**Limits**
+
+* **Not run live yet**, neither with real models nor with real `flutter` or `npm`. It is
+  tested with a scripted model and small Python projects.
+* The checks run in a worktree, without files git ignores. A check that needs your
+  `.env` is red there, and the run stops at `init`.
+* A project installed into its own `.venv` (an editable install) tests the code of your working
+  tree, not the patched one. A notice says so.
+* Setups that must change a manifest or lock file at the root (npm, pnpm and uv workspaces)
+  are refused.
+* That a test has `live` in its name does not prove that it starts the service. Read it.
+* No emulator or device is started. A mobile module is tested on this machine only.
+* A secret that is encoded or shorter than eight characters is not found.
+* A project whose files pass a git filter (git-lfs, git-crypt) is refused.
