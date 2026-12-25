@@ -57,7 +57,7 @@ from llm_gate.agent.permissions import (
     Decision,
     allow_options,
 )
-from llm_gate.agent.session import Session, close_open_calls
+from llm_gate.agent.session import MEMORY, Session, close_open_calls
 from llm_gate.agent.settings import Settings
 from llm_gate.agent.spec import SPEC_FILE
 from llm_gate.agent.tools import (
@@ -125,6 +125,14 @@ class Events:
     def ask(self, decision: Decision, tool: str, args: dict[str, Any]) -> str:
         """``"yes"`` (this once), ``"always"`` (this session) or ``"no"``."""
         return "no"
+
+    def ask_note(self, where: str, kind: str, text: str, warning: str) -> tuple[str, str]:
+        """May this note be kept? ``"yes"``, ``"always"`` (all of this level in this run),
+        ``"no"``, or ``"edit"`` with the person's own text."""
+        return "no", ""
+
+    def confirm(self, question: str) -> bool:
+        return False
 
 
 _CANNOT_ASK = "needs permission, and headless mode cannot ask"
@@ -211,6 +219,8 @@ class Agent:
         self.private = session is None or session.may_hold_private(ctx.root)
         if session is not None:
             ctx.private_material = session.private_material(ctx.root)
+            ctx.outside = session.outside(ctx.root)
+        self.private_notes = False  # did the system prompt get private notes (memory_run.py)?
         self.cloud_answers = 0
         self._logged = 0  # messages already written to the session
         self._log_new()
@@ -235,7 +245,18 @@ class Agent:
         self.private = session.may_hold_private(self.ctx.root)
         self.ctx.private_seen = False
         self.ctx.private_material = session.private_material(self.ctx.root)
+        self.ctx.outside = session.outside(self.ctx.root)
         self.load_history(session.messages())
+        if self.private_notes:
+            self.holds_private_notes()
+
+    def holds_private_notes(self) -> None:
+        """The system prompt has notes from private work: this session is for local models
+        only, and without the web tools, as after a private passage."""
+        self.private_notes = self.private = True
+        if not self.ctx.private_material:
+            self.ctx.private_material = MEMORY
+            self._log({"type": "private", "why": MEMORY})
 
     def _note_private(self, why: str, args: dict[str, Any]) -> None:
         """From now on this session is for local models only; and without the web
@@ -247,7 +268,8 @@ class Agent:
             self.ctx.private_material = why
             if self.ctx.web is not None:
                 self.ctx.web.close_job(why)
-        if material or not self.private:
+        first, self.ctx.outside = not self.ctx.outside, self.ctx.outside or why
+        if material or first or not self.private:
             self.private = True
             self._log({"type": "private", "why": why, **({} if material else {"material": False})})
 
@@ -489,7 +511,7 @@ class Agent:
                     ok=False,
                 )
             else:
-                args = normalise_args(parsed)
+                args = normalise_args(parsed, tool.params)
                 missing = missing_required(tool, args)
                 if missing:
                     result = ToolResult(
@@ -542,6 +564,7 @@ class Agent:
                             )
                         for rec in self.ctx.web.requests[asked:] if self.ctx.web else []:
                             self._log({"type": "web", **rec})
+                            self.ctx.outside = self.ctx.outside or name
                         if self.ctx.private_seen or not stays_inside(name, args, self.ctx.policy):
                             self._note_private(name, args)
         self.totals.tool_calls[name] += 1
@@ -728,7 +751,7 @@ def _example(tool: Tool) -> str:
 
 def target_of(args: dict[str, Any]) -> str:
     """What a call is about, in a word for the terminal and the log."""
-    for k in ("command", "url", "path", "pattern", "query"):
+    for k in ("command", "url", "path", "pattern", "query", "text", "id"):
         if isinstance(args.get(k), str):
             return str(args[k])
     ends = [args[k] for k in ("source", "destination") if isinstance(args.get(k), str)]

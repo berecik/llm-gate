@@ -64,6 +64,8 @@ leaves.
 | `/todo` | the agent's task list |
 | `/cascade [--plan] [--local-only] TASK` | run a task through the cascade (below) |
 | `/resume [ID]` | list this project's sessions, or continue one |
+| `/memory` | the notes of earlier runs that count here ([MEMORY.md](MEMORY.md)) |
+| `/remember [LEVEL:] TEXT`, `/forget ID` | keep a note (level `system`, `project` or `dir`), remove one |
 | `/quit` | leave |
 
 `/cascade TASK` runs the [cascade](CASCADE.md) on the session's project, in a
@@ -90,6 +92,7 @@ Options:
 | `--keep-worktree` | do not remove that worktree afterwards |
 | `--max-steps N`, `--max-time S` | override the limits for this run |
 | `--allow KIND:PATTERN`, `--deny KIND:PATTERN` | session rules from the command line (repeatable) |
+| `--no-memory`, `--remember ask\|auto\|off` | without the notes of earlier runs; how new ones are kept ([MEMORY.md](MEMORY.md)) |
 | `-v, --verbose` | headless: progress on standard error |
 | `--show-reasoning` | show the model's reasoning text |
 | `--cascade` | with `-p`: run the task through the cascade ([CASCADE.md](CASCADE.md)); also `--apply`, `--fix-baseline`, `--plan` / `--no-plan`, `--local-only`, `--deep-model NAME` (`-m` sets level 1) |
@@ -116,6 +119,8 @@ Options:
 | `web_fetch` | `url`, `max_chars`, `offset` | a page or text file from the internet as text, in parts |
 | `download` | `url`, `path`, `sha256`, `overwrite` | saves a file from the internet in the project |
 | `todo` | `items` (`text`, `status`: `pending`/`in_progress`/`done`) | the task list |
+| `remember` | `level`, `text`, `kind` | keeps a short note for later runs, after a question ([MEMORY.md](MEMORY.md)); there only where a note can be kept |
+| `forget` | `id` | removes such a note |
 
 Errors come back as text starting with `Error:` that says what to do next —
 for example a non-unique `edit` lists every match with its line number and
@@ -499,6 +504,12 @@ are put into the system prompt under their own headings, together cut at
 `agent.instructions.max_chars` (12 000). The prompt also carries the branch
 and `git status --short` (first 20 lines).
 
+What you want in every project goes into `~/.config/llm-gate/ai.md`, a file that only you
+write. It comes before the project's own files, with the same limit of characters. Short
+notes that the agent itself keeps from run to run come last, as data: [MEMORY.md](MEMORY.md).
+`llm-gate code -p` gets neither, unless `memory.workers` is `recall` or the line has
+`--remember`.
+
 ## 5. Limits and context
 
 | Key (`agent.limits`) | Default | |
@@ -537,7 +548,7 @@ A gate that is away altogether is waited for first (`gate_wait_s`, §8).
 One JSONL file per session, `<state>/agent/sessions/<id>.jsonl` (mode 600;
 `<state>` is `LLM_GATE_STATE_DIR` or `~/.local/share/llm-gate`). Records:
 `meta` (id, created, root, model, version), `message` (every message as sent),
-`private` (see below), `web` (§11), `tool` (name, arguments, verdict and reason, ok, size,
+`private` (see below; `why: "memory"` = private notes were recalled), `web` (§11), `tool` (name, arguments, verdict and reason, ok, size,
 seconds), `usage`
 (model, tokens, finish reason, seconds), `compact`, `end` (stop reason, steps,
 seconds, token totals, tool calls and failures per tool). **Every string is
@@ -662,6 +673,9 @@ broke several rules counts under each. `allow` lists what `--allow` would need (
 when no rule helps or none is suggested. The cascade, the ladder and `llm-gate new`
 have the same field.
 
+**`memory`** is there only while the memory is on: `recalled` (how many notes the run got),
+`private_left_out`, and `stored` (`id`, `level`, `kind`, `text` of each note that was kept).
+
 **The diff.** In a git repository the whole working tree (tracked and
 untracked files, minus `.gitignore` and Python caches) is written into a
 *temporary* index and stored as a tree before and after the task; the result
@@ -716,6 +730,7 @@ file in `/etc/llm-gate/` or `~/.config/llm-gate/` overrides what it lists.
 | `permissions` | see §3 | the base layer |
 | `do.*` | see [DO.md](DO.md) §9 | `llm-gate do` |
 | `jobs.*` | see [JOBS.md](JOBS.md) §4 | `llm-gate job` |
+| `memory.*` | see [MEMORY.md](MEMORY.md) §8 | the notes from run to run |
 | `cascade.*` | see [CASCADE.md](CASCADE.md) §5 | levels, triggers, supervisors, privacy, MCP worker tools |
 
 Environment: `LLM_GATE_URL`, `LLM_GATE_TOKEN` (legacy `BLAZEN_GATEWAY_TOKEN`;

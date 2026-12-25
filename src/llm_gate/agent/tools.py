@@ -24,7 +24,7 @@ import shutil
 import stat
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any
@@ -122,6 +122,7 @@ ARG_ALIASES = {
     "pattern": ("regex", "query_pattern", "glob_pattern"),
     "url": ("link", "uri", "href"),
     "query": ("q", "search_query"),
+    "text": ("note", "fact", "content", "memory"),  # of remember: only for a tool with a text
 }
 
 
@@ -149,6 +150,9 @@ class ToolContext:
     private_seen: bool = False
     # the tool that first read something private in this session, "" = none did
     private_material: str = ""
+    # the tool that first brought in text which may not come from the project, "" = none
+    # did: what was written elsewhere must not become a note unseen (memory_run.py)
+    outside: str = ""
     web: Web | None = None  # the internet tools (webtools.py), None = off
     # what git changed although no tool may: the run then ends with a refusal
     broken_rules: str = ""
@@ -187,12 +191,13 @@ class Tool:
 # -- helpers ---------------------------------------------------------------------------
 
 
-def normalise_args(args: dict[str, Any]) -> dict[str, Any]:
+def normalise_args(args: dict[str, Any], own: Collection[str] = ()) -> dict[str, Any]:
+    """``own``: the names that the tool itself has; they are no misspelling of others."""
     out = dict(args)
     for canon, aliases in ARG_ALIASES.items():
-        if canon not in out:
+        if canon not in out and (canon != "text" or "text" in own):
             for a in aliases:
-                if a in out:
+                if a in out and a not in own:
                     out[canon] = out.pop(a)
                     break
     return out
@@ -995,6 +1000,7 @@ def _knowledge(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     top_k = min(max(1, top_k), 20)
     if ctx.knowledge_search is not None:
         ctx.private_seen = True  # plain text: its class is not known
+        ctx.outside = ctx.outside or "search_knowledge"
     search = ctx.knowledge_search or default_knowledge_search(ctx)
     return ToolResult(search(query.strip(), str(project or ""), top_k))
 
@@ -1049,6 +1055,8 @@ def default_knowledge_search(ctx: ToolContext) -> Callable[[str, str, int], str]
             wide = True
             seen = "" if include_private else ", or only with private passages"
             head = f"Project {name} is not in the knowledge base{seen}; searched all projects."
+        if hits and (wide or project):  # passages of other projects, as far as can be told
+            ctx.outside = ctx.outside or "search_knowledge"
         text = render_hits(hits, max_chars)
         if not hits and not wide:
             text += f'; project "{EVERYWHERE}" searches all projects'

@@ -184,6 +184,31 @@ A query or URL with something secret-shaped is refused.
 Only public addresses are reached. The rules, their limits and what stays open:
 [CODING-AGENT.md](CODING-AGENT.md) §11.
 
+### The memory of the coding agent
+
+The notes that `llm-gate do` and `llm-gate code` keep from run to run
+([MEMORY.md](MEMORY.md)) are on this machine only, readable for you alone, and each says
+whether it is private:
+
+* A note about a **project or a folder** is private when the project's class stays local
+  (the rule of the web tools above). One about the **machine** is read in every project, so
+  it is private unless it was written in a project that may go to Claude by itself.
+* Whatever the project, a note is private when the session had read something private or
+  from outside the project, or when the model has `private_weights`.
+* When a project becomes private, the notes it has already count as private from then on.
+
+**Private notes are never sent to Claude.** They are left out before a model sees them,
+not filtered afterwards: a run gets them only when nothing of it can leave. So not a session
+that may fall back to Claude, not one with open web tools, not `llm-gate code -p`, not the
+workers of a cascade or a ladder whose supervisors may be asked, and never the workers of the MCP
+tools. A session that got one stays local for good, also when it is resumed.
+
+What is not private may be sent, as part of a session that may go to Claude: other notes, the
+facts about the machine (system, shell, installed tools; no names) and your
+`~/.config/llm-gate/ai.md`. Write nothing private into that file.
+
+No note holds a secret: what looks like one is refused, not redacted.
+
 ## 3. Network
 
 * The gateway listens on `127.0.0.1` unless you add addresses to

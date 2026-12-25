@@ -96,6 +96,23 @@ def main_checkout(at: Path) -> tuple[Path, str]:
     return at, top.name
 
 
+def links_back(at: Path) -> bool:
+    """Is ``at`` in a linked worktree that its repository lists? The ``.git`` file of a
+    folder from elsewhere can name any repository; that one's own note about the worktree
+    then does not lead back to the folder."""
+    found = repository(at)
+    if found is None:
+        return False
+    file = found[0] / ".git"
+    try:
+        word, _, where = file.read_text(encoding="utf-8").strip().partition(": ")
+        own = found[0] / where
+        note = own / (own / "gitdir").read_text(encoding="utf-8").strip()
+        return word == "gitdir" and os.path.samefile(note, file)
+    except (OSError, ValueError):
+        return False
+
+
 def _common(top: Path) -> Path:
     """The folder that all worktrees of the repository share."""
     git = top / ".git"
@@ -108,4 +125,4 @@ def _common(top: Path) -> Path:
     return git / note.read_text(encoding="utf-8").strip() if note.is_file() else git
 
 
-__all__ = ["Repository", "main_checkout", "registered", "repository"]
+__all__ = ["Repository", "links_back", "main_checkout", "registered", "repository"]

@@ -262,8 +262,17 @@ def user_permissions_file() -> Path:
     """``LLM_GATE_PERMISSIONS``, else ``$XDG_CONFIG_HOME/llm-gate/permissions.yaml``."""
     if p := env.get_str("PERMISSIONS").strip():
         return Path(p).expanduser()
+    return user_config_dir() / "permissions.yaml"
+
+
+def user_instructions_file() -> Path:
+    """``$XDG_CONFIG_HOME/llm-gate/ai.md``: what the owner wants in every project."""
+    return user_config_dir() / "ai.md"
+
+
+def user_config_dir() -> Path:
     xdg = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
-    return Path(xdg) / "llm-gate" / "permissions.yaml"
+    return Path(xdg) / "llm-gate"
 
 
 @dataclass(slots=True)
@@ -416,5 +425,7 @@ __all__ = [
     "normalize_url",
     "probe_gates",
     "read_env_file",
+    "user_config_dir",
+    "user_instructions_file",
     "user_permissions_file",
 ]

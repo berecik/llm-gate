@@ -485,7 +485,8 @@ class RuleSet:
             lst.append(pattern)
 
     def as_dict(self) -> dict[str, dict[str, list[str]]]:
-        return {v: {k: list(p) for k, p in kinds.items()} for v, kinds in self.rules.items()}
+        rules = ((v, self.rules[v]) for v in ("allow", "ask", "deny") if v in self.rules)
+        return {v: {k: list(p) for k, p in kinds.items()} for v, kinds in rules}
 
 
 def parse_rule(text: str) -> tuple[str, str]:

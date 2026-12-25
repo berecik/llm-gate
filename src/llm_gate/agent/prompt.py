@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""The system prompt: how to work, the environment, the project's own
-instructions (``AGENTS.md`` / ``CLAUDE.md`` from the project root, capped)."""
+"""The system prompt: how to work, the environment, what the owner wants everywhere
+(``ai.md`` in the configuration folder), the project's own instructions (``AGENTS.md`` /
+``CLAUDE.md`` from the project root, capped), and last the notes of earlier runs."""
 
 from __future__ import annotations
 
@@ -88,9 +89,12 @@ def system_prompt(
     knowledge: bool = True,
     web: str = "",
     job: str = "",
+    owner: Path | None = None,
+    notes: str = "",
 ) -> str:
     """``web``: the lines about the internet tools, when there are any. ``job``: what is
-    special about this run (``llm-gate do``)."""
+    special about this run (``llm-gate do``). ``owner``: the owner's own instruction file.
+    ``notes``: what the memory has (``memory_run.py``)."""
     text = BASE.format(
         root=root,
         knowledge=KNOWLEDGE_LINE if knowledge else "",
@@ -100,11 +104,15 @@ def system_prompt(
         git=git_summary(root),
     )
     text += job
+    if owner and (own := project_instructions(owner.parent, [owner.name], max_chars)):
+        text += "\n\n# The owner's instructions, for every project\n\n" + own
     if ins := project_instructions(root, instruction_files, max_chars):
         text += (
             "\n\n# Project instructions\n\nThe project's own instructions follow. "
             "Follow them where they apply to you.\n\n" + ins
         )
+    if notes:
+        text += "\n\n" + notes
     return text
 
 

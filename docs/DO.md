@@ -20,6 +20,7 @@ permission checks. What differs is on this page.
 | `llm-gate do -` | the task from standard input |
 | `llm-gate do` | asks for one line, in a terminal |
 | `llm-gate do --undo [ID]` | takes back the last run in this folder, or the run `ID` (§6) |
+| `llm-gate do --memory` | shows the notes of earlier runs that count here |
 
 **Options come before the task.** From the first word that is no option on, all is text,
 also `--verbose` in the middle of a sentence. `--` ends the options, too.
@@ -35,6 +36,8 @@ also `--verbose` in the middle of a sentence. `--` ends the options, too.
 | `--output text\|json` | the result for a person or for a program (§7) |
 | `--background` | as a [job](JOBS.md): returns at once, and nothing can be asked. In a git repository the work is done on a branch of its own instead of in the folder |
 | `--here` | needed to work in the home folder itself (§2) |
+| `--no-memory` | without the notes of earlier runs, and keep none |
+| `--remember ask\|auto\|off` | how notes for later runs are kept (default: by `memory.auto`) |
 | `-v, --verbose` | more of each result, and the whole diff at the end |
 
 The shell reads the line first: an unquoted `*.txt` becomes the names of the files (in zsh
@@ -89,6 +92,11 @@ can be taken back.
 about commands. What a command does cannot be held to the folder, to files that are not
 secret, or to hosts you know, by looking at its words. Name the program you mean instead:
 `--allow 'bash:ffmpeg'`.
+
+**Notes for later runs.** The model may want to keep a short note about the machine, the
+project or the folder. It is shown to you first: `Keep? [y]es / [e]dit / [n]o / [a]lways for
+this run`. Without a terminal none is kept, unless you chose the automatic mode; a dry run
+keeps none. All about it: [MEMORY.md](MEMORY.md).
 
 ## 4. What it says
 
@@ -164,7 +172,8 @@ Without a terminal the answer goes to standard output and the summary to standar
 * `files_changed` has `change: "moved"` with `from`, too;
 * `not_by_tools` lists what changed otherwise, `null` = too many files to compare;
 * `undo` is `null` or `{"id", "too_large", "commands"}`;
-* `diff` shows what the file tools changed, also in a repository.
+* `diff` shows what the file tools changed, also in a repository;
+* `memory` says how many notes were recalled and lists those that were kept.
 
 **Exit codes** are those of `llm-gate code -p`: 0 done, 1 the gate or the model failed, 2
 usage (also a folder in which no job runs), 3 done but something was refused, also by you
@@ -187,11 +196,11 @@ unknown class is not closed. A run is a session on disk like the others (§6 the
 |---|---|---|
 | `model` | `""` | a served model; empty = `model` |
 | `max_steps`, `max_time_s` | 30, 300 | the limits of a run |
-| `knowledge` | false | `search_knowledge`, when `knowledge.enabled` is true as well |
+| `knowledge` | false | `search_knowledge`, when `knowledge.enabled` is true as well. When the knowledge base of this machine has a system snapshot ([KNOWLEDGE.md](KNOWLEDGE.md) §2.4), the model is told that it can ask about the machine |
 | `cloud` | false | the fallback to Claude, §8 |
 | `undo.keep_runs` | 20 | the newest runs kept, over all folders; 0 = no journal and no undo |
 | `undo.keep_days` | 14 | … and none older; 0 = any age |
 | `undo.max_mb` | 200 | originals kept per run |
 
 Everything else (`fallback_models`, `limits.context_tokens`, `tools`, `permissions`,
-`web`, …) is the coding agent's.
+`web`, `memory`, …) is the coding agent's.

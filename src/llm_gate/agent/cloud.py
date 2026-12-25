@@ -311,8 +311,8 @@ def stays_inside(tool: str, args: Mapping[str, Any], policy: Policy) -> bool:
     its arguments and the files as they are now tell? The loop asks before the call
     and after it. (``search_knowledge`` and links met by ``grep`` report
     through ``ToolContext.private_seen``.) An unknown tool: no."""
-    if tool in ("todo", "search_knowledge", "web_search", "web_fetch"):
-        return True  # what the web tools bring in is public
+    if tool in ("todo", "search_knowledge", "web_search", "web_fetch", "remember", "forget"):
+        return True  # what the web tools bring in is public; the last two show no note
     if tool in ("move", "copy"):
         ends = (str(args.get(k) or "..") for k in ("source", "destination"))
         return all(_clean_path(policy, p, policy.root) for p in ends)

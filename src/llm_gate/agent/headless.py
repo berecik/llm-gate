@@ -28,6 +28,8 @@ from typing import Any, NoReturn, TextIO
 from llm_gate.agent.client import ChatClient, Completion, GateAway
 from llm_gate.agent.cloud import fallback_allowed
 from llm_gate.agent.loop import Agent, Events, RunResult, target_of
+from llm_gate.agent.memory import MemoryConfig, memory_dir
+from llm_gate.agent.memory_run import RunMemory, open_memory
 from llm_gate.agent.permissions import Decision, Policy, parse_rule, refused_by_rule
 from llm_gate.agent.prompt import system_prompt
 from llm_gate.agent.session import Session, list_sessions
@@ -35,6 +37,7 @@ from llm_gate.agent.settings import (
     GateConfigError,
     NoGateError,
     Settings,
+    user_instructions_file,
     user_permissions_file,
 )
 from llm_gate.agent.tools import ToolContext, ToolResult
@@ -115,6 +118,13 @@ class Options:
     keep_worktree: bool = False
     links: Mapping[str, Path] = field(default_factory=dict)  # Worktree.targets
     returns_diff: bool = False  # cwd is a worktree made for this run (permissions.Policy)
+    #: The notes of earlier runs (docs/MEMORY.md): "on" for a run that a person started,
+    #: "worker" for one whose answer goes to a program (it gets notes only with
+    #: ``memory.workers: recall``, and keeps none).
+    memory: str = "off"
+    remember: str = ""  # ask, auto or off; "" = by memory.auto
+    #: False: the text of this run may go to a cloud model, so it gets no private notes.
+    private_notes: bool = True
 
 
 @dataclass
@@ -125,6 +135,7 @@ class Built:
     ctx: ToolContext
     session: Session
     resumed: bool
+    memory: RunMemory | None = None
 
 
 def build(
@@ -192,8 +203,34 @@ def build(
             except ValueError as exc:
                 raise SetupError(str(exc)) from exc
             (policy.grant if verdict == "allow" else policy.forbid)(kind, pattern)
+    # In a project that holds llm-gate's state (a home folder under git) the notes are still
+    # no project files: written there by hand they would pass every question.
+    if root.resolve() in (notes := memory_dir().resolve()).parents:
+        for kind in ("read", "write"):
+            policy.forbid(kind, f"{notes}/**")
     ctx = ToolContext(root, policy, s, client, web=web, project=project)
     session, resumed = _session(opts, root, s.model, session_dir)
+    cloud = cloud and _cloud_allowed(project or root, root, s)
+    memory = None
+    uses = _uses_memory(opts, s)
+    if uses:
+        # Private notes only where no text of the run can leave: not to Claude, and not in a
+        # query or an address of the web tools.
+        web_open = web is not None and not web.closed and not web.settings.allow_private
+        try:
+            memory = open_memory(
+                s,
+                root,
+                project or root,
+                mode="off" if opts.memory == "worker" else opts.remember,
+                interactive=interactive,
+                events=events,
+                run=session.id,
+                private=opts.private_notes and not cloud and not web_open,
+                privacy=privacy,
+            )
+        except ValueError as exc:
+            raise SetupError(f"agent.yaml: {exc}") from exc
     agent = Agent(
         s,
         client,
@@ -205,15 +242,31 @@ def build(
             knowledge=bool(s.knowledge.get("enabled", True)),
             web=guidance(web) if web is not None else "",
             job=job,
+            owner=user_instructions_file() if uses else None,
+            notes=memory.prompt if memory is not None else "",
         ),
         session=session,
         events=events,
         interactive=interactive,
     )
-    agent.cloud = cloud and _cloud_allowed(project or root, root, s)
+    agent.cloud = cloud
     if resumed:
         agent.resume(session)
-    return Built(agent, s, policy, ctx, session, resumed)
+    if memory is not None:
+        agent.tools.update(memory.tools())
+        if memory.recalled.private:
+            agent.holds_private_notes()
+    return Built(agent, s, policy, ctx, session, resumed, memory)
+
+
+def _uses_memory(opts: Options, s: Settings) -> bool:
+    """Does this run get ``ai.md`` and the notes, by its kind and ``memory.workers``?"""
+    if opts.memory != "worker":
+        return opts.memory == "on"
+    try:
+        return MemoryConfig.from_config(s.raw.get("memory")).workers == "recall"
+    except ValueError as exc:
+        raise SetupError(f"agent.yaml: {exc}") from exc
 
 
 def client_options(s: Settings) -> dict[str, Any]:
@@ -406,6 +459,8 @@ def result_json(
         "wall_s": round(wall, 2),
         # only where the web tools are on: tool, host, status and bytes of each request
         **({"web": list(built.ctx.web.requests)} if built.ctx.web is not None else {}),
+        # only where the memory is on (docs/MEMORY.md)
+        **({"memory": built.memory.report()} if built.memory is not None else {}),
         # only where there are any: what happened to the project meanwhile
         **({"notices": list(wt.notices)} if wt is not None and wt.notices else {}),
     }
@@ -441,8 +496,16 @@ def _text_summary(report: dict[str, Any], err: TextIO) -> None:
         f"  refused {r['tool']}: {r['target']} ({r['reason']})\n" for r in report["refused"]
     )
     err.writelines(f"  note: {n}\n" for n in report.get("notices", ()))
+    err.writelines(f"  {line}\n" for line in memory_lines(report))
     if report["error"]:
         err.write(f"  error: {report['error']}\n")
+
+
+def memory_lines(report: Mapping[str, Any]) -> list[str]:
+    """What the memory of a run did, for a person: the notes that were kept."""
+    m = report.get("memory") or {}
+    out = [f"remembered [{n['id']}] ({n['level']}): {n['text']}" for n in m.get("stored", ())]
+    return out + ([str(m["problem"])] if m.get("problem") else [])
 
 
 def sessions_table(root: Path | None = None, *, limit: int = 20) -> list[dict[str, Any]]:
@@ -465,6 +528,7 @@ __all__ = [
     "exit_code",
     "has_flag",
     "load_settings",
+    "memory_lines",
     "result_json",
     "run_headless",
     "sessions_table",

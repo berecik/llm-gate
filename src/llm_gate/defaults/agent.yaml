@@ -307,6 +307,27 @@ permissions:
     write:
       - ".llm-gate/**"         # the agent never edits its own permissions
 
+# What the agent keeps from one run to the next: short notes about this machine, the project
+# and the folder, under <state>/agent/memory (docs/MEMORY.md). `llm-gate do` and the
+# interactive `llm-gate code` get them. `llm-gate memory` shows and changes them.
+memory:
+  enabled: true
+  # The workers of the cascade, the ladder, `llm-gate new` and the MCP tools, and
+  # `llm-gate code -p`: `none`, or `recall` = they get the notes (no private ones that a
+  # supervisor or another program could see). They never keep any.
+  workers: none
+  # false: a new note is kept only after a question at the terminal. true: without one, but
+  # not when the run has read the web, the knowledge base of other projects or anything
+  # else outside the project. Also --remember auto.
+  auto: false
+  auto_levels: [project, dir]   # `system` notes are read in every project: they ask
+  facts: true                   # tell the model the system, the shell and what is installed
+  max_notes: 50                 # per place; the least used go when it is full
+  max_bytes: 20000
+  recall:                       # what one run gets of each level, the newest and most used
+    max_notes: 12
+    max_chars: 1500
+
 # llm-gate do: a small job in the current folder (docs/DO.md). Tools, permissions, web
 # tools and everything not named here are those of the coding agent above.
 do:

@@ -40,6 +40,8 @@ from typing import Any
 from llm_gate import paths
 from llm_gate.knowledge.secrets import redact
 
+MEMORY = "memory"  # as the reason of a ``private`` record: private notes were recalled
+
 
 def sessions_dir() -> Path:
     return paths.state_root() / "agent" / "sessions"
@@ -132,6 +134,22 @@ class Session:
                 return str(rec.get("why") or "a tool")
         return ""
 
+    def outside(self, root: Path) -> str:
+        """The first tool that brought in text which may not come from the project (a file
+        elsewhere, a program of unknown reach, the web, the knowledge base); ``""`` = none
+        did. The agent's own notes (``memory``) do not count."""
+        if self.meta.get("private") is not False or self.meta.get("root") != str(root):
+            return "an earlier session"
+        for rec in self.records():
+            kind = rec.get("type")
+            if kind == "private" and rec.get("why") != MEMORY:
+                return str(rec.get("why") or "a tool")
+            if kind == "web":
+                return str(rec.get("tool") or "the web")
+            if kind == "tool" and rec.get("name") == "search_knowledge":
+                return "search_knowledge"
+        return ""
+
     def append(self, record: dict[str, Any]) -> None:
         rec = {"ts": round(time.time(), 3), **scrub(record)}
         line = json.dumps(rec, ensure_ascii=False)
@@ -221,4 +239,12 @@ def list_sessions(*, directory: Path | None = None, limit: int = 0) -> list[dict
     return out
 
 
-__all__ = ["Session", "close_open_calls", "list_sessions", "new_id", "scrub", "sessions_dir"]
+__all__ = [
+    "MEMORY",
+    "Session",
+    "close_open_calls",
+    "list_sessions",
+    "new_id",
+    "scrub",
+    "sessions_dir",
+]

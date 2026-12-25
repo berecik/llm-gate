@@ -222,6 +222,14 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   `wait_s` (86400: for its turn and the GPU slot), `max_time_s` (21600; 0 = no cap of its
   own), `notify` (true: an owner notice at the end), `keep` (50) and `keep_days` (30).
   [JOBS.md](JOBS.md) §4.
+* **Notes from run to run** (`memory:`): `enabled` (true), `workers` (`none`; `recall` =
+  the workers of the cascade, the ladder, `llm-gate new`, the MCP tools and `llm-gate code
+  -p` get the notes, too), `auto` (false: a new note is kept only after a question),
+  `auto_levels` (`[project, dir]`: what `auto` covers), `facts` (true: the system, the shell
+  and the installed tools in the prompt), `max_notes` (50) and `max_bytes` (20000) per place,
+  `recall.max_notes` (12) and `recall.max_chars` (1500) per level and run. An unknown key is
+  an error. Your own words for every project are in `~/.config/llm-gate/ai.md`.
+  [MEMORY.md](MEMORY.md) §8.
 * **The cascade** (`cascade:`): models per level, rounds and escalation,
   review triggers, the supervisors (`claude -p` on the subscription; the API
   backup off by default, with its ledger purpose `cascade` and daily cap),

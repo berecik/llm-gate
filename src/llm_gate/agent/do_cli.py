@@ -7,6 +7,7 @@ llm-gate do                        asks for one line (in a terminal)
 llm-gate do -n WORDS…              dry run: says what it would do
 llm-gate do --undo [ID]            take back what the last run here did
 llm-gate do --background WORDS…    as a job in the background (docs/JOBS.md)
+llm-gate do --memory               the notes of earlier runs that count here
 
 The agent of ``llm-gate code`` with another front end: the folder is the current one, not
 the top of its repository; one task, then the end; the summary of what changed comes from
@@ -43,6 +44,7 @@ from llm_gate.agent.headless import (
     build,
     exit_code,
     load_settings,
+    memory_lines,
     result_json,
     wants_json,
 )
@@ -57,6 +59,7 @@ from llm_gate.agent.journal import (
     without_filled,
 )
 from llm_gate.agent.loop import Events
+from llm_gate.agent.memory_run import MODES, memory_notices, snapshot_source
 from llm_gate.agent.permissions import KEPT, Decision, Policy, RuleSet, command_matches
 from llm_gate.agent.procgroup import orderly_stop, signals_held
 from llm_gate.agent.repl import TermEvents, colour_diff
@@ -113,6 +116,9 @@ these tools did can be undone.
 - glob leaves out what git ignores and folders like build and dist; ls and find show all.
 - At the end answer the question, or say in a few lines what you did. The list of changed \
 files is printed for you."""
+MACHINE = """
+- search_knowledge with project "*" also finds the state of this machine: services, disks, \
+memory, GPUs."""
 DRY = """
 - This is a DRY RUN. Nothing may be changed, and every call that changes something is \
 refused. Look at the files, then say exactly what you would do, file by file."""
@@ -151,11 +157,24 @@ def parser() -> ResultParser:
         help="as a job (llm-gate job); in a git repository on a branch of its own",
     )
     p.add_argument("-v", "--verbose", action="store_true", help="more output, and the whole diff")
+    p.add_argument(
+        "--memory", action="store_true", help="show the notes of earlier runs that count here"
+    )
+    p.add_argument("--no-memory", action="store_true", help="without those notes, and keep none")
+    p.add_argument(
+        "--remember",
+        choices=MODES,
+        default="",
+        help="keep notes for later runs: after a question, by itself, or not at all",
+    )
     p.add_argument("-y", "--yes", action="store_true", help=argparse.SUPPRESS)
     return p
 
 
-_VALUED = ("--cwd", "--model", "--output", "--max-steps", "--max-time", "--allow", "--deny")
+_VALUED = (
+    *("--cwd", "--model", "--output", "--max-steps", "--max-time", "--allow", "--deny"),
+    "--remember",
+)
 
 
 def split_line(argv: Sequence[str]) -> tuple[list[str], list[str]]:
@@ -433,7 +452,9 @@ def run_job(job: Job, *, settings: Settings | None = None, client: ChatClient | 
             client=client,
             cloud=cfg.cloud,
             rules=rules,
-            job=JOB.format(root=root) + (DRY if job.dry_run else ""),
+            job=JOB.format(root=root)
+            + (MACHINE if s.knowledge["enabled"] and snapshot_source() else "")
+            + (DRY if job.dry_run else ""),
         )
     except (SetupError, ValueError, yaml.YAMLError, OSError) as exc:
         return _usage(str(exc), job.output, job.out, job.err)
@@ -443,7 +464,8 @@ def run_job(job: Job, *, settings: Settings | None = None, client: ChatClient | 
     journal = Journal(root, built.session.id, task=job.task, max_mb=cfg.max_mb, enabled=keeps)
     built.agent.tools = journal.wrap(built.agent.tools)
     if job.terminal:
-        for n in notices:
+        about = memory_notices(built.memory.report()) if built.memory is not None else []
+        for n in (*notices, *about):
             events.notice(n)
     before = listing(root)
     protected = built.policy.protected_state()
@@ -542,6 +564,7 @@ def _summary(job: Job, r: dict[str, Any], net: Net, journal: Journal, events: Ev
         lines.append(f"refused {x['tool']}: {x['target']} ({x['reason']})")
     if not job.terminal:
         lines += [f"note: {n}" for n in r["notices"]]
+    lines += memory_lines(r)
     if r["error"]:
         lines.append(f"error: {r['error']}")
     lines.append(
@@ -650,6 +673,15 @@ def main(
         if len(words) > 1 or a.dry_run:
             return refuse("--undo takes at most the ID of a run, and no --dry-run")
         return run_undo(root, "".join(words), a.output, out, err)
+    if a.memory:
+        from llm_gate.agent.memory_cli import main as memory_main
+
+        if words:
+            return refuse("--memory shows the notes and takes no task")
+        as_json = ["--json"] if a.output == "json" else []
+        return memory_main(["list", "--here", "-C", str(root), *as_json], out=out, err=err)
+    if a.no_memory and a.remember:
+        return refuse("--no-memory keeps nothing, so it takes no --remember")
     if any(_leaves(r) for r in a.allow):
         return refuse("--allow write: takes a path in the folder; nothing is written outside it")
     if a.dry_run and a.allow:
@@ -684,6 +716,8 @@ def main(
                 max_time=a.max_time,
                 allow=tuple(a.allow),
                 deny=tuple(a.deny),
+                memory="off" if a.no_memory else "on",
+                remember="off" if a.dry_run else a.remember,  # it changes nothing
             ),
             output=a.output,
             dry_run=a.dry_run,

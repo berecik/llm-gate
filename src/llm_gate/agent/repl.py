@@ -23,7 +23,10 @@ from llm_gate import paths
 from llm_gate.agent.cascade import Cascade, LocalWorker, apply_diff, config_from
 from llm_gate.agent.cascade_cli import print_summary
 from llm_gate.agent.headless import Built, SetupError
+from llm_gate.agent.journal import shown
 from llm_gate.agent.loop import Events, RunResult, target_of
+from llm_gate.agent.memory import LEVELS, MemoryBroken
+from llm_gate.agent.memory_run import memory_notices
 from llm_gate.agent.permissions import KINDS, Decision, Policy, parse_rule
 from llm_gate.agent.session import Session, list_sessions
 from llm_gate.agent.tools import ToolResult, render_todos
@@ -39,6 +42,9 @@ HELP = """\
 /cost                         tokens, requests and time so far
 /compact                      shorten old tool results now
 /todo                         the agent's task list
+/memory                       the notes of earlier runs that count here
+/remember [LEVEL:] TEXT       keep a note (LEVEL: system, project, dir)
+/forget ID                    remove a note
 /cascade [--plan] [--local-only] TASK
                               run TASK through the cascade in a worktree (checks,
                               local models, Claude when needed); asks before applying
@@ -176,6 +182,35 @@ class TermEvents(Events):
             if a in ("", "n", "no", "nie"):
                 return "no"
 
+    def ask_note(self, where: str, kind: str, text: str, warning: str) -> tuple[str, str]:
+        self._nl()
+        self._w(self.st.yellow(f"  keep this {kind} for later runs, for {shown(where)}?") + "\n")
+        self._w(f"  “{text}”\n")
+        if warning:
+            self._w(self.st.red(f"  Careful: {warning}.") + "\n")
+        while True:
+            try:
+                ans = self.reader("  Keep? [y]es / [e]dit / [n]o / [a]lways for this run: ")
+                a = ans.strip().lower()
+                if a in ("e", "edit"):
+                    return "edit", self.reader("  The note: ")
+            except EOFError:
+                return "no", ""
+            if a in ("y", "yes", "t", "tak"):
+                return "yes", ""
+            if a in ("a", "always", "z", "zawsze"):
+                return "always", ""
+            if a in ("", "n", "no", "nie"):
+                return "no", ""
+
+    def confirm(self, question: str) -> bool:
+        self._nl()
+        try:
+            ans = self.reader(f"  {question} [y]es / [N]o: ")
+        except EOFError:
+            return False
+        return ans.strip().lower() in ("y", "yes", "t", "tak")
+
 
 def session_rules(policy: Policy) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """The session's allow and deny rules (``KIND:PATTERN``) for a worktree of
@@ -233,6 +268,9 @@ class Repl:
             + (" (resumed)" if self.b.resumed else "")
             + "\n/help for commands, Ctrl-C stops a step, Ctrl-D leaves."
         )
+        if (mem := self.b.memory) is not None:
+            for line in memory_notices(mem.report()):
+                self._w(self.st.dim(line))
 
     def loop(self) -> int:
         _readline_setup()
@@ -309,6 +347,8 @@ class Repl:
             self._w(f"compacted {n} message(s), {saved} characters; ~{a.estimate_tokens()} tokens")
         elif cmd == "/todo":
             self._w(render_todos(self.b.ctx.todos) or "(no task list)")
+        elif cmd in ("/memory", "/remember", "/forget"):
+            self._memory(cmd, line[len(cmd) :].strip())
         elif cmd == "/cascade":
             self._cascade(line[len(cmd) :].strip())  # the raw text: quotes are the task's
         elif cmd in ("/resume", "/sessions"):
@@ -316,6 +356,37 @@ class Repl:
         else:
             self._w(f"unknown command {cmd}; /help lists them")
         return ""
+
+    # -- the notes of earlier runs -------------------------------------------------------
+    def _memory(self, cmd: str, text: str) -> None:
+        from llm_gate.agent import memory_cli
+
+        ctx, mem = self.b.ctx, self.b.memory
+        try:
+            here = memory_cli.Here.of(ctx.project or ctx.root, self.b.settings)
+            if cmd == "/memory":
+                if mem is None:
+                    self._w("the memory is off in this session")
+                self._w(memory_cli.table(here.places()) or "no notes here")
+            elif cmd == "/forget":
+                scope, note = here.store.find(text, here.scopes)
+                here.store.forget(scope, [note.id])
+                self._w(f"forgot [{note.id}] “{note.text}”")
+            else:
+                level, colon, rest = text.partition(":")
+                if not (colon and level.strip() in LEVELS):
+                    level, rest = here.default_level, text
+                private = mem.private(level.strip(), ctx) if mem is not None else None
+                note = here.add(
+                    level.strip(),
+                    rest,
+                    confirm=self.ev.confirm,
+                    private=private,
+                    run=self.b.session.id,
+                )
+                self._w(f"kept as [{note.id}] ({note.level}, {note.kind}); later runs get it")
+        except (KeyError, ValueError, MemoryBroken) as exc:
+            self._w(str(exc.args[0]))
 
     # -- the cascade -------------------------------------------------------------------
     def _with_notes(self, line: str) -> str:
@@ -352,6 +423,7 @@ class Repl:
         """Run it, show it, ask about the diff; returns the outcome in one line."""
         s = self.b.settings
         allow, deny = session_rules(self.b.policy)
+        job = WebJob(material=self.b.ctx.private_material)
         self._w(self.st.dim("cascade running in a separate worktree; Ctrl-C stops it"))
         r = (
             Cascade(
@@ -363,7 +435,7 @@ class Repl:
                     allow=allow,
                     deny=deny,
                     stop_on_interrupt=True,
-                    web=WebJob(material=self.b.ctx.private_material),
+                    web=job,
                 ),
                 settings=s,
                 local_only=local_only,
@@ -373,6 +445,8 @@ class Repl:
             .run(task)
             .data
         )
+        if job.requests or job.material:  # its changes may come from outside the project
+            self.b.ctx.outside = self.b.ctx.outside or "the cascade"
         if r["final"]:
             self._w(r["final"].rstrip())
         if r["diff"]:
@@ -449,6 +523,8 @@ class Repl:
             return
         self.b.session = s
         self.b.agent.resume(s)
+        if self.b.memory is not None:
+            self.b.memory.run = s.id
         self._w(f"resumed {s.id} ({len(self.b.agent.messages) - 1} messages)")
 
 

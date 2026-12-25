@@ -50,6 +50,9 @@ product: one maintainer, no stability promises yet.
 * **Work in the background.** `llm-gate job start -- TASK…` returns at once, works in a
   git worktree of its own, and leaves a new local branch when the checks pass. See
   [docs/JOBS.md](docs/JOBS.md).
+* **It remembers, when you let it.** Short notes about this machine, the project and
+  the folder steer later runs. Each new one is put to you first, unless you switch the automatic
+  mode on. See [docs/MEMORY.md](docs/MEMORY.md).
 * **A cascade.** `llm-gate code --cascade -p TASK` lets the project's checks
   judge first, the local models do the work, and Claude (on your subscription,
   through `claude -p`; an API key only as an opted-in backup under its own daily
@@ -162,6 +165,7 @@ read. Hardened example units, backup and upgrades:
 * [docs/CODING-AGENT.md](docs/CODING-AGENT.md) — `llm-gate code`: use, tools, permissions, sessions, headless output
 * [docs/DO.md](docs/DO.md) — `llm-gate do`: a small job in the current folder, dry run, undo
 * [docs/JOBS.md](docs/JOBS.md) — `llm-gate job`: work in the background, on a branch of its own
+* [docs/MEMORY.md](docs/MEMORY.md) — `llm-gate memory`: the notes the agent keeps about the machine, the project and the folder
 * [docs/CLAUDE-CODE.md](docs/CLAUDE-CODE.md) — `llm-gate code --claude`: Claude Code on the gate
 * [docs/CASCADE.md](docs/CASCADE.md) — the cascade: levels, policy, privacy, costs, MCP worker tools
 * [docs/LADDER.md](docs/LADDER.md) — the ladder: a job split into tasks, one cascade each

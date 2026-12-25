@@ -37,6 +37,7 @@ from llm_gate.agent.headless import (
     usage_error,
     wants_json,
 )
+from llm_gate.agent.memory_run import MODES
 from llm_gate.agent.procgroup import orderly_stop
 from llm_gate.agent.session import list_sessions
 from llm_gate.agent.workspace import find_root
@@ -79,6 +80,18 @@ def parser() -> ResultParser:
         "--background",
         action="store_true",
         help="with -p: as a job (llm-gate job), a cascade or with --ladder a ladder",
+    )
+    p.add_argument(
+        "--no-memory",
+        action="store_true",
+        help="without the notes of earlier runs (docs/MEMORY.md)",
+    )
+    p.add_argument(
+        "--remember",
+        choices=MODES,
+        default="",
+        help="keep notes for later runs: after a question, by itself, or not (default: "
+        "memory.auto); with -p it also switches the memory on",
     )
     p.add_argument("--show-reasoning", action="store_true", help="show the model's reasoning")
     c = p.add_argument_group("cascade and ladder (docs/CASCADE.md, docs/LADDER.md)")
@@ -180,6 +193,10 @@ def main(argv: list[str] | None = None) -> int:
         wrong = f"{', '.join(given)} needs --ladder"
     if a.background:
         return _background(a, task, wrong)
+    if (a.ladder or a.cascade) and (a.no_memory or a.remember):
+        wrong = "--no-memory and --remember are not for --cascade and --ladder (memory.workers)"
+    if a.no_memory and a.remember:
+        wrong = "--no-memory keeps nothing, so it takes no --remember"
     if a.ladder:
         from llm_gate.agent.ladder_cli import run_ladder
         from llm_gate.agent.ladder_cli import usage as ladder_usage
@@ -261,6 +278,10 @@ def main(argv: list[str] | None = None) -> int:
         resume="" if a.cont else a.resume,
         worktree=a.worktree,
         keep_worktree=a.keep_worktree,
+        # The answer of -p mostly goes to a program: as a worker, unless a person says else.
+        memory="off" if a.no_memory else "on" if task is None or a.remember else "worker",
+        remember=a.remember,
+        private_notes=task is None,
     )
     if task is not None:
         if not task.strip():

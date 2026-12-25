@@ -427,6 +427,21 @@ def _forms(text: str) -> list[str]:
     return list(dict.fromkeys([*forms, *(visible(normalize("NFKC", f)) for f in forms)]))
 
 
+def looks_secret(text: str, known: Iterable[str]) -> bool:
+    """Is one of the ``known`` keys in it, in upper or lower case, or something with the
+    shape of one?"""
+    known = [s.casefold() for s in known if len(s) >= 6]
+    for form in _forms(text):
+        low = form.casefold()
+        if any(s in low for s in known):
+            return True
+        # Each part of a URL alone too: some patterns want an end after the value.
+        for part in (form, *re.split(r"[/?&#;]", form)):
+            if any(shape.search(part) for shape in _SHAPES):
+                return True
+    return False
+
+
 def without_values(text: str, values: Iterable[str]) -> str:
     """``text`` without these keys, in upper or lower case."""
     for s in values:
@@ -517,17 +532,7 @@ class Web:
         return "", ""
 
     def holds_secret(self, text: str) -> bool:
-        """A known key, in upper or lower case, or something with the shape of one."""
-        known = [s.casefold() for s in self.known_secrets() if len(s) >= 6]
-        for form in _forms(text):
-            low = form.casefold()
-            if any(s in low for s in known):
-                return True
-            # Each part of a URL alone too: some patterns want an end after the value.
-            for part in (form, *re.split(r"[/?&#;]", form)):
-                if any(shape.search(part) for shape in _SHAPES):
-                    return True
-        return False
+        return looks_secret(text, self.known_secrets())
 
     def clean(self, text: str) -> str:
         """For what is written down: without the values of known keys."""

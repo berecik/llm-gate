@@ -597,6 +597,13 @@ class LocalWorker:
             left = max(0.001, self.wait_until - time.monotonic())
             s.gate = replace(s.gate, gate_wait_s=min(s.gate.gate_wait_s, left))
 
+    def _keeps_private(self, s: Settings) -> bool:
+        """Does all that this worker says stay here? Not when a supervisor may read it, or
+        an MCP client, nor when nobody said what class the project has."""
+        if self.web.mcp or not self.privacy:
+            return False
+        return not cloud_allowed(self.privacy, config_from(s))
+
     def run(
         self,
         root: Path,
@@ -622,6 +629,8 @@ class LocalWorker:
             resume=resume,
             links=self.links,
             returns_diff=True,
+            memory="worker",
+            private_notes=self._keeps_private(s),
         )
         started = time.monotonic()
         try:
