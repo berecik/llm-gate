@@ -761,6 +761,26 @@ def test_nothing_changed_is_not_a_success(tmp_path: Path) -> None:
     assert res["status"] == "no_change" and res["exit_code"] == 4
 
 
+def test_a_task_whose_worker_ran_out_is_not_done(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj", GOOD)
+    look = tools(("read", {"path": "calc.py"}))
+
+    def script(body: dict[str, Any], idx: int) -> Reply:
+        asked = [m["content"] for m in body["messages"] if m["role"] == "user"]
+        return look if "DO-a" in asked[0] else text("Nothing to do.")
+
+    top = [split(task("a"), task("b", depends_on=["a"]), task("c"))]
+    with FakeModel(script) as fake:
+        lad = ladder(fake, repo, tmp_path, top=top, cascade={"worker_max_steps": 1})
+        res = lad.run("job").data
+    assert statuses(res) == {"a": "failed", "b": "skipped", "c": "no_change"}
+    assert res["status"] == "failed" and res["no_change_reason"] == "ran_out"
+    a, _, c = res["tasks"]
+    assert (a["worker_end"], a["no_change_reason"]) == ("max_steps", "ran_out")
+    assert (c["worker_end"], c["no_change_reason"]) == ("done", "said_done")
+    assert "the worker ran out of steps without a change" in res["error"]
+
+
 # -- trace, cost, command line -----------------------------------------------------------------
 
 

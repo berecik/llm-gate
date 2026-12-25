@@ -187,6 +187,30 @@ def test_links_are_followed_only_when_the_search_does(root: Path, tmp_path: Path
     assert d.verdict == "ask" and d.reason.endswith("leave them out with --exclude=.env")
 
 
+def test_a_refused_search_names_the_tool_that_may_do_it(root: Path) -> None:
+    from agent_fake import FakeModel, text, tools
+
+    from llm_gate.agent.cascade import LocalWorker
+    from llm_gate.agent.settings import Settings, agent_config
+
+    for cmd in ("grep -rn x .", "rg --hidden x"):
+        reason = policy(root).check_bash(cmd).reason
+        assert "; use the grep tool: it skips secret-looking files, or leave them out" in reason
+
+    with FakeModel([tools(("bash", {"command": "grep -rn x ."})), text("ok")]) as fake:
+        cfg = agent_config()
+        cfg["gate_urls"] = [fake.url]
+
+        def settings() -> Settings:
+            return Settings.from_config(cfg, environ={"LLM_GATE_TOKEN": "t0ken"})
+
+        worker = LocalWorker(settings_factory=settings, session_dir=root.parent / "sessions")
+        wr = worker.run(root, "look", "gate-code-fast", resume=None, max_steps=3, max_time=30)
+        said = fake.bodies[1]["messages"][-1]["content"]
+    assert len(wr.refused) == 1  # it is still refused
+    assert "Search with the grep tool now, and do not try the same thing another way" in said
+
+
 def test_the_look_is_bounded(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(searches, "MAX_ENTRIES", 5)
     d = policy(root).check_bash("grep -r x .")

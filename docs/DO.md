@@ -33,6 +33,7 @@ also `--verbose` in the middle of a sentence. `--` ends the options, too.
 | `--deny KIND:PATTERN` | forbid for this run |
 | `--max-steps N`, `--max-time S` | limits of this run |
 | `--output text\|json` | the result for a person or for a program (§7) |
+| `--background` | as a [job](JOBS.md): returns at once, and nothing can be asked. In a git repository the work is done on a branch of its own instead of in the folder |
 | `--here` | needed to work in the home folder itself (§2) |
 | `-v, --verbose` | more of each result, and the whole diff at the end |
 

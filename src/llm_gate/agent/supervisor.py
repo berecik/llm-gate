@@ -132,6 +132,7 @@ class Request:
     model: str = ""  # the configured name for this level (opus, fable, …)
     outline: str = ""  # split mode: the project's files
     max_tasks: int = 0  # split mode: the most tasks to return
+    undone: bool = False  # fix mode: the checks pass, but nobody did the task
 
 
 @dataclass
@@ -192,8 +193,7 @@ PROMPTS = {
     ),
     "fix": (
         "Smaller local models tried the task below in this working directory (a git "
-        "worktree) and the project's checks still fail. The trail of their attempts is "
-        "below: do not repeat what already failed. Find the cause.\n"
+        "worktree) and {state}\n"
         "{edit_rule}\n" + _JSON_RULE + "\n"
         'Shape: {"verdict": "approve", "summary": "what you changed"} when the checks '
         'pass now, or {"verdict": "changes", "changes": ["…"]} with what still has to '
@@ -223,6 +223,19 @@ _EDIT_RULE_YES = (
     "failing checks again. You may run only these commands: {commands}."
 )
 _EDIT_RULE_NO = "Do not edit files; describe the fix as changes."
+_STATE_RED = (
+    "the project's checks still fail. The trail of their attempts is below: do not repeat what "
+    "already failed. Find the cause."
+)
+_STATE_UNDONE = (
+    "were cut off (steps, time) before they changed anything. The project's checks pass, but "
+    "that says nothing about the task. Answer approve without a change only when the task needs "
+    "none, and say why in the summary."
+)
+_UNDONE_RULE_YES = (
+    "Do the task here with the smallest change that is right, then run the checks. You may run "
+    "only these commands: {commands}."
+)
 
 
 def build_prompt(req: Request, *, max_chars: int = PROMPT_CHARS) -> str:
@@ -242,11 +255,14 @@ def _prompt_text(req: Request) -> str:
         head = head.replace("{max_tasks}", str(req.max_tasks))
     if req.mode == "fix":
         rule = (
-            _EDIT_RULE_YES.format(commands=", ".join(req.check_commands) or "(none)")
+            (_UNDONE_RULE_YES if req.undone else _EDIT_RULE_YES).format(
+                commands=", ".join(req.check_commands) or "(none)"
+            )
             if req.allow_edits
             else _EDIT_RULE_NO
         )
         head = head.replace("{edit_rule}", rule)
+        head = head.replace("{state}", _STATE_UNDONE if req.undone else _STATE_RED)
     parts = [head, f"# Task\n{req.task.strip()}"]
     if req.risks:
         parts.append("# Why this review\n" + "\n".join(f"- {r}" for r in req.risks))

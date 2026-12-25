@@ -18,6 +18,8 @@ Everything below is about llm-gate's own agent.
 
 For a small job in any folder ("rename every txt file …") there is `llm-gate do WORDS…`:
 the same agent for one request, held to the current folder, with undo ([DO.md](DO.md)).
+`llm-gate job start -- TASK…`, or `-p TASK --background`, works without the terminal and
+leaves a branch ([JOBS.md](JOBS.md)).
 
 ## 1. Use
 
@@ -713,6 +715,7 @@ file in `/etc/llm-gate/` or `~/.config/llm-gate/` overrides what it lists.
 | `worktree.link` | `[]` | §7 |
 | `permissions` | see §3 | the base layer |
 | `do.*` | see [DO.md](DO.md) §9 | `llm-gate do` |
+| `jobs.*` | see [JOBS.md](JOBS.md) §4 | `llm-gate job` |
 | `cascade.*` | see [CASCADE.md](CASCADE.md) §5 | levels, triggers, supervisors, privacy, MCP worker tools |
 
 Environment: `LLM_GATE_URL`, `LLM_GATE_TOKEN` (legacy `BLAZEN_GATEWAY_TOKEN`;

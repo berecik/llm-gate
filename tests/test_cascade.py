@@ -28,7 +28,7 @@ from llm_gate.agent.cascade import (
 )
 from llm_gate.agent.cascade_cli import cost_main, run_cascade, trace_main
 from llm_gate.agent.settings import Settings, agent_config
-from llm_gate.agent.supervisor import ApiSupervisor, Request, Verdict
+from llm_gate.agent.supervisor import ApiSupervisor, Request, Verdict, build_prompt
 from llm_gate.routing.cloud_budget import CloudBudget
 
 GOOD = "def add(a, b):\n    return a + b\n"
@@ -681,6 +681,86 @@ def test_a_worker_that_changes_nothing_is_not_a_success(tmp_path: Path) -> None:
     with FakeModel(by_model(gate_code_fast=[text("Nothing to do.")])) as fake:
         res = cascade(fake, repo, tmp_path).run("x").data
     assert res["status"] == "no_change" and res["exit_code"] == 4 and not res["diff"]
+
+
+# -- a worker that is cut before it changed anything ------------------------------------------
+
+LOOK = ("read", {"path": "calc.py"})
+
+
+def cut_short(fake: FakeModel, repo: Path, tmp_path: Path, **kw: Any) -> Cascade:
+    return cascade(fake, repo, tmp_path, worker_max_steps=2, **kw)
+
+
+def test_no_change_says_whether_the_worker_said_so(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj", GOOD)
+    with FakeModel(by_model(gate_code_fast=[text("It is there already.")])) as fake:
+        res = cut_short(fake, repo, tmp_path).run("add x").data
+    assert res["status"] == "no_change" and res["rounds"] == 1
+    assert (res["worker_end"], res["no_change_reason"]) == ("done", "said_done")
+    assert res["error"] == "the checks pass but nothing was changed"
+
+    with FakeModel(lambda b, n: tools(LOOK, text="Still looking.")) as fake:
+        c = cut_short(fake, repo, tmp_path)
+        c.local_only = True
+        res = c.run("add x").data
+    assert res["status"] == "no_change" and res["exit_code"] == 4 and not res["diff"]
+    assert (res["worker_end"], res["no_change_reason"]) == ("max_steps", "ran_out")
+    said = "the worker ran out of steps without a change"
+    assert res["error"] == res["stop_reason"] == res["chain_end"]["reason"] == said
+    assert res["chain_end"]["cut"]["kind"] == "local_only"
+    assert [h["level"] for h in hops(res, "worker")] == ["1", "1", "1b", "1b"]
+    end = tr.read(tr.traces()[0])[-1]
+    assert end["no_change_reason"] == "ran_out"
+
+
+def test_a_worker_cut_without_a_change_climbs_and_leaves_a_note(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj", GOOD)
+    write = ("write", {"path": "b.txt", "content": "b\n"})
+    plan = ("todo", {"items": ["write b.txt"]})
+    fast = [tools(LOOK, plan, text="calc.py is not it.")] * 2
+    script = by_model(gate_code_fast=fast, gate_code=[tools(write), text("Written.")])
+    with FakeModel(script) as fake:
+        res = cut_short(fake, repo, tmp_path, escalate_after=1).run("write b.txt").data
+    assert res["status"] == "ok" and res["chain_end"]["level"] == "1b"
+    assert res["no_change_reason"] == "" and res["worker_end"] == "done"
+    prompt = fake.bodies[2]["messages"][-1]["content"]
+    assert fake.bodies[2]["model"] == "gate-code"
+    for part in ("ran out of steps", "write b.txt", "Files read so far: calc.py", "is not it"):
+        assert part in prompt
+    # what a supervisor may read has none of the worker's own words
+    assert "calc.py" in res["trail"][0] and "is not it" not in res["trail"][0]
+
+
+def test_a_supervisor_is_told_that_nobody_did_the_task(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj", GOOD)
+
+    def do_it(req: Request) -> Verdict:
+        (req.root / "b.txt").write_text("b\n")
+        return Verdict("approve", summary="written")
+
+    for answer, status, why in (
+        (do_it, "ok", ""),
+        (Verdict("approve", summary="nothing is needed"), "no_change", "said_done"),
+        (Verdict("limit", detail="usage limit"), "no_change", "ran_out"),
+    ):
+        l2 = FakeSup([answer])
+        with FakeModel(lambda b, n: tools(LOOK)) as fake:
+            res = cut_short(fake, repo, tmp_path, sups={"2": [l2]}).run("write b.txt").data
+        assert (res["status"], res["no_change_reason"]) == (status, why)
+        assert len(l2.calls) == 1 and l2.calls[0].undone
+        prompt = build_prompt(l2.calls[0])
+        assert "before they changed anything" in prompt and "still fail" not in prompt
+
+
+def test_red_checks_stay_what_the_next_round_is_about(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj")
+    l2 = FakeSup([_l2_fix])
+    with FakeModel(lambda b, n: tools(LOOK)) as fake:
+        res = cut_short(fake, repo, tmp_path, sups={"2": [l2]}).run("fix add").data
+        assert "checks fail" in fake.bodies[2]["messages"][-1]["content"]
+    assert res["status"] == "ok" and not l2.calls[0].undone
+    assert "still fail" in build_prompt(l2.calls[0])
 
 
 @pytest.mark.parametrize("what", ["check", "claude"])

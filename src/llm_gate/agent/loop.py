@@ -50,7 +50,13 @@ from llm_gate.agent.client import (
     ToolCall,
 )
 from llm_gate.agent.cloud import stays_inside
-from llm_gate.agent.permissions import BROKEN_RULES, RULES_CHANGED, Decision, allow_options
+from llm_gate.agent.permissions import (
+    BROKEN_RULES,
+    GREP_TOOL,
+    RULES_CHANGED,
+    Decision,
+    allow_options,
+)
 from llm_gate.agent.session import Session, close_open_calls
 from llm_gate.agent.settings import Settings
 from llm_gate.agent.spec import SPEC_FILE
@@ -503,8 +509,14 @@ class Agent:
                             "needs": [{"rule": r, "allow": a} for r, a in decision.needs],
                         }
                         self.refused.append(self.without_secrets(row))
+                        # A search has a way that is meant to be taken; else none is.
+                        lead = (
+                            "Search with the grep tool now, and do not"
+                            if GREP_TOOL in decision.reason
+                            else "Do not"
+                        )
                         result = ToolResult(
-                            f"Error: not permitted — {decision.reason}. Do not try the same "
+                            f"Error: not permitted — {decision.reason}. {lead} try the same "
                             "thing another way; continue without it, or say in your final "
                             "reply what you could not do." + self._instead(decision),
                             ok=False,

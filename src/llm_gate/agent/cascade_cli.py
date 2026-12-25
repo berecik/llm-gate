@@ -57,12 +57,9 @@ def run_cascade(cwd: Path, task: str, *, output: str = "text", **options: Any) -
     )
 
 
-def _run(
+def cascade_for(
     cwd: Path,
-    task: str,
     *,
-    output: str = "text",
-    apply: bool = False,
     plan: bool | None = None,
     local_only: bool = False,
     model: str = "",
@@ -75,33 +72,42 @@ def _run(
     slot: str | None = None,
     slot_wait: float | None = None,
     fix_baseline: bool = False,
+) -> Cascade:
+    """The cascade that these options of the command line ask for."""
+    s = load_settings()
+    cfg = config_from(s)
+    if model:
+        cfg.fast_model = model
+    if deep_model is not None:
+        cfg.deep_model = deep_model
+    cfg = for_caller(cfg, purpose, max_usd)
+    held = slot_for(s, "llm-gate-cascade", name=slot, wait_s=slot_wait, purpose=cfg.purpose)
+    return Cascade(
+        cwd,
+        cfg,
+        worker=LocalWorker(allow=allow, deny=deny, batch=held is not None, stop_on_interrupt=True),
+        settings=s,
+        local_only=local_only,
+        plan=plan,
+        keep_worktree=keep_worktree,
+        slot=held,
+        result_on_interrupt=True,
+        fix_baseline=fix_baseline,
+    )
+
+
+def _run(
+    cwd: Path,
+    task: str,
+    *,
+    output: str = "text",
+    apply: bool = False,
     out: TextIO,
     cascade: Cascade | None = None,
+    **options: Any,  # of cascade_for
 ) -> int:
     try:
-        if cascade is None:
-            s = load_settings()
-            cfg = config_from(s)
-            if model:
-                cfg.fast_model = model
-            if deep_model is not None:
-                cfg.deep_model = deep_model
-            cfg = for_caller(cfg, purpose, max_usd)
-            held = slot_for(s, "llm-gate-cascade", name=slot, wait_s=slot_wait, purpose=cfg.purpose)
-            cascade = Cascade(
-                cwd,
-                cfg,
-                worker=LocalWorker(
-                    allow=allow, deny=deny, batch=held is not None, stop_on_interrupt=True
-                ),
-                settings=s,
-                local_only=local_only,
-                plan=plan,
-                keep_worktree=keep_worktree,
-                slot=held,
-                result_on_interrupt=True,
-                fix_baseline=fix_baseline,
-            )
+        cascade = cascade or cascade_for(cwd, **options)
         with cascade.slot or nullcontext():
             result = cascade.run(task).data
     except SlotBusy as exc:
@@ -215,4 +221,12 @@ def trace_main(argv: list[str]) -> int:
     return 0
 
 
-__all__ = ["cost_main", "print_summary", "run_cascade", "trace_main", "usage", "with_result"]
+__all__ = [
+    "cascade_for",
+    "cost_main",
+    "print_summary",
+    "run_cascade",
+    "trace_main",
+    "usage",
+    "with_result",
+]

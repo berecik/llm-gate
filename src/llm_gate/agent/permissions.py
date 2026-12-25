@@ -271,6 +271,8 @@ _AFTER_MOVE = "a path after git changed the files"
 _UNIGNORES = "a change to .gitignore that may uncover a secret file"
 #: Said when the rules' own files, or files that no one may write, are not what they were.
 BROKEN_RULES = "git changed files that the rules protect"
+#: What a refused search in the shell names first: a tool that needs no question.
+GREP_TOOL = "use the grep tool: it skips secret-looking files"
 #: … by whatever ran during the run, a program that a check started as well.
 RULES_CHANGED = "files that the rules protect changed during the run"
 _MAX_TREE = 5000  # entries of a folder that a git command names
@@ -1718,7 +1720,7 @@ class Policy:
         more = f" and {len(seen) - 3} more" if len(seen) > 3 else ""
         why = (
             f"the search would read {', '.join(str(p) for p in seen[:3])}{more} (secret-looking, "
-            f"or outside the project); leave them out with {' '.join(options)}"
+            f"or outside the project); {GREP_TOOL}, or leave them out with {' '.join(options)}"
         )
         denied = any(d.verdict == "deny" for _, d in held)
         return [*out, self._unseen(why, "deny" if denied else "ask")]
@@ -2354,6 +2356,7 @@ def _looks_like_path(v: str, writer: bool) -> bool:
 
 __all__ = [
     "BROKEN_RULES",
+    "GREP_TOOL",
     "KEPT",
     "KINDS",
     "RETURNS_DIFF",

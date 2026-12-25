@@ -90,13 +90,16 @@ current state that collects the finished tasks.
 3. A change that does not apply, or fails the checks together with the others,
    is taken back out, and its task is done again from the current state with
    the reason in its prompt (`ladder.max_repairs`). Nothing is dropped silently.
-4. A failed task stops the tasks whose `depends_on` names it, and those that wait
+4. A task whose worker was cut before it changed anything, at every level it could climb
+   to, has `failed`: it is not done ([CASCADE.md](CASCADE.md) §2). One whose worker said that
+   nothing has to change is `no_change`, and what depends on it goes on.
+5. A failed task stops the tasks whose `depends_on` names it, and those that wait
    for them. The others go on.
-5. After the tasks the full checks run on the integration worktree, with any
+6. After the tasks the full checks run on the integration worktree, with any
    checks a task added. If they fail, that becomes one more task.
-6. The whole change is reviewed at level 3 when a trigger fires. The changes
+7. The whole change is reviewed at level 3 when a trigger fires. The changes
    the reviewer asks for become **one** more task, and the result is checked
-   and reviewed again. Steps 5 and 6 share the bound `ladder.max_replans`.
+   and reviewed again. Steps 6 and 7 share the bound `ladder.max_replans`.
 
 Tasks are not reviewed one by one: a risky line would be paid for twice.
 
@@ -184,7 +187,8 @@ shows the ladder, then its cascades (`--json`: the ladder's records only).
   level is `caller` when the tasks were yours);
 * `tasks`: the planner's fields plus `status` (`ok`, `no_change`, `failed`,
   `dropped`: stopped by the time limit, `skipped`: never started), `error`, `started_at_level`, `chain_end`, `attempts`,
-  `cascades`, `rounds`, `by_level`, `files_changed`, `planner_note` (§2), `final` and
+  `cascades`, `rounds`, `worker_end` and `no_change_reason` ([CASCADE.md](CASCADE.md) §7;
+  the second also of the whole ladder), `by_level`, `files_changed`, `planner_note` (§2), `final` and
   `final_from` (the worker's last reply and the round it is from,
   [CASCADE.md](CASCADE.md) §7), `checks` (as they last ran in the task's own worktree,
   in the shape of `baseline`; the ladder's `checks` do not see a failed task's
@@ -196,7 +200,7 @@ shows the ladder, then its cascades (`--json`: the ladder's records only).
   `applied`;
 * `baseline`: the checks before any work, `[{name, status, output_tail}]` (at most
   2000 characters each), also when they passed;
-* `branch` (§8): `null` without `--branch`;
+* `branch` (§8): `null` without `--branch`; `project_moved` ([CASCADE.md](CASCADE.md) §7);
 * `refused`: each refused tool call also names its `task` (empty: the local
   planner's); `refused_by_rule` counts them ([CODING-AGENT.md](CODING-AGENT.md) §7):
   read it after the first night to choose your `--allow` options.

@@ -118,6 +118,30 @@ messages:
     pl: "Nocna pętla miała problem. Szczegóły są w raporcie."
     en: "The nightly loop had a problem. The report has the details."
 
+  # -- `llm-gate job`: a job in the background ended (docs/JOBS.md) --------------
+  # Only a project marked shareable gets more than private_ok / private_failed.
+  job.done:
+    pl: "Zadanie w tle w projekcie {project} jest gotowe: {task}."
+    en: "The background job in {project} is done: {task}."
+  job.done_branch:
+    pl: "Zadanie w tle w projekcie {project} jest gotowe: {task}. Wynik jest na gałęzi {branch}."
+    en: "The background job in {project} is done: {task}. The result is on the branch {branch}."
+  job.done_unreviewed:
+    pl: "Zadanie w tle w projekcie {project} jest gotowe, ale bez potrzebnego przeglądu: {task}. Wynik jest na gałęzi {branch}."
+    en: "The background job in {project} is done, but without the review it needs: {task}. The result is on the branch {branch}."
+  job.no_change:
+    pl: "Zadanie w tle w projekcie {project} skończone, nic nie trzeba było zmieniać: {task}."
+    en: "The background job in {project} ended, nothing had to be changed: {task}."
+  job.failed:
+    pl: "Zadanie w tle w projekcie {project} nie udało się: {task}. Powód: {reason}"
+    en: "The background job in {project} failed: {task}. Reason: {reason}"
+  job.private_ok:
+    pl: "Zadanie w tle w projekcie {project} skończone: udało się."
+    en: "A background job in {project} finished: ok."
+  job.private_failed:
+    pl: "Zadanie w tle w projekcie {project} skończone: nie udało się."
+    en: "A background job in {project} finished: failed."
+
 prompts:
   # Appended to the system prompt before the knowledge-base passages
   # (the gateway's chat model).

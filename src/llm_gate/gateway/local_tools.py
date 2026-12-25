@@ -257,6 +257,8 @@ def _run_local(
         ],
         "checks_source": r["checks_source"],
         "chain_end": r["chain_end"],
+        "worker_end": r["worker_end"],
+        "no_change_reason": r["no_change_reason"],
         "review_wanted": r["review"]["wanted"],
         "levels": [
             {k: h.get(k) for k in ("level", "role", "model", "verdict", "tokens_in", "tokens_out")}

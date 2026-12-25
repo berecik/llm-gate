@@ -109,4 +109,5 @@ hook running `llm-gate-owner say --priority normal "Claude Code is waiting"`.
 Notices and questions are local: text goes from the caller to files on the
 machine and to whatever watches the spool. No model is called. What an agent
 chooses to say may be spoken in a room, so the tool descriptions tell agents:
-no code, no secrets, no file contents.
+no code, no secrets, no file contents. The notice of a [job in the
+background](JOBS.md) names the task only for a project of class `shareable`.

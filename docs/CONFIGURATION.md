@@ -218,6 +218,10 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   `max_time_s` (300), `knowledge` and `cloud` (both false: no knowledge search, no
   fallback to Claude), and the undo journal: `undo.keep_runs` (20; 0 = none),
   `undo.keep_days` (14; 0 = any age), `undo.max_mb` (200 per run). [DO.md](DO.md) §9.
+* **Jobs in the background** (`jobs:`, `llm-gate job`): `max_running` (1 on this machine),
+  `wait_s` (86400: for its turn and the GPU slot), `max_time_s` (21600; 0 = no cap of its
+  own), `notify` (true: an owner notice at the end), `keep` (50) and `keep_days` (30).
+  [JOBS.md](JOBS.md) §4.
 * **The cascade** (`cascade:`): models per level, rounds and escalation,
   review triggers, the supervisors (`claude -p` on the subscription; the API
   backup off by default, with its ledger purpose `cascade` and daily cap),

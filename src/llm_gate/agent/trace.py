@@ -33,7 +33,7 @@ import json
 import os
 import time
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -52,8 +52,16 @@ def trace_dir() -> Path:
 
 
 class Trace:
-    def __init__(self, cid: str | None = None, *, directory: Path | None = None) -> None:
+    def __init__(
+        self,
+        cid: str | None = None,
+        *,
+        directory: Path | None = None,
+        say: Callable[[str], None] | None = None,
+    ) -> None:
+        """``say`` gets each hop as one line, for whoever watches the run."""
         self.id = cid or new_id()
+        self.say = say
         self.dir = directory or trace_dir()
         self.path = self.dir / f"{self.id}.jsonl"
 
@@ -85,7 +93,14 @@ class Trace:
             "detail": "",
         }
         base.update(fields)
-        return self.write(base)
+        rec = self.write(base)
+        if self.say is not None:
+            detail = " ".join(str(rec["detail"]).split())[:200]
+            self.say(
+                f"[level {rec['level']}] {rec['role']} {rec['model']}: {rec['verdict']}, "
+                f"{rec['seconds']} s" + (f" — {detail}" if detail else "")
+            )
+        return rec
 
 
 def read(path: Path) -> list[dict[str, Any]]:

@@ -320,6 +320,16 @@ do:
     keep_days: 14             # and no older than this; 0 = any age
     max_mb: 200               # originals kept per run; a larger file is named instead
 
+# `llm-gate job`: work in the background (docs/JOBS.md). A job keeps to the settings of
+# what it runs: `cascade` or `ladder` in a git repository, `do` elsewhere.
+jobs:
+  max_running: 1              # jobs at work at once on this machine; the others wait
+  wait_s: 86400               # how long a job waits for its turn and the GPU slot (--wait)
+  max_time_s: 21600           # the most a job may work, whatever its run allows; 0 = no cap
+  notify: true                # an owner notice at the end, when notify.yaml is on
+  keep: 50                    # the newest ended jobs that are kept
+  keep_days: 30               # and no older than this; 0 = any age
+
 # The cascade: `llm-gate code --cascade -p TASK` and the gateway's MCP worker
 # tools. See docs/CASCADE.md for the levels and the policy.
 cascade:

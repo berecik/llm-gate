@@ -6,6 +6,7 @@ llm-gate do -                      the task from standard input
 llm-gate do                        asks for one line (in a terminal)
 llm-gate do -n WORDS…              dry run: says what it would do
 llm-gate do --undo [ID]            take back what the last run here did
+llm-gate do --background WORDS…    as a job in the background (docs/JOBS.md)
 
 The agent of ``llm-gate code`` with another front end: the folder is the current one, not
 the top of its repository; one task, then the end; the summary of what changed comes from
@@ -143,6 +144,11 @@ def parser() -> ResultParser:
     p.add_argument("--here", action="store_true", help="work in the home folder itself")
     p.add_argument(
         "--undo", action="store_true", help="take back the last run in this folder, or run ID"
+    )
+    p.add_argument(
+        "--background",
+        action="store_true",
+        help="as a job (llm-gate job); in a git repository on a branch of its own",
     )
     p.add_argument("-v", "--verbose", action="store_true", help="more output, and the whole diff")
     p.add_argument("-y", "--yes", action="store_true", help=argparse.SUPPRESS)
@@ -648,6 +654,15 @@ def main(
         return refuse("--allow write: takes a path in the folder; nothing is written outside it")
     if a.dry_run and a.allow:
         return refuse("--dry-run changes nothing, so it takes no --allow")
+    if a.background:
+        from llm_gate.agent.job_cli import begin
+
+        if a.dry_run:
+            return refuse("--background takes no --dry-run")
+        given = {k: getattr(a, k) for k in ("model", "allow", "deny", "max_time", "max_steps")}
+        task = sys.stdin.read() if words == ["-"] else " ".join(words)
+        how = {**given, "here": a.here}
+        return begin(root, task, how, as_json=a.output == "json", out=out, err=err)
     if why := refused_folder(root, here=a.here):
         return refuse(why)
     try:

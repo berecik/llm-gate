@@ -78,6 +78,7 @@ check's output is kept trimmed (`cascade.checks.output_chars`, head and tail).
 | Plan first | `plan.enabled: true`, `plan.task_chars: 2000` | a task text this long (or `--plan`) is planned at level 3; the steps go into the worker's prompt |
 | Stop at a local level | — | the checks pass and no review trigger fires |
 | Escalate | `escalate_after: 2` | after this many failed rounds at a level: 1 → 1b → 2 (a level whose model does not answer is skipped) |
+| Nothing done is a failed round | — | a worker that is **cut** (steps, time, context) before it changed anything did not do the task, also when the checks pass: the round counts as failed. The next one gets the files it read and its last words; a supervisor is told the files only. A worker that **says** it is done without a change ends the chain, as before |
 | Fix rounds | — | carry the failing checks' output and resume the same session |
 | Review triggers | `review.lines: 300`, `review.files: 10`, `review.sample_rate: 0.0`, the risk areas below | a change whose checks pass goes to level 3 for review when any fires |
 | Stop rule | — | the chain ends at the first supervisor that answers `approve`; a level-2 fix counts when the checks pass after it |
@@ -119,7 +120,7 @@ out*, or *time ran out*); its `stop_reason` is the same as with checks.
 | `failed` | 1 | the checks still fail where the chain ended |
 | `error` | 2 | bad options or configuration (an unknown option, no git repository, unreadable `checks.yaml`): a short result with `stop_reason: "usage"` and `error` |
 | `unreviewed` | 3 | the checks pass, a review was wanted but the chain was cut before it |
-| `no_change` | 4 | the checks pass but the project is unchanged (nothing was done) |
+| `no_change` | 4 | the checks pass but the project is unchanged (nothing was done); `no_change_reason` says which: `said_done`, the last one to look at it said that nothing has to change, or `ran_out`, every level that could try was cut before it changed anything. Neither is a success; the second is work that is still open |
 | `busy` | 5 | the GPU slot (`--slot`) was not free in time: nothing was run and Claude was not called ([SLOTS.md](SLOTS.md)) |
 | `interrupted` | 130 | Ctrl-C, SIGTERM or SIGHUP: running commands and `claude` are stopped, the result has what was done so far and is never applied |
 | `error` | 1 | an error nobody expected: a short result with `error` (its class and one line), the traceback on standard error |
@@ -360,6 +361,8 @@ route; `llm-gate code trace [ID] [--json] [--list]` shows one cascade.
 `false` when the worker said it was done and that round left the files as they were, or
 as they were before any work; `null` when no worker gave a last reply),
 `levels` (every hop), `by_level` (hops, tokens and dollars per level),
+`worker_end` (why the last worker stopped: `done`, `max_steps`, `time_limit`, …),
+`no_change_reason` (§2; empty unless `no_change`),
 `chain_end`, `privacy`, `checks`, `baseline`, `checks_before`, `checks_source`, `plan`,
 `review` (`wanted` triggers, `done`), `rounds`, `supervisor_calls`, `cost`
 (`usd`, `usd_notional`), `cost_by_route` (`subscription`: `calls`,
@@ -369,7 +372,8 @@ Calls that did no work (a plan limit, no login, no budget) are not in `calls`.
 When a run moved a branch, a tag, the stash, `HEAD` or the index of your repository, or
 changed its `.git/config`, hooks or `info/`, the
 cascade ends `failed` and `error` names it ([CODING-AGENT.md](CODING-AGENT.md) §3); the
-diff is there. The same when `.llm-gate/` or a file that a write rule denies changed in the
+diff is there, and `project_moved` has `why` and the `status` without that. `branch` is
+`null`, but for a [job in the background](JOBS.md). The same when `.llm-gate/` or a file that a write rule denies changed in the
 worktree, whatever changed it: `rules_changed` has `why` and the `status` without that, and
 `--apply` does not apply it. The rules are read once, before the first round. When the changes in the worktree cannot be read, it ends `failed` with
 `cut.kind: workspace` and the worktree stays (`worktree.path`). A secret-shaped file is one

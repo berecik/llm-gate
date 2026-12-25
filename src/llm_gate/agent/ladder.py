@@ -42,8 +42,10 @@ from typing import Any
 
 import yaml
 
+from llm_gate.agent import branches
 from llm_gate.agent import trace as traces
 from llm_gate.agent.allowance import NOT_A_CALL, purpose_refusal, routes
+from llm_gate.agent.branches import check_branch
 from llm_gate.agent.cascade import (
     CASCADE_EXIT,
     PRIVATE_WEIGHTS_CUT,
@@ -75,7 +77,7 @@ from llm_gate.agent.checks import (
     run_checks,
 )
 from llm_gate.agent.client import ChatClient, GateAway, GateError
-from llm_gate.agent.gitrun import filtered, run_git
+from llm_gate.agent.gitrun import run_git
 from llm_gate.agent.headless import (
     RESULT_SCHEMA_VERSION,
     SetupError,
@@ -374,40 +376,6 @@ def _only_adds(old: bytes, new: bytes) -> bool:
     return not old or all(line in lines for line in old.removesuffix(b"\n").split(b"\n"))
 
 
-# -- the result as a branch --------------------------------------------------------------------
-
-
-def check_branch(project: Path, name: str, force: bool) -> None:
-    """:class:`SetupError` when the ladder could not write this branch at its end."""
-    r = git(project, "check-ref-format", "--branch", name, check=False)
-    if r.returncode != 0 or r.stdout.strip() != name:
-        raise SetupError(f"--branch: {name!r} is not a branch name")
-    held = git(project, "worktree", "list", "--porcelain").stdout.splitlines()
-    if f"branch refs/heads/{name}" in held:
-        raise SetupError(f"--branch: {name!r} is checked out in a working tree")
-    names = git(project, "for-each-ref", "--format=%(refname)", "refs/heads").stdout.splitlines()
-    for other in (n.removeprefix("refs/heads/") for n in names):
-        if other == name and not force:
-            raise SetupError(f"--branch: {name!r} exists (--branch-force replaces it)")
-        if other.startswith(f"{name}/") or name.startswith(f"{other}/"):
-            raise SetupError(f"--branch: {name!r} cannot exist beside the branch {other!r}")
-
-
-def _identity(project: Path) -> dict[str, str]:
-    """The project's git identity for the commits, else the ladder's own name."""
-    name, email = (
-        git(project, "config", "--get", f"user.{k}", check=False).stdout.strip()
-        for k in ("name", "email")
-    )
-    if not (name and email):
-        name, email = "llm-gate ladder", "llm-gate-ladder@localhost"
-    return {
-        f"GIT_{who}_{k}": v
-        for who in ("AUTHOR", "COMMITTER")
-        for k, v in (("NAME", name), ("EMAIL", email))
-    }
-
-
 # -- shared bounds ---------------------------------------------------------------------------
 
 
@@ -682,12 +650,16 @@ class Ladder:
     tasks: list[Task] | None = None  # the caller's own (read_tasks): nobody splits
     branch: str = ""  # leave the result as this branch
     branch_force: bool = False
+    #: Only for a result that is ok or unreviewed, not for the part that was done.
+    branch_if_good: bool = False
     deadline: float | None = None  # Unix time; the earlier of it and max_time_s counts
     #: Ctrl-C ends the run with a result (status ``interrupted``), not an exception.
     result_on_interrupt: bool = False
     #: Work although the checks fail before any work: making them pass is the job.
     fix_baseline: bool = False
     climb_unchanged: bool = False  # for every task, as in Cascade
+    say: Callable[[str], None] | None = None  # as in Cascade, also of every task
+    on_start: Callable[[str, Worktree], None] | None = None
 
     def run(self, job: str) -> LadderResult:
         """``job`` may be empty when the caller brings the ``tasks``."""
@@ -697,10 +669,12 @@ class Ladder:
         if self.branch and is_repo(project):  # else Worktree.create says so
             check_branch(project, self.branch, self.branch_force)
         s = self.settings or load_settings()
-        trace = Trace(directory=self.trace_dir)
+        trace = Trace(directory=self.trace_dir, say=self.say)
         link = s.worktree_link if self.worktree_link is None else self.worktree_link
         wt = Worktree.create(project, f"ladder-{trace.id}", link)
         try:
+            if self.on_start is not None:
+                self.on_start(trace.id, wt)
             return _Run(self, job, project, s, trace, wt, link).run()
         except WorkspaceError as exc:
             if wt.broken:
@@ -738,6 +712,8 @@ class _Outcome:
             "chain_end": last.get("chain_end"),
             "attempts": len(self.results),
             "cascades": [r["cascade"] for r in self.results],
+            "worker_end": last.get("worker_end", ""),
+            "no_change_reason": last.get("no_change_reason", ""),
             "rounds": sum(r["rounds"] for r in self.results),
             "by_level": _merge_levels(r["by_level"] for r in self.results),
             "files_changed": self.files,
@@ -1121,7 +1097,7 @@ class _Run:
             "not_started": self.not_started,
             "dropped": self.dropped,
         }
-        return self.result("interrupted", "interrupted", why, cut, self.write_branch())
+        return self.result("interrupted", "interrupted", why, cut, self.write_branch("interrupted"))
 
     def settle(self, o: _Outcome) -> None:
         if o.status == "dropped":
@@ -1139,7 +1115,7 @@ class _Run:
                 **{
                     k: d[k]
                     for k in ("id", "title", "size", "status", "error", "started_at_level")
-                    + ("chain_end", "cascades")
+                    + ("chain_end", "worker_end", "no_change_reason", "cascades")
                 },
             }
         )
@@ -1201,6 +1177,7 @@ class _Run:
             clock=self.clock,
             slot=self.ladder.slot,
             climb_unchanged=self.ladder.climb_unchanged,
+            say=self.ladder.say,
         )
         res: dict[str, Any] | None = None
         error = ""
@@ -1241,6 +1218,10 @@ class _Run:
                 return o
             if res["status"] not in DONE:
                 o.status, o.error = "failed", res["error"] or res["stop_reason"]
+                return o
+            if res.get("no_change_reason") == "ran_out":
+                # Nobody said that nothing has to change: what needs this task has to wait.
+                o.status, o.error = "failed", res["error"]
                 return o
             if any(f"{_plain(f['path'])}/".startswith(".llm-gate/") for f in o.files):
                 o.status = "failed"
@@ -1385,13 +1366,17 @@ class _Run:
                 self.planned_by["why"] = "the checks fail before any work"
                 self.last, self.final_checks = self.before, "fail"
                 error = f"{BASELINE_FAILED}: {failed['why']}"
-                return self.result("failed", BASELINE_FAILED, error, failed, self.write_branch())
+                return self.result(
+                    "failed", BASELINE_FAILED, error, failed, self.write_branch("failed")
+                )
             self.tasks = self.split()
         except GateAway as exc:  # before any task: nothing to do without a local model
             reason, why = "the gate did not answer", str(exc)[:400]
             self.planned_by = {"level": "none", "model": "", "route": "", "why": why}
             gone: dict[str, Any] = {"kind": "gate", "why": why}
-            return self.result("failed", reason, f"{reason}: {why}", gone, self.write_branch())
+            return self.result(
+                "failed", reason, f"{reason}: {why}", gone, self.write_branch("failed")
+            )
         self.trace.write(
             {
                 "type": "split",
@@ -1401,74 +1386,46 @@ class _Run:
         )
         self.run_tasks(self.tasks)
         status, reason, error, cut = self.conclude()
-        return self.result(status, reason, error, cut, self.write_branch())
+        return self.result(status, reason, error, cut, self.write_branch(status))
 
-    def write_branch(self) -> dict[str, Any] | None:
+    def write_branch(self, status: str) -> dict[str, Any] | None:
         """The integrated tasks as commits on a branch of the project; its
         working tree, index and current branch are not touched."""
         name = self.ladder.branch
         if not name:
             return None
         taken = [o for o in self.outcomes if o.tree]
-        out: dict[str, Any] = {
-            "name": name,
-            "written": False,
-            "commit": "",
-            "base": "",
-            "includes_uncommitted": False,
-            "tasks": [o.task.id for o in taken],
-            "commits": [],
-            "checks": self.final_checks,
-            "error": "",
-        }
+        out = branches.report(name, [o.task.id for o in taken], self.final_checks)
         if not taken:
             return out
-        root = self.wt.path
-        try:
-            if raw := filtered(self.project):
-                # The snapshots hold them as they are on the disk, git-crypt's decrypted.
-                raise WorkspaceError(
-                    f"a git filter rewrites {', '.join(raw[:3])} when they are committed, and "
-                    "llm-gate runs no filter; use --apply and commit yourself"
-                )
-            who = _identity(self.project)
-
-            def commit(tree: str, parent: str, *message: str) -> str:
-                args = [x for m in message for x in ("-m", m)] + (["-p", parent] if parent else [])
-                return git(
-                    root, "commit-tree", "--no-gpg-sign", tree, *args, env=who
-                ).stdout.strip()
-
-            # The worktree's HEAD is a snapshot commit on top of the project's.
-            tip = git(root, "rev-parse", "--verify", "-q", f"{self.snapshot_commit}^", check=False)
-            head = out["base"] = tip.stdout.strip()
-            if not head or git(root, "rev-parse", f"{head}^{{tree}}").stdout.strip() != (
-                self.wt.base_tree
-            ):
-                out["includes_uncommitted"] = True
-                head = commit(
-                    self.wt.base_tree,
-                    head,
-                    "Uncommitted changes the ladder started from",
-                    f"Not made by the ladder {self.trace.id}: the project had them already.",
-                )
-            for o in taken:
-                end = o.results[-1]["chain_end"]["level"]
-                head = commit(
-                    o.tree,
-                    head,
-                    "".join(c for c in " ".join(o.task.title.split()) if c.isprintable())
-                    or o.task.id,
-                    f"Task: {o.task.id}\nStatus: {o.status}\nLevel: {end}\nLadder: {self.trace.id}",
-                )
-                out["commits"].append({"task": o.task.id, "commit": head})
-            out["commit"] = head
-            # `git branch` itself refuses one that exists or is checked out by now
-            force = ["-f"] if self.ladder.branch_force else []
-            git(self.project, "branch", "--no-track", *force, name, head)
-            out["written"] = True
-        except (WorkspaceError, OSError, subprocess.SubprocessError) as exc:
-            out["error"] = str(exc)[:400]
+        withheld = ""
+        if self.ladder.branch_if_good:
+            if status not in ("ok", "unreviewed"):
+                out["error"] = f"not written: the ladder ended {status}"
+                return out
+            if self.wt.moved():
+                withheld = branches.MOVED
+        steps = [
+            branches.Step(
+                o.task.id,
+                o.tree,
+                o.task.title,
+                f"Task: {o.task.id}\nStatus: {o.status}\n"
+                f"Level: {o.results[-1]['chain_end']['level']}\nLadder: {self.trace.id}",
+            )
+            for o in taken
+        ]
+        branches.write(
+            self.wt,
+            self.snapshot_commit,
+            steps,
+            out,
+            kind="ladder",
+            run_id=self.trace.id,
+            force=self.ladder.branch_force,
+            withheld=withheld,
+        )
+        if out["error"] and not withheld:
             self.notices.append(f"the branch {name!r} was not written: {out['error']}")
         return out
 
@@ -1595,6 +1552,12 @@ class _Run:
             req.trail.insert(0, f"the diff below is CUT; read the changed files: {names}")
         return self.ask(req), is_cut
 
+    def no_change_reason(self, diff: str) -> str:
+        said = [str(o.results[-1].get("no_change_reason")) for o in self.outcomes if o.results]
+        if diff.strip() or not said:
+            return ""
+        return "ran_out" if "ran_out" in said else "said_done" if "said_done" in said else ""
+
     def result(
         self,
         status: str,
@@ -1604,7 +1567,9 @@ class _Run:
         branch: dict[str, Any] | None,
     ) -> LadderResult:
         diff, files = self.wt.diff()
+        project_moved: dict[str, str] = {}
         if moved := self.wt.moved(but=str((branch or {}).get("name") or "")):
+            project_moved = {"why": moved, "status": status}
             status = status if status == "interrupted" else "failed"
             error = "; ".join(x for x in (error, moved) if x)
         if changed := self.policy.changed_rules(self.guarded):
@@ -1691,6 +1656,7 @@ class _Run:
             "levels": own,
             "by_level": by_level,
             "chain_end": chain_end,
+            "no_change_reason": self.no_change_reason(diff),
             "privacy": {
                 "class": self.privacy[0],
                 "source": self.privacy[1],
@@ -1703,6 +1669,7 @@ class _Run:
             "checks_source": self.checks_source,
             "review": {"wanted": self.wanted, "done": self.reviewed},
             "branch": branch,
+            "project_moved": project_moved,
             "replans": self.replans,
             "rounds": sum(r["rounds"] for r in results),
             "supervisor_calls": self.meter.used,

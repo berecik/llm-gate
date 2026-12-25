@@ -51,55 +51,61 @@ def run_ladder(cwd: Path, job: str, *, output: str = "text", **options: Any) -> 
     )
 
 
-def _run(
+def ladder_for(
     cwd: Path,
-    job: str,
     *,
-    output: str = "text",
-    apply: bool = False,
     local_only: bool = False,
     model: str = "",
     deep_model: str | None = None,
     allow: tuple[str, ...] = (),
     deny: tuple[str, ...] = (),
     keep_worktree: bool = False,
-    tasks: Path | None = None,
-    branch: str = "",
-    branch_force: bool = False,
-    deadline: str = "",
-    max_time: float = 0.0,
     purpose: str = "",
     max_usd: float | None = None,
     slot: str | None = None,
     slot_wait: float | None = None,
     fix_baseline: bool = False,
+) -> Ladder:
+    """The ladder that these options of the command line ask for."""
+    s = load_settings()
+    cfg = config_from(s)
+    if model:
+        cfg.fast_model = model
+    if deep_model is not None:
+        cfg.deep_model = deep_model
+    cfg = for_caller(cfg, purpose, max_usd)
+    held = slot_for(s, "llm-gate-ladder", name=slot, wait_s=slot_wait, purpose=cfg.purpose)
+    return Ladder(
+        cwd,
+        LadderConfig.from_config(s.raw.get("ladder")),
+        cfg,
+        worker=LocalWorker(allow=allow, deny=deny, batch=held is not None, stop_on_interrupt=True),
+        settings=s,
+        local_only=local_only,
+        keep_worktree=keep_worktree,
+        slot=held,
+        result_on_interrupt=True,
+        fix_baseline=fix_baseline,
+    )
+
+
+def _run(
+    cwd: Path,
+    job: str,
+    *,
+    output: str = "text",
+    apply: bool = False,
+    tasks: Path | None = None,
+    branch: str = "",
+    branch_force: bool = False,
+    deadline: str = "",
+    max_time: float = 0.0,
     out: TextIO,
     ladder: Ladder | None = None,
+    **options: Any,  # of ladder_for
 ) -> int:
     try:
-        if ladder is None:
-            s = load_settings()
-            cfg = config_from(s)
-            if model:
-                cfg.fast_model = model
-            if deep_model is not None:
-                cfg.deep_model = deep_model
-            cfg = for_caller(cfg, purpose, max_usd)
-            held = slot_for(s, "llm-gate-ladder", name=slot, wait_s=slot_wait, purpose=cfg.purpose)
-            ladder = Ladder(
-                cwd,
-                LadderConfig.from_config(s.raw.get("ladder")),
-                cfg,
-                worker=LocalWorker(
-                    allow=allow, deny=deny, batch=held is not None, stop_on_interrupt=True
-                ),
-                settings=s,
-                local_only=local_only,
-                keep_worktree=keep_worktree,
-                slot=held,
-                result_on_interrupt=True,
-                fix_baseline=fix_baseline,
-            )
+        ladder = ladder or ladder_for(cwd, **options)
         if tasks is not None:
             ladder = replace(ladder, tasks=load_tasks(tasks, ladder.cfg.max_tasks))
         if branch:
@@ -194,4 +200,4 @@ def _summary(r: dict[str, Any], err: TextIO, applied: str) -> None:
         err.write(f"  not applied{partial}\n")
 
 
-__all__ = ["load_tasks", "parse_deadline", "run_ladder", "usage"]
+__all__ = ["ladder_for", "load_tasks", "parse_deadline", "run_ladder", "usage"]

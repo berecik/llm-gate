@@ -9,6 +9,7 @@ llm-gate code sessions             list sessions
 llm-gate code --cascade -p "task"  local models first, Claude only when needed (docs/CASCADE.md)
 llm-gate code --ladder -p "job"    split a job into tasks, one cascade each (docs/LADDER.md)
 llm-gate code --ladder --tasks F   the same with your own list of tasks
+llm-gate code -p "task" --background   the same as a job (docs/JOBS.md)
 llm-gate code cost [--days N]      what cascades and ladders used, per level
 llm-gate code trace [ID]           one cascade's or ladder's hops (default: the last)
 llm-gate code --claude [ARGS…]     start Claude Code on the gate instead
@@ -74,6 +75,11 @@ def parser() -> ResultParser:
     )
     p.add_argument("--deny", action="append", default=[], metavar="KIND:PATTERN")
     p.add_argument("-v", "--verbose", action="store_true", help="headless: progress on stderr")
+    p.add_argument(
+        "--background",
+        action="store_true",
+        help="with -p: as a job (llm-gate job), a cascade or with --ladder a ladder",
+    )
     p.add_argument("--show-reasoning", action="store_true", help="show the model's reasoning")
     c = p.add_argument_group("cascade and ladder (docs/CASCADE.md, docs/LADDER.md)")
     how = c.add_mutually_exclusive_group()
@@ -172,6 +178,8 @@ def main(argv: list[str] | None = None) -> int:
         ]
     ):
         wrong = f"{', '.join(given)} needs --ladder"
+    if a.background:
+        return _background(a, task, wrong)
     if a.ladder:
         from llm_gate.agent.ladder_cli import run_ladder
         from llm_gate.agent.ladder_cli import usage as ladder_usage
@@ -262,6 +270,35 @@ def main(argv: list[str] | None = None) -> int:
     if a.worktree:
         return _refuse("--worktree works with -p only", a.output)
     return _interactive(opts, show_reasoning=a.show_reasoning)
+
+
+def _background(a: argparse.Namespace, task: str | None, wrong: str) -> int:
+    """``--background``: the same options, given to ``llm-gate job start``."""
+    from llm_gate.agent.job_cli import begin
+
+    other = {
+        "--continue": a.cont,
+        "--resume": a.resume is not None,
+        "--worktree": a.worktree,
+        "--keep-worktree": a.keep_worktree,
+        "--tasks": a.tasks is not None,
+        "--branch": a.branch is not None,
+        "--branch-force": a.branch_force,
+        "--deadline": a.deadline is not None,
+    }
+    if given := [k for k, v in other.items() if v]:
+        wrong = f"--background does not take {', '.join(given)}"
+    elif task is None or not task.strip():
+        wrong = "--background needs a task (-p TASK)"
+    if wrong:
+        return _refuse(wrong, a.output)
+    same = (
+        *("model", "deep_model", "allow", "deny", "max_time", "max_steps", "plan", "ladder"),
+        *("local_only", "fix_baseline", "purpose", "max_usd", "slot"),
+    )
+    how = {k: getattr(a, k) for k in same}
+    how |= {"wait": a.slot_wait, "apply_when_green": a.apply}
+    return begin(Path(a.cwd), task or "", how, as_json=a.output == "json")
 
 
 def _report(message: str, argv: list[str]) -> None:

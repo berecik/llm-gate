@@ -21,6 +21,9 @@ The policy (thresholds under ``cascade:`` in ``agent.yaml``)
   and content, change size, a sampling rate); then level 3 reviews.
 * After ``escalate_after`` failed rounds at a level the chain climbs: 1 → 1b
   → 2. Fix rounds carry the failing checks' output and resume the session.
+* A worker that was cut (steps, time, …) before it changed anything has not said
+  that nothing needs to change: the round counts as failed, also when the checks
+  pass. ``no_change_reason`` in the result tells the two apart.
 * The chain ends at the first supervisor that answers ``approve`` (a level-2
   fix counts when the checks pass after it). A supervisor's ``changes`` go
   back down to the lowest local level (``changes_to``) as a new round.
@@ -38,6 +41,7 @@ The policy (thresholds under ``cascade:`` in ``agent.yaml``)
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import random
@@ -51,6 +55,7 @@ from typing import Any
 
 import yaml
 
+from llm_gate.agent import branches
 from llm_gate.agent.allowance import (
     RunSpend,
     check_max_usd,
@@ -81,6 +86,7 @@ from llm_gate.agent.headless import (
     build,
     load_settings,
 )
+from llm_gate.agent.loop import Events
 from llm_gate.agent.permissions import Policy, parse_rule, refused_by_rule
 from llm_gate.agent.settings import Settings, user_permissions_file
 from llm_gate.agent.supervisor import (
@@ -90,10 +96,19 @@ from llm_gate.agent.supervisor import (
     Supervisor,
     Verdict,
 )
+from llm_gate.agent.tools import render_todos
 from llm_gate.agent.trace import Trace
 from llm_gate.agent.webtools import WebJob, known_values, without_values
-from llm_gate.agent.workspace import MASKED, Diff, WorkspaceError, Worktree, find_root
-from llm_gate.knowledge.secrets import redact
+from llm_gate.agent.workspace import (
+    MASKED,
+    Diff,
+    WorkspaceError,
+    Worktree,
+    find_root,
+    git,
+    is_repo,
+)
+from llm_gate.knowledge.secrets import is_forbidden, redact
 from llm_gate.limits import amount, count
 from llm_gate.slots import Held, SlotBusy
 
@@ -115,6 +130,17 @@ LOCAL_FAILED = "local levels could not make the checks pass"
 WORK_LOST = "the changes could not be read"
 #: A worker's stop reason when it ran out of its own bounds, in words.
 RAN_OUT = {"max_steps": "steps ran out", "time_limit": "time ran out"}
+#: What cut a worker that did not come to its own end, in words.
+WORKER_CUT = {
+    "max_steps": "the worker ran out of steps",
+    "time_limit": "the worker ran out of time",
+    "context_full": "the worker ran out of context",
+    "empty_reply": "the worker stopped answering",
+    "upstream_error": "the model server broke off the worker's run",
+}
+#: How much of what a cut worker left behind goes into the next round's prompt.
+_NOTE_CHARS = 1500
+_NOTE_FILES = 20
 
 #: Risk areas: a change touching one of these (by path, or by a line it adds
 #: or removes) is reviewed at level 3 although its checks pass.
@@ -522,6 +548,8 @@ class WorkerRun:
     tool_errors: dict[str, int] = field(default_factory=dict)
     gate_wait_s: float = 0.0  # spent waiting for the gate to come back
     private_weights: bool = False  # a model tuned on private material answered
+    looked: list[str] = field(default_factory=list)  # the project's files it read, latest last
+    note: str = ""  # its last words and its list of things to do; for local levels only
 
     @property
     def gate_away(self) -> bool:
@@ -561,6 +589,7 @@ class LocalWorker:
     #: The permission rules of the whole job, read before its first round: a round may
     #: have written other ones, or a program that it started.
     rules: Policy | None = None
+    events: Events | None = None  # who watches the rounds (nobody can be asked)
 
     def bound_wait(self, s: Settings) -> None:
         """Keep the wait for a gate that is away within the job's own time."""
@@ -600,6 +629,7 @@ class LocalWorker:
                 opts,
                 root,
                 interactive=False,
+                events=self.events,
                 settings=s,
                 client=self.client,
                 session_dir=self.session_dir,
@@ -640,7 +670,48 @@ class LocalWorker:
             tool_errors=dict(t.tool_errors),
             gate_wait_s=round(client.waited_s - waited, 2),
             private_weights=client.private_weights,
+            looked=files_read(built.agent.messages, root),
+            note=last_note(built.agent.messages, built.ctx.todos),
         )
+
+
+def files_read(messages: list[dict[str, Any]], root: Path) -> list[str]:
+    """The project's files that the ``read`` calls named, the latest last. Only names of
+    files that are there, inside the project and not secret-looking."""
+    top = _real(root)
+    out: dict[str, None] = {}
+    for m in messages:
+        for call in m.get("tool_calls") or []:
+            fn = call.get("function") or {}
+            if fn.get("name") != "read":
+                continue
+            try:
+                name = json.loads(fn.get("arguments") or "{}")["path"]
+                p = _real(top / str(name))
+                rel = p.relative_to(top)
+                if not p.is_file() or is_forbidden(rel):
+                    continue
+            except (ValueError, KeyError, TypeError, OSError):
+                continue
+            out.pop(rel.as_posix(), None)
+            out[rel.as_posix()] = None
+    return list(out)[-_NOTE_FILES:]
+
+
+def last_note(messages: list[dict[str, Any]], todos: list[dict[str, str]]) -> str:
+    """The last words of a worker and its list of things to do, bounded."""
+    said = next(
+        (
+            str(m["content"]).strip()
+            for m in reversed(messages)
+            if m.get("role") == "assistant" and str(m.get("content") or "").strip()
+        ),
+        "",
+    )
+    parts = [said[-_NOTE_CHARS:]] if said else []
+    if todos:
+        parts.append("Its list:\n" + render_todos(todos)[:_NOTE_CHARS])
+    return "\n".join(parts)
 
 
 # -- prompts for the local rounds ------------------------------------------------------------
@@ -666,6 +737,24 @@ def fix_prompt(results: list[CheckResult], note: str = "") -> str:
         f"{lead}\n\n{failure_report(results)}\n\nFind the cause and fix it. Do not weaken, "
         "skip or delete tests. Finish with a short summary of what you changed."
     )
+
+
+def undone_prompt(task: str, wr: WorkerRun) -> str:
+    """The next round after a worker that was cut before it changed anything."""
+    why = WORKER_CUT.get(wr.stop_reason, "the worker was cut")
+    out = [
+        f"This task is not done: {why} before anything was changed.",
+        f"The task:\n{task.strip()[:_NOTE_CHARS]}",
+    ]
+    if wr.looked:
+        out.append("Files read so far: " + ", ".join(wr.looked))
+    if wr.note:
+        out.append(f"The last words of the round before:\n{wr.note}")
+    out.append(
+        "Do not start the search again. Read only what you still need, then make the change. "
+        "If you are sure that nothing has to change, say so and why. Finish with a short summary."
+    )
+    return "\n\n".join(out)
 
 
 def changes_prompt(changes: list[str], who: str) -> str:
@@ -826,6 +915,11 @@ class Cascade:
     #: A level whose worker says "done" and changed nothing is not asked again: the
     #: same files fail the same checks. The chain climbs at once.
     climb_unchanged: bool = False
+    #: Leave a result that is ok or unreviewed as this new local branch, one commit.
+    branch: str = ""
+    say: Callable[[str], None] | None = None  # gets each hop as one line
+    #: Told the id of the run and its worktree, before any work.
+    on_start: Callable[[str, Worktree], None] | None = None
 
     def __post_init__(self) -> None:
         self.spend = RunSpend(self.cfg.api_max_usd)  # one Cascade = one run
@@ -871,11 +965,15 @@ class Cascade:
     def run(self, task: str) -> CascadeResult:
         started = self.clock()
         project = find_root(self.project)
+        if self.branch and is_repo(project):  # else Worktree.create says so
+            branches.check_branch(project, self.branch, False)
         s = self.settings or load_settings()
-        trace = Trace(directory=self.trace_dir)
+        trace = Trace(directory=self.trace_dir, say=self.say)
         link = s.worktree_link if self.worktree_link is None else self.worktree_link
         wt = Worktree.create(project, f"cascade-{trace.id}", link)
         try:
+            if self.on_start is not None:
+                self.on_start(trace.id, wt)
             return self._run(task, project, s, trace, wt, started)
         finally:
             if not self.keep_worktree and not wt.broken:  # else the work is only there
@@ -1157,7 +1255,12 @@ class Cascade:
                 st.rounds += 1
                 st.add(wr)
                 # Nothing done in this round, or all of the work taken back.
-                idle = wr.stop_reason == "done" and wt.tree() in (tree, wt.base_tree)
+                now = wt.tree()
+                idle = wr.stop_reason == "done" and now in (tree, wt.base_tree)
+                # Cut with nothing changed at all: that is no word that nothing has to change.
+                undone = wr.stop_reason in WORKER_CUT and now == wt.base_tree
+                if not wr.unavailable and wr.stop_reason in (*WORKER_CUT, "done"):
+                    st.undone = wr.stop_reason if undone else ""
                 if wr.final:
                     st.final_from = {
                         "round": st.rounds,
@@ -1211,7 +1314,9 @@ class Cascade:
                     st.session = wr.session or st.session
                     results = checks_now()
                     st.last_checks = results
-                    passed = all_pass(results) if checks else wr.stop_reason == "done"
+                    passed = (
+                        all_pass(results) and not undone if checks else wr.stop_reason == "done"
+                    )
                     if passed:
                         diff, files = wt.diff()
                         review_or_end(
@@ -1219,13 +1324,18 @@ class Cascade:
                         )
                         continue
                     st.fails += 1
-                    failing = ", ".join(r.name for r in results if not r.ok) or wr.stop_reason
+                    failing = ", ".join(r.name for r in results if not r.ok)
+                    failing = failing or ("none" if checks else wr.stop_reason)
                     st.trail.append(
                         f"round {st.rounds}, level {level} ({wr.model}): {wr.stop_reason}; "
-                        f"failing: {failing}" + ("; it changed nothing" if idle else "")
+                        f"failing: {failing}"
+                        + ("; it changed nothing" if idle else "")
+                        + (f"; {undone_words(wr)}" if undone else "")
                     )
                     st.prompt = (
-                        fix_prompt(results)
+                        undone_prompt(task, wr)
+                        if undone and all_pass(results)
+                        else fix_prompt(results)
                         if checks
                         else "You did not finish the task. Continue it and finish with a summary."
                     )
@@ -1264,6 +1374,7 @@ class Cascade:
                         allow_edits=cfg.level2_edit,
                         check_commands=[c.command for c in checks],
                         model=cfg.level2_model,
+                        undone=bool(st.undone) and all_pass(results),
                     ),
                 )
                 if not v.available:
@@ -1273,6 +1384,7 @@ class Cascade:
                 if v.outcome == "approve" and (all_pass(after) if checks else True):
                     st.trail.append(f"level 2 fixed it: {v.summary[:300]}")
                     st.fixed_by_supervisor = True
+                    st.undone = ""  # when nothing is changed now, that is the supervisor's word
                     diff, files = wt.diff()
                     trig = review_triggers(diff, files, cfg, rng=self.rng)
                     if not trig:
@@ -1330,19 +1442,23 @@ class Cascade:
             ok = bool(final_checks) and all_pass(final_checks) if checks else st.last_stop == "done"
         if end.cut is not None and end.cut["kind"] == "interrupted":
             status = "interrupted"
-            error = "; ".join(x for x in (error, moved) if x)
-        elif moved:
-            status, error = "failed", "; ".join(x for x in (error, moved) if x)
         elif not ok:
             status = "failed"
             error = error or end.reason
         elif not diff.strip():
             status = "no_change"
             error = "the checks pass but nothing was changed"
+            if st.undone:
+                error = f"{WORKER_CUT[st.undone]} without a change"
         elif st.review_wanted and not st.reviewed and end.cut is not None:
             status = "unreviewed"
         else:
             status = "ok"
+        project_moved: dict[str, str] = {}
+        if moved:
+            project_moved = {"why": moved, "status": status}
+            status = status if status == "interrupted" else "failed"
+            error = "; ".join(x for x in (error, moved) if x)
         rules_changed: dict[str, str] = {}
         if why_rules := guard.changed_rules(protected, lets=policy):
             rules_changed = {"why": why_rules, "status": status}
@@ -1355,6 +1471,29 @@ class Cascade:
                 st.last_stop, f"it stopped with {st.last_stop}"
             )
             error = reason if error == end.reason else error
+        stop_reason = end.reason
+        if reason == LOCAL_FAILED and status == "no_change":  # the checks do pass
+            reason = stop_reason = error
+        why_no_change = ""
+        if st.worked and not diff.strip() and status != "interrupted":
+            why_no_change = "ran_out" if st.undone else "said_done"
+        branch = None
+        if self.branch:
+            good = ("ok", "unreviewed")
+            branch = branches.report(self.branch, ["t1"], "pass" if checks else "none")
+            if status in good or (not rules_changed and project_moved.get("status") in good):
+                start = git(root, "rev-parse", "HEAD").stdout.strip()
+                body = f"Status: {status}\nLevel: {end.level}\nCascade: {trace.id}"
+                title = redact(task.strip().splitlines()[0])[:120]
+                step = branches.Step("t1", wt.tree(), title, body)
+                held = branches.MOVED if project_moved else ""
+                branches.write(
+                    wt, start, [step], branch, kind="cascade", run_id=trace.id, withheld=held
+                )
+                if branch["error"] and not held:
+                    st.notices.append(f"no branch {self.branch!r}: {branch['error']}")
+            else:
+                branch["error"] = f"not written: the cascade ended {status}"
         chain_end = {"level": end.level, "reason": reason, "cut": end.cut}
         hops = [r for r in _read_trace(trace) if r.get("type") == "hop"]
         rec_end = trace.write(
@@ -1362,6 +1501,8 @@ class Cascade:
                 "type": "end",
                 "status": status,
                 "chain_end": chain_end,
+                "worker_end": st.last_stop,
+                "no_change_reason": why_no_change,
                 "rounds": st.rounds,
                 "supervisor_calls": st.supervisor_calls,
                 "usd": round(sum(float(h.get("usd") or 0) for h in hops), 6),
@@ -1385,7 +1526,7 @@ class Cascade:
             "cascade": trace.id,
             "session": st.session,
             "status": status,
-            "stop_reason": end.reason,
+            "stop_reason": stop_reason,
             "exit_code": code,
             "error": error,
             "final": redact(without_values(st.final, [s.token, *known_values()])),
@@ -1412,6 +1553,8 @@ class Cascade:
             "levels": hops,
             "by_level": by_level,
             "chain_end": chain_end,
+            "worker_end": st.last_stop,  # how the last local round ended
+            "no_change_reason": why_no_change,  # "" | said_done | ran_out
             "privacy": {
                 "class": privacy,
                 "source": privacy_why,
@@ -1424,6 +1567,9 @@ class Cascade:
             "checks_source": checks_source,
             # why files that the rules protect fail the run, and its status without that
             "rules_changed": rules_changed,
+            # the same for the project's branches, index and git settings
+            "project_moved": project_moved,
+            "branch": branch,
             "plan": st.steps,
             "review": {"wanted": st.review_wanted, "done": st.reviewed},
             "rounds": st.rounds,
@@ -1441,6 +1587,12 @@ class Cascade:
 
     def worker_steps(self) -> int:
         return self.cfg.worker_max_steps
+
+
+def undone_words(wr: WorkerRun) -> str:
+    """For the trail, which a supervisor may read: no words of the worker's own."""
+    read = f" (it had read: {', '.join(wr.looked)})" if wr.looked else ""
+    return f"{WORKER_CUT[wr.stop_reason]} without a change{read}"
 
 
 def slot_for(
@@ -1543,6 +1695,7 @@ class _State:
     fixed_by_supervisor: bool = False
     gate_lost: bool = False  # the run ended because the gate stayed away
     last_stop: str = ""
+    undone: str = ""  # the stop reason of a last worker that was cut with nothing changed
     final: str = ""
     final_from: dict[str, Any] | None = None  # the round that ``final`` is from
     model: str = ""
@@ -1597,6 +1750,7 @@ __all__ = [
     "CASCADE_EXIT",
     "DEFAULT_RISK",
     "PRIVATE_WEIGHTS_CUT",
+    "WORKER_CUT",
     "Cascade",
     "CascadeConfig",
     "CascadeResult",

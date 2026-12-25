@@ -21,6 +21,7 @@ clients (``POST /v1/messages``) — see ``anthropic.py``.
 
 ``llm-gate code …`` is the coding agent (:mod:`llm_gate.agent.cli`),
 ``llm-gate do …`` does a small job in the current folder (:mod:`llm_gate.agent.do_cli`),
+``llm-gate job …`` works in the background (:mod:`llm_gate.agent.job_cli`),
 ``llm-gate new …`` makes a new project (:mod:`llm_gate.agent.new_cli`) and
 ``llm-gate health`` is the health check (:mod:`llm_gate.health`), not the gateway;
 every other invocation starts the gateway as before.
@@ -75,6 +76,10 @@ def main(argv: list[str] | None = None) -> int:
         from llm_gate.agent.do_cli import main as do_main
 
         return do_main(list(args[1:]))
+    if args[:1] == ["job"]:  # `llm-gate job start …` — work in the background
+        from llm_gate.agent.job_cli import main as job_main
+
+        return job_main(list(args[1:]))
     if args[:1] == ["new"]:  # `llm-gate new DIR` — a new project after a conversation
         from llm_gate.agent.new_cli import main as new_main
 
