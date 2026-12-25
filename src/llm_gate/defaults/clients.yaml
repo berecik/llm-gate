@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# clients.yaml — named clients of the gateway, each with a token and limits of its own.
+#
+# None by default. `llm-gate clients add NAME` writes an entry into
+# ~/.config/llm-gate/clients.yaml and prints the token once; only its SHA-256 is kept.
+# The gateway reads the file again when it changes. Reference: docs/CLIENTS.md.
+#
+# clients:
+#   tablet:
+#     token_sha256: <64 hex digits>
+#     kind: client             # client | peer (a peer is only stored and shown for now)
+#     models: [gate-chat, "gate-code*"]   # names or globs; empty = none
+#     doors: [chat, messages]  # of chat, messages, rag, notify, ask, mcp
+#     from: [192.168.1.0/24]   # addresses or networks; empty = whatever allow_from lets in
+#     daily_requests: 0        # 0 = unlimited
+#     daily_tokens: 0          # 0 = unlimited; estimated where no server reports them
+#     notices_per_hour: 4      # notices and questions, at most 60; 0 = none
+#     expires: 2030-12-31      # the last day it works; leave out = never
+#     disabled: false
+
+version: 1
+clients: {}

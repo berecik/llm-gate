@@ -25,6 +25,7 @@ clients (``POST /v1/messages``) — see ``anthropic.py``.
 ``llm-gate memory …`` shows and changes the agent's notes (:mod:`llm_gate.agent.memory_cli`),
 ``llm-gate new …`` makes a new project (:mod:`llm_gate.agent.new_cli`),
 ``llm-gate add …`` adds a module to an existing one (:mod:`llm_gate.agent.add_cli`),
+``llm-gate clients …`` gives other machines tokens of their own (:mod:`llm_gate.gateway.clients_cli`),
 ``llm-gate recipes …`` shows what both know about stacks (:mod:`llm_gate.agent.recipes`) and
 ``llm-gate health`` is the health check (:mod:`llm_gate.health`), not the gateway;
 every other invocation starts the gateway as before.
@@ -42,6 +43,7 @@ from llm_gate import env
 from llm_gate.agent.childenv import shield_process
 from llm_gate.config import load
 from llm_gate.gateway import anthropic, usage_log
+from llm_gate.gateway.clients import Clients, load_clients, token_digest
 from llm_gate.gateway.cloud_code import PURPOSE_CODE, CloudCoder, CloudRoute
 from llm_gate.gateway.passthrough import (
     Passthrough,
@@ -95,6 +97,10 @@ def main(argv: list[str] | None = None) -> int:
         from llm_gate.agent.add_cli import main as add_main
 
         return add_main(list(args[1:]))
+    if args[:1] == ["clients"]:  # `llm-gate clients …` — named clients and their limits
+        from llm_gate.gateway.clients_cli import main as clients_main
+
+        return clients_main(list(args[1:]))
     if args[:1] == ["recipes"]:  # `llm-gate recipes …` — advice about stacks, as data
         from llm_gate.agent.recipes import main as recipes_main
 
@@ -118,6 +124,8 @@ def main(argv: list[str] | None = None) -> int:
         # A cap that is no number would be no cap: say so now, not at the first call.
         CloudBudget.from_config(load("llm"))
         CloudRoute.from_config(cfg.get("cloud_fallback"), purpose=PURPOSE_CODE)
+        own = (token, _token("PREVIOUS"), _token("SHAREABLE"))
+        named = load_clients(token_digest(t) for t in own if t)
     except ValueError as exc:
         log.error("gateway: %s", exc)
         return 2
@@ -166,6 +174,7 @@ def main(argv: list[str] | None = None) -> int:
             anthropic_cfg=a_cfg,
             previous_token=_token("PREVIOUS"),
             shareable_token=_token("SHAREABLE"),
+            clients=Clients(),
         ),
     )
     if not servers:
@@ -181,6 +190,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         servers += bind(oport, ohandler)
         log.info("Ollama protocol on %s port %d (no token)", ", ".join(listen), oport)
+    if named:
+        log.info("gateway: %d named client(s) in clients.yaml", len(named))
     if allow:
         log.info("gateway: callers allowed from %s", ", ".join(allow))
     for srv in servers[1:]:

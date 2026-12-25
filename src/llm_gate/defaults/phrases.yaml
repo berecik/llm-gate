@@ -11,6 +11,12 @@ messages:
   proxy.question_lead:
     pl: "Pytanie od asystenta kodowania."
     en: "A question from the coding assistant."
+  proxy.client_question_lead:
+    pl: "Pytanie od klienta {client}."
+    en: "A question from the client {client}."
+  proxy.client_notice:
+    pl: "Klient {client}: {text}"
+    en: "Client {client}: {text}"
   proxy.option:
     pl: "Opcja {n}: {text}."
     en: "Option {n}: {text}."
@@ -91,6 +97,9 @@ messages:
   health.files:
     pl: "uprawnienia plików z sekretami"
     en: "the permissions of the secret files"
+  health.clients:
+    pl: "klienci bramy"
+    en: "the gateway's clients"
   health.privacy:
     pl: "klasy prywatności projektów"
     en: "the projects' privacy classes"

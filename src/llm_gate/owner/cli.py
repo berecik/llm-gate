@@ -53,6 +53,8 @@ def _questions(args: argparse.Namespace) -> int:
         opts = " | ".join(f"{i}: {o}" for i, o in enumerate(q["options"], 1)) or "yes | no"
         state = f"{q['status']}" + (f" ({left}s left)" if q["status"] == "open" else "")
         flag = "  [answer here only]" if q.get("cli_only") else ""
+        if owner_notify.is_client(q):
+            flag += f"  [{q['source']}]"
         print(
             f"{q['id']}  {state}{flag}\n    {q['text']}\n    {opts}"
             + (f"\n    → {q['answer']} (by {q['via']})" if q.get("answer") else "")

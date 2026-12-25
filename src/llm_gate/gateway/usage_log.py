@@ -39,7 +39,7 @@ class ToolCalls:
                 said = c.get("message") or c.get("delta") or {}
                 for i, call in enumerate(said.get("tool_calls") or ()):
                     self._seen.add((int(c.get("index") or 0), int(call.get("index", i))))
-        except (ValueError, TypeError, AttributeError):
+        except (ValueError, TypeError, AttributeError, RecursionError):
             return
 
 

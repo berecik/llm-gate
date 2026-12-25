@@ -10,7 +10,8 @@ local models for everything personal. These are the rules the code enforces.
   `routing.tasks` **and** give it a key.
 * The knowledge base, notices and the Ollama port are off until switched on.
 * llm-gate sends no telemetry. Logs hold metadata (client, model, engine,
-  timings, token counts, passage counts), never question or answer text.
+  timings, token counts, passage counts), never question or answer text. A name that a caller
+  sent is logged as one short printable line, with what looks like a token masked.
 
 ## 2. Private and shareable knowledge
 
@@ -24,6 +25,7 @@ Every knowledge source is either shareable or private (`private: true`).
 | `POST /v1/rag/search` (token) | yes | only with `"include_private": true` |
 | MCP `search_knowledge` (token) | yes | **never** (its results go into a cloud agent's context) |
 | Coding models answered by Claude (`cloud_fallback`, `gateway.cloud_models`) | when RAG is on | **never**: see "The cloud fallback" below |
+| Any door, with the token of a named client ([CLIENTS.md](CLIENTS.md)) | only with its door `rag` | **never** |
 | Ollama port (no token) | yes | only for callers in `gateway.ollama.private_from` |
 | Spend ledger, usage log | — | no text at all: model, tokens, cost; salted question hashes and chunk ids |
 
@@ -143,7 +145,13 @@ request goes to Claude only when all of this holds, and otherwise gets the same
 2. **The gate put nothing private into the conversation.** One private passage in
    any turn keeps the whole conversation local (12 hours, in memory). A
    conversation already past its first message that the gate does not remember,
-   after a restart for example, counts as private.
+   after a restart for example, counts as private. **What the gate remembers is kept
+   apart by caller**: for your full token from `private_from`, only what such requests did
+   counts. The shareable token, the full token from elsewhere and each named client have a
+   memory of their own; it is never read for you, and filling it pushes out nothing of
+   yours or of another client. A conversation that is private in your memory is private for
+   them too. A mark `private` is never lowered while it is remembered. So a conversation that
+   you began with another token and go on with here counts as unknown, which is private.
 3. **It quotes no answer made from private passages**, in any message, tool result
    or tool-call argument (a sub-agent's answer comes back as a tool result).
    Recognised as above, so an answer that was re-worded or summarised is **not**
@@ -229,13 +237,19 @@ the end counts ([JOBS.md](JOBS.md) §5).
 
 * The gateway listens on `127.0.0.1` unless you add addresses to
   `gateway.listen`. `allow_from` limits who may connect on every port.
-* Every route on the main port needs the bearer token. The
+* Every route on the main port needs a bearer token. The
   gateway refuses to start without `LLM_GATE_TOKEN`. Refused requests are logged
   (address and path, never the token).
-* **Two kinds of token.** `LLM_GATE_TOKEN` can ask for private passages
+* **Two tokens of yours.** `LLM_GATE_TOKEN` can ask for private passages
   (`include_private`). `LLM_GATE_TOKEN_SHAREABLE` (optional) opens the same
   routes but never yields a private passage: give it to cloud agents, to IDEs
   whose model is a cloud one, and to machines that may be lost or stolen.
+* **Named clients** (`llm-gate clients`, [CLIENTS.md](CLIENTS.md)) have a token each, which
+  opens only the listed doors and models, within daily limits, until it is revoked. No client
+  gets a private passage, a paid model or a tool that works on this machine. The file holds
+  hashes, not tokens. `<state>/gateway/clients/<day>.json` counts requests, tokens and
+  refusals per client; there is no text and no address in it. The gateway does not tell a client
+  which model server answered. None of this holds on the Ollama port, which has no token.
 * **Rotation** without a flag day: put the old value in
   `LLM_GATE_TOKEN_PREVIOUS`, the new one in `LLM_GATE_TOKEN`, restart. Both work;
   the log says which address "still uses the previous token". When that line

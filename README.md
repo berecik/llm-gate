@@ -80,6 +80,9 @@ product: one maintainer, no stability promises yet.
 * **A health check.** `llm-gate health` prints a line per part (servers, index
   age, last evaluation, spend, disk, units, listen addresses, file modes, project
   classes) without waking a model or spending anything.
+* **Tokens for other machines.** `llm-gate clients add NAME` makes a token that opens only
+  the doors and models you list, with daily limits, and never private passages, paid models
+  or tools on the gateway's machine. See [docs/CLIENTS.md](docs/CLIENTS.md).
 * **Notices and questions.** Agents and scripts can `notify_owner` and
   `ask_owner` (MCP or HTTP). llm-gate writes them to a spool directory that a
   voice assistant or any other program can speak; answers come back by voice
@@ -96,6 +99,7 @@ Polish is the first language of the built-in sentences; English is included.
 | Knowledge base, compute pool, MCP, Ollama door | built, in daily use |
 | Claude budget | built, in daily use |
 | Notices and questions | built, in daily use |
+| Named clients with limits, `llm-gate clients` | built; tested with fake model servers, not yet in use |
 | Anthropic Messages endpoint (`/v1/messages`) onto the local coding models | built; checked with Claude Code 2.1.357 (see below) |
 | Coding agent `llm-gate code` (interactive, sessions, headless, worktree) | built; unit-tested against a fake model server, not yet measured on live models |
 | Claude Code launcher `llm-gate code --claude` | built; unsupported by Anthropic's docs, checked with Claude Code 2.1.357 |
@@ -183,6 +187,7 @@ read. Hardened example units, backup and upgrades:
 * [docs/SLOTS.md](docs/SLOTS.md) — `llm-gate slot`: one big job at a time on a GPU
 * [docs/OPERATIONS.md](docs/OPERATIONS.md) — installing, systemd units, who can reach what, backup and restore, upgrades, token rotation
 * [docs/PRIVACY.md](docs/PRIVACY.md) — what may go where
+* [docs/CLIENTS.md](docs/CLIENTS.md) — `llm-gate clients`: a token for each machine or person, with limits
 * [docs/OWNER-NOTICES.md](docs/OWNER-NOTICES.md) — notices, questions and the spool interface
 * [docs/MIGRATING.md](docs/MIGRATING.md) — compatibility with the earlier embedded version
 * [docs/ROADMAP.md](docs/ROADMAP.md) — what is planned

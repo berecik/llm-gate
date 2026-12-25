@@ -52,6 +52,10 @@ and a priority. Without an explicit priority, `failed` and questions are
   rate-limited.
 - **high**: queued at once, day or night.
 
+A named client of the gateway ([CLIENTS.md](CLIENTS.md)) is never above **normal**, is named in
+what is said, and has an hourly number of its own that does not count against `rate.max_per_hour`.
+In the summary after quiet hours, which reads out the last three, yours come last.
+
 The same sentence within `dedupe_s` is dropped. Text is cut to `max_chars`,
 code blocks are removed and secrets are redacted before it is stored or spoken:
 it is said aloud in a room. Built-in phrases (`phrases.yaml`, `proxy.*`, Polish
@@ -74,6 +78,10 @@ question is never consent.**
 expressions matched inside each word). A question asked with `cli_only: true`
 (anything destructive or that spends money) is read aloud but can be answered
 only with `llm-gate-owner answer`.
+
+`pending_question()` gives the oldest open question, those of named clients only when there is no
+other. `source` is `client:NAME` for them. Such a client has one open question at a time, for at
+most 300 seconds, and it is not said aloud in quiet hours.
 
 ## 4. Doors on the gateway
 

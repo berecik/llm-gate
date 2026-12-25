@@ -51,10 +51,14 @@ from http.server import BaseHTTPRequestHandler
 from typing import Any
 
 from llm_gate.gateway.cloud_code import COST_HEADER, CloudReply, max_usd
+from llm_gate.gateway.logtext import MESSAGE_CHARS, shown
 from llm_gate.gateway.passthrough import (
+    NO_SERVER,
     PRIVATE_WEIGHTS_HEADER,
     NoUpstream,
     Passthrough,
+    Settle,
+    Spent,
     _host,
     usage_of,
 )
@@ -359,7 +363,9 @@ def to_openai(body: Mapping[str, Any], *, model: str, max_tokens_cap: int) -> di
         "messages": _messages(body),
         "max_tokens": min(int(body["max_tokens"]), max_tokens_cap),
     }
-    stream = bool(body.get("stream"))
+    stream = body.get("stream")
+    if stream is not None and not isinstance(stream, bool):
+        raise AnthropicError(400, "stream: must be true or false")
     if stream:
         out["stream"] = True
         out["stream_options"] = {"include_usage": True}
@@ -571,7 +577,7 @@ class StreamTranslator:
             return
         try:
             data = json.loads(payload)
-        except (ValueError, UnicodeDecodeError):
+        except (ValueError, RecursionError):
             return
         if not isinstance(data, dict):
             return
@@ -690,13 +696,21 @@ def _chunk(wfile: Any, data: bytes) -> None:
     wfile.flush()
 
 
-def send_error(h: BaseHTTPRequestHandler, status: int, message: str, request_id: str = "") -> None:
+def send_error(
+    h: BaseHTTPRequestHandler,
+    status: int,
+    message: str,
+    request_id: str = "",
+    headers: Mapping[str, str] | None = None,
+) -> None:
     rid = request_id or new_request_id()
     data = json.dumps(error_body(status, message, rid), ensure_ascii=False).encode()
     h.close_connection = True
     h.send_response(status)
     h.send_header("Content-Type", "application/json")
     h.send_header("request-id", rid)
+    for k, v in (headers or {}).items():
+        h.send_header(k, v)
     h.send_header("Content-Length", str(len(data)))
     h.end_headers()
     h.wfile.write(data)
@@ -705,7 +719,7 @@ def send_error(h: BaseHTTPRequestHandler, status: int, message: str, request_id:
 def _upstream_message(raw: bytes) -> str:
     try:
         d = json.loads(raw)
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, RecursionError):
         return raw[:300].decode("utf-8", "replace")
     err = d.get("error") if isinstance(d, dict) else None
     if isinstance(err, dict):
@@ -723,8 +737,12 @@ def serve(
     client: str,
     trusted: bool,
     query_of: Callable[[Any], str],
+    guest: str = "",
+    knowledge: bool = True,
+    spent: Spent | None = None,
 ) -> None:
-    """Answer ``POST /v1/messages`` or ``/v1/messages/count_tokens`` on ``h``."""
+    """Answer ``POST /v1/messages`` or ``/v1/messages/count_tokens`` on ``h``.
+    ``guest``, ``knowledge``, ``spent``: as for :func:`.passthrough.relay`."""
     rid = new_request_id()
     started = time.monotonic()
     try:
@@ -757,15 +775,17 @@ def serve(
         if isinstance(exc, EmptyMessages):
             log.debug("gateway %s anthropic %s → 400 (probe: empty messages)", client, route)
         else:
-            log.info("gateway %s anthropic %s → %d (%s)", client, route, exc.status, exc)
+            why = shown(exc, MESSAGE_CHARS)
+            log.info("gateway %s anthropic %s → %d (%s)", client, route, exc.status, why)
         send_error(h, exc.status, str(exc), rid)
         return
     stream = bool(oai.get("stream"))
+    rag = knowledge and pt.wants_rag(model, suffix, oai)
     fwd, passages, private = pt.prepare(
-        oai, model, rag=pt.wants_rag(model, suffix, oai), trusted=trusted, query_of=query_of
+        oai, model, rag=rag, trusted=trusted, query_of=query_of, guest=guest
     )
     try:
-        ok = pt.cloud_ok(h.headers, oai, private)
+        ok = not guest and pt.cloud_ok(h.headers, oai, private)
         reply = pt.open(
             model,
             fwd,
@@ -778,11 +798,14 @@ def serve(
     except NoUpstream as exc:
         log.info("gateway %s anthropic %s → 503 (%s)", client, model.name, exc)
         pt.count("anthropic", model, 503, time.monotonic() - started)
-        send_error(h, 503, str(exc), rid)
+        send_error(h, 503, NO_SERVER if guest else str(exc), rid)
         return
     ttfb = time.monotonic() - started
-    outcome, usage = "ok", {}
+    outcome = "ok"
+    usage: dict[str, Any] = {}
     calls = ToolCalls()
+    sse = stream and reply.content_type.lower().startswith("text/event-stream")
+    settle = Settle(spent, sse=sse)
     try:
         if not 200 <= reply.status < 300:
             msg = _upstream_message(reply.body)
@@ -797,18 +820,23 @@ def serve(
         if not stream:
             try:
                 data = json.loads(reply.body)
-            except (ValueError, UnicodeDecodeError):
+            except (ValueError, RecursionError):
                 outcome = "upstream sent no JSON"
+                settle.feed(reply.body)
+                settle(reply.status, usage)
                 send_error(h, 502, f"{model.name}: the upstream answer is not JSON", rid)
                 return
             msg_out = from_openai(data, model=requested, show_thinking=show)
             usage = usage_of(data)
             calls.feed(reply.body)
+            settle.feed(reply.body)
+            settle(reply.status, usage)
             payload = json.dumps(msg_out, ensure_ascii=False).encode("utf-8")
             h.send_response(200)
             h.send_header("Content-Type", "application/json")
             h.send_header("request-id", rid)
-            h.send_header("X-LLM-Gate-Upstream", reply.upstream.name)
+            if not guest:
+                h.send_header("X-LLM-Gate-Upstream", reply.upstream.name)
             h.send_header("X-LLM-Gate-Passages", str(passages))
             if model.private_weights:
                 h.send_header(PRIVATE_WEIGHTS_HEADER, "true")
@@ -822,13 +850,15 @@ def serve(
         h.send_header("Content-Type", "text/event-stream")
         h.send_header("Cache-Control", "no-cache")
         h.send_header("request-id", rid)
-        h.send_header("X-LLM-Gate-Upstream", reply.upstream.name)
+        if not guest:
+            h.send_header("X-LLM-Gate-Upstream", reply.upstream.name)
         h.send_header("X-LLM-Gate-Passages", str(passages))
         if model.private_weights:
             h.send_header(PRIVATE_WEIGHTS_HEADER, "true")
         h.send_header("Transfer-Encoding", "chunked")
         h.end_headers()
         tr = StreamTranslator(requested, show_thinking=show)
+        usage = tr.usage  # filled while it reads; also there when the client leaves
         broke = ""
         lines = reply.lines()
         while not tr.done:
@@ -841,19 +871,19 @@ def serve(
                 broke = type(exc).__name__
                 break
             calls.feed(line)
+            settle.feed(line)
             try:
                 for ev in tr.feed(line):
                     _chunk(h.wfile, ev)
             except AnthropicError as exc:
                 broke = f"upstream error: {exc}"
                 break
-        usage = tr.usage
+        settle(reply.status, usage)
         if broke:
             outcome = f"upstream broke off ({broke})"
-            _chunk(
-                h.wfile,
-                tr.error(f"{model.name}: upstream {reply.upstream.name} broke off ({broke})"),
-            )
+            server = "the model server" if guest else f"upstream {reply.upstream.name}"
+            why = "" if guest else f" ({broke})"
+            _chunk(h.wfile, tr.error(f"{model.name}: {server} broke off{why}"))
         else:
             for ev in tr.finish():
                 _chunk(h.wfile, ev)
@@ -867,11 +897,12 @@ def serve(
         ok = outcome == "ok" or outcome.startswith("upstream ") and reply.status >= 400
         status = reply.status if ok else 499 if outcome.startswith("client") else 502
         pt.count("anthropic", model, status, time.monotonic() - started, ttfb, usage, calls.n)
+        settle(reply.status, usage)
         log.info(
             "gateway %s anthropic %s → %s via %s@%s %d%s ttfb %.1f s, %.1f s, "
             "passages %d, tokens %s%s, %s",
             client,
-            requested,
+            shown(requested),
             model.name,
             reply.upstream.name,
             _host(reply.url),
@@ -882,7 +913,7 @@ def serve(
             passages,
             {k: usage[k] for k in sorted(usage)} or "-",
             f", failovers {len(reply.tried)}" if reply.tried else "",
-            outcome,
+            shown(outcome, MESSAGE_CHARS),
         )
 
 

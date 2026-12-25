@@ -16,11 +16,13 @@ import json
 import time
 from typing import Any
 
+from llm_gate.gateway.clients import Client
 from llm_gate.owner import notify as owner_notify
 
 ASK_WAIT_DEFAULT_S = 120
 ASK_WAIT_MAX_S = 280  # below common client tool-call timeouts
 TEXT_MAX = 600  # accepted input; the spoken text is cut further
+CLIENT_QUESTION_S = 300  # the longest that a named client's question stays open
 
 
 class DoorError(Exception):
@@ -43,7 +45,9 @@ def _enabled() -> None:
         raise DoorError(404, "owner notices are off on this host (notify.yaml)")
 
 
-def notify(body: dict[str, Any], *, source: str) -> dict[str, Any]:
+def notify(body: dict[str, Any], *, source: str, guest: Client | None = None) -> dict[str, Any]:
+    """``guest``: the named client that asks, instead of ``source``. It is named aloud and
+    has an hourly number of its own (``notices_per_hour``)."""
     _enabled()
     kind = str(body.get("kind", "info"))
     if kind not in owner_notify.KINDS or kind == "question":
@@ -53,7 +57,14 @@ def notify(body: dict[str, Any], *, source: str) -> dict[str, Any]:
     priority = str(body.get("priority", ""))
     if priority and priority not in owner_notify.PRIORITIES:
         raise DoorError(400, f"priority must be one of {list(owner_notify.PRIORITIES)}")
-    return owner_notify.notify(_text(body), kind=kind, priority=priority, source=source)
+    return owner_notify.notify(
+        _text(body),
+        kind=kind,
+        priority=priority,
+        source=source,
+        client=guest.name if guest else "",
+        per_hour=guest.notices_per_hour if guest else 0,
+    )
 
 
 def _public(q: dict[str, Any]) -> dict[str, Any]:
@@ -73,7 +84,9 @@ def _public(q: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def ask(body: dict[str, Any], *, source: str) -> dict[str, Any]:
+def ask(body: dict[str, Any], *, source: str, guest: Client | None = None) -> dict[str, Any]:
+    """``guest``: as for :func:`notify`; it has one open question at a time, for at most
+    :data:`CLIENT_QUESTION_S`."""
     _enabled()
     options = body.get("options") or []
     if not (isinstance(options, list) and all(isinstance(o, str) for o in options)):
@@ -83,12 +96,23 @@ def ask(body: dict[str, Any], *, source: str) -> dict[str, Any]:
     timeout = body.get("timeout_s")
     if timeout is not None and not (isinstance(timeout, (int, float)) and 30 <= timeout <= 86400):
         raise DoorError(400, "timeout_s must be 30-86400")
-    q = owner_notify.ask(
-        _text(body), options, cli_only=bool(body.get("cli_only")), timeout_s=timeout, source=source
-    )
     wait = body.get("wait_s", 0)
-    if not isinstance(wait, (int, float)) or wait < 0:
+    if not isinstance(wait, (int, float)) or not wait >= 0:  # nan too
         raise DoorError(400, "wait_s must be a non-negative number")
+    if guest is not None:
+        timeout = min(timeout or CLIENT_QUESTION_S, CLIENT_QUESTION_S)
+    try:
+        q = owner_notify.ask(
+            _text(body),
+            options,
+            cli_only=bool(body.get("cli_only")),
+            timeout_s=timeout,
+            source=source,
+            client=guest.name if guest else "",
+            per_hour=guest.notices_per_hour if guest else 0,
+        )
+    except owner_notify.TooMany as exc:
+        raise DoorError(429, str(exc)) from exc
     return _public(wait_answer(str(q["id"]), min(float(wait), ASK_WAIT_MAX_S)))
 
 
@@ -103,9 +127,10 @@ def wait_answer(qid: str, wait_s: float) -> dict[str, Any]:
         time.sleep(1.0)
 
 
-def get(qid: str) -> dict[str, Any]:
+def get(qid: str, *, asker: str = "") -> dict[str, Any]:
+    """A question; with ``asker`` (the source of its questions) only one of its own."""
     q = owner_notify.get_question(qid)
-    if q is None:
+    if q is None or (asker and q.get("source") != asker):
         raise DoorError(404, "no such question")
     return _public(q)
 
@@ -190,17 +215,21 @@ def advertised_tools() -> list[dict[str, Any]]:
     return MCP_TOOLS if owner_notify.config().get("enabled") else []
 
 
-def mcp_tool(name: str, args: dict[str, Any]) -> str:
+def mcp_tool(name: str, args: dict[str, Any], *, guest: Client | None = None) -> str:
+    """``guest``: the named client that calls; it reads answers to its own questions."""
     if name == "notify_owner":
-        return json.dumps(notify(args, source="mcp"), ensure_ascii=False)
+        return json.dumps(notify(args, source="mcp", guest=guest), ensure_ascii=False)
     if name == "ask_owner":
         return json.dumps(
-            ask({"wait_s": ASK_WAIT_DEFAULT_S, **args}, source="mcp"), ensure_ascii=False
+            ask({"wait_s": ASK_WAIT_DEFAULT_S, **args}, source="mcp", guest=guest),
+            ensure_ascii=False,
         )
     if name == "owner_answer":
         wait = args.get("wait_s", 0)
-        if not isinstance(wait, (int, float)) or wait < 0:
+        if not isinstance(wait, (int, float)) or not wait >= 0:  # nan too
             raise DoorError(400, "wait_s must be a non-negative number")
+        if guest is not None:
+            get(str(args.get("id", "")), asker=owner_notify.CLIENT_SOURCE + guest.name)
         return json.dumps(
             _public(wait_answer(str(args.get("id", "")), min(float(wait), ASK_WAIT_MAX_S))),
             ensure_ascii=False,

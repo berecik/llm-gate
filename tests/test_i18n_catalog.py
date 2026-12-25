@@ -60,6 +60,8 @@ def test_every_key_the_code_uses_is_in_the_catalog():
     cat = Catalog(data=_load())
     for key in (
         "proxy.question_lead",
+        "proxy.client_question_lead",
+        "proxy.client_notice",
         "proxy.option",
         "proxy.how_yes_no",
         "proxy.how_options",
@@ -67,7 +69,7 @@ def test_every_key_the_code_uses_is_in_the_catalog():
         "proxy.held_summary",
         "prompts.knowledge_context.header",
     ):
-        assert cat.msg(key, "pl", n=1, text="x", count=1) != key
+        assert cat.msg(key, "pl", n=1, text="x", count=1, client="c") != key
 
 
 def test_every_entry_has_pl_and_en():

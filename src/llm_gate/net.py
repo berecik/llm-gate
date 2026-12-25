@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Requests that carry a token stay with the server they were made for."""
+"""Who may talk to whom: sets of addresses, and requests that carry a token, which stay
+with the server they were made for."""
 
 from __future__ import annotations
 
+import ipaddress
 import urllib.request
+from collections.abc import Sequence
 
 
 def refuse_redirects(req: urllib.request.Request) -> urllib.request.Request:
@@ -18,4 +21,21 @@ def refuse_redirects(req: urllib.request.Request) -> urllib.request.Request:
     return req
 
 
-__all__ = ["refuse_redirects"]
+class NetSet:
+    """Addresses and networks (``127.0.0.1``, ``192.168.1.0/24``, ``::1``);
+    ``addr in netset`` — an IPv4-mapped IPv6 caller counts as its IPv4."""
+
+    def __init__(self, items: Sequence[str]) -> None:
+        self._nets = [ipaddress.ip_network(str(i).strip(), strict=False) for i in items]
+
+    def __contains__(self, addr: object) -> bool:
+        try:
+            ip = ipaddress.ip_address(str(addr).split("%")[0])
+        except ValueError:
+            return False
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        return any(ip.version == n.version and ip in n for n in self._nets)
+
+
+__all__ = ["NetSet", "refuse_redirects"]

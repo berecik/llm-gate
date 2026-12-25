@@ -4,7 +4,7 @@ Read [`AGENTS.md`](AGENTS.md) first: it holds the rules (public repository,
 checks, conventions, git). When the two files disagree, the stricter one wins.
 
 - `README.md` is the overview; `docs/` has one page per part (gateway and
-  configuration, knowledge base, privacy, owner notices, coding agent,
+  configuration, clients, knowledge base, privacy, owner notices, coding agent,
   small jobs (`do`), background jobs, memory, Claude Code launcher, cascade, ladder,
   new projects and modules, recipes, evaluation harness,
   training datasets, continuous loop, GPU slots, operations, roadmap).

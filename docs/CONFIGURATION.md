@@ -2,8 +2,9 @@
 
 ## 1. Files and layering
 
-llm-gate reads six YAML files: `llm.yaml` (models, routing, gateway, budget),
+llm-gate reads seven YAML files: `llm.yaml` (models, routing, gateway, budget),
 `rag.yaml` (knowledge base), `notify.yaml` (notices and questions),
+`clients.yaml` (tokens for other machines and people),
 `phrases.yaml` (the Polish and English sentences it says), `agent.yaml`
 (the coding agent, `llm-gate code`) and `loop.yaml` (the nightly loop). The shipped
 defaults live in the package (`src/llm_gate/defaults/`); each later layer is
@@ -46,7 +47,7 @@ spelling (see [MIGRATING.md](MIGRATING.md)).
 
 | Variable | Meaning |
 |---|---|
-| `LLM_GATE_TOKEN` | bearer token for the gateway; required to start it, and by `llm-gate code` to call it |
+| `LLM_GATE_TOKEN` | bearer token for the gateway; required to start it, and by `llm-gate code` to call it (on another machine: the token of a named client, [CLIENTS.md](CLIENTS.md)) |
 | `LLM_GATE_TOKEN_PREVIOUS` | also accepted while you rotate the token; every use is logged with the client's address |
 | `LLM_GATE_TOKEN_SHAREABLE` | a second token that never yields a private passage ([PRIVACY.md](PRIVACY.md) §3) |
 | `LLM_GATE_URL` | where `llm-gate code` (and `--claude`) finds the gate; wins over `gate_urls` in `agent.yaml` (default `http://127.0.0.1:<gateway.port>`) |
@@ -158,7 +159,7 @@ One line per part: the gate, the conversation, coding and embedding model server
 the age of the index, the last complete evaluation and its held-out lock, the spend
 with its caps and open reservations, disk and mounts, units and timers, notices, the
 listen addresses and who may use them, the modes of the secret files and the state
-directory, the project classes; and who holds which GPU slot, when there are any, and one for the nightly loop, when it is on.
+directory, the named clients, the project classes; and who holds which GPU slot, when there are any, and one for the nightly loop, when it is on.
 Exit code 1 when something needs you; `--json` for a
 program, `--sentence [--lang pl|en]` for one sentence a voice assistant can say.
 It asks no model anything and spends nothing. A server that systemd starts on
@@ -300,3 +301,21 @@ The nightly loop, see [LOOP.md](LOOP.md). A switch is on only when it says `true
 | `machine_id` | `""` | a name for this machine, only where the system has no id of its own (LOOP.md §3) |
 | `synced_paths` | `[]` | folders that are copied elsewhere: no model is written there |
 | `report.keep_days`, `report.notice` | 90, true | |
+
+## 9. `clients.yaml`
+
+`clients.yaml` has one key, `clients` (`{}`): name → what the client's token opens. Written by
+`llm-gate clients`, read again by the gateway when it changes; an unknown key is an error.
+See [CLIENTS.md](CLIENTS.md).
+
+| Key of a client | Default | |
+|---|---|---|
+| `token_sha256` | – | needed: the SHA-256 of the token, in hex |
+| `kind` | `client` | or `peer` (only stored and shown for now) |
+| `models` | `[]` | served names or globs; empty = none |
+| `doors` | `[chat, messages]` | of `chat`, `messages`, `rag`, `notify`, `ask`, `mcp` |
+| `from` | `[]` | addresses or networks, on top of `gateway.allow_from`; empty = no limit of its own |
+| `daily_requests`, `daily_tokens` | 0 | per local day; 0 = unlimited. Tokens that no server reports are estimated |
+| `notices_per_hour` | 4 | notices and questions, 0-60; 0 = none |
+| `expires` | – | a date, the last day the token works |
+| `disabled` | false | true = refused |

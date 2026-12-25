@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Layered YAML configuration.
 
-A config is named (``llm``, ``rag``, ``notify``, ``phrases``) and resolved from
+A config is named (``llm``, ``rag``, ``notify``, ``clients``, ``phrases``) and resolved from
 a list of roots, later roots winning key by key (a deep merge):
 
 1. the defaults shipped inside the package (``llm_gate/defaults/<name>.yaml``);
@@ -130,6 +130,14 @@ def load(name: str) -> Config:
     return ConfigLoader().load(name)
 
 
+def files_of(name: str) -> list[Path] | None:
+    """Every place where :func:`load` looks for ``name``, there or not; ``None`` when a
+    host loader decides that."""
+    if _host_loader is not None:
+        return None
+    return [root / f"{name}.yaml" for root in ConfigLoader().roots]
+
+
 # ----- helpers ------------------------------------------------------------
 
 
@@ -178,4 +186,12 @@ def _set_dotted(data: dict[str, Any], dotted: str, value: Any) -> None:
     node[parts[-1]] = value
 
 
-__all__ = ["PACKAGE_DEFAULTS", "Config", "ConfigLoader", "default_roots", "load", "set_loader"]
+__all__ = [
+    "PACKAGE_DEFAULTS",
+    "Config",
+    "ConfigLoader",
+    "default_roots",
+    "files_of",
+    "load",
+    "set_loader",
+]

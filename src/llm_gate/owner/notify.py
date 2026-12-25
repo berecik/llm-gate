@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 import uuid
 from datetime import datetime
@@ -43,6 +44,15 @@ PRIORITIES = ("low", "normal", "high")
 #: kinds that speak at once and may interrupt a stream when no priority is given
 _URGENT_KINDS = ("failed", "question")
 LATER = "later"
+#: the source of what a named client of the gateway sends: this and its name
+CLIENT_SOURCE = "client:"
+_RECENT = 200  # entries of the history that a limit looks at
+_client_lock = threading.RLock()  # a client's limits are checked and counted in one step
+
+
+class TooMany(Exception):
+    """A named client may not ask now; the message says why."""
+
 
 _DEFAULTS: dict[str, Any] = {
     "enabled": False,
@@ -177,8 +187,27 @@ def history(limit: int = 20) -> list[dict[str, Any]]:
     return out
 
 
-def _recent(seconds: float, now: float) -> list[dict[str, Any]]:
-    return [e for e in history(200) if now - float(e.get("ts", 0)) <= seconds]
+def _recent(seconds: float, now: float, client: str = "") -> list[dict[str, Any]]:
+    """The last entries of ``client``, or of everybody who is no named client: neither
+    counts against the other, or pushes the other's out of sight."""
+    try:
+        lines = (state_dir() / "notices.jsonl").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    # As `json.dumps` writes it; inside a text the quotes would have backslashes.
+    mark = f'"source": "{CLIENT_SOURCE}' + (f'{client}"' if client else "")
+    out = []
+    for line in [ln for ln in lines if (mark in ln) == bool(client)][-_RECENT:]:
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            continue
+    return [e for e in out if now - float(e.get("ts", 0)) <= seconds]
+
+
+def is_client(entry: dict[str, Any]) -> bool:
+    """Did a named client of the gateway send this notice or question?"""
+    return str(entry.get("source", "")).startswith(CLIENT_SOURCE)
 
 
 def notify(
@@ -192,12 +221,20 @@ def notify(
     lang: str = "",
     force: bool = False,
     now: datetime | None = None,
+    client: str = "",
+    per_hour: int = 0,
 ) -> dict[str, Any]:
     """Queue one spoken notice. Returns ``{"status": queued|held|dropped, …}``.
 
     ``key`` names a phrase in phrases.yaml (spoken in the current language);
     free ``text`` is spoken as given. ``force`` skips the enabled switch, quiet
-    hours and the rate limit (the CLI's ``llm-gate-owner say``)."""
+    hours and the rate limit (the CLI's ``llm-gate-owner say``).
+
+    ``client``: the named client of the gateway that sends it. The sentence says so, the
+    priority is ``normal`` at most, and only its own ``per_hour`` counts for it."""
+    if client:
+        with _client_lock:
+            return _of_client(text, kind, priority, client, per_hour, lang, now)
     cfg = config()
     now = now or datetime.now()
     kind = kind if kind in KINDS else "info"
@@ -248,6 +285,59 @@ def notify(
     return {"status": "queued", "file": name}
 
 
+def _of_client(
+    text: str,
+    kind: str,
+    priority: str,
+    client: str,
+    per_hour: int,
+    lang: str,
+    now: datetime | None,
+) -> dict[str, Any]:
+    """:func:`notify` for a named client. What it may not send is not in the history: it
+    would push out what is."""
+    cfg = config()
+    now = now or datetime.now()
+    lang = lang or current_language()
+    if not cfg.get("enabled"):
+        return {"status": "dropped", "reason": "disabled"}
+    if not clean_text(text, int(cfg["max_chars"])):
+        return {"status": "dropped", "reason": "empty"}
+    question = kind == "question"
+    if not question:
+        text = msg("proxy.client_notice", lang, client=client, text=text)
+    if priority not in PRIORITIES or priority == "high":
+        priority = "normal" if priority or kind in _URGENT_KINDS else "low"
+    entry: dict[str, Any] = {
+        "ts": round(now.timestamp(), 3),
+        "kind": kind if kind in KINDS else "info",
+        "priority": priority,
+        "source": CLIENT_SOURCE + client,
+        "text": clean_text(text, int(cfg["max_chars"])),
+        "lang": lang,
+    }
+    recent = _recent(3600, now.timestamp(), client)
+    dedupe = float(cfg.get("dedupe_s", 0))
+    if not question and any(
+        e.get("text") == entry["text"] and now.timestamp() - float(e.get("ts", 0)) <= dedupe
+        for e in recent
+    ):
+        return {"status": "dropped", "reason": "duplicate"}
+    if len(recent) >= per_hour:
+        return {"status": "dropped", "reason": "rate"}
+    if _in_quiet_hours(cfg, now):
+        if question:  # in the morning it is over
+            _history({**entry, "status": "dropped"})
+            return {"status": "dropped", "reason": "quiet"}
+        name = f"{int(now.timestamp() * 1000)}-{uuid.uuid4().hex[:6]}.json"
+        _write_json(state_dir() / "held" / name, {**entry, "status": "held"})
+        _history({**entry, "status": "held"})
+        return {"status": "held"}
+    name = _spool({k: entry[k] for k in ("text", "lang", "priority", "kind", "source")})
+    _history({**entry, "status": "queued"})
+    return {"status": "queued", "file": name}
+
+
 def release_held(now: datetime | None = None) -> int:
     """Outside quiet hours, turn held notices into ONE spoken summary."""
     held_dir = state_dir() / "held"
@@ -260,14 +350,16 @@ def release_held(now: datetime | None = None) -> int:
     files = sorted(held_dir.glob("*.json"))
     if not files:
         return 0
-    texts: list[str] = []
+    held: list[dict[str, Any]] = []
     for f in files:
         try:
-            texts.append(str(json.loads(f.read_text(encoding="utf-8")).get("text", "")))
+            held.append(json.loads(f.read_text(encoding="utf-8")))
         except (OSError, ValueError):
             pass
         f.unlink(missing_ok=True)
-    texts = [t for t in texts if t]
+    # Only the last ones are read out: those of named clients come first.
+    held.sort(key=is_client, reverse=True)
+    texts = [str(e["text"]) for e in held if e.get("text")]
     if not texts:
         return 0
     lang = current_language()
@@ -320,10 +412,35 @@ def ask(
     timeout_s: float | None = None,
     source: str = "proxy",
     now: datetime | None = None,
+    client: str = "",
+    per_hour: int = 0,
 ) -> dict[str, Any]:
-    """Store a question and speak it. ``options`` empty means yes / no."""
-    cfg = config()
+    """Store a question and speak it. ``options`` empty means yes / no. ``client``,
+    ``per_hour``: as for :func:`notify`; a client has one open question at a time, and
+    :class:`TooMany` says when it may not ask."""
     now = now or datetime.now()
+    if client:
+        with _client_lock:
+            source = CLIENT_SOURCE + client
+            if any(q.get("source") == source for q in questions(now=now.timestamp())):
+                raise TooMany("this client has a question open already")
+            if len(_recent(3600, now.timestamp(), client)) >= per_hour:
+                raise TooMany(f"this client may send {per_hour} notices and questions an hour")
+            return _ask(text, options, cli_only, timeout_s, source, now, client, per_hour)
+    return _ask(text, options, cli_only, timeout_s, source, now, "", 0)
+
+
+def _ask(
+    text: str,
+    options: list[str] | None,
+    cli_only: bool,
+    timeout_s: float | None,
+    source: str,
+    now: datetime,
+    client: str,
+    per_hour: int,
+) -> dict[str, Any]:
+    cfg = config()
     qcfg = cfg["questions"]
     opts = [clean_text(o, 60) for o in (options or []) if str(o).strip()]
     opts = opts[: int(qcfg["max_options"])]
@@ -348,7 +465,10 @@ def ask(
         listed, how = "", msg("proxy.how_yes_no", lang)
     if cli_only:
         how = msg("proxy.how_cli_only", lang)
-    spoken = " ".join(p for p in (msg("proxy.question_lead", lang), q["text"], listed, how) if p)
+    lead = msg(
+        "proxy.client_question_lead" if client else "proxy.question_lead", lang, client=client
+    )
+    spoken = " ".join(p for p in (lead, q["text"], listed, how) if p)
     status = notify(
         spoken,
         kind="question",
@@ -357,6 +477,8 @@ def ask(
         lang=lang,
         force=bool(cfg.get("enabled")),
         now=now,
+        client=client,
+        per_hour=per_hour,
     )
     q["spoken"] = status.get("status")
     return q
@@ -386,8 +508,9 @@ def questions(*, open_only: bool = True, now: float | None = None) -> list[dict[
 
 
 def pending_question(now: float | None = None) -> dict[str, Any] | None:
-    """The oldest open question, or None."""
-    open_q = questions(now=now)
+    """The oldest open question, or None. One of a named client waits until there is no
+    other."""
+    open_q = sorted(questions(now=now), key=is_client)
     return open_q[0] if open_q else None
 
 

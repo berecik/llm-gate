@@ -39,7 +39,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from llm_gate import env
-from llm_gate.config import default_roots, load
+from llm_gate.config import PACKAGE_DEFAULTS, default_roots, files_of, load
 from llm_gate.net import refuse_redirects
 from llm_gate.paths import state_root
 from llm_gate.slots import Slots, configured
@@ -528,6 +528,40 @@ class Health:
             return Check("files", WARN, "open to other users: " + ", ".join(loose))
         return Check("files", OK if seen else OFF, f"{seen} private" if seen else "none yet")
 
+    def clients(self) -> Check:
+        """The named clients: how many, how many no longer work, who can read the file,
+        and whether a port without tokens is open beside them."""
+        from llm_gate.gateway.clients import ClientsError, load_clients
+        from llm_gate.gateway.clients_cli import ollama_open
+
+        loose = []
+        for p in files_of("clients") or []:
+            if p.parent == PACKAGE_DEFAULTS:
+                continue
+            try:
+                s = p.stat()
+            except OSError:
+                continue
+            # A file of root's in /etc is readable for the gateway through its group.
+            shared = stat.S_IRWXO | (stat.S_IRWXG if s.st_uid == os.getuid() else stat.S_IWGRP)
+            if s.st_mode & shared:
+                loose.append(f"{p} has mode {stat.S_IMODE(s.st_mode):o} (chmod 600)")
+        try:
+            found = load_clients()
+        except ClientsError as exc:
+            return Check("clients", FAIL, f"{exc}: no client token is accepted")
+        states = [c.state(self.now().date()) for c in found]
+        text = f"{len(found)} client(s)" if found else "none"
+        text += "".join(
+            f", {states.count(s)} {s}" for s in ("disabled", "expired") if states.count(s)
+        )
+        wrong = [f"open to other users: {', '.join(loose)}"] if loose else []
+        if found and (port := ollama_open(self.gateway)):
+            wrong.append(port)
+        if wrong:
+            return Check("clients", WARN, "; ".join([text, *wrong]))
+        return Check("clients", OK if found else OFF, text)
+
     def privacy(self) -> Check:
         """Can the project classes be read, and what counts where they cannot?"""
         from llm_gate.agent import privacy_registry as reg
@@ -629,6 +663,7 @@ class Health:
             self.notices,
             self.listen,
             self.files,
+            self.clients,
             self.privacy,
         ]
         if self._slots():

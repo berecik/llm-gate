@@ -47,6 +47,7 @@ import http.client
 import ipaddress
 import json
 import logging
+import math
 import os
 import socket
 import threading
@@ -69,7 +70,8 @@ from llm_gate.gateway.cloud_code import (
     header_allows,
     max_usd,
 )
-from llm_gate.gateway.private_work import PrivateWork, answer_message, answer_text
+from llm_gate.gateway.logtext import MESSAGE_CHARS, shown
+from llm_gate.gateway.private_work import PrivateWork, answer_message, answer_text, strings
 from llm_gate.gateway.usage_log import ToolCalls, UsageLog
 from llm_gate.mesh import own_address
 from llm_gate.slots import PRIORITY_HEADER, Slots, slot_of
@@ -83,6 +85,10 @@ RAG_MODES = ("off", "first")
 FAILOVER_STATUS = frozenset({404, 408, 429, 500, 502, 503, 504})
 CHAT_PATH = "/v1/chat/completions"
 WANT_EVERY_S = 10.0  # between two marks that a person needs a GPU
+NO_SERVER = "no model server answered"  # all that a named client is told
+# Characters per token where nothing was reported, as for a cloud stream that broke off
+# (llm/anthropic_llm.py).
+CHARS_PER_TOKEN = 3
 
 
 class NoUpstream(Exception):
@@ -353,6 +359,12 @@ class PrivateSeen:
                 self._d.popitem(last=False)
             return mark
 
+    def private(self, key: str) -> bool:
+        """Is ``key`` remembered as private? Changes nothing, not even its age."""
+        with self._lock:
+            hit = self._d.get(key)
+            return hit is not None and hit[1] and self._clock() - hit[0] <= self._ttl
+
 
 # -- upstream connection ----------------------------------------------------------------
 
@@ -460,8 +472,12 @@ class Passthrough:
         self.want: Callable[[str], None] = lambda slot: Slots().want(slot)
         self._wanted: dict[str, float] = {}
         self.blocks = BlockCache(clock=clock)
-        # by first user message: what the cloud fallback goes by
+        # By first user message: what the cloud fallback goes by. The marks of trusted
+        # callers, then those of the others: one memory for each named client and one
+        # ("") for the rest, so nobody's requests push out or answer for another's.
         self._private_seen = PrivateSeen(clock=clock)
+        self._others_seen: dict[str, PrivateSeen] = {}
+        self._others_lock = threading.Lock()
 
     def count(
         self,
@@ -526,11 +542,13 @@ class Passthrough:
         rag: bool,
         trusted: bool,
         query_of: Callable[[Any], str],
+        guest: str = "",
     ) -> tuple[dict[str, Any], int, bool]:
         """The body to forward (``x_rag`` dropped), how many passages it got, and
         whether the conversation is, or may be, private: it has private passages
         or had an answer of a model with ``private_weights``.
-        ``query_of`` turns the first user message's content into retrieval text."""
+        ``query_of`` turns the first user message's content into retrieval text.
+        ``guest``: the named client that asks."""
         out = {k: v for k, v in body.items() if k != "x_rag"}
         messages = body.get("messages")
         idx = first_user_index(messages) if isinstance(messages, list) else None
@@ -548,7 +566,7 @@ class Passthrough:
         # two sessions may begin with the same words.
         tuned = model.private_weights or self.work.unvouched(messages)
         if self._context is None or not rag or not query.strip():
-            return out, 0, self._private_seen.note(conv, False, unknown=unknown) or tuned
+            return out, 0, self._note(conv, False, unknown, trusted, guest) or tuned
         key = hashlib.sha256(f"{int(include_private)}\0{query}".encode()).hexdigest()
         cached = self.blocks.get(key)
         if cached is None:
@@ -565,8 +583,18 @@ class Passthrough:
         return (
             out,
             n,
-            self._private_seen.note(conv, private, unknown=unknown) or tuned,
+            self._note(conv, private, unknown, trusted, guest) or tuned,
         )
+
+    def _note(self, conv: str, private: bool, unknown: bool, trusted: bool, guest: str) -> bool:
+        """The mark of a conversation after this request. A trusted caller's goes by what
+        trusted callers did alone. Another's is also private when theirs is, and leaves
+        their memory as it was."""
+        if trusted:
+            return self._private_seen.note(conv, private, unknown=unknown)
+        with self._others_lock:
+            seen = self._others_seen.setdefault(guest, PrivateSeen(clock=self._clock))
+        return seen.note(conv, private or self._private_seen.private(conv), unknown=unknown)
 
     def cloud_ok(self, headers: Any, body: Mapping[str, Any], private: bool) -> bool:
         """May this request go to Claude? The caller said so, its conversation got
@@ -724,7 +752,9 @@ class Passthrough:
             try:
                 answer = self.cloud.open(body, stream=stream, limit_usd=limit_usd)
             except CloudRefused as exc:
-                log.info("gateway: %s: no cloud fallback (%s)", model.name, exc)
+                log.info(
+                    "gateway: %s: no cloud fallback (%s)", model.name, shown(exc, MESSAGE_CHARS)
+                )
             else:
                 answer.tried = tried
                 return answer.recorded(record)
@@ -733,6 +763,14 @@ class Passthrough:
 
 def _host(url: str) -> str:
     return urlsplit(url).netloc or url
+
+
+def parsed(raw: bytes) -> Any:
+    """``raw`` as JSON, None when it cannot be read as that."""
+    try:
+        return json.loads(raw)
+    except (ValueError, RecursionError):  # a UnicodeDecodeError is a ValueError
+        return None
 
 
 def usage_of(data: Any) -> dict[str, Any]:
@@ -759,10 +797,15 @@ def sse_usage(line: bytes) -> dict[str, Any]:
     """:func:`usage_of` for one SSE ``data:`` line (cheap check first)."""
     if not line.startswith(b"data: {") or (b'"usage"' not in line and b'"timings"' not in line):
         return {}
-    try:
-        return usage_of(json.loads(line[len(b"data: ") :]))
-    except (ValueError, UnicodeDecodeError):
-        return {}
+    return usage_of(parsed(line[len(b"data: ") :]))
+
+
+def _only_usage(line: bytes) -> bool:
+    """Is this SSE line the chunk that ``stream_options.include_usage`` adds?"""
+    if not line.startswith(b"data: {") or b'"usage"' not in line:
+        return False
+    d = parsed(line[len(b"data: ") :])
+    return isinstance(d, dict) and d.get("choices") == [] and bool(d.get("usage"))
 
 
 def knowledge_context(
@@ -784,7 +827,9 @@ def knowledge_context(
                 max_chars=max_chars,
             )
         except Exception as exc:  # noqa: BLE001 — answer without it
-            log.warning("gateway: knowledge failed for a code model (%s)", exc)
+            log.warning(
+                "gateway: knowledge failed for a code model (%s)", shown(exc, MESSAGE_CHARS)
+            )
             return "", 0, False
         if k is None or not k.hits:
             return "", 0, False
@@ -792,6 +837,60 @@ def knowledge_context(
         return str(k.local), len(k.hits), private
 
     return context
+
+
+def estimate_prompt(body: Any) -> int:
+    """The tokens of a request, by its size."""
+    return max(1, len(json.dumps(body, ensure_ascii=False)) // CHARS_PER_TOKEN)
+
+
+def said_chars(data: Any) -> int:
+    """The characters that the model wrote in an OpenAI answer or chunk: text,
+    reasoning and tool calls."""
+    n = 0
+    choices = data.get("choices") if isinstance(data, dict) else None
+    for c in choices if isinstance(choices, list) else ():
+        said = (c.get("message") or c.get("delta")) if isinstance(c, dict) else None
+        if isinstance(said, dict):
+            n += sum(len(t) for k, v in said.items() if k != "role" for t in strings(v))
+    return n
+
+
+#: takes the reported usage of an answer and an estimate of the tokens generated
+Spent = Callable[[Mapping[str, Any], int], None]
+
+
+class Settle:
+    """Watches one answer for a named client and hands what it used to ``spent``, once: just
+    before the client sees the end of it, so that its next request meets the new count, or
+    when it broke off. Without ``spent`` it does nothing. ``sse`` False: the answer is JSON
+    in one piece, whatever was asked for; its usage is read here, into ``usage``."""
+
+    def __init__(self, spent: Spent | None, *, sse: bool) -> None:
+        self._spent, self._sse = spent, sse
+        self._raw: list[bytes] = []
+        self._chars = self._chunks = 0
+
+    def feed(self, raw: bytes) -> None:
+        if self._spent is None:
+            return
+        if not self._sse:
+            self._raw.append(raw)
+        elif raw.startswith(b"data:") and (n := said_chars(parsed(raw[len(b"data:") :]))):
+            self._chars += n
+            self._chunks += 1
+
+    def __call__(self, status: int, usage: dict[str, Any]) -> None:
+        spent, self._spent = self._spent, None
+        if spent is None or not 200 <= status < 300:
+            return
+        if self._raw:
+            raw = b"".join(self._raw)
+            data = parsed(raw)
+            usage.update(usage_of(data))
+            self._chars = len(raw) if data is None else said_chars(data)
+        # A model server sends about one token per chunk.
+        spent(usage, max(math.ceil(self._chars / CHARS_PER_TOKEN), self._chunks))
 
 
 # -- HTTP relay ---------------------------------------------------------------------------
@@ -810,9 +909,17 @@ def relay(
     client: str,
     trusted: bool,
     query_of: Callable[[Any], str],
+    guest: str = "",
+    knowledge: bool = True,
+    spent: Spent | None = None,
 ) -> None:
     """Answer one chat-completions request for a code model on handler ``h``.
-    Errors in the request itself propagate (the caller turns them into 4xx)."""
+    Errors in the request itself propagate (the caller turns them into 4xx).
+
+    ``guest``: the named client that asks (clients.py). Its request never goes to a cloud
+    model, the upstream of a stream is told to report the usage, and the answer does not say
+    which server gave it. ``spent`` gets what the answer used. ``knowledge`` False: no
+    passages, whatever is asked."""
     started = time.monotonic()
     name = str(body.get("model") or "").removesuffix(":latest")
     direct = pt.resolve_cloud(name)
@@ -820,11 +927,19 @@ def relay(
     if found is None:
         raise KeyError(body.get("model"))
     model, suffix = found
-    stream = bool(body.get("stream"))
-    rag = direct is None and pt.wants_rag(model, suffix, body)
-    fwd, passages, private = pt.prepare(body, model, rag=rag, trusted=trusted, query_of=query_of)
+    stream = body.get("stream") is True  # the door has refused what is no boolean
+    rag = knowledge and direct is None and pt.wants_rag(model, suffix, body)
+    fwd, passages, private = pt.prepare(
+        body, model, rag=rag, trusted=trusted, query_of=query_of, guest=guest
+    )
+    hide_usage = False  # the client did not ask for the chunk that carries it
+    if guest and stream:
+        asked = fwd.get("stream_options")
+        asked = asked if isinstance(asked, dict) else {}
+        hide_usage = asked.get("include_usage") is not True
+        fwd["stream_options"] = {**asked, "include_usage": True}
     try:
-        ok = pt.cloud_ok(h.headers, body, private)
+        ok = not guest and pt.cloud_ok(h.headers, body, private)
         reply = pt.open(
             model,
             fwd,
@@ -836,9 +951,11 @@ def relay(
             asked=body.get("messages"),
         )
     except (NoUpstream, CloudRefused) as exc:
-        log.info("gateway %s %s → 503 (%s)", client, model.name, exc)
+        log.info("gateway %s %s → 503 (%s)", client, model.name, shown(exc, MESSAGE_CHARS))
         pt.count("openai", model, 503, time.monotonic() - started)
-        data = json.dumps({"error": {"message": str(exc), "code": 503}}).encode()
+        data = json.dumps(
+            {"error": {"message": NO_SERVER if guest else str(exc), "code": 503}}
+        ).encode()
         h.close_connection = True
         h.send_response(503)
         h.send_header("Content-Type", "application/json")
@@ -851,11 +968,14 @@ def relay(
     ttfb = time.monotonic() - started
     usage: dict[str, Any] = {}
     calls = ToolCalls()
+    sse = stream and reply.content_type.lower().startswith("text/event-stream")
+    settle = Settle(spent, sse=sse)
     outcome = "ok"
     try:
         h.send_response(reply.status)
         h.send_header("Content-Type", reply.content_type)
-        h.send_header("X-LLM-Gate-Upstream", reply.upstream.name)
+        if not guest:
+            h.send_header("X-LLM-Gate-Upstream", reply.upstream.name)
         h.send_header("X-LLM-Gate-Passages", str(passages))
         if model.private_weights:
             h.send_header(PRIVATE_WEIGHTS_HEADER, "true")
@@ -864,17 +984,16 @@ def relay(
                 h.send_header(COST_HEADER, f"{reply.cost_usd:.6f}")
             h.send_header("Content-Length", str(len(reply.body)))
             h.end_headers()
+            settle.feed(reply.body)
+            settle(reply.status, usage)
             h.wfile.write(reply.body)
             calls.feed(reply.body)
-            try:
-                usage = usage_of(json.loads(reply.body))
-            except (ValueError, UnicodeDecodeError):
-                pass
+            usage = usage or usage_of(parsed(reply.body))
         else:
             h.send_header("Cache-Control", "no-cache")
             h.send_header("Transfer-Encoding", "chunked")
             h.end_headers()
-            lines, done, broke = reply.lines(), False, ""
+            lines, done, broke, hidden = reply.lines(), False, "", False
             while True:
                 try:
                     line = next(lines)
@@ -889,8 +1008,18 @@ def relay(
                 done = done or line.strip() == b"data: [DONE]"
                 usage.update(sse_usage(line))
                 calls.feed(line)
-                _chunk(h.wfile, line)
+                settle.feed(line)
+                if done:
+                    settle(reply.status, usage)
+                if hidden and not line.strip():
+                    hidden = False  # the blank line that ends the chunk left out
+                    continue
+                hidden = hide_usage and _only_usage(line)
+                if not hidden:
+                    _chunk(h.wfile, line)
             if broke:
+                settle(reply.status, usage)
+                server = "the model server" if guest else f"upstream {reply.upstream.name}"
                 # After the first byte: no failover, say so in the stream.
                 outcome = f"upstream broke off ({broke})"
                 _chunk(
@@ -900,7 +1029,7 @@ def relay(
                         + json.dumps(
                             {
                                 "error": {
-                                    "message": f"{model.name}: upstream {reply.upstream.name} broke off",
+                                    "message": f"{model.name}: {server} broke off",
                                     "code": 502,
                                 }
                             }
@@ -915,6 +1044,7 @@ def relay(
         h.close_connection = True
     finally:
         reply.close()  # a streaming server stops generating when its socket closes
+        settle(reply.status, usage)
     status = reply.status if outcome == "ok" else 499 if outcome.startswith("client") else 502
     pt.count("openai", model, status, time.monotonic() - started, ttfb, usage, calls.n)
     log.info(
@@ -941,10 +1071,13 @@ __all__ = [
     "NoUpstream",
     "Passthrough",
     "Reply",
+    "Settle",
+    "Spent",
     "Timeouts",
     "Upstream",
     "cloud_models_from_config",
     "code_models_from_config",
+    "estimate_prompt",
     "first_user_index",
     "knowledge_context",
     "relay",

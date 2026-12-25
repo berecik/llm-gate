@@ -219,7 +219,8 @@ curl -s http://127.0.0.1:18100/v1/rag/search -H "Authorization: Bearer $T" \
   -d '{"query": "certificate rotation", "top_k": 5, "project": "my-app"}'
 ```
 
-Private sources are returned only with `"include_private": true`.
+Private sources are returned only with `"include_private": true`, and never to a named
+client, which needs the door `rag` for this ([CLIENTS.md](CLIENTS.md)).
 
 **The project of a folder.** A program that works in a folder and does not know what its
 project is called here sends `"project_path": "/path/of/the/folder"` instead of
@@ -262,7 +263,10 @@ as it was sent, so code models are served on a second path
   `reasoning_content`, `usage` and every SSE line come back byte for byte. Only
   `model` becomes the upstream's alias, and `x_rag` is dropped. A stream is
   relayed line by line; a client that disconnects closes the upstream
-  connection, which stops generation.
+  connection, which stops generation. One exception: for a named client
+  ([CLIENTS.md](CLIENTS.md)) a streamed request always asks for the usage, and the
+  chunk with it is left out unless the client asked too. `stream` must be a boolean or
+  `null`; anything else is a 400 for every caller.
 - **Upstreams**: mesh `llm` resources of `kind: openai`, in the model's order,
   each with `url` and `fallback_urls`. A `cloud: true` resource is refused. With
   `cloud_fallback: true`, Claude may answer after the last of them
@@ -291,7 +295,8 @@ as it was sent, so code models are served on a second path
 - **Privacy**: private passages are added only when the model has
   `rag_private: true` **and** the caller is in `gateway.private_from`.
 - **No shared locks** with the conversation path. Response headers
-  `X-LLM-Gate-Upstream` and `X-LLM-Gate-Passages` say who answered.
+  `X-LLM-Gate-Upstream` and `X-LLM-Gate-Passages` say who answered
+  (a named client gets only the second).
 - Logged per request: client, model, upstream, status, prompt / completion /
   cached tokens, time to first byte, duration, passages, failovers. Never text.
 

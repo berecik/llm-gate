@@ -103,7 +103,7 @@ def _by_name(h: Health) -> dict[str, health.Check]:
 def test_a_healthy_stack_is_one_line_per_part_and_wakes_nothing(tmp_path):
     h, asked = _health(tmp_path, up={"http://127.0.0.1:18100", "http://127.0.0.1"})
     got = _by_name(h)
-    parts = "gate chat code embed index eval spend disk units notices listen files privacy"
+    parts = "gate chat code embed index eval spend disk units notices listen files clients privacy"
     assert list(got) == parts.split()
     assert (got["gate"].status, got["chat"].status, got["embed"].status) == (OK, OK, OK)
     assert got["chat"].text == "chat-s up"  # the paid models are never probed

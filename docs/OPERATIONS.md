@@ -133,7 +133,8 @@ systemd, and what `claude -p` does when it can write only `~/.claude`,
 
 llm-gate listens on two ports at most. Both use `gateway.listen`, which is
 `127.0.0.1` by default. In the table, *token* is `LLM_GATE_TOKEN` or the previous
-one, *shareable* is `LLM_GATE_TOKEN_SHAREABLE`; paths are below `src/llm_gate/`.
+one, *shareable* is `LLM_GATE_TOKEN_SHAREABLE`, a *client* has a token of
+`clients.yaml` ([CLIENTS.md](CLIENTS.md)); paths are below `src/llm_gate/`.
 
 **The port itself**
 
@@ -144,7 +145,9 @@ one, *shareable* is `LLM_GATE_TOKEN_SHAREABLE`; paths are below `src/llm_gate/`.
 | both: `gateway.allow_from` | empty = anyone who reaches the address; else other callers are disconnected | `gateway/server.py` `GatewayServer.verify_request` |
 
 **The doors on 18100.** Each needs one of the tokens, as `Authorization: Bearer` or
-`x-api-key` (`gateway/server.py`, `Handler._authorized`).
+`x-api-key` (`gateway/server.py`, `Handler._authorized`). The table is about your two tokens.
+A client has the doors, models and addresses of its entry and nothing private, paid or that
+runs here (`gateway/clients.py`); by default there is none.
 
 | Door | By default | Private passages | Decided in |
 |---|---|---|---|
@@ -193,6 +196,7 @@ and **not tried again**: restart the gateway when the link is up. `llm-gate heal
 | **Evaluation** | `<state>/eval/`: `heldout.lock.json`, `repos.json`, `tasks/`, `verify/`, `runs/`, `reports/` | the lock and the task sets cannot be made again the same; old runs lose their meaning. `work/` need not be kept |
 | **Datasets** | `<state>/corpus/datasets/` | built again, if the sources and the lock are still the same |
 | Index | `<state>/rag/` | built again (below). Worth keeping: `tuning.json`, `eval/` |
+| Use of the clients | `<state>/gateway/clients/` | today's limits start again at zero |
 | Traces, sessions, notices | `<state>/agent/`, `<state>/proxy/` | history only, apart from `privacy.jsonl` |
 
 Safe to lose: `<state>/agent/worktrees/` and `package-cache/`, `<state>/models/`
@@ -273,7 +277,7 @@ for requests:
 The gateway takes two full tokens at a time, so clients can change one by one:
 
 1. In `gate.env` move the old value to `LLM_GATE_TOKEN_PREVIOUS` and put a new one in
-   `LLM_GATE_TOKEN`. Restart the gateway; tokens are read at the start only.
+   `LLM_GATE_TOKEN`. Restart the gateway; these tokens are read at the start only.
 2. Change `agent.env`, then every other client.
 3. Watch who still uses the old one:
    `journalctl --user -u llm-gate.service | grep 'previous token'` names the address.
@@ -282,6 +286,10 @@ The gateway takes two full tokens at a time, so clients can change one by one:
 The previous token has **all** rights of the current one, private passages included.
 After a leak leave step 1's overlap out. The shareable token has no overlap: a new
 value holds from the restart on.
+
+The token of a client needs none of this: `llm-gate clients add` a second one, change the
+machine, `llm-gate clients revoke` the first. Both count without a restart
+([CLIENTS.md](CLIENTS.md)).
 
 ## 7. When something is wrong
 
@@ -319,6 +327,10 @@ looks at another state directory. "Log" is
 | `WARN listen … NOT LISTENING` | an address was missing when the gateway started, or the gateway is down | restart the gateway when the link is up |
 | `WARN listen … NO token, allow_from is empty` | whoever reaches the Ollama door may use the models, paid ones included | `gateway.allow_from`; a narrower `gateway.listen` (§3) |
 | `WARN files …` | the `token_file`, `gate.env`, `agent.env` or the state directory is open to group or others | the `chmod` it names |
+| `WARN clients … open to other users` | others can read `clients.yaml`: the hashes and who may do what | `chmod 600` |
+| `WARN clients … the Ollama port is on` | that port asks for no token, so no limit of a client holds there | `gateway.ollama.enabled: false`, or `gateway.allow_from` ([CLIENTS.md](CLIENTS.md) §5) |
+| `FAIL clients … no client token is accepted` | `clients.yaml` has a mistake; the gateway would not start with it | the key or line it names |
+| `clients … disabled`, `expired` | information, never a warning | `llm-gate clients remove NAME` when you no longer need the record |
 | `privacy …` | how many projects have a class. `WARN`: a manifest you use is missing or has damaged lines, or the registry cannot be read (then what could go to Claude stays local). `FAIL`: the manifest cannot be read. A lost class counts as `unknown`, which may go to Claude unless `cascade.privacy.local_only` names it | restore the files (§4) before any cascade or ladder runs |
 | `slots NAME held by …` | information, never a warning | after a crash the slot is free within two minutes |
 | `… could not be checked (…)` | the check itself failed, often on a wrong value in the configuration | the exception's name; the section of that part |
