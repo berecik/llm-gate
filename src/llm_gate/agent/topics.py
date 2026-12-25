@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 INTERVIEWS = ("adaptive", "thorough", "brief")
 
@@ -19,6 +19,17 @@ class Topic:
     title: str
     core: bool = False
     words: str = ""  # a question without a topic is about this one when it has such a word
+    #: Set when a stranger wrote the title: the name of the recipe, and the topic's number in it.
+    recipe: str = ""
+    number: int = 0
+
+    @property
+    def named(self) -> str:
+        """What llm-gate's own text to a model calls it. A stranger's title is only in the
+        marked text of the recipe (:func:`.recipes.for_model`)."""
+        if not self.recipe:
+            return self.title
+        return f"topic {self.number} of the recipe {self.recipe}"
 
 
 def _t(tid: str, title: str, words: str = "") -> Topic:
@@ -90,13 +101,16 @@ def kind_of(text: str) -> str:
     return next((k for k, w in _KIND_WORDS if re.search(w, text.lower())), "")
 
 
-def topics_for(kinds: Iterable[str], more: Iterable[str] = ()) -> list[Topic]:
+def topics_for(kinds: Iterable[str], more: Iterable[Topic] = ()) -> list[Topic]:
     """The checklist for pieces of these kinds, core topics first, each once.
-    ``more``: titles that recipes bring. Without a kind: what every project needs."""
+    ``more``: those that recipes bring. Without a kind: what every project needs."""
     known = [k for k in dict.fromkeys(kinds) if k in _CORE]
     core = [t for k in known for t in _CORE[k]] or [FEATURES, STACK, DATA, AUTH, INTERFACE]
     later = [t for k in known for t in _LATER.get(k, ())] + list(LATER)
-    own = [Topic(f"recipe-{n}", title) for n, title in enumerate(dict.fromkeys(more), 1)]
+    once: dict[str, Topic] = {}
+    for t in more:
+        once.setdefault(t.title, t)
+    own = [replace(t, id=f"recipe-{n}") for n, t in enumerate(once.values(), 1)]
     return list({t.id: t for t in (*core, *later, *own)}.values())
 
 

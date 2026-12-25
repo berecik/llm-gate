@@ -574,6 +574,7 @@ class LocalWorker:
     allow: tuple[str, ...] = ()
     deny: tuple[str, ...] = ()
     knowledge_private: bool | None = None  # None = agent.yaml's choice
+    memory: bool = True  # False = no notes and no ai.md, whatever memory.workers says
     batch: bool = False  # part of a job that holds a GPU slot
     #: The agent turns Ctrl-C into a result. True = it ends the whole job, not only the round.
     stop_on_interrupt: bool = False
@@ -629,7 +630,7 @@ class LocalWorker:
             resume=resume,
             links=self.links,
             returns_diff=True,
-            memory="worker",
+            memory="worker" if self.memory else "off",
             private_notes=self._keeps_private(s),
         )
         started = time.monotonic()

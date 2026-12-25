@@ -18,6 +18,7 @@ The stages are those of a new project (:mod:`.generate`). What differs:
 from __future__ import annotations
 
 import json
+import os
 import re
 import secrets
 import shutil
@@ -26,6 +27,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import unquote
 
 import yaml
 
@@ -63,9 +65,10 @@ from llm_gate.agent.modulespec import (
 )
 from llm_gate.agent.permissions import Policy
 from llm_gate.agent.projectmap import ProjectMap, env_key, is_example_env
-from llm_gate.agent.settings import read_env_file, user_permissions_file
+from llm_gate.agent.settings import parse_env, user_permissions_file
 from llm_gate.agent.setup_run import dependency_dirs, drop_nested_repos, stale_sources
 from llm_gate.agent.workspace import (
+    STATUS,
     WorkspaceError,
     Worktree,
     git,
@@ -82,10 +85,18 @@ _IGNORE = (".venv/", "node_modules/", ".dart_tool/", "__pycache__/", "build/", "
     "coverage/",
     "*.log",
 )
-#: Values that are no secret although their key is named like one.
+#: Whole values that are no secret although their key is named like one.
 _PLACEHOLDER = re.compile(
-    r"(?i)change.?me|example|your[-_ ]|placeholder|^x+$|^<.*>$|^(secret|password|postgres|admin)$"
+    r"(?i)(please[-_ ]?)?change[-_ ]?(me|this)[!.]*|example|placeholder|x+|<[^<>]*>|"
+    r"your[-_ ]([a-z]+[-_ ])*(here|key|token|secret|password)|"
+    r"secret|password|postgres|postgresql|admin"
 )
+_PASSWORD = re.compile(r"[a-z][a-z0-9+.-]*://[^/\s:@]*:([^/\s]+)@", re.IGNORECASE)
+_NOT_OURS = (".git", ".hg", ".svn", ".jj", ".venv", "venv", "node_modules", ".dart_tool") + (
+    *(".tox", ".nox", "site-packages", "__pycache__", "target", "vendor"),
+)
+_MAX_ENV = 300_000  # characters
+_MAX_FOLDERS = 20_000
 
 
 # -- marked sections -------------------------------------------------------------------------
@@ -108,22 +119,64 @@ def with_section(text: str, name: str, body: str, *, comment: str = "#") -> str:
 # -- secrets do not travel -------------------------------------------------------------------
 
 
-def secret_values(project: Path, folders: Iterable[str], secret: set[str]) -> dict[str, str]:
+def env_files(project: Path) -> tuple[list[Path], bool]:
+    """The environment files of the project by their names, wherever they are but in folders
+    of installed packages and of version control; and whether that was all of them."""
+    out: list[Path] = []
+    for n, (folder, dirs, names) in enumerate(os.walk(project)):
+        if n >= _MAX_FOLDERS:
+            return out, False
+        dirs[:] = sorted(d for d in dirs if d not in _NOT_OURS)
+        if "pyvenv.cfg" in names:  # an environment of Python with another name
+            dirs[:] = []
+            continue
+        out += [
+            Path(folder) / x
+            for x in sorted(names)
+            if (x.startswith(".env") or x.endswith(".env")) and not is_example_env(x)
+        ]
+    return out, True
+
+
+def secret_values(
+    project: Path, secret: set[str], notices: list[str] | None = None
+) -> dict[str, str]:
     """value -> its key, from the project's real environment files. The values are compared
-    here and go nowhere: not to a model, not into a message."""
+    here and go nowhere: not to a model, not into a message; so a file that is a link is read
+    as well. ``notices`` hears what was not looked at."""
     out: dict[str, str] = {}
-    for folder in dict.fromkeys([".", *folders]):
-        for p in sorted((project / folder).glob(".env*")):
-            if p.is_symlink() or not p.is_file() or is_example_env(p.name):
+    missed: list[str] = []
+
+    def add(value: str, key: str) -> None:
+        if len(value) >= 8 and not _PLACEHOLDER.fullmatch(value):
+            out.setdefault(value, key)
+
+    files, whole = env_files(project)
+    for p in files:
+        try:
+            if not p.is_file():
                 continue
-            try:
-                pairs = read_env_file(p)
-            except (OSError, UnicodeDecodeError):
-                continue
-            for key, value in pairs.items():
-                hidden = key in secret or env_key(key)["secret"]
-                if hidden and len(value) >= 8 and not _PLACEHOLDER.search(value):
-                    out.setdefault(value, key)
+            with p.open(encoding="utf-8", errors="replace") as f:
+                text = f.read(_MAX_ENV + 1)
+        except OSError:
+            missed.append(p.relative_to(project).as_posix())
+            continue
+        if len(text) > _MAX_ENV:
+            missed.append(p.relative_to(project).as_posix())
+        for key, value in parse_env(text).items():
+            # `KEY=value # a remark`: with it, and without
+            for v in dict.fromkeys((value, re.sub(r"""(["']?)\s+#.*$""", r"\1", value))):
+                v = v[1:-1] if len(v) > 1 and v[0] == v[-1] and v[0] in "'\"" else v
+                if m := _PASSWORD.match(v):  # whatever the key is called
+                    add(m[1], key)
+                    add(unquote(m[1]), key)
+                if key in secret or env_key(key)["secret"]:
+                    add(v, key)
+    if notices is not None and (missed or not whole):
+        more = "" if whole else " and folders beyond the first " + str(_MAX_FOLDERS)
+        notices.append(
+            f"not all environment files were read for secrets: {', '.join(missed[:5])}{more}"
+        )
     return out
 
 
@@ -259,6 +312,7 @@ class AddGenerator(Generator):
             if kept is None:
                 raise SetupError(f"no run on the branch {self.branch!r} is kept")
             self.root = kept
+            self.save({"patches": [p.id for p in self.module.patches if p.approved]})
         else:
             check_branch(self.project, self.branch, False)
             base = paths.state_root() / "agent" / "worktrees"
@@ -283,9 +337,7 @@ class AddGenerator(Generator):
             here = self.root / d
             if here.parent.is_dir() and not here.exists() and not here.is_symlink():
                 here.symlink_to(self.project / d, target_is_directory=True)
-        self.values = secret_values(
-            self.project, [s.path for s in self.map.services], self.map.secret_keys()
-        )
+        self.values = secret_values(self.project, self.map.secret_keys(), self.notices)
 
     def save(self, state: Mapping[str, Any]) -> None:
         p = _state_path(self.root)
@@ -902,16 +954,18 @@ only commands that exist.
 def apply_branch(project: Path, branch: str) -> str:
     """Move the owner's current branch forward to ``branch`` (``git merge --ff-only``);
     ``""``, or why not. Nothing is merged, so there is no merge commit and no conflict."""
-    if git(project, "status", "--porcelain").stdout.strip():
-        return "the working tree has changes"
-    if git(project, "symbolic-ref", "-q", "HEAD", check=False).returncode != 0:
-        return "no branch is checked out"
-    new = git(project, "diff", "--name-only", "-z", "--diff-filter=A", "HEAD", branch).stdout
-    # git would overwrite a file it ignores without a word.
-    if there := [n for n in new.split("\0") if n and (project / n).exists()]:
-        return f"files that git ignores are in the way: {', '.join(there[:5])}"
+    ref = f"refs/heads/{branch}"  # a file may have the name of the branch
     try:
-        git(project, "merge", "--ff-only", "-q", f"refs/heads/{branch}")
+        if git(project, *STATUS).stdout.strip():
+            return "the working tree has changes"
+        if git(project, "symbolic-ref", "-q", "HEAD", check=False).returncode != 0:
+            return "no branch is checked out"
+        made = ("diff", "--name-only", "-z", "--no-renames", "--diff-filter=A", "HEAD", ref, "--")
+        # git would overwrite a file it ignores without a word.
+        new = git(project, *made).stdout.split("\0")
+        if there := [n for n in new if n and os.path.lexists(project / n)]:
+            return f"files that git ignores are in the way: {', '.join(there[:5])}"
+        git(project, "merge", "--ff-only", "-q", ref)
     except (WorkspaceError, OSError, subprocess.SubprocessError) as exc:
         return str(exc)[:400]
     return ""

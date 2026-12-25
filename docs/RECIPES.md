@@ -76,7 +76,17 @@ text from the internet does: control characters and look-alike marks are made ha
 stands between marks that it cannot forge, and the model is told whose words they are.
 **That lowers the risk that a model obeys a hostile recipe; it does not remove it.** What
 holds in any case are the permission rules, your approval of setup commands and patches,
-and the protected files. A link that leads out of its place is not read. The result of a
+and the protected files. A `topics` entry of such a recipe is shown to you with the name of the
+recipe. llm-gate's own words to a model call it "topic 1 of the recipe acme-api", and the
+specification says only that a topic of that recipe was not discussed. A model that has read
+the title may still repeat it, so read the specification.
+
+A link that leads out of its place is not read. That goes for a whole `.venv` or `node_modules`
+as well: when it is a link that leaves the project, its recipes are not read, and `recipes`
+says so. The one exception is a git worktree whose folder links to that of the main checkout.
+A front matter with YAML aliases (`*name`) is refused.
+
+The result of a
 run lists the recipes it used, with source and path, under `recipes`.
 
 ## 3. For authors of a framework

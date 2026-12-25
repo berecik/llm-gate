@@ -281,7 +281,9 @@ stash and current branch are not touched; nothing is pushed.
   and what the final checks said on exactly that tree (`checks`: `pass`,
   `fail`, `none` = the project has no checks, `unknown` = they could not be
   read). When nothing was integrated there is no branch (`written: false`), and
-  with `--branch-force` an older one stays as it was: read `written`.
+  with `--branch-force` an older one stays as it was: read `written`. Nor is there one,
+  or a commit, when `.llm-gate/` or a file that a write rule denies changed in the
+  integration worktree: then the run is `failed` and `branch.error` says why.
 * A name that exists is refused before any work (exit 2), unless you add
   `--branch-force`; one that is checked out somewhere is always refused.
   When the branch cannot be written at the end after all, `branch.error` and a

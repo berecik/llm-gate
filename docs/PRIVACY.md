@@ -199,7 +199,8 @@ whether it is private:
 
 **Private notes are never sent to Claude.** They are left out before a model sees them,
 not filtered afterwards: a run gets them only when nothing of it can leave. So not a session
-that may fall back to Claude, not one with open web tools, not `llm-gate code -p`, not the
+that may fall back to Claude, not one with open web tools, not `llm-gate code -p`, not an
+`llm-gate do` without a terminal or with `--output json` (a program reads its answer), not the
 workers of a cascade or a ladder whose supervisors may be asked, and never the workers of the MCP
 tools. A session that got one stays local for good, also when it is resumed.
 

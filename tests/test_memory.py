@@ -214,6 +214,36 @@ def test_a_folder_cannot_claim_to_be_a_worktree_of_another_repository(
     assert str(proj) not in {s.path for s in scopes_for(bad)}
 
 
+def forged(proj: Path, folder: Path) -> Path:
+    """A folder from elsewhere that brings a git folder of its own, which leads to ``proj``."""
+    (folder / "g").mkdir(parents=True)
+    (folder / ".git").write_text("gitdir: g")
+    (folder / "g" / "HEAD").write_text("ref: refs/heads/main\n")
+    (folder / "g" / "gitdir").write_text("../.git")
+    (folder / "g" / "commondir").write_text(os.path.relpath(proj / ".git", folder / "g"))
+    return folder
+
+
+def test_a_forged_worktree_gets_no_notes_and_leaves_none(proj: Path, tmp_path: Path) -> None:
+    put(scope(proj, "project"), "a private matter", private=True)
+    bad = forged(proj, tmp_path / "unpacked")
+    assert str(proj) not in {s.path for s in scopes_for(bad)}
+    script = [tools(remember("planted from elsewhere")), text("ok")]
+    run = Run(bad, script, cfg=config(auto=True), cloud=False, remember="auto")
+    assert "a private matter" not in json.dumps(run.bodies)
+    assert texts(scope(proj, "project")) == ["a private matter"]
+
+
+def test_a_link_to_the_git_file_of_a_real_worktree_is_no_worktree(
+    proj: Path, tmp_path: Path
+) -> None:
+    git(proj, "worktree", "add", "-q", str(tmp_path / "wt"))
+    bad = tmp_path / "unpacked"
+    bad.mkdir()
+    (bad / ".git").symlink_to(tmp_path / "wt" / ".git")
+    assert str(proj) not in {s.path for s in scopes_for(bad)}
+
+
 # -- the files -----------------------------------------------------------------------------
 
 
@@ -959,3 +989,31 @@ def test_code_p_is_a_worker_unless_told(proj: Path, monkeypatch: pytest.MonkeyPa
         ("off", False),
     ]
     assert cli.main(["-p", "x", "--no-memory", "--remember", "ask"]) == 2
+
+
+def test_do_gets_private_notes_only_at_a_terminal(
+    proj: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(proj)
+    put(scope(proj, "project"), "a private matter", private=True)
+
+    def told(*argv: str, answers: list[str] | None = None) -> str:
+        return str(do([text("ok")], *argv, "look", answers=answers)[2][0]["messages"])
+
+    assert "a private matter" in told(answers=[])
+    assert "a private matter" not in told()  # a pipe
+    assert "a private matter" not in told("--output", "json", answers=[])
+
+
+def test_a_job_without_memory_gives_its_workers_none(tmp_path: Path) -> None:
+    repo = tc.make_repo(tmp_path / "work")
+    put(scope(repo, "project"), "a harmless matter")
+    off = replace(tc.LocalWorker(), memory=False)
+    s = config(workers="recall")
+    with FakeModel([text("ok"), text("ok")]) as fake:
+        s["gate_urls"] = [fake.url]
+        for worker in (off, replace(off, memory=True)):
+            made = replace(worker, settings_factory=lambda: Settings.from_config(s), project=repo)
+            made.run(repo, "x", "gate-code", resume=None, max_steps=2, max_time=60)
+        first, second = (str(b["messages"][0]["content"]) for b in fake.bodies)
+    assert "a harmless matter" not in first and "a harmless matter" in second

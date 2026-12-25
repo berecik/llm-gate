@@ -37,7 +37,7 @@ also `--verbose` in the middle of a sentence. `--` ends the options, too.
 | `--background` | as a [job](JOBS.md): returns at once, and nothing can be asked. In a git repository the work is done on a branch of its own instead of in the folder |
 | `--here` | needed to work in the home folder itself (§2) |
 | `--no-memory` | without the notes of earlier runs, and keep none |
-| `--remember ask\|auto\|off` | how notes for later runs are kept (default: by `memory.auto`) |
+| `--remember ask\|auto\|off` | how notes for later runs are kept (default: by `memory.auto`); not with `--background` |
 | `-v, --verbose` | more of each result, and the whole diff at the end |
 
 The shell reads the line first: an unquoted `*.txt` becomes the names of the files (in zsh
@@ -173,7 +173,8 @@ Without a terminal the answer goes to standard output and the summary to standar
 * `not_by_tools` lists what changed otherwise, `null` = too many files to compare;
 * `undo` is `null` or `{"id", "too_large", "commands"}`;
 * `diff` shows what the file tools changed, also in a repository;
-* `memory` says how many notes were recalled and lists those that were kept.
+* `memory` says how many notes were recalled and lists those that were kept. Private notes
+  are not given to a run without a terminal or with `--output json` ([PRIVACY.md](PRIVACY.md) §2).
 
 **Exit codes** are those of `llm-gate code -p`: 0 done, 1 the gate or the model failed, 2
 usage (also a folder in which no job runs), 3 done but something was refused, also by you

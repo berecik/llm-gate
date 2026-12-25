@@ -43,8 +43,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-import yaml
-
+from llm_gate.agent import plainyaml
 from llm_gate.agent.permissions import Policy, allow_options
 from llm_gate.agent.procgroup import start_group, stop_group
 from llm_gate.agent.tools import _cap, _kill, _shell, child_env
@@ -87,8 +86,8 @@ class ChecksError(ValueError):
 
 def _from_file(path: Path) -> list[Check]:
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    except (OSError, yaml.YAMLError) as exc:
+        data = plainyaml.load(path.read_text(encoding="utf-8")) or {}
+    except (OSError, ValueError) as exc:
         raise ChecksError(f"{CHECKS_FILE}: {exc}") from exc
     items = data.get("checks", data) if isinstance(data, dict) else data
     out: list[Check] = []

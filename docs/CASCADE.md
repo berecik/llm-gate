@@ -49,7 +49,10 @@ checks:
     command: ruff check .
 ```
 
-or, without that file, detected: a `Makefile` with a `check` target
+YAML aliases (`*name`) are not read in this file: it may come from a stranger, and a few lines
+of them can stand for gigabytes.
+
+Or, without that file, detected: a `Makefile` with a `check` target
 (`make check`), else its `lint` and `test` targets; `pyproject.toml` (`ruff
 check .` with `[tool.ruff]`, `mypy` with `[tool.mypy]`, `pytest -q` with
 `[tool.pytest.ini_options]` or a `tests/` folder — the project's

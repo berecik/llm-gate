@@ -173,7 +173,7 @@ one on this machine).
 `"*"` for all. The first line of the answer says what was searched. When the current
 project is not in the knowledge base, everything is searched and that line says so; when
 nothing is found in it, the answer names `"*"` and the model decides. A git worktree
-counts as its repository, so a cascade, a ladder and `--worktree` search the real
+that its repository lists counts as that repository (a `.git` file that only claims it does not), so a cascade, a ladder and `--worktree` search the real
 project; `llm-gate new` and the workers of the MCP tools use the same tool. The agent
 sends the project's folder to your own gate, which knows the indexed folders
 ([KNOWLEDGE.md](KNOWLEDGE.md) §4). A gate on another machine has other paths: there the

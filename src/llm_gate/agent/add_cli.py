@@ -10,7 +10,7 @@ import json
 import shlex
 import shutil
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -18,6 +18,7 @@ from typing import Any, TextIO
 
 import yaml
 
+from llm_gate.agent import plainyaml
 from llm_gate.agent import recipes as rec
 from llm_gate.agent.addmodule import AddGenerator, apply_branch, branch_worktree, kept_runs
 from llm_gate.agent.cascade import CASCADE_EXIT, LocalWorker, classify_project, cloud_allowed
@@ -36,6 +37,7 @@ from llm_gate.agent.interview import Interview, InterviewError, find_object, rea
 from llm_gate.agent.ladder import LadderConfig, check_branch
 from llm_gate.agent.modulespec import (
     ModuleSpec,
+    Patch,
     module_problems,
     parse_module,
     spec_file,
@@ -58,7 +60,7 @@ from llm_gate.agent.spec import ProjectSpec, SpecError
 from llm_gate.agent.toolchain import missing_toolchain
 from llm_gate.agent.topics import INTERVIEWS
 from llm_gate.agent.webtext import neutralise
-from llm_gate.agent.workspace import WorkspaceError, find_root, git, is_repo
+from llm_gate.agent.workspace import STATUS, WorkspaceError, find_root, git, is_repo
 
 HELP = "yes | edit | talk | quit"
 
@@ -206,6 +208,13 @@ class AddCommand(NewCommand):
         self.dry = a.spec_only or a.plan_only
         for rule in a.allow:
             parse_rule(rule)
+        self.given = [x.strip() for x in a.allow_patches.split(",") if x.strip()]
+        if a.spec is None and any(x != "all" for x in self.given):
+            raise Usage(
+                "--allow-patches takes ids only with --spec FILE, a plan you have seen "
+                "(--spec-only prints one): without it the model numbers the changes in this very "
+                "run. `--allow-patches all` approves whatever it plans"
+            )
 
     # -- the way through -----------------------------------------------------------------
     def run_add(self) -> GenerateResult | ModuleSpec | Plan:
@@ -230,6 +239,12 @@ class AddCommand(NewCommand):
         approved: list[str] = []
         got, approved = self.approve(spec, approved)
         assert isinstance(got, ModuleSpec)
+        if got.id != spec.id and not self.args.branch:
+            branch = f"add/{got.id}"
+            check_branch(self.root, branch, False)
+            self.term.say(f"Branch: {branch}")
+        if lacking := self.lacking(got):
+            raise Usage("this cannot be built here yet: " + "; ".join(lacking))
         return self.build(got, approved, branch)
 
     def check_project(self) -> None:
@@ -243,7 +258,7 @@ class AddCommand(NewCommand):
         for name in ("git", "make"):
             if shutil.which(name) is None:
                 raise Usage(f"{name} is not installed; the checks of a module need it")
-        dirty = git(self.root, "status", "--porcelain").stdout.strip()
+        dirty = git(self.root, *STATUS).stdout.strip()
         if dirty and not (self.args.allow_dirty or self.dry or self.args.resume):
             raise Usage(
                 "the working tree has changes, and the new branch starts from the last commit "
@@ -265,7 +280,12 @@ class AddCommand(NewCommand):
         own = self.catalog.select(
             files=self.names, dependencies=[d for s in self.map.services for d in s.dependencies]
         )
-        self.map.recipes = [r.row() for r in own]
+        # The map goes into prompts, and a file of a recipe may have any name.
+        self.map.recipes = [
+            {"name": r.label, "kind": r.kind, "source": r.source, "untrusted": r.untrusted}
+            for r in own
+        ]
+        self.notes += [f"not read: {x}" for x in self.map.unread]
         if not self.args.spec:
             self.notes += look(self.root, self.map, self.ask_reader)
         for s in self.map.services:
@@ -292,9 +312,9 @@ class AddCommand(NewCommand):
     # -- the specification ---------------------------------------------------------------
     def read_spec(self, text: str) -> ModuleSpec:
         try:
-            data = yaml.safe_load(text)
-        except (yaml.YAMLError, RecursionError) as exc:
-            raise SpecError(f"not readable as YAML: {exc}") from exc
+            data = plainyaml.load(text)
+        except plainyaml.PlainYamlError as exc:
+            raise SpecError(str(exc)) from exc
         return self.honest(parse_module(data, self.map))
 
     def honest(self, spec: ModuleSpec) -> ModuleSpec:
@@ -464,9 +484,20 @@ class AddCommand(NewCommand):
             raise SpecError("; ".join(gaps))
         return spec
 
-    def decide_patches(self, spec: ModuleSpec) -> ModuleSpec:
-        """The person's word on each change to an existing service; nobody else has one."""
-        given = [x.strip() for x in self.args.allow_patches.split(",") if x.strip()]
+    def edit_setup(self, spec: ProjectSpec) -> ProjectSpec:
+        """A file that was edited approves nothing: each patch that is not the very one the
+        person said yes to is put to them again."""
+        assert isinstance(spec, ModuleSpec)
+        new = self.edit(spec)
+        assert isinstance(new, ModuleSpec)
+        if new is spec:
+            return spec
+        return self.decide_patches(new, [p for p in spec.patches if p.approved])
+
+    def decide_patches(self, spec: ModuleSpec, before: Sequence[Patch] = ()) -> ModuleSpec:
+        """The person's word on each change to an existing service; nobody else has one.
+        ``before``: those with a yes already."""
+        given = self.given
         ids = [p.id for p in spec.patches]
         if unknown := [x for x in given if x != "all" and x not in ids]:
             raise Usage(
@@ -475,7 +506,7 @@ class AddCommand(NewCommand):
             )
         out = []
         for p in spec.patches:
-            yes = "all" in given or p.id in given
+            yes = "all" in given or p.id in given or replace(p, approved=True) in before
             self.term.say(f"\nChange {p.id} to {p.service or 'the project'}: {p.change}")
             self.term.say(f"  files: {', '.join(p.files)}\n  why: {p.reason}")
             self.term.say(f"  without it: {p.without or 'not said'}")
@@ -507,13 +538,15 @@ class AddCommand(NewCommand):
         if len(own) != 1:
             raise Usage(f"the specification of {branch!r} is not on the branch")
         text = (where / own[0]).read_text(encoding="utf-8")
-        spec = parse_module(yaml.safe_load(text), self.map)
+        spec = parse_module(plainyaml.load(text), self.map)
         given = set(state.get("patches") or [])
         spec = replace(spec, patches=[replace(p, approved=p.id in given) for p in spec.patches])
         approved = read_state(where)["approved"]
         if "setup" not in stages_done(where, str(state["base"])):
             got, approved = self.approve(spec, approved)
             assert isinstance(got, ModuleSpec)
+            if (got.id, got.path) != (spec.id, spec.path):
+                raise Usage("the id and the folder of the module cannot change with --resume")
             spec = got
         return self.build(spec, approved, branch, resume=True)
 

@@ -52,7 +52,7 @@ from llm_gate.agent.procgroup import GRACE_S, REAP_S, orderly_stop, signals_held
 from llm_gate.agent.session import new_id
 from llm_gate.agent.settings import Settings
 from llm_gate.agent.webtools import known_values, without_values
-from llm_gate.agent.workspace import Diff, WorkspaceError, Worktree, find_root, git, is_repo
+from llm_gate.agent.workspace import STATUS, Diff, WorkspaceError, Worktree, find_root, git, is_repo
 from llm_gate.knowledge.secrets import redact
 from llm_gate.limits import amount, count
 from llm_gate.slots import LEASE_ENV, YIELD_ENV, Held, SlotBusy
@@ -279,6 +279,7 @@ OPTIONS: dict[str, Any] = {
     "allow": [],
     "deny": [],
     "max_time": 0.0,
+    "no_memory": False,
     # in a repository
     "deep_model": None,
     "ladder": False,
@@ -328,13 +329,17 @@ def _run_for(cwd: Path, o: Mapping[str, Any], wait_s: float) -> Any:
         "slot_wait": wait_s,
         "fix_baseline": o["fix_baseline"],
     }
+    run: Any
     if o["ladder"]:
         from llm_gate.agent.ladder_cli import ladder_for
 
-        return ladder_for(cwd, **how)
-    from llm_gate.agent.cascade_cli import cascade_for
+        run = ladder_for(cwd, **how)
+    else:
+        from llm_gate.agent.cascade_cli import cascade_for
 
-    return cascade_for(cwd, plan=o["plan"], **how)
+        run = cascade_for(cwd, plan=o["plan"], **how)
+    run.worker.memory = not o.get("no_memory")
+    return run
 
 
 def _check(cwd: Path, repo: bool, o: Mapping[str, Any], name: str, s: Settings) -> str:
@@ -704,7 +709,7 @@ class _Runner:
             if _git_word(job.project, "rev-parse", "--verify", "-q", "HEAD") != job.data["head"]:
                 return "HEAD is another commit than when the work began"
             env = {"GIT_OPTIONAL_LOCKS": "0"}  # a look, which leaves the index as it is
-            if git(job.project, "status", "--porcelain", env=env).stdout.strip():
+            if git(job.project, *STATUS, env=env).stdout.strip():
                 return "the working tree is not clean"
             return apply_diff(job.project, r["diff"])
         except (WorkspaceError, OSError, subprocess.SubprocessError) as exc:
@@ -741,7 +746,8 @@ def announce(job: Job, cfg: JobsConfig) -> dict[str, Any]:
 
     ok = job.status == "done"
     words: dict[str, Any] = {"project": job.project.name or str(job.project)}
-    if d.get("privacy") != "shareable" or d.get("private_weights"):
+    open_ = d.get("privacy") == "shareable" and _class_now(job) == "shareable"
+    if not open_ or d.get("private_weights"):
         key = "job.private_ok" if ok else "job.private_failed"
     else:
         words["task"] = _short(d["task"], 80)
@@ -764,6 +770,15 @@ def announce(job: Job, cfg: JobsConfig) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001 — the job has ended all the same
         return {"status": "failed", "reason": f"{type(exc).__name__}: {exc}"[:200]}
     return {k: said[k] for k in ("status", "reason") if k in said}
+
+
+def _class_now(job: Job) -> str:
+    """The class of the project at this moment: it may have been marked since the job was
+    started, while it waited or worked."""
+    try:
+        return classify_project(job.project, config_from(load_settings()))[0]
+    except Exception:  # noqa: BLE001 — what cannot be told counts as private
+        return "private"
 
 
 def _short(text: str, limit: int) -> str:

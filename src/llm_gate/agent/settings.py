@@ -140,8 +140,13 @@ class GateSettings:
 def read_env_file(path: Path) -> dict[str, str]:
     """``KEY=VALUE`` lines (``export`` prefix, ``#`` comments and one pair of
     surrounding quotes allowed). Read as data: nothing is expanded or run."""
+    return parse_env(path.read_text(encoding="utf-8"))
+
+
+def parse_env(text: str) -> dict[str, str]:
+    """The text of such a file."""
     out: dict[str, str] = {}
-    for raw in path.read_text(encoding="utf-8").splitlines():
+    for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
             continue

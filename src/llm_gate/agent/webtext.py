@@ -9,6 +9,7 @@ import codecs
 import math
 import re
 import time
+import unicodedata
 from collections import Counter
 from html.parser import HTMLParser
 from urllib.parse import urljoin
@@ -48,6 +49,19 @@ def visible(text: str) -> str:
     """Without invisible characters, and without halves of a character (surrogates),
     which no file and no request can hold."""
     return _SURROGATES.sub("\ufffd", _UNSEEN.sub("", text))
+
+
+def printable(text: str) -> str:
+    """``text`` for a person's terminal: what could move the cursor, change colours or hide
+    something (control and invisible characters) becomes a replacement character."""
+    if text.isprintable():
+        return text
+    return "".join(
+        c
+        if c.isprintable() or c in "\n\t" or unicodedata.category(c) == "Zs"
+        else "\N{REPLACEMENT CHARACTER}"
+        for c in text
+    )
 
 
 def neutralise(text: str) -> str:
@@ -370,5 +384,6 @@ __all__ = [
     "neutralise",
     "one_line",
     "page_text",
+    "printable",
     "visible",
 ]

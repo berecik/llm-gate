@@ -36,6 +36,7 @@ foreground, and no others.
 | `-m, --model NAME`, `--allow KIND:PATTERN`, `--deny KIND:PATTERN` | as in `llm-gate code` |
 | `--max-time S` | seconds of work, instead of the run's own limit; never more than `jobs.max_time_s` |
 | `--wait S` | how long it may wait for its turn and the GPU slot, together (default `jobs.wait_s`) |
+| `--no-memory` | without the notes of earlier runs, also where `memory.workers` is `recall` ([MEMORY.md](MEMORY.md) §8) |
 | `--json` | the job as JSON |
 | `--ladder`, `--plan`, `--no-plan`, `--local-only`, `--deep-model`, `--fix-baseline`, `--purpose`, `--max-usd`, `--slot` | in a repository: as in `llm-gate code --cascade` / `--ladder` |
 | `--apply-when-green` | in a repository: §3 |
@@ -44,8 +45,8 @@ foreground, and no others.
 What can be known to be wrong (an unknown purpose, a bad rule, a folder that `do` refuses)
 is a usage error (exit code 2) at `start`, and there is no job. With `code --background`,
 `--apply` means `--apply-when-green` and `--slot-wait` means `--wait`; `--tasks`,
-`--branch`, `--deadline`, `--resume`, `--continue`, `--worktree` and `--keep-worktree` are
-refused.
+`--branch`, `--deadline`, `--resume`, `--continue`, `--worktree`, `--keep-worktree` and
+`--remember` (a job keeps no notes) are refused.
 
 ## 2. The commands
 
@@ -95,7 +96,8 @@ such change. A second job of the same project that ends meanwhile
 (`jobs.max_running` above 1) is one: its branch is new.
 
 **`--apply-when-green`** also applies the result to the working tree. Only when the status
-is `ok`, the tree is clean and was so at the beginning, and `HEAD` is still the same
+is `ok`, the tree is clean (untracked files count, whatever `status.showUntrackedFiles`
+says) and was so at the beginning, and `HEAD` is still the same
 commit. Otherwise the branch is there and `job show` says why it was not applied. Nothing
 is staged or committed in your tree.
 
@@ -130,6 +132,9 @@ are on; `job show` says what became of it. It may be spoken in a room, so:
   work of a model marked `private_weights`: *a background job in NAME finished: ok*, or
   *failed*. No task, no file, no branch, no reason.
 
+The class is looked up again when the notice is made, and the stricter of the two counts: a
+project that you mark `private` while its job waits is not talked about.
+
 A good end has the priority `low`, a bad one `normal`, so none is spoken in quiet hours.
 There is none for a job that was stopped.
 
@@ -144,6 +149,9 @@ There is none for a job that was stopped.
 | `result.json` | the result of the cascade, the ladder or the `do` run |
 | `change.patch` | the change, for `git apply`; also a partial one. **It is the real change**: a secret-looking file, which `result.json` only names, is in it |
 | `alive`, `stop` | locks and marks of the program |
+
+`job show`, `job log` and `job list` print control and invisible characters as `�`, so what a
+model wrote cannot steer your terminal; `--json` and the files have them as they are.
 
 `job.json` and `log` hold the task as you wrote it. A program reads `job show ID --json`:
 `status`, `exit_code`, `outcome` (the status of the run), `reason`, `branch` (`name`,

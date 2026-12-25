@@ -33,12 +33,14 @@ import yaml
 from llm_gate.agent import jobs
 from llm_gate.agent.headless import SetupError, load_settings
 from llm_gate.agent.jobs import Job, JobError
+from llm_gate.agent.webtext import printable
 from llm_gate.agent.workspace import WorkspaceError, find_root, git
 from llm_gate.limits import amount
 
 NAMES = 20  # files and refusals that `show` names
 TAIL = 10  # lines of the log in `show`
 EXIT_USAGE = 2
+NO_REMEMBER = "a job keeps no notes for later runs, so --background takes no --remember"
 EXIT_STILL_OPEN = 75  # `wait --timeout`: the job has not ended (EX_TEMPFAIL)
 
 
@@ -64,6 +66,11 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--allow", action="append", default=[], metavar="KIND:PATTERN")
     s.add_argument("--deny", action="append", default=[], metavar="KIND:PATTERN")
     s.add_argument("--max-time", type=float, default=0.0, metavar="S", help="seconds of work")
+    s.add_argument(
+        "--no-memory",
+        action="store_true",
+        help="without the notes of earlier runs, also with memory.workers: recall",
+    )
     s.add_argument(
         "--wait",
         type=float,
@@ -222,7 +229,7 @@ def _one(a: argparse.Namespace, job: Job, out: TextIO) -> int:
     if a.json:
         _json({**job.as_dict(), "branch_state": _branch_state(job), "result": job.result()}, out)
     else:
-        out.write(_show(job))
+        out.write(printable(_show(job)))
     return 0
 
 
@@ -252,7 +259,8 @@ def _list(a: argparse.Namespace, out: TextIO) -> int:
     for j in found:
         where = f"  {j.project}" if a.all else ""
         task = " ".join(str(j.data["task"]).split())
-        out.write(f"{j.id}  {_when(j.data['created'])}  {j.status:<8} {task[:60]}{where}\n")
+        line = f"{j.id}  {_when(j.data['created'])}  {j.status:<8} {task[:60]}{where}\n"
+        out.write(printable(line))
     return 0
 
 
@@ -358,7 +366,7 @@ def _log(job: Job, *, follow: bool, as_json: bool, out: TextIO) -> int:
         while True:
             now = Job.read(job.dir)  # before the log: what comes with the end is read, too
             while piece := f.read(65536):
-                out.write(piece)
+                out.write(printable(piece))
             out.flush()
             if not follow or now is None or now.ended:
                 return 0

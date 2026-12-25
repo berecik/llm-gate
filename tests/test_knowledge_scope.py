@@ -197,6 +197,25 @@ def test_main_checkout(disk: Path) -> None:
     assert main_checkout(tree) == (tree, "tree")
 
 
+def test_a_forged_worktree_does_not_search_another_project(search: Search, disk: Path) -> None:
+    alpha = _repo(disk / "dev" / "alpha")
+    bad = disk / "unpacked"
+    (bad / "g").mkdir(parents=True)
+    (bad / ".git").write_text("gitdir: g")
+    (bad / "g" / "HEAD").write_text("ref: refs/heads/main\n")
+    (bad / "g" / "gitdir").write_text("../.git")
+    (bad / "g" / "commondir").write_text("../../dev/alpha/.git")
+    assert main_checkout(bad) == (bad, "unpacked")
+    assert "(alpha)" not in _head(search(bad)[0])
+    # Nor by a note that the real repository has about another folder.
+    _git(alpha, "worktree", "add", "-q", "--detach", str(disk / "tree"))
+    (bad / ".git").write_text((disk / "tree" / ".git").read_text())
+    assert main_checkout(bad) == (bad, "unpacked")
+    (bad / ".git").unlink()
+    (bad / ".git").symlink_to(disk / "tree" / ".git")
+    assert main_checkout(bad) == (bad, "unpacked")
+
+
 def test_the_builder_passes_the_real_project_on(disk: Path, tmp_path: Path) -> None:
     alpha = _repo(disk / "dev" / "alpha")
     wt = Worktree.create(alpha, "scope-test")

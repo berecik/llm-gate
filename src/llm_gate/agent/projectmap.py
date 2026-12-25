@@ -23,6 +23,7 @@ from typing import Any
 
 import yaml
 
+from llm_gate.agent import plainyaml
 from llm_gate.agent.checks import _MAKE_TARGET, ChecksError, discover
 from llm_gate.agent.webtext import neutralise, one_line
 from llm_gate.agent.workspace import git
@@ -116,6 +117,7 @@ _CLIENT = re.compile(
 _PORT = re.compile(
     r"(?:--port[= ]|\bport:\s*|\bEXPOSE\s+|\b\w*PORT\s*=\s*)[\"']?(\d{4,5})\b", re.IGNORECASE
 )
+_WORD = re.compile(r"[\w.-]{1,40}")
 _METHODS = ("get", "post", "put", "patch", "delete", "head", "options")
 
 
@@ -148,6 +150,7 @@ class ProjectMap:
     clients: list[str] = field(default_factory=list)  # how they reach the backend
     instructions: list[str] = field(default_factory=list)
     recipes: list[dict[str, Any]] = field(default_factory=list)
+    unread: list[str] = field(default_factory=list)  # files that say more than is known here
     notes: list[str] = field(default_factory=list)  # a local model read these in the code
     #: service -> routes read from its code, when it has no contract
     derived: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
@@ -187,7 +190,7 @@ class ProjectMap:
             b = self.backends()[0]
             at = ", ".join(self.contracts_of(b.id)) or "routes read from its code"
             out["backend"] = f"{b.id} ({b.stack}), {at}"
-        return {k: redact(v) for k, v in out.items()}
+        return {k: redact(one_line(v, 400)) for k, v in out.items()}
 
 
 def _clean(v: Any) -> Any:
@@ -218,6 +221,15 @@ class _Files:
         self.root = root
         names = git(root, "ls-files", "-coz", "--exclude-standard").stdout.split("\0")
         self.names = sorted({n for n in names if n})
+        self.unread: dict[str, str] = {}
+
+    def yaml(self, name: str) -> Any:
+        """The data of a YAML file; ``None`` and a line in ``unread`` when it is not read."""
+        try:
+            return plainyaml.load(self.text(name))
+        except plainyaml.PlainYamlError as exc:
+            self.unread[name] = one_line(str(exc), 200)
+            return None
 
     def below(self, folder: str) -> Iterator[str]:
         head = "" if folder == "." else f"{folder}/"
@@ -282,10 +294,10 @@ def _dependencies(files: _Files, folder: str) -> list[str]:
     except (ValueError, AttributeError, TypeError):
         pass
     try:
-        data = yaml.safe_load(at("pubspec.yaml")) or {}
+        data = files.yaml("pubspec.yaml" if folder == "." else f"{folder}/pubspec.yaml") or {}
         for key in ("dependencies", "dev_dependencies"):
             out += [str(k).lower() for k in data.get(key) or {}]
-    except (yaml.YAMLError, ValueError, AttributeError, TypeError, RecursionError):
+    except (AttributeError, TypeError):
         pass
     out += re.findall(r"^\s*(?:require\s+)?([\w.-]+\.[a-z]+/\S+) v", at("go.mod"), re.MULTILINE)
     try:
@@ -349,12 +361,15 @@ def _contracts(files: _Files, services: list[Found]) -> list[dict[str, Any]]:
     for n in files.names:
         if not (names.search(n) or folder.search(n)) or len(out) >= 20:
             continue
-        text = files.text(n)
         data: Any = None
-        if n.endswith((".yaml", ".yml", ".json")):
+        if n.endswith((".yaml", ".yml")):
+            data = files.yaml(n)
+            if n in files.unread:
+                continue
+        elif n.endswith(".json"):
             try:
-                data = json.loads(text) if n.endswith(".json") else yaml.safe_load(text)
-            except (yaml.YAMLError, ValueError, RecursionError):
+                data = json.loads(files.text(n))
+            except (ValueError, RecursionError):
                 continue
         data = data if isinstance(data, dict) else {}
         routes = data.get("paths")
@@ -370,7 +385,11 @@ def _contracts(files: _Files, services: list[Found]) -> list[dict[str, Any]]:
         parts = data.get("components")
         schemes = (parts if isinstance(parts, dict) else {}).get("securitySchemes")
         auth = [
-            " ".join(str(v[k]) for k in ("type", "scheme", "bearerFormat", "in", "name") if k in v)
+            " ".join(
+                v[k]
+                for k in ("type", "scheme", "bearerFormat", "in", "name")
+                if isinstance(v.get(k), str) and _WORD.fullmatch(v[k])
+            )
             for v in (schemes.values() if isinstance(schemes, dict) else ())
             if isinstance(v, dict)
         ]
@@ -417,14 +436,15 @@ def _compose(files: _Files) -> dict[str, list[int]]:
         if not re.fullmatch(r"(docker-)?compose[\w.-]*\.ya?ml", PurePosixPath(n).name):
             continue
         try:
-            data = yaml.safe_load(files.text(n))
-            rows = dict(data["services"]).items()
-        except (yaml.YAMLError, ValueError, KeyError, TypeError, RecursionError):
+            rows = dict(files.yaml(n)["services"]).items()
+        except (ValueError, KeyError, TypeError):
             continue
         for name, item in rows:
             ports = []
-            for p in (item.get("ports") if isinstance(item, dict) else None) or []:
-                shown = str(p.get("published")) if isinstance(p, dict) else str(p)
+            given = item.get("ports") if isinstance(item, dict) else None
+            for p in given if isinstance(given, list) else ():
+                port = p.get("published") if isinstance(p, dict) else p
+                shown = str(port) if isinstance(port, (str, int)) else ""
                 parts = shown.split("/")[0].split(":")
                 host = parts[-2] if len(parts) > 1 else parts[0]
                 ports += [int(x) for x in re.findall(r"(\d{2,5})(?=\}?$)", host)]
@@ -480,6 +500,7 @@ def inspect_project(root: Path) -> ProjectMap:
         cors=files.grep(backends, _CORS),
         clients=files.grep(clients, _CLIENT),
         instructions=[n for n in own if n in files.names],
+        unread=[f"{n}: {why}" for n, why in files.unread.items()],
     )
 
 

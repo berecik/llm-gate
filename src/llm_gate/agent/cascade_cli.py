@@ -26,6 +26,7 @@ from llm_gate.agent.cascade import (
 from llm_gate.agent.checks import ChecksError
 from llm_gate.agent.headless import SetupError, load_settings
 from llm_gate.agent.procgroup import orderly_stop, signals_held
+from llm_gate.agent.webtext import printable
 from llm_gate.agent.workspace import WorkspaceError, find_root
 from llm_gate.slots import SlotBusy
 
@@ -128,12 +129,18 @@ def _run(
             out.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
         else:
             if result["final"]:
-                out.write(result["final"].rstrip() + "\n")
+                out.write(printable(result["final"].rstrip()) + "\n")
             if result["diff"] and not result["applied"]:
-                out.write("\n" + result["diff"])
+                out.write("\n" + for_terminal(result["diff"], out))
             print_summary(result, sys.stderr, applied or NOT_APPLIED)
         out.flush()
     return int(result["exit_code"])
+
+
+def for_terminal(diff: str, out: TextIO) -> str:
+    """A diff as it is, for a file or a pipe (it can be applied); on a terminal without
+    what would steer it."""
+    return printable(diff) if out.isatty() else diff
 
 
 def usage(message: str, output: str, out: TextIO, *, status: str = "usage") -> int:
@@ -169,9 +176,9 @@ def print_summary(r: dict[str, Any], err: TextIO, diff_note: str = "") -> None:
         f"supervisor call(s); API ${r['cost']['usd']:.4f}\n"
     )
     if r.get("error"):
-        err.write(f"  error: {r['error']}\n")
+        err.write(f"  error: {printable(r['error'])}\n")
     if cut:
-        err.write(f"  chain cut ({cut['kind']}): {cut['why']}\n")
+        err.write(f"  chain cut ({cut['kind']}): {printable(cut['why'])}\n")
     err.writelines(f"  check {c['name']}: {c['status']}\n" for c in r["checks"])
     err.writelines(f"  notice: {n}\n" for n in r["notices"])
     if r["diff"] and diff_note:
@@ -224,6 +231,7 @@ def trace_main(argv: list[str]) -> int:
 __all__ = [
     "cascade_for",
     "cost_main",
+    "for_terminal",
     "print_summary",
     "run_cascade",
     "trace_main",

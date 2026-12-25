@@ -492,6 +492,8 @@ def test_usage_errors(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> Non
         (["code", *at, "--background", "-p", "x", "--worktree"], "does not take --worktree"),
         (["code", *at, "--background", "--ladder", "-p", "x", "--branch", "b"], "--branch"),
         (["do", *at, "--background", "-n", "x"], "no --dry-run"),
+        (["do", *at, "--background", "--remember", "auto", "x"], "takes no --remember"),
+        (["code", *at, "--background", "-p", "x", "--remember", "ask"], "takes no --remember"),
     ):
         assert llm_gate_main(argv) == 2
         assert why in capsys.readouterr().err, argv
@@ -514,6 +516,28 @@ def test_code_background_hands_its_options_on(
     assert task == "x" and set(o) <= set(jobs.OPTIONS)
     assert o["apply_when_green"] and o["plan"] is False and o["wait"] == 5 and o["local_only"]
     assert o["deny"] == ["bash:rm*"] and "enough" in capsys.readouterr().err
+    assert o["no_memory"] is False
+
+
+@pytest.mark.parametrize("ladder", [False, True])
+def test_no_memory_holds_for_a_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ladder: bool
+) -> None:
+    repo, seen = make_repo(tmp_path / "proj"), []
+
+    def start(cwd: Path, task: str, options: dict[str, Any]) -> Job:
+        seen.append(options)
+        raise JobError("enough")
+
+    monkeypatch.setattr(jobs, "start", start)
+    more = ["--ladder"] if ladder else []
+    code_main(["-p", "x", "--background", "--no-memory", *more])
+    llm_gate_main(["do", "-C", str(repo), "--background", "--no-memory", "x"])
+    cli("start", "--no-memory", *more, "x")
+    assert [o["no_memory"] for o in seen] == [True] * 3
+    for no in (True, False):
+        o = {**jobs.OPTIONS, "ladder": ladder, "no_memory": no}
+        assert jobs._run_for(repo, o, 0.0).worker.memory is not no
 
 
 def test_settings_that_cannot_be_meant() -> None:
@@ -578,6 +602,8 @@ def spoken(tmp_path: Path) -> list[dict[str, Any]]:
 
 def test_what_a_notice_says(tmp_path: Path, site: Site) -> None:
     cfg = JobsConfig()
+    (tmp_path / "proj").mkdir()
+    site.agent(tmp_path / "proj")
     assert jobs.announce(fake_job(tmp_path), cfg) == {"status": "dropped", "reason": "disabled"}
     site.notices()
     assert jobs.announce(fake_job(tmp_path, 1), JobsConfig(notify=False))["status"] == "off"
@@ -602,6 +628,53 @@ def test_what_a_notice_says(tmp_path: Path, site: Site) -> None:
     assert len(texts) == 9
     for t in texts:
         assert "secret-plan" not in t and "job/" not in t and "red" not in t
+
+
+def test_a_notice_goes_by_the_class_of_now(
+    tmp_path: Path, site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site.notices()
+
+    def told(n: int, started_as: str, now: str) -> bool:
+        project = tmp_path / f"p{n}"  # the same words twice would be dropped
+        project.mkdir()
+        site.agent(project, now)
+        jobs.announce(fake_job(tmp_path, n, privacy=started_as, project=str(project)), JobsConfig())
+        said = spoken(tmp_path)
+        assert len(said) == n
+        return "secret-plan" in said[-1]["text"]
+
+    assert told(1, "shareable", "shareable")
+    assert not told(2, "shareable", "private")  # marked while the job waited
+    assert not told(3, "private", "shareable")  # the stricter one counts
+    monkeypatch.setattr(jobs, "classify_project", lambda *_a: 1 / 0)
+    assert not told(4, "shareable", "shareable")
+
+
+def test_untracked_files_count_whatever_the_repository_says(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, held = make_repo(tmp_path / "proj"), Held()
+    git(repo, "config", "status.showUntrackedFiles", "no")
+    with model(held, monkeypatch):
+        job = jobs.start(repo, "fix add", {**LOCAL, "apply_when_green": True})
+        assert held.asked.wait(LONG_S)
+        (repo / "notes.txt").write_text("mine\n")
+        held.go.set()
+        job = ended(job)
+    assert job.data["not_applied"] == "the working tree is not clean"
+
+
+def test_what_a_model_wrote_does_not_steer_the_terminal(tmp_path: Path) -> None:
+    nasty = "ok\x1b]0;title\x07 \x1b[2J\x9b1m\u202e zażółć\n"
+    job = fake_job(tmp_path, status="failed", reason=nasty, task=nasty)
+    job.log.write_text(nasty)
+    (job.dir / "result.json").write_text(json.dumps({"final": nasty}))
+    for argv in (["show", job.id], ["log", job.id], ["list", "--all"]):
+        out = cli(*argv)[1]
+        assert "zażółć" in out or argv[0] == "list"
+        assert not {"\x1b", "\x07", "\x9b", "\u202e"} & set(out), argv
+    assert json.loads(cli("log", "--json", job.id)[1])["log"] == nasty
 
 
 def test_every_notice_has_both_languages() -> None:

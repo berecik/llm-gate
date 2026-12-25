@@ -93,6 +93,9 @@ def test_a_strangers_text_is_wrapped_and_cut(tmp_path: Path) -> None:
         ("---\nname: A b\nkind: web\n---\nx", "name must be"),
         ("---\nname: [\n---\nx", "no YAML"),
         ("---\nname: a\nkind: web\n---\n", "says nothing"),
+        ("---\nname: [a]\nkind: web\n---\nx", "name must be"),
+        ("---\nname: a\nkind: {web: 1}\n---\nx", "kind must be"),
+        ("---\nx: &x [a, a]\nname: a\nkind: *x\n---\nx", "alias"),
         ("x" * 40_000, "larger than"),
     ],
 )
@@ -111,6 +114,30 @@ def test_a_link_out_of_its_place_is_not_read(tmp_path: Path) -> None:
     f.symlink_to(other)
     found = rec.load(tmp_path / "p")
     assert found.get("own") is None and found.problems
+
+
+def test_a_linked_environment_is_read_only_inside_the_project(tmp_path: Path) -> None:
+    from test_new_project import git
+
+    package = "lib/python3.12/site-packages/thing/llm_gate_recipes/x.md"
+    p = tmp_path / "p"
+    put(tmp_path / "elsewhere" / package, "outside")
+    p.mkdir()
+    (p / ".venv").symlink_to(tmp_path / "elsewhere")
+    found = rec.load(p)
+    assert found.get("outside") is None
+    (why,) = found.problems
+    assert why.startswith(".venv: ") and "leaves the project" in why
+    (p / ".venv").unlink()
+
+    put(p / ".venv" / package, "own")  # a worktree that has the one of the main checkout
+    (p / ".gitignore").write_text(".venv\n")
+    for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "x"]):
+        git(p, "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args)
+    git(p, "worktree", "add", "-q", str(tmp_path / "wt"))
+    (tmp_path / "wt" / ".venv").symlink_to(p / ".venv")
+    got = rec.load(tmp_path / "wt")
+    assert got.get("own") is not None and not got.problems
 
 
 def test_the_command_line(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

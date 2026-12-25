@@ -304,6 +304,10 @@ def shared_state(project: Path) -> dict[str, str]:
     return out
 
 
+#: Is the working tree as the last commit? The repository's own settings
+#: (``status.showUntrackedFiles=no``, ``diff.ignoreSubmodules``) hide nothing here.
+STATUS = ("status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
+
 _INDEX = "the index (what is staged)"
 _STASHES = "the list of stashes"
 
@@ -469,6 +473,7 @@ class Worktree:
 
 __all__ = [
     "MASKED",
+    "STATUS",
     "Diff",
     "Tracker",
     "WorkspaceError",

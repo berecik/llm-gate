@@ -191,7 +191,7 @@ def main(argv: list[str] | None = None) -> int:
         ]
     ):
         wrong = f"{', '.join(given)} needs --ladder"
-    if (a.ladder or a.cascade) and (a.no_memory or a.remember):
+    if (a.ladder or a.cascade) and (a.no_memory or a.remember) and not a.background:
         wrong = "--no-memory and --remember are not for --cascade and --ladder (memory.workers)"
     if a.no_memory and a.remember:
         wrong = "--no-memory keeps nothing, so it takes no --remember"
@@ -295,7 +295,7 @@ def main(argv: list[str] | None = None) -> int:
 
 def _background(a: argparse.Namespace, task: str | None, wrong: str) -> int:
     """``--background``: the same options, given to ``llm-gate job start``."""
-    from llm_gate.agent.job_cli import begin
+    from llm_gate.agent.job_cli import NO_REMEMBER, begin
 
     other = {
         "--continue": a.cont,
@@ -309,13 +309,15 @@ def _background(a: argparse.Namespace, task: str | None, wrong: str) -> int:
     }
     if given := [k for k, v in other.items() if v]:
         wrong = f"--background does not take {', '.join(given)}"
+    elif a.remember:
+        wrong = NO_REMEMBER
     elif task is None or not task.strip():
         wrong = "--background needs a task (-p TASK)"
     if wrong:
         return _refuse(wrong, a.output)
     same = (
         *("model", "deep_model", "allow", "deny", "max_time", "max_steps", "plan", "ladder"),
-        *("local_only", "fix_baseline", "purpose", "max_usd", "slot"),
+        *("local_only", "fix_baseline", "purpose", "max_usd", "slot", "no_memory"),
     )
     how = {k: getattr(a, k) for k in same}
     how |= {"wait": a.slot_wait, "apply_when_green": a.apply}

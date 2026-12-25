@@ -264,6 +264,30 @@ def test_a_ladder_that_moved_another_branch_fails(tmp_path: Path) -> None:
     assert "refs/heads/n" not in res["error"] and "+a" in res["diff"]
 
 
+@pytest.mark.parametrize("if_good", [False, True])
+def test_changed_rules_leave_no_branch_and_no_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, if_good: bool
+) -> None:
+    repo = make_repo(tmp_path / "proj", GOOD)
+    plain = _Run.conclude
+
+    def conclude(self: _Run) -> Any:
+        said = plain(self)
+        (self.wt.path / ".llm-gate").mkdir(exist_ok=True)
+        (self.wt.path / ".llm-gate" / "permissions.yaml").write_text("allow: {bash: ['*']}\n")
+        return said
+
+    monkeypatch.setattr(_Run, "conclude", conclude)
+    with FakeModel(rules(*AB)) as fake:
+        lad = ladder(fake, repo, tmp_path)
+        lad.branch_if_good = if_good
+        res = go(lad, tmp_path, [task("a")], branch="n")
+    b = res["branch"]
+    assert res["status"] == "failed" and "permissions.yaml" in res["error"]
+    assert not b["written"] and not b["commit"] and "permissions.yaml" in b["error"], b
+    assert git(repo, "branch", "--list", "n") == ""
+
+
 def test_a_secret_looking_file_is_applied_but_not_shown(tmp_path: Path) -> None:
     repo = make_repo(tmp_path / "proj", GOOD)
     with FakeModel(rules(("DO-a", write(".env.example", "KEY=changeme\n")))) as fake:

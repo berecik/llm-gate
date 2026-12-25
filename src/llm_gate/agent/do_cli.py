@@ -687,11 +687,14 @@ def main(
     if a.dry_run and a.allow:
         return refuse("--dry-run changes nothing, so it takes no --allow")
     if a.background:
-        from llm_gate.agent.job_cli import begin
+        from llm_gate.agent.job_cli import NO_REMEMBER, begin
 
         if a.dry_run:
             return refuse("--background takes no --dry-run")
-        given = {k: getattr(a, k) for k in ("model", "allow", "deny", "max_time", "max_steps")}
+        if a.remember:
+            return refuse(NO_REMEMBER)
+        same = ("model", "allow", "deny", "max_time", "max_steps", "no_memory")
+        given = {k: getattr(a, k) for k in same}
         task = sys.stdin.read() if words == ["-"] else " ".join(words)
         how = {**given, "here": a.here}
         return begin(root, task, how, as_json=a.output == "json", out=out, err=err)
@@ -718,6 +721,8 @@ def main(
                 deny=tuple(a.deny),
                 memory="off" if a.no_memory else "on",
                 remember="off" if a.dry_run else a.remember,  # it changes nothing
+                # An answer that a program reads may go anywhere, as that of `code -p`.
+                private_notes=terminal,
             ),
             output=a.output,
             dry_run=a.dry_run,

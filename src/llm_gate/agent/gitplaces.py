@@ -81,36 +81,49 @@ def registered(of: Repository | None, root: Path) -> dict[Path, tuple[Any, ...]]
 
 def main_checkout(at: Path) -> tuple[Path, str]:
     """The folder that ``at`` stands for in the repository's main checkout, when it is in
-    a linked worktree (else ``at`` itself), and the name of the repository's top folder."""
+    a linked worktree **that this repository made** (else ``at`` itself), and the name of
+    the repository's top folder. Whose notes and passages a run gets depends on it, and a
+    folder from elsewhere can bring any ``.git`` file and all that it names."""
     found = repository(at)
     if found is None:
         return at, at.name
     top = found[0]
-    try:
-        if (top / ".git").is_file():
-            common = Path(os.path.realpath(_common(top)))
-            if common.name == ".git":  # else a submodule, or a worktree of a bare repository
-                return common.parent / at.relative_to(top), common.parent.name
-    except (OSError, ValueError):
-        pass
-    return at, top.name
+    if (main := _main_of(top)) is None:
+        return at, top.name
+    return main / at.relative_to(top), main.name
 
 
-def links_back(at: Path) -> bool:
-    """Is ``at`` in a linked worktree that its repository lists? The ``.git`` file of a
-    folder from elsewhere can name any repository; that one's own note about the worktree
-    then does not lead back to the folder."""
-    found = repository(at)
-    if found is None:
-        return False
-    file = found[0] / ".git"
+def _main_of(top: Path) -> Path | None:
+    """The main checkout of the linked worktree ``top``; ``None`` = it is none, or not one
+    that the repository lists. What ``top`` itself says is believed in nothing: its git
+    folder must lie in ``worktrees/`` of the very repository that is the answer, where only
+    git writes, and the note in there must lead back."""
+    file = top / ".git"
     try:
+        if file.is_symlink() or not file.is_file():
+            return None
         word, _, where = file.read_text(encoding="utf-8").strip().partition(": ")
-        own = found[0] / where
-        note = own / (own / "gitdir").read_text(encoding="utf-8").strip()
-        return word == "gitdir" and os.path.samefile(note, file)
+        if word != "gitdir":
+            return None
+        own = Path(os.path.realpath(top / where))
+        common = Path(os.path.realpath(own / _line(own / "commondir")))
+        if common.name != ".git":  # a submodule, or a worktree of a bare repository
+            return None
+        if own.parent != common / "worktrees":
+            return None
+        note = own / _line(own / "gitdir")
+        # By its folder: `.git` itself could be a link to the one of a real worktree.
+        back = note.name == ".git" and os.path.realpath(note.parent) == os.path.realpath(top)
+        return common.parent if back else None
     except (OSError, ValueError):
-        return False
+        return None
+
+
+def _line(note: Path) -> str:
+    text = note.read_text(encoding="utf-8").strip()
+    if not text:
+        raise ValueError(f"{note.name} is empty")
+    return text
 
 
 def _common(top: Path) -> Path:
@@ -125,4 +138,4 @@ def _common(top: Path) -> Path:
     return git / note.read_text(encoding="utf-8").strip() if note.is_file() else git
 
 
-__all__ = ["Repository", "links_back", "main_checkout", "registered", "repository"]
+__all__ = ["Repository", "main_checkout", "registered", "repository"]

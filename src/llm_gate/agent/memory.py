@@ -33,7 +33,7 @@ from typing import Any
 from unicodedata import normalize
 
 from llm_gate import paths
-from llm_gate.agent.gitplaces import links_back, main_checkout, repository
+from llm_gate.agent.gitplaces import main_checkout, repository
 from llm_gate.agent.webtext import neutralise
 from llm_gate.agent.webtools import looks_secret
 from llm_gate.knowledge.secrets import redact
@@ -148,11 +148,7 @@ def scopes_for(folder: Path) -> list[Scope]:
     """The places whose notes count in ``folder``: the system, the project, then the
     folders from the top of the project down to ``folder``, the nearest last."""
     at = Path(os.path.realpath(folder))
-    main, _ = main_checkout(at)
-    # A folder from elsewhere may bring a `.git` file that names a repository here: only a
-    # worktree that the repository itself lists gets that repository's notes.
-    if main != at and links_back(at):
-        at = Path(os.path.realpath(main))
+    at = Path(os.path.realpath(main_checkout(at)[0]))
     found = repository(at)
     if found is None:
         return [Scope("system"), Scope("dir", str(at))]

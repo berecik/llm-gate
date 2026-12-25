@@ -60,6 +60,7 @@ from llm_gate.agent.spec import (
 )
 from llm_gate.agent.toolchain import missing_toolchain
 from llm_gate.agent.topics import INTERVIEWS
+from llm_gate.agent.webtext import printable
 from llm_gate.agent.workspace import WorkspaceError
 
 PRIVATE_COST = (
@@ -90,10 +91,7 @@ class Terminal:
 
     def say(self, text: str = "") -> None:
         # What a model wrote may not move the cursor over what the person approves.
-        clean = "".join(
-            c if c.isprintable() or c in "\n\t" else "\N{REPLACEMENT CHARACTER}" for c in text
-        )
-        self.out.write(clean + "\n")
+        self.out.write(printable(text) + "\n")
         self.out.flush()
 
     def read(self, prompt: str) -> str:
@@ -349,6 +347,10 @@ class NewCommand:
                 self.term.say(f"Answer with one of: {HELP}. Classes: {', '.join(PRIVACY)}.")
                 show = False
 
+    def edit_setup(self, spec: ProjectSpec) -> ProjectSpec:
+        """``edit`` at the question about the setup commands."""
+        return self.edit(spec)
+
     def edit(self, spec: ProjectSpec) -> ProjectSpec:
         editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
         with tempfile.TemporaryDirectory(prefix="llm-gate-new-") as td:
@@ -411,7 +413,7 @@ class NewCommand:
             if word in ("q", "quit", "/quit"):
                 raise Quit
             if word in ("e", "edit"):
-                spec = self.edit(spec)
+                spec = self.edit_setup(spec)
             elif word in ("a", "all") and not problems:
                 return spec, [*already, *(s.command for s in new)]
             elif word in ("o", "one") and not problems:

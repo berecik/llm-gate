@@ -764,6 +764,8 @@ class _Run:
         )
         self.policy = self.base._policy(wt, s)
         self.guarded = self.policy.protected_state()
+        self.rules_changed = ""  # why, at the end (:meth:`finish`)
+        self.change: tuple[str, list[dict[str, str]]] = ("", [])
         try:
             self.checks, self.checks_source = discover(wt.path)
         except ChecksError as exc:
@@ -1097,7 +1099,7 @@ class _Run:
             "not_started": self.not_started,
             "dropped": self.dropped,
         }
-        return self.result("interrupted", "interrupted", why, cut, self.write_branch("interrupted"))
+        return self.finish("interrupted", "interrupted", why, cut)
 
     def settle(self, o: _Outcome) -> None:
         if o.status == "dropped":
@@ -1366,17 +1368,13 @@ class _Run:
                 self.planned_by["why"] = "the checks fail before any work"
                 self.last, self.final_checks = self.before, "fail"
                 error = f"{BASELINE_FAILED}: {failed['why']}"
-                return self.result(
-                    "failed", BASELINE_FAILED, error, failed, self.write_branch("failed")
-                )
+                return self.finish("failed", BASELINE_FAILED, error, failed)
             self.tasks = self.split()
         except GateAway as exc:  # before any task: nothing to do without a local model
             reason, why = "the gate did not answer", str(exc)[:400]
             self.planned_by = {"level": "none", "model": "", "route": "", "why": why}
             gone: dict[str, Any] = {"kind": "gate", "why": why}
-            return self.result(
-                "failed", reason, f"{reason}: {why}", gone, self.write_branch("failed")
-            )
+            return self.finish("failed", reason, f"{reason}: {why}", gone)
         self.trace.write(
             {
                 "type": "split",
@@ -1386,6 +1384,14 @@ class _Run:
         )
         self.run_tasks(self.tasks)
         status, reason, error, cut = self.conclude()
+        return self.finish(status, reason, error, cut)
+
+    def finish(
+        self, status: str, reason: str, error: str, cut: dict[str, Any] | None
+    ) -> LadderResult:
+        """What else can fail the run is looked at before the project gets anything."""
+        self.change = self.wt.diff()
+        self.rules_changed = self.policy.changed_rules(self.guarded)
         return self.result(status, reason, error, cut, self.write_branch(status))
 
     def write_branch(self, status: str) -> dict[str, Any] | None:
@@ -1397,6 +1403,9 @@ class _Run:
         taken = [o for o in self.outcomes if o.tree]
         out = branches.report(name, [o.task.id for o in taken], self.final_checks)
         if not taken:
+            return out
+        if self.rules_changed:
+            out["error"] = f"not written: {self.rules_changed}"
             return out
         withheld = ""
         if self.ladder.branch_if_good:
@@ -1566,15 +1575,15 @@ class _Run:
         cut: dict[str, Any] | None,
         branch: dict[str, Any] | None,
     ) -> LadderResult:
-        diff, files = self.wt.diff()
+        diff, files = self.change
         project_moved: dict[str, str] = {}
         if moved := self.wt.moved(but=str((branch or {}).get("name") or "")):
             project_moved = {"why": moved, "status": status}
             status = status if status == "interrupted" else "failed"
             error = "; ".join(x for x in (error, moved) if x)
-        if changed := self.policy.changed_rules(self.guarded):
+        if self.rules_changed:
             status = status if status == "interrupted" else "failed"
-            error = "; ".join(x for x in (error, changed) if x)
+            error = "; ".join(x for x in (error, self.rules_changed) if x)
         self.notices += self.wt.notices
         results = [r for o in self.outcomes for r in o.results]
         own = [r for r in read(self.trace.path) if r.get("type") == "hop"]

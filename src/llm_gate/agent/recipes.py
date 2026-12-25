@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import json
+import os
 import re
 import secrets
 import sys
@@ -29,11 +30,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TextIO
 
-import yaml
-
+from llm_gate.agent import plainyaml
+from llm_gate.agent.gitplaces import main_checkout
 from llm_gate.agent.headless import ResultParser, wants_json
 from llm_gate.agent.settings import user_permissions_file
 from llm_gate.agent.setup_run import dependency_dirs
+from llm_gate.agent.topics import Topic
 from llm_gate.agent.webtext import neutralise, one_line
 from llm_gate.config import PACKAGE_DEFAULTS
 from llm_gate.knowledge.secrets import is_forbidden, redact
@@ -74,6 +76,16 @@ class Recipe:
     def untrusted(self) -> bool:
         return self.source in UNTRUSTED
 
+    @property
+    def label(self) -> str:
+        """Its name where llm-gate itself speaks to a model: a few plain characters."""
+        return re.sub(r"[^a-z0-9._-]", "", self.name)[:40]
+
+    def asks(self) -> list[Topic]:
+        """What it wants to be talked about."""
+        who = self.label if self.untrusted else ""
+        return [Topic("", t, recipe=who, number=n) for n, t in enumerate(self.topics, 1)]
+
     def row(self) -> dict[str, Any]:
         """How the result of a run names it."""
         keys = {"name": self.name, "kind": self.kind, "source": self.source, "path": self.path}
@@ -85,6 +97,8 @@ class Recipe:
         for title, items in (
             ("Setup commands to propose (the person approves each one)", self.setup),
             ("Test command", (self.test,) if self.test else ()),
+            # llm-gate names those of a stranger by their numbers alone.
+            ("Topics", [f"{t.number}. {t.title}" for t in self.asks() if t.recipe]),
             ("Traps", self.traps),
         ):
             if items:
@@ -111,16 +125,17 @@ def parse(text: str, *, source: str = "shipped", path: str = "") -> Recipe:
     if m is None:
         raise RecipeError("there is no front matter between two lines `---` at the top")
     try:
-        head = yaml.safe_load(m[1])
-    except (yaml.YAMLError, ValueError, RecursionError) as exc:
-        raise RecipeError(f"the front matter is no YAML: {str(exc)[:200]}") from exc
+        head = plainyaml.load(m[1])
+    except plainyaml.PlainYamlError as exc:
+        raise RecipeError(f"the front matter: {exc}") from exc
     if not isinstance(head, Mapping):
         raise RecipeError("the front matter must be a mapping")
-    name = str(head.get("name") or "").strip().lower()
+    name = head.get("name")
+    name = name.strip().lower() if isinstance(name, str) else ""
     if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,60}", name):
         raise RecipeError("name must be short: lower-case letters, digits, '-', '_', '.'")
-    kind = str(head.get("kind") or "")
-    if kind not in KINDS:
+    kind = head.get("kind")
+    if not isinstance(kind, str) or kind not in KINDS:
         raise RecipeError(f"kind must be one of {', '.join(KINDS)}")
     when = head.get("applies_when") or {}
     if not isinstance(when, Mapping):
@@ -199,13 +214,25 @@ def _read(p: Path, inside: Path) -> str:
     return real.read_text(encoding="utf-8")
 
 
-def _places(project: Path | None) -> Iterable[tuple[str, Path, Path]]:
+def _leads_out(project: Path, folder: Path) -> bool:
+    """Is a folder of installed packages a link to somewhere else? The one that stands in a
+    worktree for that of the main checkout is not."""
+    real = Path(os.path.realpath(folder))
+    own = {os.path.realpath(project), os.path.realpath(main_checkout(project)[0])}
+    return not any(real.is_relative_to(x) for x in own)
+
+
+def _places(project: Path | None, problems: list[str]) -> Iterable[tuple[str, Path, Path]]:
     """(source, folder that a file must be in, file)"""
     if project is not None:
         own = project / FOLDER
         yield from (("project", project, p) for p in sorted(own.glob("*.md")))
         for name in dependency_dirs(project):
             base = project / name
+            if _leads_out(project, base):
+                why = "it is a link that leaves the project, so its recipes are not read"
+                problems.append(f"{one_line(name, 200)}: {why}")
+                continue
             globs = (
                 ["lib/python*/site-packages/*/llm_gate_recipes/*.md"]
                 if base.name == ".venv"
@@ -223,7 +250,7 @@ def load(project: Path | None) -> Catalog:
     """Every recipe there is for ``project``. A bad file is a line in ``problems``."""
     out = Catalog()
     counts: dict[str, int] = {}
-    for source, inside, p in _places(project):
+    for source, inside, p in _places(project, out.problems):
         counts[source] = counts.get(source, 0) + 1
         if counts[source] > _MAX_FILES:
             continue

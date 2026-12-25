@@ -90,7 +90,9 @@ For the model and for you alike, with the reason:
 `<state>/agent/memory/`, outside every project (folders 700, files 600): one file per place in
 `places/`, named by a hash of its path, and `index.json`, which says what is what. So nothing
 gets into git, and **a repository cannot bring notes of its own**; a folder that claims to be
-the worktree of another repository gets that one's notes only if the repository lists it.
+the worktree of another repository gets that one's notes only when its git folder lies in the
+`worktrees/` of that very repository and the entry there leads back to the folder. Otherwise it is
+a project of its own.
 
 A place holds 50 notes and 20 000 bytes. When it is full, the least recently used have to go:
 you are asked at a terminal, and the automatic mode drops them by itself. Notes belong to a path. A project
@@ -136,7 +138,12 @@ in `llm-gate code` there are `/memory`, `/remember [LEVEL:] TEXT` and `/forget I
 | `recall.max_notes`, `recall.max_chars` | 12, 1500 | per level, for one run |
 
 `--remember` (any of the three) switches the memory on for a `llm-gate code -p`; its answer
-mostly goes to another program, so it still gets no private notes.
+mostly goes to another program, so it still gets no private notes. `llm-gate do` gets them only
+at a terminal and without `--output json`, for the same reason.
+
+A [job in the background](JOBS.md) keeps no notes: `--background` refuses `--remember`. In a
+repository its workers get notes by `workers`, and `--no-memory` switches that off for the job;
+in another folder a job gets none.
 
 ## 9. What this does not do
 

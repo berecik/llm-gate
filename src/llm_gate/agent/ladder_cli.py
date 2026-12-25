@@ -15,11 +15,12 @@ from typing import Any, TextIO
 
 from llm_gate.agent.allowance import for_caller
 from llm_gate.agent.cascade import CASCADE_EXIT, LocalWorker, apply_diff, config_from, slot_for
-from llm_gate.agent.cascade_cli import with_result
+from llm_gate.agent.cascade_cli import for_terminal, with_result
 from llm_gate.agent.checks import ChecksError
 from llm_gate.agent.headless import RESULT_SCHEMA_VERSION, SetupError, load_settings
 from llm_gate.agent.ladder import LADDER_SCHEMA, Ladder, LadderConfig, Task, read_tasks
 from llm_gate.agent.procgroup import signals_held
+from llm_gate.agent.webtext import printable
 from llm_gate.agent.workspace import WorkspaceError, find_root
 from llm_gate.slots import SlotBusy
 
@@ -136,7 +137,7 @@ def _run(
             out.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
         else:
             if result["diff"] and not result["applied"]:
-                out.write(result["diff"])
+                out.write(for_terminal(result["diff"], out))
             _summary(result, sys.stderr, applied)
         out.flush()
     return int(result["exit_code"])
@@ -174,13 +175,13 @@ def _summary(r: dict[str, Any], err: TextIO, applied: str) -> None:
     )
     for t in r["tasks"]:
         end = (t["chain_end"] or {}).get("level", "-")
-        err.write(f"  task {t['id']}: {t['status']} (level {end}) {t['title']}\n")
+        err.write(f"  task {t['id']}: {t['status']} (level {end}) {printable(t['title'])}\n")
         if t["error"]:
-            err.write(f"    {t['error']}\n")
+            err.write(f"    {printable(t['error'])}\n")
     if r["error"]:
-        err.write(f"  error: {r['error']}\n")
+        err.write(f"  error: {printable(r['error'])}\n")
     if ce["cut"]:
-        err.write(f"  chain cut ({ce['cut']['kind']}): {ce['cut']['why']}\n")
+        err.write(f"  chain cut ({ce['cut']['kind']}): {printable(ce['cut']['why'])}\n")
         for key, what in (("not_started", "not started"), ("dropped", "stopped and dropped")):
             if ids := ce["cut"].get(key):
                 err.write(f"    {what}: {', '.join(ids)}\n")

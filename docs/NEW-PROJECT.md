@@ -474,7 +474,7 @@ tool or a library. The project must be a git repository with a commit and a clea
 | `-p TEXT`, `--spec FILE`, `--spec-only`, `--allow-setup`, `--resume`, `--local-only`, `--repair-tests`, `-m`, `--deep-model`, `--output json` | as for `llm-gate new` |
 | `--interview MODE` | how far the conversation goes (§1) |
 | `--plan-only` | print the map, the specification and the plan; write nothing in the project |
-| `--allow-patches IDS` | approve changes to existing services: ids with commas, or `all` (default: none) |
+| `--allow-patches IDS` | approve changes to existing services: ids with commas, only together with `--spec` (a plan you have seen; `--spec-only` prints one), or `all`: whatever the plan of this run asks for, unseen (default: none) |
 | `--allow KIND:PATTERN` | a permission for this run, for a check of the project that would be refused: `'bash:make verify'` |
 | `--allow-dirty` | start although the tree has changes. The branch begins at the last commit, *without* them |
 | `--branch NAME` | default `add/<module>`; it must not exist |
@@ -487,7 +487,8 @@ There is no `--privacy`: the project's own class counts, found as a cascade find
 contracts, names of the keys in example environment files, ports, compose services, make
 targets, checks, instruction files. Then a local agent that can only read adds how clients
 reach the backend and log in. Values of a `.env` are never in the map. The conversation, the judge and the builders get it, and nobody
-asks you what it answers. It is kept as `.llm-gate/modules/<id>.map.yaml`.
+asks you what it answers. A YAML file with aliases (`*name`) is not read; it is listed under
+`unread` and in the notices. The map is kept as `.llm-gate/modules/<id>.map.yaml`.
 
 **The specification** is like §3, with one `module` in place of `services`:
 
@@ -514,7 +515,9 @@ setup:
   its code, and a file marked `derived` is written. A route whose path is not in the source
   file it names is dropped; request and answer are the model's reading, so look at them.
 * Each **patch** is a change to what exists. You say yes or no to each one, and without
-  anybody to ask all are refused. An `approved` in a file counts for nothing. The plan says what
+  anybody to ask all are refused. An `approved` in a file counts for nothing. When you edit the
+  specification at the question about the setup commands, you are asked again about each patch that is
+  no longer the same. The plan says what
   will not work without it, and the result says `applied`, `not made` (allowed, but not
   needed) or `refused`.
 * Programs that the stack needs and that are not installed are named while you talk, with
@@ -545,10 +548,14 @@ approved.
 
 **Secrets and clients.** Whoever has a web or mobile app can read all of it. So for these
 kinds only keys marked `public` may be in the module. After `judge`, `build` and `accept` the
-module's files are searched for the values of the secret keys of your real `.env` files
+module's files are searched for the values of the secret keys of your real environment files
 (read by code only, never shown to a model; values of eight characters or more), for an
 environment file, and for a `pubspec.yaml` that bundles one. A hit fails the run and names
-the key and the file, not the value.
+the key and the file, not the value. Environment files are those named `.env*` or `*.env`
+anywhere in the project, links included, but not in `.git`, `.venv`, `node_modules`, `vendor`,
+`target` and the like, nor examples. Of an address with a password in it, the password alone is
+searched for as well, whatever the key is called. A value that is as a whole a placeholder (`changeme`,
+`your-secret-key`, `<…>`) is none.
 
 **The result** is the branch. `--output json` prints what §6 lists, with `kind: "add"` and
 besides `branch` (`name`, `base`, `commit`, `files`, `worktree`, `written`), `plan`, `patches`
@@ -570,5 +577,9 @@ changed, or when a file that git ignores is in the way.
   are refused.
 * That a test has `live` in its name does not prove that it starts the service. Read it.
 * No emulator or device is started. A mobile module is tested on this machine only.
-* A secret that is encoded or shorter than eight characters is not found.
+* A secret is not found when it is encoded, split or shorter than eight characters, when its key
+  is not named like one, when it is in another kind of file (`config.yaml`, a key file, a secret
+  store) or runs over several lines, or when the client's file has more than 2 MB. Of an environment file the first
+  300 000 characters count, and of the project the first 20 000 folders; a notice says when
+  that was not all.
 * A project whose files pass a git filter (git-lfs, git-crypt) is refused.

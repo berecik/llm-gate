@@ -363,7 +363,7 @@ class Interview:
     def topics(self) -> list[Topic]:
         spec = self.parse(self.draft)
         kinds = [getattr(spec, "kind", "") or kind_of(f"{s.stack} {s.role}") for s in spec.services]
-        return topics_for(kinds, (t for r in self.recipes for t in r.topics))
+        return topics_for(kinds, (t for r in self.recipes for t in r.asks()))
 
     def open_topics(self, *, core: bool | None = None) -> list[Topic]:
         """What neither the person, nor the project, nor the specification has settled."""
@@ -380,10 +380,10 @@ class Interview:
         if self.settled:
             known = "".join(f"\n- {k}: {v}" for k, v in self.settled.items())
             out += f"The project answers these already, so never ask about them:{known}\n"
-        core = "".join(f"\n- {t.id}: {t.title}" for t in self.open_topics(core=True))
+        core = "".join(f"\n- {t.id}: {t.named}" for t in self.open_topics(core=True))
         out += f"Still open, ask about these first:{core or ' nothing'}"
         if self.mode == "adaptive":
-            later = ", ".join(f"{t.id} ({t.title})" for t in self.open_topics(core=False))
+            later = ", ".join(f"{t.id} ({t.named})" for t in self.open_topics(core=False))
             out += f"\nDo not ask about these yet, llm-gate offers them later: {later}"
         return out
 
@@ -489,12 +489,22 @@ class Interview:
             left = self.open_topics()
             if talking and (rest := [t for t in left if t.id not in chosen_ids]):
                 self._decide(rest)
-        self._assume(f"Not discussed, decided by the model: {t.title}" for t in left)
+        # Judge and builders read this as the person's specification: no stranger's words.
+        undecided = [
+            f"A topic of the recipe {t.recipe} was not discussed"
+            if t.recipe
+            else f"Not discussed, decided by the model: {t.title}"
+            for t in left
+        ]
+        self._assume(dict.fromkeys(undecided))
 
     def _offer(self, left: list[Topic]) -> tuple[list[Topic], str]:
         """(the topics to go through, what the person said besides)"""
         many = f"There are {len(left)} more things" if len(left) > 1 else "There is one more thing"
-        listed = "".join(f"\n  {n}. {t.title}" for n, t in enumerate(left, 1))
+        listed = "".join(
+            f"\n  {n}. {t.title}" + (f" (the recipe {t.recipe} asks this)" if t.recipe else "")
+            for n, t in enumerate(left, 1)
+        )
         text = f"{many} a careful build would settle:{listed}\nGo through them? [yes | pick | no]"
         for _ in range(3):
             answer = self.ask(text, [])
@@ -580,7 +590,7 @@ class Interview:
 
 
 def _listed(topics: Iterable[Topic]) -> str:
-    return "\n".join(f"- {t.id}: {t.title}" for t in topics)
+    return "\n".join(f"- {t.id}: {t.named}" for t in topics)
 
 
 __all__ = [

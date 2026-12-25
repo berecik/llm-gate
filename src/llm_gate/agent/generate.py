@@ -43,7 +43,7 @@ from typing import Any
 
 import yaml
 
-from llm_gate.agent import privacy_registry
+from llm_gate.agent import plainyaml, privacy_registry
 from llm_gate.agent import recipes as rec
 from llm_gate.agent.artifacts import (
     MANIFESTS,
@@ -721,7 +721,7 @@ def _meaning(name: str, text: str) -> Any:
     if suffix in (".py", ".pyi"):
         return _python_meaning(text)
     if suffix in (".yaml", ".yml", ".json"):
-        return repr(list(yaml.safe_load_all(text)))
+        return repr(plainyaml.load_all(text))  # no aliases: they would be expanded
     # Any other language: its tokens, without what formatters add and drop.
     tokens = (t for t in _TOKEN.findall(text) if t not in (",", ";", "(", ")"))
     return [
