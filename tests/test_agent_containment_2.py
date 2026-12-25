@@ -686,3 +686,30 @@ def test_a_named_secret_is_refused_after_a_change(repo: Path) -> None:
     """Ignored now, and named: what the line changed first does not make it a question."""
     d = policy(repo).check_bash("echo x > n.txt && git add .env")
     assert d.verdict == "deny" and "history" in d.reason
+
+
+@pytest.mark.parametrize(
+    ("line", "runs"),
+    [
+        ("jq . a.json", True),
+        ("jq -r '.items[] | .env' a.json", True),
+        ("jq -n 'env'", False),
+        ("jq -n '$ENV.HOME'", False),
+        ('jq -n \'import "x" as $x {search:"/tmp"}; $x\'', False),
+        ("jq -n 'include \"b\"; 1'", False),
+        ("jq -f prog.jq a.json", False),
+        ("jq -nL. '1'", False),
+        ("git --no-pager log -1", True),
+        ("git --bare diff HEAD~1 HEAD", False),
+        ("git --bare log -p", False),
+        ("git --attr-source=HEAD diff", False),
+    ],
+)
+def test_a_program_of_jq_and_a_bare_git_reach_no_further(
+    repo: Path, tmp_path: Path, line: str, runs: bool
+) -> None:
+    # A third review: `git --bare` at the root took the project folder itself for a
+    # repository, with a `config` that the write tool may make; a jq program loads
+    # modules from any folder and prints the environment.
+    policy = Policy.load(repo, first.RULES, tmp_path / "none.yaml")
+    assert policy.check_bash(line).allowed is runs, line

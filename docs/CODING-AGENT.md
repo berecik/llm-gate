@@ -326,7 +326,8 @@ also a shortened one, asks. So do words that are known only when the shell runs
   `commondir`) is a repository as well, and its `config` names programs. Such a folder
   counts as another repository, and git gets `safe.bareRepository=explicit` in the
   environment of every command, so a program does not walk into one either. The file
-  tools may make one: any program could, and git does not use it. In submodules and
+  tools may make one: any program could, and git does not use it; `git --bare`, which
+  would make git use the folder it stands in, asks. In submodules and
   worktrees that the project had at the start, commands that only read run.
 * **The rules' own files are compared** before and after a git command that can change files
   nobody named. If `.llm-gate/` or a file that a write rule denies is different then
@@ -423,7 +424,8 @@ run the agent in it: an allowed test runner runs the repository's code.
 * inspection: `ls`, `pwd`, `cat`, `head`, `tail`, `wc`, `file`, `stat`, `du`,
   `tree`, `echo`, `which`, `grep`/`egrep`/`fgrep`, `rg`, `diff`, `cmp`,
   `sort`, `uniq`, `cut`, `tr`, `basename`, `dirname`, `realpath`, `date`,
-  `true`, `false`, `find`, `jq`;
+  `true`, `false`, `find`, `jq` (a jq program that loads modules or reads the environment
+  asks, as does one from a file);
 * git, read-only: `git status`, `diff`, `log`, `show`, `blame`, `ls-files`,
   `rev-parse`, `grep`, `branch` (listing), `stash list`, `remote -v`, `worktree list`,
   `remote get-url`, `config NAME`, `describe`, `shortlog`, `reflog`, `merge-base`,
@@ -761,6 +763,10 @@ the MCP tools `local_generate`, `local_fix` and `local_prepare` (off until
   model server is started with.
 * Outside a git repository, files changed by commands (not by the tools) are
   not in the diff.
+* The instruction files (`AGENTS.md`, `CLAUDE.md`) are ordinary project files: the agent
+  may edit them, the change is in the diff, and the next run reads them. They are not
+  among the files that are compared over a run (§3); review such a change as you would
+  review a change to the rules.
 * The command reader is conservative by design: perfectly good shell that it
   cannot read (loops, here-documents) asks. Put such work into a script and
   allow the script.

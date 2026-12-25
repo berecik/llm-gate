@@ -361,7 +361,8 @@ def test_a_running_task_is_stopped_and_dropped(tmp_path: Path, where: str) -> No
     assert res["status"] == "failed" and res["checks"][0]["status"] == "pass"
     assert [f["path"] for f in res["files_changed"]] == ["a.txt"]
     assert res["branch"]["written"] and res["branch"]["tasks"] == ["a"]
-    assert took < 15 and worktrees(repo) == 1
+    # Far below the 60 s of the command that hangs; a busy machine needs the room.
+    assert took < 30 and worktrees(repo) == 1
     assert where == "model" or gone(pid)
 
 

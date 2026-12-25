@@ -550,7 +550,6 @@ def test_only_tracked_files_count(repo: Path) -> None:
         "env GIT_WORK_TREE=x git diff",
         "export GIT_DIR=x; git diff",
         "GIT_DIR=x sh -c 'git diff'",
-        "git --bare diff",
         "git add -f .env && git diff --cached",
         "git add -f . ; git diff --cached",
         "git rm --cached .env; git diff HEAD",
@@ -570,6 +569,14 @@ def test_when_the_index_does_not_tell(repo: Path, cmd: str) -> None:
     pol.grant("bash", "export")
     d = pol.check_bash(cmd)
     assert d.verdict == "ask" and "server.key" in d.reason, d.reason
+
+
+def test_a_bare_git_asks_whatever_is_granted(repo: Path) -> None:
+    # It would use the folder it stands in as the repository, with a `config` of its own.
+    pol = policy(repo)
+    pol.grant("bash", "git")
+    d = pol.check_bash("git --bare diff")
+    assert d.verdict == "ask" and "--bare" in d.reason, d.reason
 
 
 def test_the_index_named_by_the_environment(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:

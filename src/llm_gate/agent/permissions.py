@@ -208,6 +208,8 @@ GUARDS: dict[str, tuple[str, ...]] = {
     "git rev-list": ("--output",),
     # They print the lines of a file as names, dates or patterns.
     "date": ("-s", "--set", "-f", "--file"),
+    # A program from a file, which may load modules from any folder.
+    "jq": ("-f", "--from-file", "-L", "--library-path"),
     "file": ("-f", "--files-from", "-m", "--magic-file", "-C", "--compile"),
 }
 # Options with which a command goes through links to other folders, whose names are then
@@ -320,8 +322,17 @@ _MAX_VALUES = 64
 _MAX_VALUE = 4096  # characters of one value
 _SETS_VARS = frozenset({"export", "declare", "typeset", "readonly", "local"})
 # git options before the subcommand.
-_GIT_FLAGS = frozenset({"--no-pager", "-P", "-p", "--paginate", "--no-optional-locks", "--bare"})
-_GIT_UNSAFE = ("-c", "--exec-path", "--git-dir", "--work-tree", "--namespace", "--config-env")
+_GIT_FLAGS = frozenset({"--no-pager", "-P", "-p", "--paginate", "--no-optional-locks"})
+# --bare makes the folder git stands in its repository, with a `config` of that folder.
+_GIT_UNSAFE = (
+    *("-c", "--exec-path", "--git-dir", "--work-tree", "--namespace", "--config-env"),
+    *("--bare", "--attr-source"),
+)
+# A jq program reads more than the files of its words: modules from any folder, the
+# environment, the name of its input.
+_JQ_REACHES = re.compile(
+    r"\b(?:import|include|input_filename|get_search_list)\b|(?<![.\w])env\b|\$ENV|\$__"
+)
 
 
 @dataclass(slots=True)
@@ -2223,6 +2234,8 @@ def _guarded(argv: list[str]) -> bool:
     if argv[:2] == ["git", "reflog"] and argv[2:] and argv[2] not in plain and argv[2][:1] != "-":
         return True
     if argv[0] == "uniq" and _uniq_writes(argv[1:]):
+        return True
+    if argv[0] == "jq" and any(_JQ_REACHES.search(a) for a in argv[1:]):
         return True
     keys = [argv[0]]
     if len(argv) > 1:
