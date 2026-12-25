@@ -11,6 +11,8 @@ The stages are those of a new project (:mod:`.generate`). What differs:
   own checks run beside it at every step and must stay green.
 * Everything outside the module's folder is closed to the agents, but for the files of
   patches that the person approved, one by one.
+* A generator that the person approved writes the folders it owns (:mod:`.owned`): no agent
+  may write there, and it may write nowhere else.
 * Files that all share (the Makefile, the example environment, README, AGENTS.md) are
   changed by code, not by a model: one marked section each.
 """
@@ -23,8 +25,9 @@ import re
 import secrets
 import shutil
 import subprocess
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field, replace
+from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import unquote
@@ -32,9 +35,9 @@ from urllib.parse import unquote
 import yaml
 
 from llm_gate import paths
-from llm_gate.agent import privacy_registry
+from llm_gate.agent import owned, privacy_registry
 from llm_gate.agent.branches import check_branch, identity
-from llm_gate.agent.cascade import classify_project, cloud_allowed
+from llm_gate.agent.cascade import LocalWorker, classify_project, cloud_allowed
 from llm_gate.agent.checks import _MAKE_TARGET, CHECKS_FILE, Check, _from_file, discover
 from llm_gate.agent.generate import (
     _IF_WRONG,
@@ -50,6 +53,9 @@ from llm_gate.agent.generate import (
     installed,
     judge_gate,
     leftovers,
+    read_state,
+    stage_commit,
+    stages_done,
     state_file,
     write_state,
 )
@@ -66,16 +72,27 @@ from llm_gate.agent.modulespec import (
 from llm_gate.agent.permissions import Policy
 from llm_gate.agent.projectmap import ProjectMap, env_key, is_example_env
 from llm_gate.agent.settings import parse_env, user_permissions_file
-from llm_gate.agent.setup_run import dependency_dirs, drop_nested_repos, stale_sources
+from llm_gate.agent.setup_run import (
+    SetupResult,
+    dependency_dirs,
+    drop_nested_repos,
+    run_setup,
+    run_step,
+    stale_sources,
+)
+from llm_gate.agent.spec import SetupStep
+from llm_gate.agent.treeguard import Guard, blobs, entries, is_folder, put, scan, unreadable
 from llm_gate.agent.workspace import (
     STATUS,
     WorkspaceError,
     Worktree,
     git,
+    nested_repositories,
     shared_state,
     snapshot,
     tree_diff,
 )
+from llm_gate.knowledge.secrets import TOKEN_PATTERNS
 
 #: Of the rules of a new project those that only look; no target of the owner's Makefile.
 _LOOKING = tuple(r for r in PROJECT_RULES if r.startswith("python "))
@@ -97,6 +114,10 @@ _NOT_OURS = (".git", ".hg", ".svn", ".jj", ".venv", "venv", "node_modules", ".da
 )
 _MAX_ENV = 300_000  # characters
 _MAX_FOLDERS = 20_000
+#: In the commit of what a generator wrote: which one.
+_GENERATOR_TRAILER = "llm-gate-generator"
+#: In a commit that takes back all that a generator wrote before it.
+_UNDONE_TRAILER = "llm-gate-takes-back"
 
 
 # -- marked sections -------------------------------------------------------------------------
@@ -272,6 +293,18 @@ def _state(root: Path) -> dict[str, Any]:
         return {}
 
 
+def _is_run_of(key: str, gid: str) -> bool:
+    """Is this mark of a command that has run (see :meth:`AddGenerator.run_trees`) one of the
+    generator ``gid``?"""
+    head, _, row = key.partition(": ")
+    if not head.startswith("generator "):
+        return False
+    try:
+        return bool(json.loads(row)["id"] == gid)
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
 @dataclass
 class AddGenerator(Generator):
     """Builds ``spec`` into ``project`` on ``branch``. ``root`` is set by :meth:`open`."""
@@ -281,6 +314,10 @@ class AddGenerator(Generator):
     map: ProjectMap = field(default_factory=ProjectMap)
     allow: tuple[str, ...] = ()  # rules for this run, as of --allow
     resume: bool = False
+    #: Runs a generator or its check; ``network`` and ``ro`` as for :func:`.run_step`.
+    tree_runner: Callable[..., SetupResult] = run_step
+    #: The recipes that the model which wrote the plan was given (:meth:`.Recipe.row`).
+    recipes_given: list[dict[str, Any]] = field(default_factory=list)
 
     kind = "add"
     not_yours = "the change touched files that are not the module's"
@@ -297,6 +334,12 @@ class AddGenerator(Generator):
         self.before: dict[str, str] = {}
         self.shared: list[str] = []  # files of all that got a marked section
         self.values: dict[str, str] = {}
+        self.runs: list[dict[str, Any]] = []  # of the generators, also in earlier runs
+        self.current: dict[str, bool] = {}  # what their checks said last
+        #: Since the last commit of a stage: files that llm-gate itself wrote, and the
+        #: generators that ran.
+        self.own_writes: set[str] = set()
+        self.wrote: set[str] = set()
 
     # -- the branch ----------------------------------------------------------------------
     def open(self) -> None:
@@ -312,7 +355,13 @@ class AddGenerator(Generator):
             if kept is None:
                 raise SetupError(f"no run on the branch {self.branch!r} is kept")
             self.root = kept
-            self.save({"patches": [p.id for p in self.module.patches if p.approved]})
+            state = _state(kept)
+            self.base = str(state["base"])
+            self.runs = list(state.get("generator_runs") or [])
+            self.recover()
+            self.drop_generated(state.get("generators") or [])
+            self.save(self.decisions())
+            self.commit_spec()
         else:
             check_branch(self.project, self.branch, False)
             base = paths.state_root() / "agent" / "worktrees"
@@ -326,10 +375,11 @@ class AddGenerator(Generator):
             state = {
                 "base": head,
                 "project": str(self.project),
-                "patches": [p.id for p in self.module.patches if p.approved],
+                **self.decisions(),
             }
             self.save(state)
         state = _state(self.root)
+        self.runs = list(state.get("generator_runs") or [])
         self.base = str(state["base"])
         rows: Any = state.get("checks") or []
         self.existing = [Check(**row) for row in rows]
@@ -338,6 +388,27 @@ class AddGenerator(Generator):
             if here.parent.is_dir() and not here.exists() and not here.is_symlink():
                 here.symlink_to(self.project / d, target_is_directory=True)
         self.values = secret_values(self.project, self.map.secret_keys(), self.notices)
+
+    def commit_spec(self) -> None:
+        """The person may have changed the specification of a kept run: that is no change of
+        the stage that goes on."""
+        name = spec_file(self.module.id)
+        git(self.root, "read-tree", "HEAD")
+        git(self.root, "add", "-f", "--", name)
+        if git(self.root, "diff", "--cached", "--quiet", check=False).returncode == 0:
+            return
+        message = f"llm-gate add {self.module.id}: the specification was changed"
+        args = ("commit", "--no-gpg-sign", "-q", "-m", message)
+        git(self.root, *args, env=identity(self.project, "add"))
+
+    def decisions(self) -> dict[str, Any]:
+        """The person's word, for a run that goes on with this one."""
+        return {
+            "patches": [asdict(p) for p in self.module.patches],
+            "generators": [asdict(g) for g in self.module.generators],
+            "path": self.module.path,
+            "recipes_given": self.recipes_given,
+        }
 
     def save(self, state: Mapping[str, Any]) -> None:
         p = _state_path(self.root)
@@ -408,7 +479,8 @@ class AddGenerator(Generator):
 
     def commit(self, name: str) -> str:
         """Everything but the linked folders of installed packages; what is in
-        ``.llm-gate/`` also where the project ignores that folder."""
+        ``.llm-gate/`` also where the project ignores that folder. A file that the stage
+        may not change fails it, however it came there."""
         links = [d for d in self.links if (self.root / d).is_symlink()]
         own = [n for n in (MODULES, CHECKS_FILE) if (self.root / n).exists()]
         if own:
@@ -416,11 +488,40 @@ class AddGenerator(Generator):
             tree = git(self.root, "write-tree").stdout.strip()
         else:
             tree = "HEAD"
-        git(self.root, "read-tree", snapshot(self.root, exclude=links, base=tree))
+        tree = snapshot(self.root, exclude=links, base=tree)
+        if other := self.not_of_stage(name, self.changes("HEAD", tree)):
+            raise StageError(
+                f"the stage {name} would commit files that it may not change: "
+                f"{', '.join(other[:5])}. Look at them in {self.root}, and take them back there "
+                "before --resume"
+            )
+        git(self.root, "read-tree", tree)
+        self.own_writes, self.wrote = set(), set()
         message = f"llm-gate add {self.module.id}: {name}\n\n{_TRAILER}: {name}"
         args = ("commit", "--no-gpg-sign", "--allow-empty", "-q", "-m", message)
         git(self.root, *args, env=identity(self.project, "add"))
         return git(self.root, "rev-parse", "--short", "HEAD").stdout.strip()
+
+    def not_of_stage(self, stage: str, names: Iterable[str]) -> list[str]:
+        """Those of these files that ``stage`` may not change. A look of its own at what is
+        about to be committed, whatever the stage itself looked at before."""
+        m = self.module
+        may = {f"{m.path}/", *self.own_writes}
+        if stage == "init":
+            may = {spec_file(m.id), map_file(m.id)}
+            may |= {c.path for c in m.contracts if m.derived and c.provider != m.id}
+        elif stage == "judge":
+            may |= set(self.judge_opened())
+        elif stage in ("build", "accept"):
+            may |= set(self.build_opened())
+        ran = [g for g in m.generators if g.approved and g.id in self.wrote]
+        folders = [o.rstrip("/") for o in may]
+        return [
+            n
+            for n in names
+            if not any(n == o or n.startswith(f"{o}/") for o in folders)
+            and not any(g.owner_of(n) for g in ran)
+        ]
 
     def result(self, error: str) -> GenerateResult:
         res = super().result(error)
@@ -439,6 +540,8 @@ class AddGenerator(Generator):
                 },
                 "plan": self.module.as_dict(),
                 "patches": [self.patch_row(p, changed) for p in self.module.patches],
+                "generators": [self.generator_row(g) for g in self.module.generators],
+                "recipes_given": self.recipes_given,
                 "shared": self.shared,
                 "map": self.map.as_dict(),
                 "applied": False,
@@ -453,14 +556,40 @@ class AddGenerator(Generator):
         row = {k: v for k, v in asdict(p).items() if k != "approved"}
         return {**row, "status": status}
 
+    def generator_row(self, g: owned.TreeGenerator) -> dict[str, Any]:
+        runs = [
+            {k: v for k, v in r.items() if k != "generator"}
+            for r in self.runs
+            if r["generator"] == g.id
+        ]
+        return {
+            **g.row(),
+            "status": g.status,
+            "runs": runs,
+            "files_changed": sum(r["files"] for r in runs if r["status"] == "ok"),
+            "current": self.current.get(g.id),
+        }
+
     # -- what belongs to whom ------------------------------------------------------------
+    def owners(self) -> Mapping[str, str]:
+        return owned.owners(self.module.generators)
+
+    def ruled(self) -> LocalWorker:
+        """No agent of any stage writes in an owned folder. This is the early refusal; the
+        change itself is looked at in :meth:`outside`."""
+        worker = super().ruled()
+        if not isinstance(worker, LocalWorker):
+            return worker
+        return replace(worker, deny=(*worker.deny, *(f"write:{o}" for o in self.owners())))
+
     def protected(self) -> tuple[str, ...]:
         base = git(self.root, "ls-tree", "-r", "-z", "--name-only", self.base).stdout.split("\0")
         opened = self.build_opened()
         closed = closed_paths([n for n in base if n], opened)
         more = [c.path for c in self.module.contracts if c.path not in opened]
         locks = [p for p in super().protected() if p.startswith("**/")]
-        return tuple(dict.fromkeys(("acceptance/**", ".llm-gate/**", *closed, *more, *locks)))
+        own = ("acceptance/**", ".llm-gate/**", *self.owners())
+        return tuple(dict.fromkeys((*own, *closed, *more, *locks)))
 
     def build_opened(self) -> list[str]:
         return [f"{self.module.path}/", *(f for p in self.approved_patches() for f in p.files)]
@@ -480,18 +609,415 @@ class AddGenerator(Generator):
     def outside(self, files: Iterable[Mapping[str, str]]) -> list[str]:
         """What this stage may not change, however it was changed."""
         opened = [o.rstrip("/") for o in self.opened]
+        names = [f["path"] for f in files]
+        generated = {n: w for n in names if (w := self.owner_note(n))}
+        self.not_yours = "; ".join([type(self).not_yours, *dict.fromkeys(generated.values())])
         return [
-            f["path"]
-            for f in files
-            if not any(f["path"] == o or f["path"].startswith(f"{o}/") for o in opened)
+            n
+            for n in names
+            if n in generated or not any(n == o or n.startswith(f"{o}/") for o in opened)
         ]
+
+    def owner_note(self, name: str) -> str:
+        """Who writes the file ``name`` instead of an agent; ``""`` = no generator."""
+        return next(
+            (w for o, w in self.owners().items() if name.startswith(o.removesuffix("**"))), ""
+        )
 
     def take(self, res: dict[str, Any]) -> None:
         if other := self.outside(res["files_changed"]):
+            notes = "".join(f"; {w}" for w in dict.fromkeys(map(self.owner_note, other)) if w)
             raise StageError(
-                f"a change of files that this stage may not touch: {', '.join(other[:5])}"
+                f"a change of files that this stage may not touch: {', '.join(other[:5])}{notes}"
             )
         super().take(res)
+        if res["compiled"]:  # named in the project's .gitignore
+            self.own_writes.add(".gitignore")
+        if self.stages[-1].name in ("build", "accept"):  # a build round has ended
+            self.run_trees("after_build")
+
+    # -- commands that own folders -------------------------------------------------------
+    def need_word(self, *when: str) -> None:
+        """A generator that nobody said yes or no to stops the first stage that needs it.
+        One that the person refused is left out."""
+        for g in self.module.generators:
+            if g.approved is None and set(when) & set(g.when):
+                raise StageError(
+                    f"the generator {g.id} needs your approval and nobody gave it: "
+                    f"`{g.command}`, which may rewrite everything in {g.folders}. Approve it with "
+                    "--allow-generators, or answer the question"
+                )
+
+    def tree_step(
+        self, g: owned.TreeGenerator, step: SetupStep, *, network: bool, after_agents: bool
+    ) -> SetupResult:
+        """One of its command lines, as a setup command runs; what the project has
+        installed can be read, for a generator that is part of it. Only through the links
+        that :meth:`open` made: an agent may have made another one, to anywhere.
+        ``after_agents``: see :func:`.run_step`."""
+        links = [d for d in self.links if (self.root / d).is_symlink()]
+        ours = [d for d in links if os.readlink(self.root / d) == str(self.project / d)]
+        ro = [(self.root / d).resolve() for d in ours]
+        (r,) = run_setup(
+            [step],
+            self.root,
+            self.cfg.setup,
+            approved=[s.command for s in g.steps()] if g.approved else [],
+            base=self.settings.permissions,
+            user_file=user_permissions_file(),
+            deadline=self.deadline,
+            runner=partial(self.tree_runner, network=network, ro=ro, after_agents=after_agents),
+        )
+        return r
+
+    def run_trees(self, when: str) -> None:
+        """Every approved generator of this moment, in order. In the setup each runs once,
+        also when the stage is resumed."""
+        for g in self.module.generators:
+            if not g.approved or when not in g.when:
+                continue
+            key = f"generator {when}: {json.dumps(g.row(), sort_keys=True)}"
+            if when == "after_build":
+                self.run_tree(g, when)
+            elif key not in read_state(self.root)["ran"]:
+                self.run_tree(g, when)
+                state = read_state(self.root)
+                write_state(self.root, {**state, "ran": [*state["ran"], key]})
+
+    def run_tree(self, g: owned.TreeGenerator, when: str) -> None:
+        """Run it, look where it wrote, and commit that. A change anywhere else, also one that
+        git does not show, or a run that fails, is taken back whole and fails the stage."""
+        for o in g.owns:
+            if why := owned.place_problem(self.root, o, self.rules()):
+                raise StageError(f"the generator {g.id} may not own {o}: it {why}")
+        self.say(f"      generator {g.id} …")
+        row: dict[str, Any] = {"generator": g.id, "when": when, "status": "failed", "seconds": 0.0}
+        row.update({"files": 0, "commit": ""})
+        guard = self.guard(f"the generator {g.id}", [*g.owns, self.module.path])
+        try:
+            self.ran_tree(g, when, guard, row)
+        except BaseException as exc:
+            row.update({"status": "failed" if row["status"] == "ok" else row["status"]})
+            row.update({"files": 0, "commit": ""})
+            more = self.take_back(guard)
+            if more and isinstance(exc, Exception):
+                raise StageError(f"{exc}{more}") from exc
+            raise
+        finally:
+            self.runs.append(row)
+            self.save({"generator_runs": self.runs})
+        self.wrote.add(g.id)
+        guard.clear()
+
+    def ran_tree(
+        self, g: owned.TreeGenerator, when: str, guard: Guard, row: dict[str, Any]
+    ) -> None:
+        links = [d for d in self.links if (self.root / d).is_symlink()]
+        nested = set(nested_repositories(self.root, guard.before, links))
+        late = when == "after_build"
+        r = self.tree_step(g, g.step(), network=g.network or not late, after_agents=late)
+        row.update({"status": r.status, "seconds": r.seconds})
+        now, wrong = scan(self.root), []
+        if r.status != "ok":
+            if r.status == "refused":
+                call = {"tool": "generator", "target": r.command, "reason": r.output}
+                self.refuse(self.stages[-1], call)
+            wrong.append(
+                f"the generator {g.id}, `{r.command}` in {r.cwd}: {r.status}\n{r.output[-2000:]}"
+            )
+
+        def bad(what: str, names: list[str]) -> None:
+            if names:
+                row["status"] = "wrote elsewhere"
+                wrong.append(
+                    f"the generator {g.id} {what}: {', '.join(names[:5])}. All that it did was "
+                    "thrown away"
+                )
+
+        bad(
+            f"changed files outside its folders ({g.folders}) and {self.module.path}/",
+            guard.foreign(now, [g.cwd]),
+        )
+        if wrong:
+            raise StageError("\n".join(wrong))
+        closed = [n for n in guard.changed(now) if n in now and unreadable(now[n])]
+        bad("left what cannot be read, or is neither file nor folder", closed)
+        if not wrong:
+            for n in sorted(set(nested_repositories(self.root, guard.before, links)) - nested):
+                self.drop_repository(n)
+                self.notices.append(f"the generator {g.id} started a repository in {n}: removed")
+            if not late:
+                self.ignore()
+            now = scan(self.root)
+        files = [n for n in guard.changed(now) if n in now and not is_folder(now[n])]
+        mine = [n for n in files if g.owner_of(n)]
+        bad("wrote files for secrets", [n for n in mine if owned.new_secret(n)])
+        if wrong:
+            raise StageError("\n".join(wrong))
+        after = snapshot(self.root, exclude=links, base=guard.before)
+        changes = self.changes(guard.before, after)
+        bad("changed files that are not its own", [n for n in changes if not guard.may_write(n)])
+        bad("wrote a secret", self.secrets_in(guard.before, after, guard.inside))
+        if wrong:
+            raise StageError("\n".join(wrong))
+        row["files"] = len(changes)
+        row["commit"] = self.commit_tree(g, changes) if changes else ""
+        known = {*entries(self.root, guard.before), *entries(self.root, after)}
+        if unseen := [n for n in mine if n not in known]:
+            more = f" and {len(unseen) - 5} more" if len(unseen) > 5 else ""
+            note = (
+                f"git ignores what the generator {g.id} wrote in {', '.join(unseen[:5])}{more}: it "
+                "is not committed, and not there for the agents"
+            )
+            self.notices += [note] if note not in self.notices else []
+
+    def drop_repository(self, name: str) -> None:
+        for p in (self.root / name).iterdir():
+            if p.name.casefold() == ".git":
+                shutil.rmtree(p) if p.is_dir() and not p.is_symlink() else p.unlink()
+
+    # -- the way back --------------------------------------------------------------------
+    def guard_folder(self) -> Path:
+        return state_file(self.root).with_name("guard")
+
+    def guard(self, what: str, inside: list[str], **extra: Any) -> Guard:
+        """The worktree as it is before ``what`` runs. It is written down first, so that a run
+        which is killed in the middle can be taken back by the next one."""
+        links = [d for d in self.links if (self.root / d).is_symlink()]
+        before = snapshot(self.root, exclude=links)
+        return Guard.start(self.root, self.guard_folder(), what, before, inside, extra)
+
+    def take_back(self, guard: Guard, skip: Iterable[str] = ()) -> str:
+        """Put everything back; ``""``, or what is not as it was, as the end of a message.
+        While a file outside is not, the guard stays, and no run goes on."""
+        try:
+            lost = guard.restore(skip)
+            if "ran" in guard.extra:
+                write_state(self.root, {**read_state(self.root), "ran": guard.extra["ran"]})
+        except (OSError, ValueError, WorkspaceError, subprocess.SubprocessError) as exc:
+            return f"\nNot all of it could be taken back: {exc}. --resume tries that again first"
+        inside = [n for n in lost if guard.may_write(n)]
+        if inside:
+            self.notices.append(
+                f"files that git ignores, changed or deleted by {guard.what}, could not be put "
+                f"back: {', '.join(inside[:5])}"
+            )
+        outside = [n for n in lost if n not in inside]
+        if there := [n for n in outside if os.path.lexists(self.root / n)]:
+            return (
+                "\ngit does not have these files and llm-gate had no copy, so they are as "
+                f"{guard.what} left them: {', '.join(there[:5])}. Delete them in {self.root} before "
+                "--resume"
+            )
+        guard.clear()
+        if outside:
+            return f"\nThese files, which git ignores, are gone: {', '.join(outside[:5])}"
+        return ""
+
+    def recover(self) -> None:
+        """Take back what a command did whose run was killed. Nothing of it is taken over."""
+        guard = Guard.left(self.root, self.guard_folder())
+        if guard is None:
+            return
+        self.say(f"The last run was stopped while {guard.what} ran: what it did is taken back.")
+        head = git(self.root, "rev-parse", "HEAD").stdout.strip()
+        # The person may have changed the specification since.
+        more = self.take_back(guard, skip=[spec_file(self.module.id)])
+        if (self.guard_folder() / "guard.json").exists():
+            raise SetupError(
+                f"what {guard.what} did in a run that was stopped is there still.{more}"
+            )
+        if git(self.root, "rev-parse", "HEAD").stdout.strip() != head:
+            # Its commit is not on the branch any more.
+            made = git(self.root, "rev-list", f"{self.base}..HEAD").stdout.split()
+            self.runs = [
+                r
+                for r in self.runs
+                if not r["commit"] or any(c.startswith(r["commit"]) for c in made)
+            ]
+            self.save({"generator_runs": self.runs})
+        self.notices.append(f"the last run was stopped while {guard.what} ran; taken back{more}")
+
+    def drop_generated(self, before: list[dict[str, Any]]) -> None:
+        """Take back the commits of generators that the person does not want any more, or
+        that are not the ones they said yes to. ``before``: those of the last run."""
+        old = {r["id"]: {**r, "approved": None} for r in before}
+        good = {
+            g.id
+            for g in self.module.generators
+            if g.approved and old.get(g.id) == {**asdict(g), "approved": None}
+        }
+        fields = [
+            f"%(trailers:key={k},valueonly,separator=%x2C)"
+            for k in (_GENERATOR_TRAILER, _UNDONE_TRAILER)
+        ]
+        form = "--format=" + "%x09".join(["%H", *fields])
+        todo: dict[str, list[str]] = {}
+        undone: set[str] = set()
+        for line in git(self.root, "log", form, f"{self.base}..HEAD").stdout.splitlines():
+            sha, by, back = line.split("\t")  # the newest first
+            undone |= {back} if back else set()
+            if by and by not in good | undone:
+                todo.setdefault(by, []).append(sha)
+        for gid, commits in todo.items():
+            self.revert(gid, commits)
+        self.still_runs()
+
+    def revert(self, gid: str, commits: list[str]) -> None:
+        links = [d for d in dependency_dirs(self.root) if (self.root / d).is_symlink()]
+        guard = Guard.start(
+            self.root,
+            self.guard_folder(),
+            f"the way back of the generator {gid}",
+            snapshot(self.root, exclude=links),
+            [],
+        )
+        head, disk = entries(self.root, "HEAD"), entries(self.root, guard.before)
+        want: dict[str, tuple[str, str] | None] = {}
+        other = []
+        for c in commits:
+            for name, (old, new) in self.diff_rows(f"{c}^", c).items():
+                if want.get(name, head.get(name)) != new or disk.get(name) != head.get(name):
+                    other.append(name)
+                want[name] = old
+        if other:
+            guard.clear()
+            raise SetupError(
+                f"the generator {gid} is not approved any more, but what it wrote cannot be taken "
+                f"back: {', '.join(sorted(set(other))[:5])} changed since. Approve it, or start again "
+                f"without --resume (git branch -D {self.branch} after removing {self.root})"
+            )
+        put(self.root, want)
+        rows = [f"{x[0]} {x[1]}\t{n}" if x else f"0 {'0' * 40}\t{n}" for n, x in want.items()]
+        text = f"takes back generated by {gid}\n\n{_UNDONE_TRAILER}: {gid}"
+        self.commit_rows(rows, text)
+        for r in self.runs:
+            if r["generator"] == gid and r["commit"]:
+                r["status"] = "taken back"
+        self.save({"generator_runs": self.runs})
+        state = read_state(self.root)
+        ran = [k for k in state["ran"] if not _is_run_of(k, gid)]
+        write_state(self.root, {**state, "ran": ran})
+        guard.clear()
+        self.notices.append(f"the generator {gid} is not approved any more: its commits are undone")
+
+    def still_runs(self) -> None:
+        """An approved generator that is another one than before must have a stage left."""
+        done = stages_done(self.root, self.base)
+        for g in self.module.generators:
+            left = ("setup" not in done and set(g.when) - {"after_build"}) or (
+                "build" not in done and "after_build" in g.when
+            )
+            ran = any(r["generator"] == g.id and r["status"] == "ok" for r in self.runs)
+            if g.approved and not left and not ran:
+                raise SetupError(
+                    f"the generator {g.id} was changed or approved after the last stage that would "
+                    "run it: refuse it, or start again without --resume"
+                )
+
+    # -- what changed --------------------------------------------------------------------
+    def diff_rows(
+        self, before: str, after: str
+    ) -> dict[str, tuple[tuple[str, str] | None, tuple[str, str] | None]]:
+        """path -> (mode, object) before and after; ``None`` = it is not there"""
+        raw = git(self.root, "diff-tree", "-r", "-z", "--no-renames", before, after).stdout
+        cells = raw.split("\0")
+        out = {}
+        for meta, name in zip(cells[::2], cells[1::2], strict=False):
+            old_mode, mode, old, new, _ = meta.lstrip(":").split()
+            out[name] = (
+                (old_mode, old) if old_mode.strip("0") else None,
+                (mode, new) if mode.strip("0") else None,
+            )
+        return out
+
+    def changes(self, before: str, after: str) -> dict[str, str]:
+        """path -> its line for ``git update-index --index-info``"""
+        return {
+            n: f"{new[0]} {new[1]}\t{n}" if new else f"0 {'0' * 40}\t{n}"
+            for n, (_, new) in self.diff_rows(before, after).items()
+        }
+
+    def secrets_in(
+        self, before: str, after: str, folders: Iterable[str], *, shapes: bool = True
+    ) -> list[str]:
+        """The files in ``folders`` that got a secret between two trees: a value of the
+        project's environment files, or (``shapes``) what is a credential by its form. With
+        the name of the key, never with the value. What the same file held before is no news."""
+        heads = tuple(f"{f}/" for f in folders)
+        rows = [
+            (n, old, new)
+            for n, (old, new) in self.diff_rows(before, after).items()
+            if n.startswith(heads) and new and new[0] != "160000"
+        ]
+        olds = [old[1] for _, old, _ in rows if old and old[0] != "160000"]
+        was = blobs(self.root, olds)
+        out = []
+        for (n, old, _), data in zip(
+            rows, blobs(self.root, [new[1] for _, _, new in rows]), strict=True
+        ):
+            first = next(was) if old and old[0] != "160000" else b""
+            for value, key in self.values.items():
+                v = value.encode("utf-8", "surrogateescape")
+                if v in data and v not in first:
+                    out.append(f"{n} holds the value of the secret {key}")
+            text, past = (x.decode("utf-8", "replace") for x in (data, first))
+            if shapes and any(m[0] not in past for p in TOKEN_PATTERNS for m in p.finditer(text)):
+                out.append(f"{n} holds what looks like a key or a token")
+        return out
+
+    def module_secrets(self, since: str) -> list[str]:
+        """Secrets in the module's folder, whatever its kind. Values of the project's own are
+        looked for in all of it, forms only in what came after ``since``: the judge may have
+        made up a token for a test."""
+        links = [d for d in self.links if (self.root / d).is_symlink()]
+        now, here = snapshot(self.root, exclude=links), [self.module.path]
+        found = self.secrets_in(self.base, now, here, shapes=False)
+        return list(dict.fromkeys([*found, *self.secrets_in(since, now, here)]))
+
+    def commit_tree(self, g: owned.TreeGenerator, changes: Mapping[str, str]) -> str:
+        """What the generator changed and nothing else: work of the stage that is not
+        committed yet stays so."""
+        text = f"generated by {g.id}\n\n{_GENERATOR_TRAILER}: {g.id}"
+        return self.commit_rows(changes.values(), text)
+
+    def commit_rows(self, rows: Iterable[str], text: str) -> str:
+        # Removals first: a folder may stand where a file was.
+        rows = sorted(rows, key=lambda row: not row.startswith("0 "))
+        stdin = b"".join(os.fsencode(row) + b"\0" for row in rows)
+        git(self.root, "read-tree", "HEAD")
+        git(self.root, "update-index", "--add", "--replace", "-z", "--index-info", stdin=stdin)
+        message = f"llm-gate add {self.module.id}: {text}"
+        args = ("commit", "--no-gpg-sign", "--allow-empty", "-q", "-m", message)
+        git(self.root, *args, env=identity(self.project, "add"))
+        return git(self.root, "rev-parse", "--short", "HEAD").stdout.strip()
+
+    def not_current(self) -> str:
+        """The generators whose own check says that their folders are not current. What a
+        check writes is taken back, wherever it is."""
+        out = []
+        for g in self.module.generators:
+            if not (g.approved and g.check):
+                continue
+            guard = self.guard(f"the check of the generator {g.id}", [*g.owns, self.module.path])
+            more = ""
+            try:
+                step = SetupStep(g.check, g.cwd)
+                r = self.tree_step(g, step, network=g.network, after_agents=True)
+            finally:
+                more = self.take_back(guard)
+            if more:
+                raise StageError(
+                    f"the check of the generator {g.id}, `{g.check}`, wrote files.{more}"
+                )
+            self.current[g.id] = r.status == "ok"
+            if r.status != "ok":
+                out.append(
+                    f"the check of the generator {g.id}, `{g.check}`: {r.status}\n"
+                    f"{r.output[-2000:]}\nOnly `{g.command}` writes {g.folders}, and llm-gate runs "
+                    f"it: change {self.module.path}/ so that it fits, not those files"
+                )
+        return "\n".join(out)
 
     # -- the checks ----------------------------------------------------------------------
     def own_checks(self) -> list[str]:
@@ -547,6 +1073,7 @@ class AddGenerator(Generator):
         rows = [{"name": c.name, "command": c.command, "timeout_s": c.timeout_s} for c in more]
         p = self.root / CHECKS_FILE
         p.parent.mkdir(exist_ok=True)
+        self.own_writes.add(CHECKS_FILE)
         whole = [*self.existing, *more]
         old = git(self.root, "show", f"{self.base}:{CHECKS_FILE}", check=False)
         if old.returncode == 0:
@@ -569,6 +1096,13 @@ class AddGenerator(Generator):
         text = head + yaml.safe_dump({"checks": everything}, sort_keys=False)
         p.write_text(text, encoding="utf-8")
 
+    def uv_lock(self, lock: Path, base: str) -> str:
+        old = (self.root / lock).read_bytes()
+        out = super().uv_lock(lock, base)
+        if (self.root / lock).read_bytes() != old:
+            self.own_writes.add(lock.as_posix())
+        return out
+
     def share(self, name: str, body: str, *, comment: str = "#", make: bool = False) -> bool:
         """One marked section in a file that is there (``make``: or a new one)."""
         p = self.root / name
@@ -577,6 +1111,7 @@ class AddGenerator(Generator):
         old = p.read_bytes().decode("utf-8") if p.is_file() else ""
         p.write_bytes(with_section(old, self.module.id, body, comment=comment).encode("utf-8"))
         self.shared += [name] if name not in self.shared else []
+        self.own_writes.add(name)
         return True
 
     # -- the stages ----------------------------------------------------------------------
@@ -619,7 +1154,9 @@ class AddGenerator(Generator):
                     break
 
     def stage_setup(self, stage: Stage) -> None:
-        super().stage_setup(stage)
+        self.need_word("before_setup", "setup")
+        self.run_trees("before_setup")
+        self.guarded_setup(stage)
         links = [d for d in self.links if (self.root / d).is_symlink()]
         self.ignore()
         before = git(self.root, "rev-parse", "HEAD^{tree}").stdout.strip()
@@ -628,8 +1165,41 @@ class AddGenerator(Generator):
         if other := [f["path"] for f in files if not f["path"].startswith(f"{path}/")]:
             raise StageError(
                 f"the setup commands changed files outside {path}/: {', '.join(other[:5])} (a "
-                "workspace of the package manager?). Use commands that keep to the module's folder"
+                "workspace of the package manager?). Use commands that keep to the module's folder, "
+                "or list a code generator under `generators`"
             )
+        self.run_trees("setup")
+        self.links = dependency_dirs(self.root)
+
+    def guarded_setup(self, stage: Stage) -> None:
+        """The setup commands. What git does not show counts as well. When they wrote outside
+        the module's folder, all that they did now is taken back, and they run again with
+        --resume; else what a failed one did in that folder stays, for the next try."""
+        ran = read_state(self.root)["ran"]
+        guard = self.guard("the setup commands", [self.module.path], ran=ran)
+        try:
+            super().stage_setup(stage)
+        except BaseException as exc:
+            self.setup_ended(guard, exc)
+            raise
+        self.setup_ended(guard, None)
+
+    def setup_ended(self, guard: Guard, failed: BaseException | None) -> None:
+        path = self.module.path
+        cwds = [s.cwd for s in self.spec.setup]
+        foreign = guard.foreign(scan(self.root), [path, *cwds])
+        if not foreign:
+            guard.clear()
+            return
+        more = self.take_back(guard)
+        if failed is None or isinstance(failed, Exception):
+            said = f"{failed}\n" if failed else ""
+            raise StageError(
+                f"{said}the setup commands changed files outside {path}/: "
+                f"{', '.join(foreign[:5])} (a workspace of the package manager?). All that they "
+                "did was taken back. Use commands that keep to the module's folder, or list a "
+                f"code generator under `generators`{more}"
+            ) from failed
 
     def drop_repositories(self) -> list[str]:
         """Only in the module: a submodule of the project is no leftover."""
@@ -700,6 +1270,7 @@ class AddGenerator(Generator):
             self.share(name, "\n".join(rows), make=True)
 
     def stage_build(self, stage: Stage) -> None:
+        self.need_word("after_build")
         self.opened = self.build_opened()
         res = self.ladder(self.build_text() + self.advice(), stage)
         if res["status"] not in _USABLE:
@@ -707,6 +1278,8 @@ class AddGenerator(Generator):
         self.take(res)
         if found := leaks(self.root, self.module, self.values):
             raise StageError("a secret would reach the users of this client:\n" + "\n".join(found))
+        if found := self.module_secrets("HEAD"):
+            raise StageError("a secret is in the files of the module:\n" + "\n".join(found))
         head = f"{self.module.path}/"
         inside = [n for n in self.all_files() if n.startswith(head)]
         self.notices += leftovers(inside)[:10]
@@ -721,10 +1294,20 @@ class AddGenerator(Generator):
         super().stage_accept(stage)
 
     def not_accepted(self) -> str:
-        problem = super().not_accepted()
-        return problem or "\n".join(
-            [*self.own_checks(), *leaks(self.root, self.module, self.values)]
+        self.outdated = ""
+        judge = stage_commit(self.root, "judge", self.base) or self.base
+        problem = super().not_accepted() or "\n".join(
+            dict.fromkeys(
+                [
+                    *self.own_checks(),
+                    *leaks(self.root, self.module, self.values),
+                    *self.module_secrets(judge),
+                ]
+            )
         )
+        if not problem:
+            problem = self.outdated = self.not_current()
+        return problem
 
     def stage_docs(self, stage: Stage) -> None:
         m = self.module
@@ -796,8 +1379,8 @@ class AddGenerator(Generator):
     def about(self) -> str:
         """The module, the project around it, and what of it may change."""
         m = self.module
-        d = {k: v for k, v in m.as_dict().items() if v and k not in ("version", "setup", "patches")}
-        d.pop("derived", None)
+        apart = ("version", "setup", "patches", "generators", "derived")
+        d = {k: v for k, v in m.as_dict().items() if v and k not in apart}
         yes = self.approved_patches()
         no = [p for p in m.patches if not p.approved]
         out = [
@@ -813,6 +1396,8 @@ class AddGenerator(Generator):
         if no:
             listed = "\n".join(f"- {p.change}. Without it: {p.without or p.reason}" for p in no)
             out.append(f"The owner refused these changes; do not make or need them:\n{listed}")
+        if folders := owned.for_agents(m.generators):
+            out.append(folders)
         if m.client:
             public = ", ".join(e.name for e in m.env if e.public) or "none"
             out.append(
@@ -915,11 +1500,12 @@ must the project's own checks.
 {self.commands_text()}"""
 
     def accept_text(self) -> str:
+        found = f"\nWhat is wrong:\n{self.outdated}\n" if self.outdated else ""
         return f"""\
 A new module of this project is built, in {self.module.path}/, but its checks still fail. Find \
 out why and fix the module. {self.place.makefile} and {self.place.tests}/ are given: do not \
 change them.
-{_IF_WRONG}
+{_IF_WRONG}{found}
 {self.about()}
 
 {self.commands_text()}"""

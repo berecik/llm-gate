@@ -317,8 +317,9 @@ Links are followed first, and these are refused with an error when the settings 
 `~/.gnupg`, `~/.config`, … and a folder that has one of them directly in it), anything in a `.git` or
 `.llm-gate`, and what holds or is in llm-gate's state or configuration. So is the project,
 once it is known. A folder that is not there is left out with a notice, so one
-configuration can serve two machines. The setting counts for setup commands only, not
-for the runs without network (`make format`, `uv lock`).
+configuration can serve two machines. The setting counts for setup commands and for
+generators (§9) in the setup stage. After the build a generator can only read these folders, and
+llm-gate's own runs without network (`make format`, `uv lock`) do not have them.
 
 When a setup command fails and its output names a folder outside the project that it
 could not write, the message ends with a line that names the folder and this setting. It is read
@@ -518,6 +519,7 @@ tool or a library. The project must be a git repository with a commit and a clea
 | `--interview MODE` | how far the conversation goes (§1) |
 | `--plan-only` | print the map, the specification and the plan; write nothing in the project |
 | `--allow-patches IDS` | approve changes to existing services: ids with commas, only together with `--spec` (a plan you have seen; `--spec-only` prints one), or `all`: whatever the plan of this run asks for, unseen (default: none) |
+| `--allow-generators IDS` | approve commands that own folders (below): ids with commas, only together with `--spec`, or `all`, unseen (default: none). `--allow-setup` does not approve them |
 | `--allow KIND:PATTERN` | a permission for this run, for a check of the project that would be refused: `'bash:make verify'` |
 | `--allow-dirty` | start although the tree has changes. The branch begins at the last commit, *without* them |
 | `--branch NAME` | default `add/<module>`; it must not exist |
@@ -550,6 +552,9 @@ patches:
    reason: a browser refuses it otherwise, without: the web build cannot log in}
 setup:
 - {command: flutter create --empty mobile, cwd: apps, why: the empty app}
+generators:            # most modules need none: "Commands that own folders", below
+- {id: codegen, command: python tools/generate.py, owns: [contract/rust, front/generated],
+   check: python tools/generate.py --check, why: the client follows the models}
 ```
 
 * The **folder** follows the project (`apps/x` where the others are in `apps/`), a **port** is
@@ -577,14 +582,107 @@ fails, because llm-gate cannot tell who did it: **do not commit or stage there w
 | Stage | What is different |
 |---|---|
 | `init` | the project's own checks must be green first |
-| `setup` | a command that changes anything outside the module's folder fails the stage |
+| `setup` | a command that changes anything outside the module's folder fails the stage, also a file that git ignores; all that the commands of this try did is then taken back, and `--resume` runs them again. Approved generators run here too, and may write in the folders they own |
 | `judge` | writes `acceptance/<id>.mk` (`check`, `smoke`, `acceptance`) and `acceptance/<id>/`. At least one test with `live` in its name must start the real service on a free port and drive the module's own client code: log in, then create, read, change, delete |
-| `build` | everything but the module's folder and the files of approved patches is protected |
-| `accept` | the project's own checks must be green too |
+| `build` | everything but the module's folder and the files of approved patches is protected, and so are the folders of generators, wherever they are. After every round the generators run again |
+| `accept` | the project's own checks must be green too, and the `check` of every generator |
 | `docs` | an agent writes the module's `README.md` only |
+
+Before every stage's commit llm-gate looks once more at the files in it: one that the stage may not
+change fails the run, however it came there.
 
 The project's checks run after `judge`, for every task of `build`, in `accept` and at the
 end. When one goes red, the run fails.
+
+### Commands that own folders
+
+Some frameworks generate code outside the new module: a scaffold also writes a shared package
+beside it, or a `generate` command rewrites whole folders whenever a model changes. A patch is
+the wrong tool for that: the files are many, nobody knows their names in advance, and a model
+must not write them. Such a command goes under `generators`:
+
+| Key | |
+|---|---|
+| `id` | a short name; default `g1`, `g2`, … |
+| `command` | needed; one command line, without shell operators (`&&`, `;`, a pipe, `>`). Invisible characters are refused, and several spaces become one, also between quotes: what you are shown is what runs |
+| `cwd` | where it runs, inside the project; default `.` |
+| `owns` | needed; the folders that it alone writes, relative to the project. `front/generated` and `front/generated/**` mean the same; other globs are refused |
+| `check` | a command that exits 0 when these folders are current |
+| `when` | any of `before_setup` (in the setup stage, ahead of the setup commands: a scaffold that they install into), `setup` (after them) and `after_build` (after every build round). Default: `[setup, after_build]` |
+| `network` | `true` = with the network after the build and for `check` as well; default `false` |
+| `why` | for you |
+
+**Your word.** You are asked about each one, apart from the setup commands and the patches, with
+its command, its check and its folders. A command, check or folder with a letter beyond ASCII is shown a
+second time with its codes (`\u043e`): letters of two alphabets can look the same. The question says
+when code that agents wrote may run (below), which recipe proposed the command or something like
+it, and which recipes of strangers the model had read that wrote the plan ([RECIPES.md](RECIPES.md)). When a folder holds files that git tracks and that do not look
+generated, the question says how many and names up to five: they may be overwritten. A file looks
+generated when `.gitattributes` gives it `linguist-generated`, or when its first three lines have
+the word "generated" and either "do not edit" or "by". A folder with files that look like tests
+(`tests/`, `test_*.py`, `*.spec.ts`, …) gets a warning too. An `approved` in a file counts for nothing.
+A "no" leaves the generator out, and the run goes on without it. With nobody to ask and no
+`--allow-generators`, the run fails at the first stage that needs one and names it; `--resume` asks
+again. A resumed run keeps your word on a generator that is exactly the same, and asks about one that
+changed; the same holds for patches. When you refuse, change or remove one that has written already, its
+commits are undone by a commit *takes back generated by ID*. When those files were changed since, the
+run stops and says so. A changed generator that no remaining stage would run is an error.
+
+**What cannot be owned:** the project itself, a folder that is or holds the new module (name the
+generated folders *in* it), a folder of another generator, `acceptance/`, anything in or with a `.git` or `.llm-gate`,
+anything in a `.venv`, `venv`, `node_modules`, `.github`, `.husky` or `.githooks`, a folder that holds one of the
+last two or is, holds or is in the one of `core.hooksPath`, a folder with a `.env*` file or another
+file for secrets in it (also one that your permission rules close to reading), a path through a link,
+a file, and the folder of an approved or refused patch's file.
+
+**What cannot be the command:** a program or script in the new module's folder, or a file of a patch,
+approved or not. A generator must be code that you have already. llm-gate reads that from the command line: the
+program, the script after an interpreter (`python x.py`, `python -m x`, `go run ./x`), the file of a task runner
+(`Makefile`, `package.json`). What that code imports or calls in turn it does not know.
+
+**How it runs.** As a setup command does (§4: the sandbox, your deny rules, `new.setup.timeout_s`), and it can read the packages
+that the project has installed (`.venv`, `node_modules`). In the setup stage it has the network, as setup
+commands do. After the build it has none unless you approved `network: true`. With
+`new.setup.sandbox: false` it has all of your rights and the network, always.
+
+**After the build it may run what agents wrote.** A generator that reads your models often imports them, and
+with them the new module or a file of a patch. A `check` does the same. That code then runs inside the
+generator, with its rights: it can decide what is written in the owned folders, and it can make the `check`
+pass. So "only the command writes there" does not mean "no model has a say in it": read these folders in the
+result as you read the module. What llm-gate does about it: no network, the package cache and
+`new.setup.writable_dirs` can only be read (a cache for this run alone is in `/tmp`), and nothing outside the owned folders
+and the module changes. A tool that must write in the package cache to start fails after the build; use `when: [setup]` for it.
+
+**Afterwards llm-gate looks where it wrote.** It lists every file of the worktree before and after, with kind, mode,
+size and times, also what git ignores, Python caches and the folders of submodules. Changes in
+the generator's folders and in the module's folder become a commit of their own (*generated by ID*). One change
+anywhere else fails the stage: a cache that the tool leaves beside its sources (`.cache/`, `__pycache__/`) as well, so
+send that to `/tmp`. So do a run that fails, a file that cannot be read, a file for secrets, and a file
+in which a value of your `.env` files or something shaped like a key or token is new. All that this run did is then
+taken back, byte for byte: from git, or for ignored files from a copy made before (64 MB in all). A larger
+ignored file is not copied. When it was changed, the error names it, and `--resume` waits until you deleted it. Ignored files *in* the
+module's and the owned folders are not copied either; a notice names those that could not be put back.
+A `check` is treated in the same way, but what it writes elsewhere is only taken back and fails nothing.
+
+When a run is killed in the middle, `--resume` first puts everything back as it was before the
+command, says so, and takes over nothing of it, also not what you changed in the worktree since (but for the
+specification). In the setup stage each generator runs once, also when the stage is resumed.
+
+**No agent writes there.** Judge and builders read these folders. A write is refused, and a change made
+through a command is thrown away with the name of the generator that has to make it. A build round is one ladder: the generators
+run when it has ended and before the final checks, so tasks of one ladder do not see what
+follows from each other's changes. What is missing then is the work of the next round (`new.accept_repairs`). At the end, before and after the
+documentation, each `check` must exit 0; what it says goes to the builders, who can only change the module.
+
+**The limit: llm-gate checks *where* a generator wrote, not *what* it wrote.** Approving one means that you
+trust that command, and what it reads and runs, with these folders. What git ignores in an owned folder is
+not committed; a notice names it. The agents do not see it either, so do not let git ignore an owned folder.
+
+A recipe can propose a generator ([RECIPES.md](RECIPES.md)). It is shown with the recipe's name and runs only when it is in
+the specification and you say yes. `--plan-only` lists them under `generators` (with `status`,
+`warning` and `problems`) and `proposals` (with `planned_as`, the one of the plan that is the same, and `similar_to`, those with the
+same program and script or a common folder). `llm-gate new` has no `generators`: there setup
+commands may write anywhere in the project.
 
 **Shared files** are changed by llm-gate itself, not by a model, one marked section each
 (`>>> llm-gate add: <id> >>>`), and the rest of the file stays byte for byte: the
@@ -597,7 +695,8 @@ kinds only keys marked `public` may be in the module. After `judge`, `build` and
 module's files are searched for the values of the secret keys of your real environment files
 (read by code only, never shown to a model; values of eight characters or more), for an
 environment file, and for a `pubspec.yaml` that bundles one. A hit fails the run and names
-the key and the file, not the value. Environment files are those named `.env*` or `*.env`
+the key and the file, not the value. The module of any other kind is searched as well, after `build` and at
+the end, for those values and for what has the form of a known key or token. Environment files are those named `.env*` or `*.env`
 anywhere in the project, links included, but not in `.git`, `.venv`, `node_modules`, `vendor`,
 `target` and the like, nor examples. Of an address with a password in it, the password alone is
 searched for as well, whatever the key is called. A value that is as a whole a placeholder (`changeme`,
@@ -605,8 +704,9 @@ searched for as well, whatever the key is called. A value that is as a whole a p
 
 **The result** is the branch. `--output json` prints what §6 lists, with `kind: "add"` and
 besides `branch` (`name`, `base`, `commit`, `files`, `worktree`, `written`), `plan`, `patches`
-(with `status`), `shared`, `map`, `recipes` and `applied`. `--plan-only` prints `status:
-"plan"` with `new`, `shared`, `patches`, `setup`, `toolchain`, `recipes`, `notices`, `plan`
+(with `status`), `recipes_given` (those that the model which wrote the plan had read), `generators` (the keys above with `status` `approved`, `refused` or `not approved`; `runs`, each
+with `when`, `status`, `seconds`, `files` and `commit`; `files_changed`, the sum of the runs that are `ok`, not of those `taken back`; `current`, what its `check` said last, or null), `shared`, `map`, `recipes` and `applied`. `--plan-only` prints `status:
+"plan"` with `new`, `shared`, `patches`, `generators`, `proposals`, `setup`, `toolchain`, `recipes`, `recipes_given`, `notices`, `plan`
 and `map`. A failed run keeps its worktree for `--resume`; one that finished no stage leaves
 nothing. `--apply` is `git merge --ff-only`; it does nothing when your tree or branch
 changed, or when a file that git ignores is in the way.
@@ -621,7 +721,13 @@ changed, or when a file that git ignores is in the way.
 * A project installed into its own `.venv` (an editable install) tests the code of your working
   tree, not the patched one. A notice says so.
 * Setups that must change a manifest or lock file at the root (npm, pnpm and uv workspaces)
-  are refused.
+  are refused, also of a generator.
+* In a file of the module or of a generator, a key or token is found by its form for well-known kinds only
+  (GitHub, AWS, a private key, …), and only when it is new in that file. What the judge writes is
+  searched for your own values, not for forms: tests may hold made-up tokens.
+* With `new.setup.sandbox: false` a generator has all of your rights, so it could also change
+  llm-gate's own records of the run. The look afterwards then finds mistakes, not an attack.
+* Generators were tested with small scripts, in bubblewrap; with no real framework and not on macOS.
 * That a test has `live` in its name does not prove that it starts the service. Read it.
 * No emulator or device is started. A mobile module is tested on this machine only.
 * A secret is not found when it is encoded, split or shorter than eight characters, when its key

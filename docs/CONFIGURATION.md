@@ -265,7 +265,8 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   an acceptance test that contradicts the specification), `repair_max_tests` (3) and
   `setup` (`timeout_s` 900, `sandbox` true: bubblewrap, on
   macOS `sandbox-exec`; `tool_dirs` `[]`; `writable_dirs` `[]`: folders outside the project that setup
-  may write, with a warning in NEW-PROJECT.md §4). The classes chosen there are kept in
+  may write (a generator of `llm-gate add` only reads them after the build), with a warning in
+  NEW-PROJECT.md §4). The classes chosen there are kept in
   `<state>/agent/privacy.jsonl`, the setup commands' downloads in
   `<state>/agent/package-cache`. See [NEW-PROJECT.md](NEW-PROJECT.md) §5–6.
   Your own recipes are in `~/.config/llm-gate/recipes/*.md` ([RECIPES.md](RECIPES.md)).

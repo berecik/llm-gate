@@ -60,7 +60,7 @@ from llm_gate.agent.spec import (
 )
 from llm_gate.agent.toolchain import closed_sdk, missing_toolchain
 from llm_gate.agent.topics import INTERVIEWS
-from llm_gate.agent.webtext import printable
+from llm_gate.agent.webtext import one_line, printable
 from llm_gate.agent.workspace import WorkspaceError
 
 PRIVATE_COST = (
@@ -404,7 +404,8 @@ class NewCommand:
             if new:
                 self.term.say("\nSetup commands (they run code from the network):")
                 for s in new:
-                    self.term.say(f"  [{s.cwd}] {s.command}" + (f"    # {s.why}" if s.why else ""))
+                    why = one_line(s.why, 600)  # a model's; it may not look like our own lines
+                    self.term.say(f"  [{s.cwd}] {s.command}" + (f"    # {why}" if why else ""))
             for p in problems:
                 self.term.say(f"  ! {p}")
             for n in self.setup_notes(new):

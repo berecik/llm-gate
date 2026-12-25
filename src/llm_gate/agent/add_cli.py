@@ -18,7 +18,7 @@ from typing import Any, TextIO
 
 import yaml
 
-from llm_gate.agent import plainyaml
+from llm_gate.agent import owned, plainyaml
 from llm_gate.agent import recipes as rec
 from llm_gate.agent.addmodule import AddGenerator, apply_branch, branch_worktree, kept_runs
 from llm_gate.agent.cascade import CASCADE_EXIT, LocalWorker, classify_project, cloud_allowed
@@ -38,6 +38,7 @@ from llm_gate.agent.ladder import LadderConfig, check_branch
 from llm_gate.agent.modulespec import (
     ModuleSpec,
     Patch,
+    generator_problems,
     module_problems,
     parse_module,
     spec_file,
@@ -51,15 +52,15 @@ from llm_gate.agent.new_cli import (
     _Events,
     _usage,
 )
-from llm_gate.agent.permissions import parse_rule
+from llm_gate.agent.permissions import Policy, parse_rule
 from llm_gate.agent.procgroup import orderly_stop
 from llm_gate.agent.projectmap import ProjectMap, inspect_project, look, verified_routes
-from llm_gate.agent.settings import Settings
+from llm_gate.agent.settings import Settings, user_permissions_file
 from llm_gate.agent.setup_run import PROBED
 from llm_gate.agent.spec import ProjectSpec, SpecError
 from llm_gate.agent.toolchain import missing_toolchain
 from llm_gate.agent.topics import INTERVIEWS
-from llm_gate.agent.webtext import neutralise
+from llm_gate.agent.webtext import neutralise, one_line, visible
 from llm_gate.agent.workspace import STATUS, WorkspaceError, find_root, git, is_repo
 
 HELP = "yes | edit | talk | quit"
@@ -106,6 +107,15 @@ decides on each one. List a patch ONLY when a file of an existing service must c
 features above; when nothing must change, leave the list empty and never write a patch that says \
 "none". An idea for later, or a change that only another choice would need, is a sentence under \
 "assumptions"
+- "generators": [{{"id": "g1", "command": "…", "cwd": ".", "owns": ["contract/generated"], \
+"check": "optional: a command that exits 0 when these folders are current", "when": \
+["setup", "after_build"], "network": false, "why": "…"}}]. Only for a code generator of this \
+project that writes whole folders OUTSIDE the module's folder: a scaffold that also writes a \
+shared package, a command that rewrites generated files whenever a model changes. "owns" are \
+folders that hold generated files and nothing else; it may write nowhere but there and in the \
+module's folder. One command, no shell operators. "when" may also have "before_setup": before \
+the setup commands. After the build it has no network unless "network" is true. The person \
+decides on each one. Most modules need none: leave the list empty
 - "constraints", "assumptions": lists of sentences
 - "setup": [{{"command": "…", "cwd": ".", "why": "…"}}]. The commands that create the empty \
 module and install EVERY dependency, development tools included: nothing can be installed later. \
@@ -168,6 +178,13 @@ def parser() -> ResultParser:
         "(default: none)",
     )
     p.add_argument(
+        "--allow-generators",
+        default="",
+        metavar="IDS",
+        help="approve these commands that rewrite whole folders of the project: ids of the plan "
+        "with commas, or all (default: none; --allow-setup does not approve them)",
+    )
+    p.add_argument(
         "--allow",
         action="append",
         default=[],
@@ -192,6 +209,11 @@ def parser() -> ResultParser:
     return p
 
 
+def _indented(text: str) -> str:
+    """Text of a model with every line but the first behind the margin."""
+    return "\n".join(visible(text).splitlines()).replace("\n", "\n      ")
+
+
 @dataclass
 class Plan:
     """What ``--plan-only`` prints."""
@@ -206,18 +228,25 @@ class AddCommand(NewCommand):
         a = self.args
         self.map = ProjectMap()
         self.catalog = rec.Catalog()
+        #: The recipes that the model which wrote the plan was given, in an earlier run.
+        self.given_before: list[dict[str, Any]] = []
         self.names: list[str] = []
         self.notes: list[str] = []
         self.dry = a.spec_only or a.plan_only
         for rule in a.allow:
             parse_rule(rule)
-        self.given = [x.strip() for x in a.allow_patches.split(",") if x.strip()]
-        if a.spec is None and any(x != "all" for x in self.given):
+        self.given = self.ids("--allow-patches", a.allow_patches)
+        self.given_generators = self.ids("--allow-generators", a.allow_generators)
+
+    def ids(self, flag: str, text: str) -> list[str]:
+        out = [x.strip() for x in text.split(",") if x.strip()]
+        if self.args.spec is None and any(x != "all" for x in out):
             raise Usage(
-                "--allow-patches takes ids only with --spec FILE, a plan you have seen "
+                f"{flag} takes ids only with --spec FILE, a plan you have seen "
                 "(--spec-only prints one): without it the model numbers the changes in this very "
-                "run. `--allow-patches all` approves whatever it plans"
+                f"run. `{flag} all` approves whatever it plans"
             )
+        return out
 
     # -- the way through -----------------------------------------------------------------
     def run_add(self) -> GenerateResult | ModuleSpec | Plan:
@@ -232,7 +261,7 @@ class AddCommand(NewCommand):
             spec = self.confirm_module(spec)
         if self.args.spec_only:
             return spec
-        spec = self.decide_patches(spec)
+        spec = self.decide_generators(self.decide_patches(spec))
         if self.args.plan_only:
             return Plan(self.plan(spec))
         if lacking := self.lacking(spec):
@@ -336,7 +365,19 @@ class AddCommand(NewCommand):
         there = folder.exists() and not (folder.is_dir() and not any(folder.iterdir()))
         if spec.services and there and not any(x.startswith("module.path") for x in out):
             out.append(f"module.path: {spec.path} is there already (git ignores what is in it)")
-        return out
+        return out + self.owned_problems(spec)
+
+    def owned_problems(self, spec: ModuleSpec) -> list[str]:
+        """Owned folders that cannot be, by what is there now."""
+        if not spec.generators:
+            return []
+        rules = Policy.load(self.root, self.settings.permissions, user_permissions_file())
+        return [
+            f"generators {g.id}: {o} {why}"
+            for g in spec.generators
+            for o in g.owns
+            if not owned.name_problem(o) and (why := owned.place_problem(self.root, o, rules))
+        ]
 
     def lacking(self, spec: ProjectSpec) -> list[str]:
         return missing_toolchain(" ".join(s.stack for s in spec.services), self.cfg.setup)
@@ -398,6 +439,17 @@ class AddCommand(NewCommand):
         both = list({r.name: r for r in (*mine, *own)}.values())
         return both[: rec.MAX_SELECTED]
 
+    def recipes_given(self) -> list[dict[str, Any]]:
+        """Those that the model which wrote the plan was given."""
+        now = [r.row() for r in self.interview.recipes] if self.interview else []
+        return list({(r["name"], r["source"]): r for r in (*self.given_before, *now)}.values())
+
+    def known_recipes(self, spec: ModuleSpec) -> list[rec.Recipe]:
+        """Every recipe that a generator of the plan may come from."""
+        given = [self.catalog.get(str(r["name"])) for r in self.recipes_given()]
+        found = [*(self.interview.recipes if self.interview else []), *(r for r in given if r)]
+        return list({r.name: r for r in (*found, *self.module_recipes(spec))}.values())
+
     # -- the plan ------------------------------------------------------------------------
     def plan(self, spec: ModuleSpec) -> dict[str, Any]:
         """New files, changed files, and what will not work: what a build would do."""
@@ -431,13 +483,86 @@ class AddCommand(NewCommand):
                 | {"status": "approved" if p.approved else "refused"}
                 for p in spec.patches
             ],
+            "generators": [self.generator_row(g) for g in spec.generators],
+            "proposals": self.proposals(spec),
             "setup": [f"[{s.cwd}] {s.command}" for s in spec.setup],
             "toolchain": self.lacking(spec),
             "recipes": [r.row() for r in self.module_recipes(spec)],
+            "recipes_given": self.recipes_given(),
             "notices": [*self.notes, *self.setup_notes(spec.setup)],
             "plan": spec.as_dict(),
             "map": self.map.as_dict(),
         }
+
+    def generator_row(self, g: owned.TreeGenerator) -> dict[str, Any]:
+        said = "; ".join(self.warnings(g))
+        found = {"warning": said, "problems": self.setup_problems(g.steps())}
+        return {**g.row(), "status": g.status, **found}
+
+    def warnings(self, g: owned.TreeGenerator) -> list[str]:
+        both = (
+            owned.warning(owned.unmarked(self.root, g.owns)),
+            owned.tests_in(self.root, g.owns),
+        )
+        return [x for x in both if x]
+
+    def proposals(self, spec: ModuleSpec) -> list[dict[str, Any]]:
+        """The generators that recipes propose. None of them runs unless it is in the
+        specification and the person says yes to it there. ``planned_as``: the one of the plan
+        that is the same; ``similar_to``: those that may be it in other words."""
+
+        def key(g: owned.TreeGenerator) -> tuple[str, str, frozenset[str]]:
+            return g.command, g.cwd, frozenset(g.owns)
+
+        planned = {key(g): g.id for g in spec.generators}
+        return [
+            {"recipe": r.name, "source": r.source, "untrusted": r.untrusted, **g.row()}
+            | {"planned_as": (same := planned.get(key(g), ""))}
+            | {
+                "similar_to": [
+                    x.id for x in spec.generators if x.id != same and owned.similar(x, g)
+                ]
+            }
+            for r in self.known_recipes(spec)
+            for g in r.generators
+        ]
+
+    def origin(self, spec: ModuleSpec, g: owned.TreeGenerator) -> list[str]:
+        """Who else than the person may have thought of the generator ``g``."""
+        out = []
+
+        def of(name: str, source: str, untrusted: bool) -> str:
+            return f"the recipe {name} ({source}{', untrusted' if untrusted else ''})"
+
+        named = set()
+        for x in self.proposals(spec):
+            who = of(x["recipe"], x["source"], x["untrusted"])
+            if x["planned_as"] == g.id:
+                mark = ", untrusted" if x["untrusted"] else ""
+                out.append(f"proposed by the recipe {x['recipe']} ({x['source']}){mark}")
+            elif g.id in x["similar_to"]:
+                out.append(f"similar to a proposal of {who}: [{x['cwd']}] {x['command']}")
+            else:
+                continue
+            named.add(x["recipe"])
+        for r in self.known_recipes(spec):
+            if r.name not in named and g.command in " ".join(r.text(whole=True).split()):
+                out.append(f"named in the text of {of(r.name, r.source, r.untrusted)}")
+        if given := [
+            f"{r['name']} ({r['source']})" for r in self.recipes_given() if r["untrusted"]
+        ]:
+            out.append(
+                "The model that wrote this plan had read recipes from: "
+                f"{', '.join(given)} (not written by you)"
+            )
+        elif self.args.spec:
+            fit = [f"{r.name} ({r.source})" for r in self.known_recipes(spec) if r.untrusted]
+            if fit:
+                out.append(
+                    "This plan is from a file. llm-gate cannot tell whether a model that had read "
+                    f"these recipes wrote it: {', '.join(fit)} (not written by you)"
+                )
+        return list(dict.fromkeys(out))
 
     def show(self, spec: ModuleSpec) -> None:
         say, plan = self.term.say, self.plan(spec)
@@ -450,6 +575,8 @@ class AddCommand(NewCommand):
             say("Contract derived from the code; look at the routes above, they are what it uses.")
         if spec.patches:
             say(f"It needs {len(spec.patches)} change(s) to what exists; you decide on each one.")
+        if spec.generators:
+            say(f"{len(spec.generators)} command(s) would own folders; you decide on each one.")
         for x in plan["toolchain"]:
             say(f"  ! {x}")
         for x in self.setup_notes(spec.setup):
@@ -492,18 +619,22 @@ class AddCommand(NewCommand):
         return spec
 
     def edit_setup(self, spec: ProjectSpec) -> ProjectSpec:
-        """A file that was edited approves nothing: each patch that is not the very one the
-        person said yes to is put to them again."""
+        """A file that was edited approves nothing: each patch and each generator that is not
+        the very one the person said yes to is put to them again."""
         assert isinstance(spec, ModuleSpec)
         new = self.edit(spec)
         assert isinstance(new, ModuleSpec)
         if new is spec:
             return spec
-        return self.decide_patches(new, [p for p in spec.patches if p.approved])
+        # A generator may write in the module's folder as well: another one, another question.
+        kept = [g for g in spec.generators if g.approved and new.path == spec.path]
+        return self.decide_generators(
+            self.decide_patches(new, [p for p in spec.patches if p.approved]), kept
+        )
 
     def decide_patches(self, spec: ModuleSpec, before: Sequence[Patch] = ()) -> ModuleSpec:
         """The person's word on each change to an existing service; nobody else has one.
-        ``before``: those with a yes already."""
+        ``before``: those that have one already. It holds for the very same patch only."""
         given = self.given
         ids = [p.id for p in spec.patches]
         if unknown := [x for x in given if x != "all" and x not in ids]:
@@ -513,16 +644,69 @@ class AddCommand(NewCommand):
             )
         out = []
         for p in spec.patches:
-            yes = "all" in given or p.id in given or replace(p, approved=True) in before
-            self.term.say(f"\nChange {p.id} to {p.service or 'the project'}: {p.change}")
-            self.term.say(f"  files: {', '.join(p.files)}\n  why: {p.reason}")
-            self.term.say(f"  without it: {p.without or 'not said'}")
-            if not yes and self.interactive:
+            old = next((b for b in before if replace(b, approved=p.approved) == p), None)
+            yes = "all" in given or p.id in given or bool(old and old.approved)
+            # What a model wrote stays behind the margin: it cannot look like our own lines.
+            who = one_line(p.service, 60) or "the project"
+            self.term.say(f"\nChange {p.id} to {who}: {_indented(p.change)}")
+            self.term.say(f"  files: {one_line(', '.join(p.files), 2000)}")
+            self.term.say(f"  why: {_indented(p.reason)}")
+            self.term.say(f"  without it: {_indented(p.without) or 'not said'}")
+            if not yes and old is None and self.interactive:
                 word = self.term.choose("  May it be made? [yes | no] > ").lower()
                 yes = word in ("y", "yes")
             self.term.say(f"  {'approved' if yes else 'refused'}")
             out.append(replace(p, approved=yes))
         return replace(spec, patches=out)
+
+    def decide_generators(
+        self, spec: ModuleSpec, before: Sequence[owned.TreeGenerator] = ()
+    ) -> ModuleSpec:
+        """The person's word on each command that owns folders, apart from the setup commands
+        and the patches. ``before``: those that have one already."""
+        given = self.given_generators
+        ids = [g.id for g in spec.generators]
+        if unknown := [x for x in given if x != "all" and x not in ids]:
+            raise Usage(
+                f"--allow-generators: the plan has no generator {', '.join(unknown)} "
+                f"(it has: {', '.join(ids) or 'none'})"
+            )
+        say, sandbox = self.term.say, self.cfg.setup.sandbox
+        patches = [p.id for p in spec.patches if p.approved]
+        out = []
+        for g in spec.generators:
+            flag = "all" in given or g.id in given
+            old = next((b for b in before if b.approved is not None and b.same(g)), None)
+            word = True if flag else old.approved if old else None
+            say("")
+            for line in owned.shown(g, spec.path, sandbox=sandbox, patches=patches):
+                say(line)
+            for line in self.origin(spec, g):
+                say(f"  {line}")
+            for warning in self.warnings(g):
+                say(f"  ! {warning}")
+            problems = self.setup_problems(g.steps())
+            for p in problems:
+                say(f"  ! {p}")
+            if problems and word and not self.args.plan_only:
+                raise Usage(f"the generator {g.id} cannot run: " + "; ".join(problems))
+            if word is None and self.interactive:
+                answer = self.term.choose("  May it run and own them? [yes | no = without it] > ")
+                word = answer.lower() in ("y", "yes")
+                if word and problems and not self.args.plan_only:
+                    say("  it cannot run, so it is left out")
+                    word = False
+            g = replace(g, approved=word)
+            say(f"  {g.status}" + ("" if word is not None else " (see --allow-generators)"))
+            out.append(g)
+        for x in self.proposals(spec):
+            if not (x["planned_as"] or x["similar_to"]):
+                say(
+                    f"\nThe recipe {x['recipe']} ({x['source']}) proposes a generator that is not in "
+                    f"this plan and does not run: [{x['cwd']}] {x['command']} (it would own "
+                    f"{', '.join(x['owns'])})"
+                )
+        return replace(spec, generators=out)
 
     # -- building ------------------------------------------------------------------------
     def resume_add(self) -> GenerateResult:
@@ -546,10 +730,28 @@ class AddCommand(NewCommand):
             raise Usage(f"the specification of {branch!r} is not on the branch")
         text = (where / own[0]).read_text(encoding="utf-8")
         spec = parse_module(plainyaml.load(text), self.map)
-        given = set(state.get("patches") or [])
-        spec = replace(spec, patches=[replace(p, approved=p.id in given) for p in spec.patches])
+        self.given_before = [r for r in state.get("recipes_given") or [] if isinstance(r, dict)]
+        done = stages_done(where, str(state["base"]))
+        # Whole patches: the same id may be another change by now.
+        rows = [r for r in state.get("patches") or [] if isinstance(r, dict)]
+        words = [Patch(**r) for r in rows]
+        if spec.patches:
+            spec = self.decide_patches(spec, words)
+        yes = [replace(p, approved=True) for p in spec.patches if p.approved]
+        if "build" in done and (gone := [w.id for w in words if w.approved and w not in yes]):
+            raise Usage(
+                f"the approved patch {', '.join(gone)} was changed or taken away after the stage "
+                "that made it: put it back in the specification, or start again without --resume"
+            )
+        if spec.generators:
+            if gaps := [*generator_problems(spec, self.names), *self.owned_problems(spec)]:
+                raise Usage("the specification cannot be used: " + "; ".join(gaps))
+            rows = (state.get("generators") or []) if state.get("path") == spec.path else []
+            said = {r["id"]: r.get("approved") for r in rows}
+            before = [replace(g, approved=said[g.id]) for g in owned.parse(rows)]
+            spec = self.decide_generators(spec, before)
         approved = read_state(where)["approved"]
-        if "setup" not in stages_done(where, str(state["base"])):
+        if "setup" not in done:
             got, approved = self.approve(spec, approved)
             assert isinstance(got, ModuleSpec)
             if (got.id, got.path) != (spec.id, spec.path):
@@ -575,6 +777,7 @@ class AddCommand(NewCommand):
             project=self.root,
             branch=branch,
             map=self.map,
+            recipes_given=self.recipes_given(),
             allow=tuple(self.args.allow),
             resume=resume,
             **(self.generator or {}),
@@ -599,6 +802,12 @@ def summary(r: dict[str, Any], say: Callable[[str], None]) -> None:
     for x in r["patches"]:
         tail = f"; without it: {x['without']}" if x["status"] == "refused" else ""
         say(f"  change {x['id']} to {x['service']}: {x['status']}{tail}")
+    for x in r["generators"]:
+        say(
+            f"  generator {x['id']}: {x['status']}, {len(x['runs'])} run(s), "
+            f"{x['files_changed']} file(s) changed"
+            + ("" if x["current"] is None else ", current" if x["current"] else ", NOT current")
+        )
     for n in r["notices"]:
         say(f"  notice: {n}")
     if r["refused_installs"]:
@@ -616,7 +825,8 @@ def summary(r: dict[str, Any], say: Callable[[str], None]) -> None:
 
 
 def plan_text(plan: dict[str, Any]) -> str:
-    keys = [*("project", "name", "branch", "new", "shared", "patches", "setup", "toolchain")]
+    keys = [*("project", "name", "branch", "new", "shared", "patches")]
+    keys += ["generators", "proposals", "setup", "toolchain"]
     keys += ["recipes", "notices", "plan", "map"]
     shown = {k: plan[k] for k in keys if plan[k]}
     return yaml.safe_dump(shown, sort_keys=False, allow_unicode=True, width=100)

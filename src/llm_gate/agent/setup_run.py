@@ -23,7 +23,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -226,22 +226,41 @@ def _sandbox_env(cache: Path, cfg: SetupConfig) -> dict[str, str]:
     return env
 
 
-def sandbox_argv(root: Path, cwd: Path, command: str, cfg: SetupConfig) -> list[str]:
+def sandbox_argv(
+    root: Path,
+    cwd: Path,
+    command: str,
+    cfg: SetupConfig,
+    *,
+    network: bool = True,
+    ro: Iterable[Path] = (),
+    after_agents: bool = False,
+) -> list[str]:
     """The bwrap command line: the harness's sandbox with the network, plus the
     package cache and ``writable_dirs`` (writable) and the project's own rules and git
-    (read-only)."""
+    (read-only). ``ro``: more folders it may read. ``after_agents``: see :func:`run_step`."""
     root = root.resolve()
     cache = _cache()
     dirs = cfg.dirs()
     env = _sandbox_env(cache, cfg)
-    argv = sandbox.argv(root, ["/bin/bash", "-c", command], ro=dirs, env=env, cwd=cwd, network=True)
+    if after_agents:
+        env["XDG_CACHE_HOME"] = "/tmp/cache"
+    bind = "--ro-bind" if after_agents else "--bind"
+    argv = sandbox.argv(
+        root,
+        ["/bin/bash", "-c", command],
+        ro=[*dirs, *ro],
+        env=env,
+        cwd=cwd,
+        network=network,
+    )
     more: list[str] = []
     for w in cfg.writable():
-        more += ["--bind", str(w), str(w)]
+        more += [bind, str(w), str(w)]
         for d in dirs:  # a tool folder given through a link is there under that name too
             if d != (real := d.resolve()) and w.is_relative_to(real):
-                more += ["--bind", str(w), str(d.absolute() / w.relative_to(real))]
-    more += ["--bind", str(cache), str(cache)]
+                more += [bind, str(w), str(d.absolute() / w.relative_to(real))]
+    more += [bind, str(cache), str(cache)]
     for own in (root / ".git", root / ".llm-gate"):
         if own.exists():
             more += ["--ro-bind", str(own), str(own)]
@@ -252,7 +271,20 @@ def sandbox_argv(root: Path, cwd: Path, command: str, cfg: SetupConfig) -> list[
     return [*argv[:at], *more, *argv[at:]]
 
 
-def run_step(step: SetupStep, root: Path, cfg: SetupConfig, deadline: float) -> SetupResult:
+def run_step(
+    step: SetupStep,
+    root: Path,
+    cfg: SetupConfig,
+    deadline: float,
+    *,
+    network: bool = True,
+    ro: Sequence[Path] = (),
+    after_agents: bool = False,
+) -> SetupResult:
+    """``network`` and ``ro`` (more folders it may read) are the sandbox's: without one the
+    command has all rights of the user. ``after_agents``: it may run code that agents wrote,
+    so it only reads the package cache and ``writable_dirs``; what it left there would run in
+    other projects and with the network later."""
     cwd = root / step.cwd
     if not cwd.resolve().is_relative_to(root.resolve()):
         return SetupResult(step.command, step.cwd, "refused", output="cwd is outside the project")
@@ -261,6 +293,8 @@ def run_step(step: SetupStep, root: Path, cfg: SetupConfig, deadline: float) -> 
     cwd.mkdir(parents=True, exist_ok=True)
 
     def hint(output: str) -> str:
+        if after_agents:  # the setting does not open them for this one
+            return ""
         return setup_writable.hint(output, root.resolve(), [_cache(), *cfg.writable()])
 
     if cfg.sandbox and sandbox_backend() == "sandbox-exec":
@@ -268,20 +302,30 @@ def run_step(step: SetupStep, root: Path, cfg: SetupConfig, deadline: float) -> 
         # bubblewrap gives each command an empty /tmp and home; here it is a folder.
         with tempfile.TemporaryDirectory(dir=cache, prefix="tmp-", ignore_cleanup_errors=True) as t:
             env = _sandbox_env(cache, cfg)
+            opened, closed = cfg.writable(), [*cfg.dirs(), *ro]
+            if after_agents:
+                env["XDG_CACHE_HOME"] = str(Path(t) / "cache")
+                opened, closed = [], [*closed, *opened]
             argv = setup_macos.argv(
                 root.resolve(),
                 cache,
                 Path(t),
                 step.command,
-                ro=cfg.dirs(),
-                rw=cfg.writable(),
+                ro=closed,
+                rw=opened,
                 env=env,
+                network=network,
+                cache_writable=not after_agents,
             )
             return _execute(step, cwd, argv, None, cfg, deadline, hint)
     if cfg.sandbox:
-        argv = sandbox_argv(root, cwd, step.command, cfg)
+        argv = sandbox_argv(
+            root, cwd, step.command, cfg, network=network, ro=ro, after_agents=after_agents
+        )
         return _execute(step, cwd, argv, None, cfg, deadline, hint)
-    return _execute(step, cwd, [*_shell(), step.command], child_env(), cfg, deadline)
+    # As in the sandbox: no compiled Python beside the project's own files.
+    env = {**child_env(), "PYTHONDONTWRITEBYTECODE": "1"}
+    return _execute(step, cwd, [*_shell(), step.command], env, cfg, deadline)
 
 
 def run_offline(

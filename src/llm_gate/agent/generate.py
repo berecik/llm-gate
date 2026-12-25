@@ -950,6 +950,7 @@ class Generator:
     place = ROOT_PLACE
     base = ""
     not_yours = "the change touched .llm-gate/"
+    outdated = ""  # what the check of a generator said last (:mod:`.addmodule`)
 
     def __post_init__(self) -> None:
         self.root = Path(os.path.realpath(self.root))
@@ -1043,6 +1044,10 @@ class Generator:
     def protected(self) -> tuple[str, ...]:
         """What the builders may not change."""
         return protected_paths(self.spec)
+
+    def owners(self) -> Mapping[str, str]:
+        """Globs of :meth:`protected` → who writes there instead."""
+        return {}
 
     def outside(self, files: Iterable[Mapping[str, str]]) -> list[str]:
         """The changed files that this run may not change at all."""
@@ -1190,6 +1195,7 @@ class Generator:
                 supervisors=self.supervisors,
                 worktree_link=self.links,
                 protected=self.protected(),
+                owners=self.owners(),
                 fix_baseline=red,
                 climb_unchanged=red,
             )
@@ -1567,6 +1573,7 @@ class Generator:
             left = self.cfg.accept_repairs
             while (problem := self.not_accepted()) or (stale := "\n".join(self.relock())):
                 what = "the acceptance tests fail" if problem else "a lock file is out of date"
+                what = "generated files are not current" if self.outdated else what
                 if left <= 0:
                     error = f"{what}:\n{problem or stale}"
                 else:
@@ -1577,7 +1584,9 @@ class Generator:
                     if res["status"] in _USABLE:
                         self.take(res)
                         continue
-                    more = "" if problem else f"\n{stale}"
+                    more = (
+                        f"\n{self.outdated}" if self.outdated else "" if problem else f"\n{stale}"
+                    )
                     error = f"{what}; {self.why(res)}{more}"
                 if disputed or not problem:
                     raise StageError(error)

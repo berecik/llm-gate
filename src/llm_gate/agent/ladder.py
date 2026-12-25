@@ -647,6 +647,8 @@ class Ladder:
     keep_worktree: bool = False
     slot: Held | None = None  # the GPU slot the local work runs under
     protected: tuple[str, ...] = ()  # path globs no task may change (contracts, the judge)
+    #: Some of these globs → who writes there instead, for the message.
+    owners: Mapping[str, str] = field(default_factory=dict)
     tasks: list[Task] | None = None  # the caller's own (read_tasks): nobody splits
     branch: str = ""  # leave the result as this branch
     branch_force: bool = False
@@ -1270,6 +1272,7 @@ class _Run:
             quoted = "".join(
                 f'; {PROTECTED_FILE} says never: "{g}"' for g in self.rules.never if matching([g])
             )
+            quoted += "".join(f"; {who}" for g, who in self.ladder.owners.items() if matching([g]))
             out.append(f"it changes protected files: {', '.join(hit)}{quoted}")
         grown = matching(self.rules.append_only)
         if bad := self.not_only_added(set(grown), diff) if grown else []:

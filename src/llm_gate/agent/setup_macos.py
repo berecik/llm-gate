@@ -52,11 +52,26 @@ _SERVICES = (
 )
 
 
+_NETWORK = """\
+(allow network-outbound (remote ip "*:*"))
+(allow network-outbound (literal "/private/var/run/mDNSResponder"))
+(allow network-bind (local ip "*:*"))
+(allow network-inbound (local ip "*:*"))
+"""
+
+
 def available() -> bool:
     return sys.platform == "darwin" and os.access(SANDBOX_EXEC, os.X_OK)
 
 
-def profile(n_readonly: int, n_parents: int, n_writable: int = 0) -> str:
+def profile(
+    n_readonly: int,
+    n_parents: int,
+    n_writable: int = 0,
+    *,
+    network: bool = True,
+    cache_writable: bool = True,
+) -> str:
     """The profile's text. Paths come in as parameters (``-D``), never as text.
     The last rule that matches wins, so the order counts."""
     readonly = "".join(f' (subpath (param "RO_{i}"))' for i in range(n_readonly))
@@ -65,6 +80,8 @@ def profile(n_readonly: int, n_parents: int, n_writable: int = 0) -> str:
     parents = "".join(f' (literal (param "PARENT_{i}"))' for i in range(n_parents))
     hidden = " ".join(f'(subpath "{p}")' for p in HIDDEN)
     services = " ".join(f'(global-name "{s}")' for s in _SERVICES)
+    online = _NETWORK if network else ""
+    own = "CACHE" if cache_writable else "TMP"  # the second lies in the first
     return f"""\
 (version 1)
 (deny default)
@@ -80,16 +97,12 @@ def profile(n_readonly: int, n_parents: int, n_writable: int = 0) -> str:
 (deny file-read* {hidden} (subpath (param "HOME_DIR")))
 (allow file-read-metadata{parents})
 (allow file-read* (subpath (param "PROJECT")) (subpath (param "CACHE")){readonly}{writable})
-(allow file-write* (subpath (param "PROJECT")) (subpath (param "CACHE")){writable})
+(allow file-write* (subpath (param "PROJECT")) (subpath (param "{own}")){writable})
 (deny file-write* (subpath (param "GIT")) (subpath (param "RULES")))
 (deny file-write-unlink (literal (param "PROJECT")) (literal (param "CACHE")){kept})
 (allow file-write-data file-ioctl (literal "/dev/null") (literal "/dev/zero"))
 (allow system-socket (require-all (socket-domain AF_SYSTEM) (socket-protocol 2)))
-(allow network-outbound (remote ip "*:*"))
-(allow network-outbound (literal "/private/var/run/mDNSResponder"))
-(allow network-bind (local ip "*:*"))
-(allow network-inbound (local ip "*:*"))
-"""
+{online}"""
 
 
 def argv(
@@ -102,11 +115,14 @@ def argv(
     rw: Sequence[Path] = (),
     env: Mapping[str, str] | None = None,
     home: Path | None = None,
+    network: bool = True,
+    cache_writable: bool = True,
 ) -> list[str]:
     """The ``sandbox-exec`` command line. ``root``, ``cache`` and ``tmp`` (an
     empty folder in the cache, the command's home and temporary folder) are
     real paths: the sandbox compares paths after links are followed. ``ro`` and ``rw`` are
-    more folders it may read, and read and write."""
+    more folders it may read, and read and write. ``cache_writable=False``: of the cache
+    only ``tmp`` is writable."""
     readonly = [p.resolve() for p in ro]
     writable = [p.resolve() for p in rw]
     # Programs look at each folder above the one they work in.
@@ -114,6 +130,7 @@ def argv(
     params = {
         "PROJECT": root,
         "CACHE": cache,
+        **({} if cache_writable else {"TMP": tmp}),
         "GIT": root / ".git",
         "RULES": root / ".llm-gate",
         "HOME_DIR": (home or Path.home()).resolve(),
@@ -121,7 +138,9 @@ def argv(
         **{f"RW_{i}": p for i, p in enumerate(writable)},
         **{f"PARENT_{i}": p for i, p in enumerate(parents)},
     }
-    out = [SANDBOX_EXEC, "-p", profile(len(readonly), len(parents), len(writable))]
+    counts = (len(readonly), len(parents), len(writable))
+    text = profile(*counts, network=network, cache_writable=cache_writable)
+    out = [SANDBOX_EXEC, "-p", text]
     for k, v in params.items():
         out += ["-D", f"{k}={v}"]
     base = {

@@ -4,20 +4,21 @@ add``): like that of a new project (:mod:`.spec`), with one service, the keys it
 to the shared environment, and the patches to existing services it would need. It is kept
 as ``.llm-gate/modules/<id>.yaml``. The format: docs/NEW-PROJECT.md §9.
 
-A specification approves nothing: ``approved`` of a patch is the person's word alone, so
-it is dropped when a specification is read.
+A specification approves nothing: ``approved`` of a patch or of a generator
+(:mod:`.owned`) is the person's word alone, so it is dropped when a specification is read.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, field
 from pathlib import PurePosixPath
 from typing import Any
 
 import yaml
 
+from llm_gate.agent import owned
 from llm_gate.agent.projectmap import ProjectMap, env_key, is_example_env, propose_path
 from llm_gate.agent.projectmap import propose_port as _port_for
 from llm_gate.agent.recipes import KINDS
@@ -72,6 +73,8 @@ class ModuleSpec(ProjectSpec):
     port: int | None = None
     env: list[EnvKey] = field(default_factory=list)
     patches: list[Patch] = field(default_factory=list)
+    #: Commands that own folders outside the module (:mod:`.owned`).
+    generators: list[owned.TreeGenerator] = field(default_factory=list)
     #: Routes of the existing service, read from its code: its contract file is made of them.
     derived: list[dict[str, Any]] = field(default_factory=list)
 
@@ -153,7 +156,7 @@ def parse_module(data: Any, m: ProjectMap, *, default_id: str = "") -> ModuleSpe
     if not isinstance(data, Mapping):
         raise SpecError("the specification must be a mapping")
     d = {k: v for k, v in data.items() if k not in ("name", "privacy")}
-    own = {k: d.pop(k, None) for k in ("module", "env", "patches", "derived")}
+    own = {k: d.pop(k, None) for k in ("module", "env", "patches", "generators", "derived")}
     if "services" in d:
         raise SpecError('one module is added at a time: use "module", not "services"')
     row = own["module"] or {}
@@ -245,6 +248,7 @@ def parse_module(data: Any, m: ProjectMap, *, default_id: str = "") -> ModuleSpe
         port=port,
         env=env,
         patches=patches,
+        generators=owned.parse(own["generators"]),
         derived=derived,
     )
     out.privacy = "private"  # not asked here: the project's own class counts
@@ -317,6 +321,44 @@ def module_problems(spec: ModuleSpec, m: ProjectMap, names: list[str]) -> list[s
                 out.append(f"patches {p.id}: {f} is not to be changed by a build")
             elif is_forbidden(f) and not is_example_env(f):
                 out.append(f"patches {p.id}: {f} is a file for secrets")
+    return out + generator_problems(spec, names)
+
+
+def generator_problems(spec: ModuleSpec, names: Iterable[str]) -> list[str]:
+    """Folders that a generator of ``spec`` may not own, by their names."""
+    out, path, have = [], spec.path, set(names)
+    patched = {f: p.id for p in spec.patches for f in p.files}
+    for n_th, g in enumerate(spec.generators):
+        where = f"generators {g.id}"
+        for other in spec.generators[:n_th]:
+            if both := [o for o in g.owns if any(owned.overlap(o, x) for x in other.owns)]:
+                out.append(f"{where}: {both[0]} belongs to the generator {other.id} already")
+        for f in [e for c in g.steps() for e in owned.entry_points(c.command, c.cwd)]:
+            by = next((i for n, i in patched.items() if owned.within(n, f)), "")
+            in_module = owned.within(f, path)
+            if in_module or by:
+                whose = f"the patch {by} changes" if by else f"is in {path}/, which agents write"
+                out.append(
+                    f"{where}: its command runs {f}, a file that {whose}. A generator must be "
+                    "code that you have already"
+                )
+        if not g.owns:
+            out.append(f"{where}: owns: at least one folder that the command writes")
+        for o in g.owns:
+            if why := owned.name_problem(o):
+                out.append(f"{where}: {o} {why}")
+            if path == o or path.startswith(f"{o}/"):
+                out.append(
+                    f"{where}: {o} holds the new module, which agents write; name only the "
+                    "generated folders"
+                )
+        for p in spec.patches:
+            if mine := [f for f in p.files if f in g.owns or g.owner_of(f)]:
+                out.append(f"{where}: it owns {mine[0]}, so the patch {p.id} cannot change it")
+        for c in spec.contracts:
+            written = c.provider == spec.id or (spec.derived and c.path not in have)
+            if written and g.owner_of(c.path):
+                out.append(f"{where}: it owns {c.path}, a contract that an agent writes")
     return out
 
 
@@ -350,6 +392,7 @@ __all__ = [
     "ModuleSpec",
     "Patch",
     "contract_text",
+    "generator_problems",
     "map_file",
     "module_problems",
     "parse_module",
