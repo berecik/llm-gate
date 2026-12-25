@@ -773,3 +773,22 @@ def test_no_knowledge_and_no_claude_unless_asked_for(
     assert run() == (True, True)
     config["knowledge"]["enabled"] = False
     assert run() == (False, True)
+
+
+def test_a_name_that_only_another_case_answers_for_is_not_there(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On a disk that takes ``notes.txt`` for ``NOTES.TXT`` the old name of a move that
+    only changes the case still answers; the journal must not take it for a file."""
+    from llm_gate.agent import journal
+
+    new = tmp_path / "NOTES.TXT"
+    new.write_text("a")
+    old = tmp_path / "notes.txt"
+    os.link(new, old)  # what such a disk shows: both names, one file
+    assert journal.mark(old).startswith("file:")  # two real entries: both are there
+    real = os.listdir
+    monkeypatch.setattr(journal.os, "listdir", lambda d: [n for n in real(d) if n != "notes.txt"])
+    assert journal.mark(old) == "none"
+    assert journal.mark(new).startswith("file:")
+    assert journal.mark(tmp_path / "1234") == "none"

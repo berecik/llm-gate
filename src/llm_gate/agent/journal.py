@@ -24,6 +24,7 @@ import re
 import shutil
 import stat
 import time
+import unicodedata
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
@@ -68,6 +69,8 @@ def mark(p: Path) -> str:
         st = p.lstat()
     except OSError:
         return "none"
+    if not _named(p, st):
+        return "none"
     if stat.S_ISLNK(st.st_mode):
         return f"link:{os.readlink(p)}"
     if stat.S_ISDIR(st.st_mode):
@@ -78,6 +81,26 @@ def mark(p: Path) -> str:
         with suppress(OSError, ToolError), _opened(p) as f:
             return f"file:{hashlib.sha256(f.read()).hexdigest()}"
     return f"file:{st.st_size}:{st.st_mtime_ns}"
+
+
+def _named(p: Path, st: os.stat_result) -> bool:
+    """Is there an entry of exactly this name? A disk that takes ``a.txt`` for ``A.txt``
+    answers for both, so after a move that only changes the case the old name would
+    seem to be there still."""
+    other = p.name.swapcase()
+    if other == p.name:
+        return True
+    try:
+        alt = (p.parent / other).lstat()
+    except OSError:
+        return True
+    if (alt.st_ino, alt.st_dev) != (st.st_ino, st.st_dev):
+        return True
+    try:
+        names = os.listdir(p.parent)
+    except OSError:
+        return True
+    return unicodedata.normalize("NFC", p.name) in {unicodedata.normalize("NFC", n) for n in names}
 
 
 @dataclass
