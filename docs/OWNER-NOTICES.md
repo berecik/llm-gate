@@ -107,7 +107,10 @@ hook running `llm-gate-owner say --priority normal "Claude Code is waiting"`.
 ## 6. Privacy
 
 Notices and questions are local: text goes from the caller to files on the
-machine and to whatever watches the spool. No model is called. What an agent
+machine and to whatever watches the spool. The caller may be on another machine: a
+background job hands its notice to its gate when notices are off where it runs. No model is
+called. What an agent
 chooses to say may be spoken in a room, so the tool descriptions tell agents:
 no code, no secrets, no file contents. The notice of a [job in the
-background](JOBS.md) names the task only for a project of class `shareable`.
+background](JOBS.md) names the task only for a project of class `shareable`, and to a gate on
+another machine it does not name any other project.

@@ -141,6 +141,13 @@ messages:
   job.private_failed:
     pl: "Zadanie w tle w projekcie {project} skończone: nie udało się."
     en: "A background job in {project} finished: failed."
+  # The same for a gate on another machine: without the name of the project.
+  job.away_ok:
+    pl: "Zadanie w tle skończyło się dobrze."
+    en: "A background job ended well."
+  job.away_failed:
+    pl: "Zadanie w tle nie udało się."
+    en: "A background job failed."
 
 prompts:
   # Appended to the system prompt before the knowledge-base passages

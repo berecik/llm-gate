@@ -347,7 +347,9 @@ jobs:
   max_running: 1              # jobs at work at once on this machine; the others wait
   wait_s: 86400               # how long a job waits for its turn and the GPU slot (--wait)
   max_time_s: 21600           # the most a job may work, whatever its run allows; 0 = no cap
-  notify: true                # an owner notice at the end, when notify.yaml is on
+  notify: true                # an owner notice at the end, when notices are on
+  notify_via: auto            # local: by notify.yaml here; gate: through the gate's
+                              # /v1/notify; auto: here, and when they are off here, the gate
   keep: 50                    # the newest ended jobs that are kept
   keep_days: 30               # and no older than this; 0 = any age
 

@@ -116,6 +116,7 @@ any other run does.
 | `wait_s` | 86400 | how long a job waits for its turn and the slot |
 | `max_time_s` | 21600 | the most a job may work; 0 = only the run's own limit. Five minutes later it is stopped |
 | `notify` | true | a notice at the end (§5) |
+| `notify_via` | `auto` | `local`: by this machine's `notify.yaml`; `gate`: through the gate; `auto`: local, and when notices are off here, the gate |
 | `keep`, `keep_days` | 50, 30 | the ended jobs that are kept; `keep_days: 0` = any age |
 
 The limits of the run itself (`cascade.max_time_s`, `ladder.max_time_s`, `do.max_time_s`)
@@ -124,19 +125,35 @@ hold as well.
 ## 5. The notice
 
 At the end the owner gets one sentence ([OWNER-NOTICES.md](OWNER-NOTICES.md)), when notices
-are on; `job show` says what became of it. It may be spoken in a room, so:
+are on. They may be on only where the gate runs: as a service with a configuration of its
+own, or on another machine. So when they are off here, the job hands the sentence to the gate
+it works with (`POST /v1/notify`, the same addresses in the same order, the same token; three
+seconds for each, ten in all). `jobs.notify_via` (§4) allows only the one or the other way. A
+notice that cannot be delivered changes nothing about the job.
+
+`job show` says what became of it: `notice: sent (local)`, `sent (gate)`, `held (gate)`,
+`dropped (local: duplicate)`, `off (gate: …)` when the gate has notices off, too, or `failed
+(gate: …)`. In `job.json` that is `{"status", "via", "reason"}`, where `queued` is "sent".
+
+The sentence may be spoken in a room, so:
 
 * a project of class `shareable`: the project's name, the task (cut to 80 characters), and
   the branch or the reason;
 * **any other class** (`private`, `client`, `unmarked`, `unknown`, also a plain folder), and
   work of a model marked `private_weights`: *a background job in NAME finished: ok*, or
-  *failed*. No task, no file, no branch, no reason.
+  *failed*. No task, no file, no branch, no reason. **A gate on another machine does not get
+  the name either**, only *a background job ended well*, or *failed*. Another machine is every
+  address that is not `localhost` or a loopback address, also a name or a network address of
+  this one. A tunnel that listens on `localhost` counts as this machine.
 
 The class is looked up again when the notice is made, and the stricter of the two counts: a
 project that you mark `private` while its job waits is not talked about.
 
 A good end has the priority `low`, a bad one `normal`, so none is spoken in quiet hours.
-There is none for a job that was stopped.
+There is none for a job that was stopped. The gate drops the same sentence within
+`dedupe_s`, so of two jobs without a name that end alike shortly after each other only the
+first is heard. The words are in the language that is set here, and the gate marks them with
+the one that is set there: keep the two the same.
 
 ## 6. Files
 

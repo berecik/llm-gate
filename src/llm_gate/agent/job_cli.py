@@ -323,7 +323,9 @@ def _show(job: Job) -> str:
         lines.append(f"  its worktree is still there: {d['worktree']['path']}")
         lines.append(f"  llm-gate job stop {job.id} keeps the change as a patch and removes it")
     if n := d["notice"]:
-        lines.append(f"  notice: {n['status']}" + (f" ({n['reason']})" if n.get("reason") else ""))
+        how = ": ".join(str(n[k]) for k in ("via", "reason") if n.get(k))
+        said = "sent" if n["status"] == "queued" else n["status"]
+        lines.append(f"  notice: {said}" + (f" ({how})" if how else ""))
     if job.status != "done" and (tail := _tail(job.log, TAIL)):
         lines += [f"  the end of the log ({job.log}):", *(f"  > {x[:200]}" for x in tail)]
     return "\n".join(lines) + "\n"

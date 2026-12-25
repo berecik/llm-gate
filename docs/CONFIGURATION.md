@@ -220,7 +220,9 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   `undo.keep_days` (14; 0 = any age), `undo.max_mb` (200 per run). [DO.md](DO.md) §9.
 * **Jobs in the background** (`jobs:`, `llm-gate job`): `max_running` (1 on this machine),
   `wait_s` (86400: for its turn and the GPU slot), `max_time_s` (21600; 0 = no cap of its
-  own), `notify` (true: an owner notice at the end), `keep` (50) and `keep_days` (30).
+  own), `notify` (true: an owner notice at the end), `notify_via` (`auto`: on this machine,
+  and when notices are off here, through the gate; `local`; `gate`), `keep` (50) and
+  `keep_days` (30).
   [JOBS.md](JOBS.md) §4.
 * **Notes from run to run** (`memory:`): `enabled` (true), `workers` (`none`; `recall` =
   the workers of the cascade, the ladder, `llm-gate new`, the MCP tools and `llm-gate code

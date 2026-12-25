@@ -115,6 +115,14 @@ def clean_text(text: str, max_chars: int) -> str:
     return text
 
 
+def worded(key: str, params: dict[str, Any] | None = None, *, limit: int = 0) -> str:
+    """The phrase ``key`` as :func:`notify` would speak it now, for a notice that is
+    handed to another host. ``limit``: at most so many characters, whatever ``max_chars``."""
+    most = int(config()["max_chars"])
+    text = msg(key, current_language(), **(params or {}))
+    return clean_text(text, min(most, limit) if limit else most)
+
+
 def _in_quiet_hours(cfg: dict[str, Any], now: datetime) -> bool:
     quiet = cfg.get("quiet_hours") or {}
     if (Path(state_dir()) / "quiet-on").exists():

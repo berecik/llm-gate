@@ -51,6 +51,7 @@ from llm_gate.agent.permissions import parse_rule
 from llm_gate.agent.procgroup import GRACE_S, REAP_S, orderly_stop, signals_held
 from llm_gate.agent.session import new_id
 from llm_gate.agent.settings import Settings
+from llm_gate.agent.tellowner import VIAS, Phrase, tell_owner
 from llm_gate.agent.webtools import known_values, without_values
 from llm_gate.agent.workspace import STATUS, Diff, WorkspaceError, Worktree, find_root, git, is_repo
 from llm_gate.knowledge.secrets import redact
@@ -92,6 +93,7 @@ class JobsConfig:
     wait_s: float = 86400.0
     max_time_s: float = 21600.0
     notify: bool = True
+    notify_via: str = "auto"
     keep: int = 50
     keep_days: float = 30.0
 
@@ -104,11 +106,15 @@ class JobsConfig:
         say = c.get("notify", cls.notify)
         if not isinstance(say, bool):
             raise ValueError("jobs.notify must be true or false")  # noqa: TRY004
+        via = c.get("notify_via", cls.notify_via)
+        if via not in VIAS:
+            raise ValueError(f"jobs.notify_via must be one of {', '.join(VIAS)}")
         return cls(
             max_running=max(1, count(c.get("max_running", cls.max_running), "jobs.max_running")),
             wait_s=amount(c.get("wait_s", cls.wait_s), "jobs.wait_s"),
             max_time_s=amount(c.get("max_time_s", cls.max_time_s), "jobs.max_time_s"),
             notify=say,
+            notify_via=via,
             keep=count(c.get("keep", cls.keep), "jobs.keep"),
             keep_days=amount(c.get("keep_days", cls.keep_days), "jobs.keep_days"),
         )
@@ -736,18 +742,19 @@ def _git_word(project: Path, *args: str) -> str:
 def announce(job: Job, cfg: JobsConfig) -> dict[str, Any]:
     """Tell the owner that a job ended (docs/OWNER-NOTICES.md): what became of it, for the
     ``notice`` of the job. It may be spoken in a room, so only a project that is marked
-    ``shareable`` gets more than its name and ok or failed."""
+    ``shareable`` gets more than its name and ok or failed; and a gate on another machine
+    is not told the name either."""
     d = job.data
     if not cfg.notify:
         return {"status": "off", "reason": "jobs.notify is false"}
     if job.status == "stopped":
         return {"status": "off", "reason": "it was stopped"}
-    from llm_gate.owner.notify import notify
-
     ok = job.status == "done"
     words: dict[str, Any] = {"project": job.project.name or str(job.project)}
     open_ = d.get("privacy") == "shareable" and _class_now(job) == "shareable"
+    away: Phrase | None = None  # for a gate on another machine; None = the same words
     if not open_ or d.get("private_weights"):
+        away = Phrase("job.away_ok" if ok else "job.away_failed")
         key = "job.private_ok" if ok else "job.private_failed"
     else:
         words["task"] = _short(d["task"], 80)
@@ -759,17 +766,14 @@ def announce(job: Job, cfg: JobsConfig) -> dict[str, Any]:
             words["branch"] = branch["name"]
         else:
             key = "job.no_change" if d["outcome"] == "no_change" else "job.done"
-    try:
-        said = notify(
-            key=key,
-            params=words,
-            kind="done" if ok else "failed",
-            priority="low" if ok else "normal",  # not "high": a job may fail at night
-            source="job",
-        )
-    except Exception as exc:  # noqa: BLE001 — the job has ended all the same
-        return {"status": "failed", "reason": f"{type(exc).__name__}: {exc}"[:200]}
-    return {k: said[k] for k in ("status", "reason") if k in said}
+    return tell_owner(
+        Phrase(key, words),
+        kind="done" if ok else "failed",
+        priority="low" if ok else "normal",  # not "high": a job may fail at night
+        source="job",
+        away=away,
+        via=cfg.notify_via,
+    )
 
 
 def _class_now(job: Job) -> str:

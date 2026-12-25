@@ -58,6 +58,12 @@ class FakeModel:
                 "text": "def add(a, b):\n    return a + b",
             }
         ]
+        self.notices: list[tuple[dict[str, Any], dict[str, str]]] = []  # (body, headers)
+        # The answer of POST /v1/notify; as from a gate with notices off, until it is set.
+        self.notify_reply: tuple[int, Any] = (
+            404,
+            {"error": {"message": "owner notices are off on this host (notify.yaml)"}},
+        )
         self.lock = threading.Lock()
         self.served: list[str] | None = None  # GET /v1/models lists these (None = 404)
         self.private_weights: set[str] = set()  # models marked so, in the list and in answers
@@ -92,6 +98,10 @@ class FakeModel:
                         if state.rag_scope is None:
                             told = {}
                         self._send(200, {"object": "list", "data": state.rag_hits, **told})
+                    return
+                if self.path == "/v1/notify":
+                    state.notices.append((body, dict(self.headers)))
+                    self._send(*state.notify_reply)
                     return
                 with state.lock:
                     state.bodies.append(body)

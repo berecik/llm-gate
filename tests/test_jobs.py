@@ -10,6 +10,7 @@ import json
 import os
 import shlex
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -26,14 +27,16 @@ from test_agent_procgroup import CHILD, _alive, _gone
 from test_cascade import CHECK, FIX, GOOD, make_repo
 from test_run_safety import _own_signals, child_env, until  # noqa: F401 — autouse
 
-from llm_gate.agent import jobs
+from llm_gate.agent import jobs, tellowner
 from llm_gate.agent.cli import main as code_main
 from llm_gate.agent.job_cli import main as job_main
 from llm_gate.agent.jobs import Job, JobError, JobsConfig, slug
 from llm_gate.config import PACKAGE_DEFAULTS
+from llm_gate.gateway import owner_doors
 from llm_gate.gateway.__main__ import main as llm_gate_main
 from llm_gate.i18n import msg
 
+DEAD = "http://127.0.0.1:9"
 LONG_S = 90.0  # a few interpreters start, on a loaded machine
 LINUX = pytest.mark.skipif(sys.platform != "linux", reason="the warden needs Linux")
 LOCAL = {"local_only": True, "fix_baseline": True}
@@ -68,6 +71,7 @@ def site(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Site]:
     for k, v in {
         "HOME": str(home),
         "LLM_GATE_TOKEN": "t0ken-t0ken",
+        "LLM_GATE_URL": DEAD,  # never a gate that runs on this machine
         "LLM_GATE_STATE_DIR": str(tmp_path / "state"),
         "LLM_GATE_RUNTIME_DIR": str(tmp_path / "run"),
         "LLM_GATE_CONFIG_ROOT": f"{PACKAGE_DEFAULTS}{os.pathsep}{s.root}",
@@ -190,7 +194,7 @@ def test_a_job_returns_at_once_and_leaves_a_branch(
     assert code == 0
     for part in ("files changed 1: calc.py (modified)", "checks: adds pass", f"main...{name}"):
         assert part in out
-    assert f"git merge {name}" in out and "notice: dropped (disabled)" in out
+    assert f"git merge {name}" in out and "notice: off (gate: the gate has notices off, too)" in out
     code, out, _ = cli("show", "--json", job.id)
     assert json.loads(out)["branch_state"] == "unmerged"
     assert cli("wait", job.id)[0] == 0 and "[job" in cli("log", "-f", job.id)[1]
@@ -546,7 +550,13 @@ def test_settings_that_cannot_be_meant() -> None:
     assert JobsConfig.from_config(shipped) == JobsConfig() and set(shipped) == set(
         vars(JobsConfig())
     )
-    for bad in ({"notify": "no"}, {"max_running": "x"}, {"wait_s": float("nan")}, [1]):
+    for bad in (
+        {"notify": "no"},
+        {"notify_via": "mail"},
+        {"max_running": "x"},
+        {"wait_s": float("nan")},
+        [1],
+    ):
         with pytest.raises(ValueError, match="jobs"):
             JobsConfig.from_config(bad)
 
@@ -604,13 +614,14 @@ def test_what_a_notice_says(tmp_path: Path, site: Site) -> None:
     cfg = JobsConfig()
     (tmp_path / "proj").mkdir()
     site.agent(tmp_path / "proj")
-    assert jobs.announce(fake_job(tmp_path), cfg) == {"status": "dropped", "reason": "disabled"}
+    off = {"status": "dropped", "via": "local", "reason": "disabled"}
+    assert jobs.announce(fake_job(tmp_path), JobsConfig(notify_via="local")) == off
     site.notices()
     assert jobs.announce(fake_job(tmp_path, 1), JobsConfig(notify=False))["status"] == "off"
     assert jobs.announce(fake_job(tmp_path, 2, status="stopped"), cfg)["status"] == "off"
     assert not spoken(tmp_path)
 
-    assert jobs.announce(fake_job(tmp_path, 3), cfg) == {"status": "queued"}
+    assert jobs.announce(fake_job(tmp_path, 3), cfg) == {"status": "queued", "via": "local"}
     bad = {"status": "failed", "outcome": "failed", "reason": "adds is red"}
     jobs.announce(fake_job(tmp_path, 4, **bad), cfg)
     said = spoken(tmp_path)
@@ -683,6 +694,8 @@ def test_every_notice_has_both_languages() -> None:
         assert msg(f"job.{key}", "pl", **words) != msg(f"job.{key}", "en", **words)
     assert msg("job.private_ok", "en", **words) == "A background job in P finished: ok."
     assert "nie udało się" in msg("job.private_failed", "pl", **words)
+    for key in ("job.away_ok", "job.away_failed"):
+        assert msg(key, "pl") != msg(key, "en") != key
 
 
 def test_the_notice_of_a_real_job(
@@ -693,9 +706,190 @@ def test_the_notice_of_a_real_job(
     site.agent(repo)
     with model(fixes, monkeypatch):
         job = ended(jobs.start(repo, "fix add", LOCAL))
-    assert job.data["notice"] == {"status": "queued"}
+    assert job.data["notice"] == {"status": "queued", "via": "local"}
     (said,) = spoken(tmp_path)
     assert said["source"] == "job" and job.data["branch"]["name"] in said["text"]
+
+
+# -- the notice through the gate --------------------------------------------------------------
+
+BAD = {"status": "failed", "outcome": "failed", "reason": "adds is red"}
+SENT = {"status": "queued", "via": "gate"}
+
+
+@pytest.fixture
+def gate(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeModel]:
+    with model([], monkeypatch) as fake:
+        fake.notify_reply = (200, {"status": "queued", "file": "x.json"})
+        yield fake
+
+
+@pytest.fixture
+def far(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The fake gate counts as another machine."""
+    monkeypatch.setattr(tellowner, "on_this_machine", lambda _url: False)
+
+
+def test_notices_that_are_on_here_do_not_go_to_the_gate(
+    tmp_path: Path, site: Site, gate: FakeModel
+) -> None:
+    site.notices()
+    job = fake_job(tmp_path)
+    assert jobs.announce(job, JobsConfig()) == {"status": "queued", "via": "local"}
+    again = jobs.announce(job, JobsConfig())  # another reason than "disabled"
+    assert again == {"status": "dropped", "via": "local", "reason": "duplicate"}
+    assert not gate.notices and len(spoken(tmp_path)) == 1
+
+
+def test_a_notice_that_is_off_here_goes_through_the_gate(
+    tmp_path: Path, site: Site, gate: FakeModel
+) -> None:
+    (tmp_path / "proj").mkdir()
+    site.agent(tmp_path / "proj")
+    (tmp_path / "run").mkdir(exist_ok=True)
+    (tmp_path / "run" / "language").write_text("en")
+    assert jobs.announce(fake_job(tmp_path), JobsConfig()) == SENT
+    assert jobs.announce(fake_job(tmp_path, 1, **BAD), JobsConfig()) == SENT
+    (good, headers), (bad, _) = gate.notices
+    assert headers["Authorization"] == "Bearer t0ken-t0ken"
+    task = "mend the secret-plan.txt reader"
+    assert good == {
+        "text": msg("job.done_branch", "en", project="proj", task=task, branch="job/x-mend"),
+        "kind": "done",
+        "priority": "low",
+    }
+    assert bad == {
+        "text": msg("job.failed", "en", project="proj", task=task, reason="adds is red"),
+        "kind": "failed",
+        "priority": "normal",
+    }
+    assert not spoken(tmp_path) and not gate.bodies
+
+
+@pytest.mark.parametrize("cls", ["private", "client", "unmarked", "unknown"])
+def test_what_a_gate_hears_of_a_project_that_is_not_shareable(
+    tmp_path: Path, gate: FakeModel, monkeypatch: pytest.MonkeyPatch, cls: str
+) -> None:
+    for n, state in enumerate(({}, BAD)):
+        jobs.announce(fake_job(tmp_path, n, privacy=cls, **state), JobsConfig())
+    monkeypatch.setattr(tellowner, "on_this_machine", lambda _url: False)
+    for n, state in enumerate(({}, BAD), 2):
+        jobs.announce(fake_job(tmp_path, n, privacy=cls, **state), JobsConfig())
+    assert [b["text"] for b, _ in gate.notices] == [
+        msg("job.private_ok", "pl", project="proj"),
+        msg("job.private_failed", "pl", project="proj"),
+        msg("job.away_ok", "pl"),
+        msg("job.away_failed", "pl"),
+    ]
+    assert all(set(b) == {"text", "kind", "priority"} for b, _ in gate.notices)
+
+
+def test_a_gate_on_another_machine_and_a_shareable_project(
+    tmp_path: Path, site: Site, gate: FakeModel, far: None
+) -> None:
+    (tmp_path / "proj").mkdir()
+    site.agent(tmp_path / "proj")
+    jobs.announce(fake_job(tmp_path), JobsConfig())
+    jobs.announce(fake_job(tmp_path, 1, private_weights=True), JobsConfig())
+    site.agent(tmp_path / "proj", "private")  # marked while the job worked
+    jobs.announce(fake_job(tmp_path, 2), JobsConfig())
+    first, *rest = [b["text"] for b, _ in gate.notices]
+    assert "secret-plan" in first and "proj" in first
+    assert rest == [msg("job.away_ok", "pl")] * 2
+
+
+def test_which_addresses_are_this_machine() -> None:
+    for url in ("http://127.0.0.1:1", "http://127.9.9.9", "http://localhost:1", "https://[::1]:1"):
+        assert tellowner.on_this_machine(url), url
+    for url in (
+        "http://192.0.2.7:1",
+        "http://gpu-box:1",
+        "http://localhost.example:1",
+        "http://127.0.0.1.example",
+        "http://127.0.0.1@gpu-box",
+        "http://0.0.0.0:1",
+        "http://[bad",
+        "",
+    ):
+        assert not tellowner.on_this_machine(url), url
+
+
+def test_a_gate_with_notices_off(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The answer of the real door, which the fake repeats.
+    with pytest.raises(owner_doors.DoorError) as real:
+        owner_doors.notify({"text": "x"}, source="t")
+    with model([], monkeypatch) as fake:
+        assert fake.notify_reply == (real.value.status, {"error": {"message": str(real.value)}})
+        got = jobs.announce(fake_job(tmp_path), JobsConfig())
+        assert (got["status"], got["via"]) == ("off", "gate") and "notices off" in got["reason"]
+        fake.notify_reply = (404, {"error": {"message": "not found"}})  # no such door
+        assert jobs.announce(fake_job(tmp_path, 1), JobsConfig())["status"] == "failed"
+        fake.notify_reply = (200, ["hello"])
+        assert jobs.announce(fake_job(tmp_path, 2), JobsConfig())["status"] == "failed"
+    assert tellowner.SENT_MAX == owner_doors.TEXT_MAX
+
+
+def test_the_gates_are_tried_in_their_order(
+    tmp_path: Path, site: Site, gate: FakeModel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("LLM_GATE_URL")
+    with FakeModel([]) as off, FakeModel([]) as last:
+        site.agent(gate_urls=[DEAD, off.url, gate.url, last.url])
+        assert jobs.announce(fake_job(tmp_path), JobsConfig()) == SENT
+        assert (len(off.notices), len(gate.notices), len(last.notices)) == (1, 1, 0)
+
+
+def test_a_gate_that_is_away_changes_nothing_about_the_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    got = jobs.announce(fake_job(tmp_path), JobsConfig())
+    assert (got["status"], got["via"]) == ("failed", "gate") and "did not answer" in got["reason"]
+    assert "t0ken" not in str(got)
+
+    monkeypatch.setattr(tellowner, "TOTAL_S", 0.5)
+    with socket.create_server(("127.0.0.1", 0)) as mute:  # takes the connection, says nothing
+        monkeypatch.setenv("LLM_GATE_URL", f"http://127.0.0.1:{mute.getsockname()[1]}")
+        began = time.monotonic()
+        assert jobs.announce(fake_job(tmp_path, 1), JobsConfig())["status"] == "failed"
+        assert time.monotonic() - began < 5
+
+
+def test_the_ways_a_notice_may_go(
+    tmp_path: Path, site: Site, gate: FakeModel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = fake_job(tmp_path)
+    assert jobs.announce(job, JobsConfig(notify_via="local"))["reason"] == "disabled"
+    assert jobs.announce(job, JobsConfig(notify=False))["status"] == "off"
+    assert jobs.announce(job, JobsConfig(notify=False, notify_via="gate"))["status"] == "off"
+    stopped = fake_job(tmp_path, 1, status="stopped")
+    assert jobs.announce(stopped, JobsConfig(notify_via="gate"))["status"] == "off"
+    assert not gate.notices
+    site.notices()
+    assert jobs.announce(job, JobsConfig(notify_via="gate")) == SENT
+    assert len(gate.notices) == 1 and not spoken(tmp_path)
+
+    monkeypatch.delenv("LLM_GATE_TOKEN")
+    assert "token" in jobs.announce(job, JobsConfig(notify_via="gate"))["reason"]
+    site.write("notify", enabled=False)
+    assert jobs.announce(job, JobsConfig())["via"] == "local"  # there is no gate to ask
+    assert len(gate.notices) == 1
+
+
+def test_a_real_job_tells_its_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, site: Site
+) -> None:
+    repo = make_repo(tmp_path / "proj")
+    site.agent(repo, "private")
+    with model(fixes, monkeypatch) as fake:
+        fake.notify_reply = (200, {"status": "held"})
+        job = ended(jobs.start(repo, "fix add", LOCAL))
+    assert job.status == "done" and job.data["branch"]["written"]
+    assert job.data["notice"] == {"status": "held", "via": "gate"}
+    ((body, _),) = fake.notices
+    assert body["text"] == msg("job.private_ok", "pl", project="proj")
+    assert "notice: held (gate)" in cli("show", job.id)[1]
+    job.save(notice=SENT)
+    assert "notice: sent (gate)" in cli("show", job.id)[1]
 
 
 # -- list, drop, prune -----------------------------------------------------------------------

@@ -210,6 +210,21 @@ facts about the machine (system, shell, installed tools; no names) and your
 
 No note holds a secret: what looks like one is refused, not redacted.
 
+### The notice of a background job
+
+When notices are off where a job of [`llm-gate job`](JOBS.md) runs, its notice goes through the
+gate that the job uses (`jobs.notify_via: local` prevents that). For a project of any class but
+`shareable`, and for work of a model with `private_weights`:
+
+* a gate at a loopback address gets the project's name and ok or failed, as a notice made on
+  this machine has them;
+* a gate at any other address gets only that a background job ended well or failed. **The name
+  of the project stays here.**
+
+The task, the branch, the reason and the names of files are in neither. For a `shareable`
+project both get the sentence with the task. The stricter of the classes at the start and at
+the end counts ([JOBS.md](JOBS.md) §5).
+
 ## 3. Network
 
 * The gateway listens on `127.0.0.1` unless you add addresses to
