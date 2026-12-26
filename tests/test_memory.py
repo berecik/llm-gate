@@ -40,6 +40,7 @@ from llm_gate.agent.permissions import Policy
 from llm_gate.agent.repl import Repl, TermEvents
 from llm_gate.agent.session import Session
 from llm_gate.agent.settings import Settings, agent_config
+from llm_gate.agent.stubs import call_stub
 from llm_gate.agent.supervisor import Verdict
 from llm_gate.agent.tools import ToolResult
 from llm_gate.agent.webtools import WebJob
@@ -424,6 +425,12 @@ def test_without_a_person_nothing_is_kept_unless_automatic(proj: Path) -> None:
     assert [n["text"] for n in r.memory.report()["stored"]] == ["The tests need Redis"]
     r = Run(proj, [tools(remember("On every machine", "system")), text("ok")], remember="auto")
     assert "auto_levels" in r.answer() and texts(Scope("system")) == []
+
+
+def test_a_placeholder_is_no_note(proj: Path) -> None:
+    call = remember(call_stub("w " * 300), "dir")
+    r = Run(proj, [tools(call), text("ok")], remember="auto")
+    assert "placeholder" in r.answer() and texts(scope(proj, "dir")) == []
 
 
 def test_other_names_of_the_argument(proj: Path) -> None:

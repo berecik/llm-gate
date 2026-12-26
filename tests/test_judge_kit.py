@@ -34,6 +34,7 @@ from llm_gate.agent.judgekit import (
 )
 from llm_gate.agent.livestart import Start, find_start
 from llm_gate.agent.spec import SetupStep
+from llm_gate.agent.stubs import call_stub
 
 
 def venv(folder: Path, *packages: str) -> None:
@@ -769,3 +770,9 @@ def test_the_settings() -> None:
     assert (c.judge_base_s, c.judge_feature_s, c.judge_test_lines, c.judge_tests) == (60, 30, 50, 6)
     with pytest.raises(ValueError, match=r"new\.judge_feature_s"):
         NewConfig.from_config({"judge_feature_s": "long"})
+
+
+@pytest.mark.parametrize("name", ["test_a.py", "a.test.js", "a.rs"])
+def test_a_placeholder_is_no_test_file(name: str) -> None:
+    (found,) = file_problems(name, call_stub("x" * 900, name), Limits(), feature="a")
+    assert "placeholder" in found and "write the whole file" in found

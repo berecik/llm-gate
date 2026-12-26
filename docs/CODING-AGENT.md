@@ -532,7 +532,11 @@ The size is estimated from the messages (≈ 3.5 characters a token). Above
 earlier result of N characters; began: …]`), oldest first, until the context is
 down to `compact_to`. When that is not enough, the long arguments (over 400
 characters) of the calls before the newest results are shortened the same way:
-what a `write` wrote is in the file. Every compaction costs the model server its
+what a `write` wrote is in the file, so its line names the file to read instead of
+quoting the text. A model that sends such a line back as the text of a `write`, an
+`edit`, a `bash` command or a note is refused and told to read the file again (a line
+that the file already had may stay), and a worker's change that adds one is not
+applied. Every compaction costs the model server its
 prompt cache, so the next answer is slow; the gap between the two shares keeps
 it rare. The newest `keep_tool_results` results and their calls stay whole, unless
 the context is still above 95 %: then only the newest two do, and old long replies are

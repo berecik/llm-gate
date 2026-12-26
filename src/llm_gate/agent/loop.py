@@ -60,6 +60,7 @@ from llm_gate.agent.permissions import (
 from llm_gate.agent.session import MEMORY, Session, close_open_calls
 from llm_gate.agent.settings import Settings
 from llm_gate.agent.spec import SPEC_FILE
+from llm_gate.agent.stubs import call_stub, reply_stub, result_stub
 from llm_gate.agent.tools import (
     Tool,
     ToolContext,
@@ -354,9 +355,10 @@ class Agent:
             for i, m in enumerate(self.messages[:last_user]):
                 c = m.get("content")
                 if m.get("role") == "assistant" and isinstance(c, str) and len(c) > 2000:
-                    self.messages[i] = {**m, "content": c[:1500] + "\n[… compacted]"}
+                    short_c = f"{c[:1500]}\n{reply_stub(c[1500:])}"
+                    self.messages[i] = {**m, "content": short_c}
                     n += 1
-                    saved += len(c) - 1514
+                    saved += len(c) - len(short_c)
         if n:
             self._log({"type": "compact", "messages": n, "chars_saved": saved, "forced": force})
         return n, saved
@@ -695,22 +697,14 @@ class Agent:
 
 def _short_result(m: dict[str, Any]) -> dict[str, Any]:
     content = str(m.get("content") or "")
-    if len(content) <= 240 or content.startswith("[compacted"):
+    if len(content) <= 240:  # a placeholder is shorter, too
         return m
-    first = content.strip().splitlines()[0][:120] if content.strip() else ""
-    stub = f"[compacted: an earlier result of {len(content)} characters; began: {first}]"
-    return {**m, "content": stub}
+    return {**m, "content": result_stub(content)}
 
 
 def _short_calls(m: dict[str, Any]) -> dict[str, Any]:
     """The message with the long arguments of its calls shortened: what was
-    written is in the file. The arguments stay JSON."""
-
-    def short(text: str) -> str:
-        if len(text) <= _LONG_ARGUMENT:
-            return text
-        return f"[compacted: {len(text)} characters of an earlier call; began: {text[:80]}]"
-
+    written is in the file, and the placeholder says which. The arguments stay JSON."""
     calls = []
     for call in m["tool_calls"]:
         fn = call["function"]
@@ -719,6 +713,12 @@ def _short_calls(m: dict[str, Any]) -> dict[str, Any]:
         except ValueError:
             args = None
         if isinstance(args, dict) and len(fn["arguments"]) > _LONG_ARGUMENT:
+            path = normalise_args(args).get("path")
+            about = path if isinstance(path, str) else ""
+
+            def short(text: str, about: str = about) -> str:
+                return text if len(text) <= _LONG_ARGUMENT else call_stub(text, about)
+
             arguments = json.dumps(map_strings(args, short), ensure_ascii=False)
             call = {**call, "function": {**fn, "arguments": arguments}}
         calls.append(call)

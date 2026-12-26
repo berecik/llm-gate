@@ -39,6 +39,7 @@ from llm_gate.agent.permissions import KEPT, Decision, Policy, path_matches, tre
 from llm_gate.agent.procgroup import drain, start_group, stop_group
 from llm_gate.agent.searches import TooMany
 from llm_gate.agent.settings import Settings
+from llm_gate.agent.stubs import REFUSED, is_stub, new_stub
 from llm_gate.agent.webtext import one_line, visible
 from llm_gate.knowledge.secrets import is_forbidden
 from llm_gate.mesh import own_address
@@ -521,6 +522,14 @@ def _grep(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
 # -- edit / write ----------------------------------------------------------------------
 
 
+def _no_stub(key: str, text: str, before: str = "", then: str = "") -> None:
+    """Refuse a placeholder of the compacted conversation (:mod:`.stubs`) in ``text``,
+    unless it is in ``before``, the text that is replaced."""
+    if stub := new_stub(text, before):
+        then = then or "Read the file again and send the full text"
+        raise ToolError(f"{key} {REFUSED.format(stub=stub)}{then}.")
+
+
 def _line_of(text: str, index: int) -> int:
     return text.count("\n", 0, index) + 1
 
@@ -539,6 +548,8 @@ def _edit(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     if not p.is_file():
         raise ToolError(f"{_rel(ctx, p)} does not exist; use write to create it")
     text = _read_text(p, follow=False)
+    _no_stub("old_string", old, text)  # one that is in the file can be taken out
+    _no_stub("new_string", new, old)
     count = text.count(old)
     replace_all = args.get("replace_all") in (True, "true", 1)
     if count == 0:
@@ -603,6 +614,8 @@ def _write(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         raise ToolError(f"{_rel(ctx, p)} is a folder")
     existed = p.exists()
     old = _read_text(p, follow=False) if existed else ""
+    # A page that quotes one can be written again; a file that is only that is lost.
+    _no_stub("content", content, "" if is_stub(content) else old)
     data = content.encode("utf-8")
     _still_ours(ctx, p)
     _remember(ctx, p)
@@ -912,10 +925,14 @@ _GIT_CHANGES = re.compile(
 )
 
 
+_WHOLE_COMMAND = "Send the whole command; what a file holds, read again first"
+
+
 def _bash(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     command = args.get("command")
     if not isinstance(command, str) or not command.strip():
         raise ToolError("command must be a non-empty shell command")
+    _no_stub("command", command, then=_WHOLE_COMMAND)
     default = float(ctx.settings.tool("bash", "timeout_s", 120))
     most = float(ctx.settings.tool("bash", "max_timeout_s", 900))
     t = args.get("timeout", default)
@@ -988,6 +1005,7 @@ def _check_bash(args: dict[str, Any], ctx: ToolContext) -> Decision:
     command = args.get("command")
     if not isinstance(command, str):
         return Decision("allow", "")  # the tool itself reports the bad argument
+    _no_stub("command", command, then=_WHOLE_COMMAND)  # else the rules refuse it as a command
     return ctx.policy.check_bash(command, ctx.root)
 
 

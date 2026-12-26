@@ -19,6 +19,7 @@ from llm_gate.agent.loop import Agent, Events, text_tool_calls
 from llm_gate.agent.permissions import Decision, Policy, RuleSet
 from llm_gate.agent.session import Session
 from llm_gate.agent.settings import Settings, agent_config
+from llm_gate.agent.stubs import new_stub
 from llm_gate.agent.tools import ToolContext, ToolResult
 
 
@@ -388,6 +389,52 @@ def test_a_long_session_is_compacted_rarely(root: Path) -> None:
     often, _ = _long_session(root, compact_to=0.75)
     assert (root / "f0.txt").read_text() == "line 0\n" * 300  # the call ran whole
     assert lost == [] and 1 <= rarely <= 10 and often >= 4 * rarely, (rarely, often)
+
+
+def test_a_compacted_write_names_the_file_and_is_no_content(root: Path) -> None:
+    """The bug: a model wrote the placeholder of its earlier call over the file."""
+    body = "SECOND = 2\n" * 100
+    sent: list[str] = []
+
+    def respond(request: dict[str, Any], k: int) -> Reply:
+        if k == 0:
+            return tools(("write", {"file_path": "t.py", "content": body}))
+        if k == 1:
+            return tools(("bash", {"command": "echo " + "x" * 500}))
+        if k < 5:
+            return tools(("glob", {"pattern": "*.py"}))
+        if k == 5:
+            assert agent.compact(force=True)[0]
+            calls = [c for m in agent.messages for c in m.get("tool_calls", [])]
+            args = [json.loads(c["function"]["arguments"]) for c in calls]
+            sent.extend((args[0]["content"], args[1]["command"]))
+            return tools(
+                ("write", {"path": "t.py", "content": sent[0]}), ("bash", {"command": sent[1]})
+            )
+        return text("done")
+
+    with FakeModel(respond) as fake:
+        agent = make_agent(fake, root)
+        assert agent.run("go").stop_reason == "done"
+    assert "read t.py" in sent[0] and "SECOND" not in sent[0]
+    assert "began: echo xxx" in sent[1]  # which command it was
+    write, bash = tool_msgs(agent)[-2:]
+    assert write.startswith("Error: content holds a placeholder") and "Read the file" in write
+    assert bash.startswith("Error: command holds a placeholder")  # not "not permitted"
+    assert (root / "t.py").read_text() == body and not agent.refused
+
+
+def test_an_old_long_reply_is_cut_with_a_known_placeholder(root: Path) -> None:
+    with FakeModel([text("y" * 5000), text("ok")]) as fake:
+        agent = make_agent(fake, root)
+        agent.run("one")
+        agent.run("two")
+        before = agent._size()
+        n, saved = agent.compact(force=True)
+        assert n == 1 and before - agent._size() in (saved, saved - 1)  # "\n" is two in JSON
+        reply = next(str(m["content"]) for m in agent.messages if m["role"] == "assistant")
+        assert reply.startswith("y" * 1500 + "\n") and new_stub(reply)
+        assert agent.compact(force=True) == (0, 0)
 
 
 def test_context_full_stops(root: Path) -> None:

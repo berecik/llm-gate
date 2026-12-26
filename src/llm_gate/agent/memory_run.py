@@ -48,6 +48,7 @@ from llm_gate.agent.memory import (
     scopes_for,
 )
 from llm_gate.agent.settings import Settings
+from llm_gate.agent.stubs import REFUSED, new_stub
 from llm_gate.agent.tools import Tool, ToolContext, ToolError, ToolResult
 from llm_gate.agent.webtext import one_line
 from llm_gate.agent.webtools import WebSettings, closed_for, known_values
@@ -343,6 +344,8 @@ class RunMemory:
     def _checked(self, text: Any) -> str:
         if not isinstance(text, str):
             raise ToolError("text must be one short sentence")
+        if stub := new_stub(text):
+            raise ToolError(f"text {REFUSED.format(stub=stub)}Say the note in your own words.")
         try:
             return checked(text, self.known())
         except NoteRefused as exc:

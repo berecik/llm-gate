@@ -43,6 +43,7 @@ from llm_gate.agent.ladder import (
 )
 from llm_gate.agent.ladder_cli import run_ladder
 from llm_gate.agent.settings import agent_config
+from llm_gate.agent.stubs import call_stub
 from llm_gate.agent.supervisor import (
     PROMPT_CHARS,
     VERDICT_SCHEMA,
@@ -455,6 +456,25 @@ def test_private_project_zero_supervisor_calls_in_split_fix_and_review(
 
 
 # -- diffs between worktrees -------------------------------------------------------------------
+
+
+def test_a_change_that_adds_a_placeholder_is_not_applied(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj", GOOD)
+    stub = call_stub("x" * 900, "a.txt")
+    (repo / "a.txt").write_text("one\n")
+    (repo / "page.md").write_text(f"{stub}\n")
+    wt = Worktree.create(repo, "stub")
+    try:
+        (wt.path / "page.md").rename(wt.path / "moved.md")
+        moved, _ = wt.diff()
+        (wt.path / "a.txt").write_text(call_stub("y" * 800, "a.txt"))
+        bad, _ = wt.diff()
+    finally:
+        wt.remove()
+    assert apply_diff(repo, bad).startswith("a.txt would get a placeholder")
+    assert (repo / "a.txt").read_text() == "one\n" and (repo / "page.md").exists()
+    assert apply_diff(repo, moved) == "" and (repo / "moved.md").exists()  # it was there
+    assert apply_diff(repo, moved, reverse=True) == ""
 
 
 def test_crlf_change_is_exact_and_applies(tmp_path: Path) -> None:

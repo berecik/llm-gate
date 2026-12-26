@@ -15,6 +15,7 @@ from agent_fake import FakeModel
 from llm_gate.agent.client import ChatClient
 from llm_gate.agent.permissions import Policy, RuleSet
 from llm_gate.agent.settings import Settings, agent_config
+from llm_gate.agent.stubs import call_stub, reply_stub, result_stub
 from llm_gate.agent.tools import (
     ToolContext,
     ToolError,
@@ -197,6 +198,59 @@ def test_delete_never_leaves_the_project(ctx: ToolContext, tmp_path: Path) -> No
     assert (out / "mine.txt").read_text() == "x" and (ctx.root / "README.md").is_file()
     for path in (".git/config", ".git", ".GIT/config", ".llm-gate/checks.yaml", "sub/.git/x"):
         assert may_delete(ctx, path) == "deny", path
+
+
+STUBS = [
+    result_stub("one\ntwo\n" * 90),
+    call_stub("x = 1\n" * 90),
+    call_stub("x = 1\n" * 90, "src/calc.py"),
+    call_stub("x = 1\n" * 90, "d/" * 300),
+    reply_stub("words " * 90),
+]
+
+
+@pytest.mark.parametrize("stub", STUBS)
+def test_a_placeholder_is_never_written(ctx: ToolContext, stub: str) -> None:
+    calc = ctx.root / "src" / "calc.py"
+    was = calc.read_text()
+    for r in (
+        run(ctx, "write", path="src/calc.py", content=stub),
+        run(ctx, "write", path="src/calc.py", content=f"import os\n\n{stub}\n"),
+        run(ctx, "write", path="new.py", content=stub[:-1]),  # not copied to its end
+        run(ctx, "edit", path="src/calc.py", old_string="return a + b", new_string=stub),
+        run(ctx, "edit", path="src/calc.py", old_string=stub, new_string="pass"),
+        run(ctx, "bash", command=f"cat > src/calc.py <<'E'\n{stub}\nE"),
+    ):
+        assert not r.ok and "placeholder" in r.text and "read" in r.text.lower(), r.text
+    assert calc.read_text() == was and not (ctx.root / "new.py").exists()
+    assert not ctx.originals
+
+
+def test_a_file_that_has_a_placeholder_can_be_mended(ctx: ToolContext) -> None:
+    stub = STUBS[1]
+    page = ctx.root / "page.md"
+    page.write_text(f"It looks like this:\n{stub}\n")
+    # What it quotes may stay ...
+    assert run(ctx, "write", path="page.md", content=f"# Page\n{stub}\n").ok
+    assert run(ctx, "edit", path="page.md", old_string=stub, new_string=f"> {stub}").ok
+    # ... but not another one, nor nothing else.
+    assert not run(ctx, "write", path="page.md", content=f"# Page\n{STUBS[0]}\n").ok
+    assert not run(ctx, "write", path="page.md", content=f"{stub}\n").ok
+    assert run(ctx, "edit", path="page.md", old_string=stub, new_string="gone").ok
+    assert page.read_text() == "# Page\n> gone\n"
+
+
+@pytest.mark.parametrize(
+    "name", ["src/llm_gate/agent/stubs.py", "src/llm_gate/agent/loop.py", "docs/CODING-AGENT.md"]
+)
+def test_the_source_of_the_placeholders_can_be_edited(ctx: ToolContext, name: str) -> None:
+    text = (Path(__file__).parents[1] / name).read_text(encoding="utf-8")
+    assert "compact" in text
+    assert run(ctx, "write", path="x.txt", content=text).ok
+    line = next(ln for ln in text.splitlines() if "[compacted" in ln or "call_stub(" in ln)
+    r = run(ctx, "edit", path="x.txt", old_string=line, new_string=f"{line} ", replace_all=True)
+    assert r.ok, r.text
+    assert run(ctx, "write", path="y.py", content='f"[compacted: {n} characters of an"\n').ok
 
 
 def test_delete_follows_the_write_rules(ctx: ToolContext) -> None:

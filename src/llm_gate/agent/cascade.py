@@ -89,6 +89,7 @@ from llm_gate.agent.headless import (
 from llm_gate.agent.loop import Events
 from llm_gate.agent.permissions import Policy, parse_rule, refused_by_rule
 from llm_gate.agent.settings import Settings, user_permissions_file
+from llm_gate.agent.stubs import stub_added
 from llm_gate.agent.supervisor import (
     ApiSupervisor,
     ClaudeCli,
@@ -1746,6 +1747,11 @@ def apply_diff(project: Path, diff: str, *, reverse: bool = False) -> str:
     if all(line.startswith(MASKED) for line in whole.splitlines()):
         # Its text, without the patch: git would call it no patch at all.
         return "the diff only names secret-looking files; their content is left out of it"
+    if not reverse and (name := stub_added(whole)):
+        return (
+            f"{name} would get a placeholder of the agent's compacted conversation instead of "
+            "its text; nothing was applied"
+        )
     args = ["apply", "--whitespace=nowarn", *(["-R"] if reverse else []), "-"]
     r = run_git(project, args, stdin=whole.encode("utf-8"))
     err = r.stderr.decode("utf-8", "replace").strip()

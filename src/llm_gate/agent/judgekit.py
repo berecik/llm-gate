@@ -24,6 +24,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from llm_gate.agent.checks import _MAKE_TARGET
+from llm_gate.agent.stubs import new_stub
 from llm_gate.agent.testguard import _LEX, _blank, read_tests, readable
 from llm_gate.agent.webtext import one_line
 from llm_gate.agent.workspace import git
@@ -959,6 +960,8 @@ def file_problems(
 ) -> list[str]:
     """Why a test file that a model wrote is not taken. ``names``: what Python can import;
     ``own_path``: it may change ``sys.path``; ``feature``: the one it is for (``""`` = not known, and the file may be a helper)."""
+    if new_stub(text):
+        return ["it holds a placeholder of an earlier call, not the test: write the whole file"]
     out, lines = [], len(text.splitlines())
     if lines > limits.lines:
         out.append(f"it has {lines} lines; at most {limits.lines}")
