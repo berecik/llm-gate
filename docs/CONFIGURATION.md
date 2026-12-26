@@ -261,6 +261,9 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
 * **New projects and modules** (`new:`, read by `llm-gate new` and `llm-gate add`):
   `interview` (`adaptive`; `thorough` or `brief`: how far the conversation goes), `max_turns` (12),
   `max_time_s` (21600), `max_supervisor_calls` (12), `judge_rounds` (3),
+  `judge_base_s` (1800) and `judge_feature_s` (900: the time of the judge stage, the second one for
+  each feature and each other part a model writes; also the most for one try at a feature's test file),
+  `judge_test_lines` (120) and `judge_tests` (6: the most in one file of acceptance tests, `llm-gate add` only),
   `accept_repairs` (1), `repair_tests` (`"off"`; `local` or `supervised`: who may correct
   an acceptance test that contradicts the specification), `repair_max_tests` (3) and
   `setup` (`timeout_s` 900, `sandbox` true: bubblewrap, on

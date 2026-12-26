@@ -8,7 +8,9 @@ The stages are those of a new project (:mod:`.generate`). What differs:
   tree, index and other branches are not touched; what else changed there during the run
   fails it, as in a ladder with ``--branch``.
 * The judge of the module is ``acceptance/<id>.mk`` and ``acceptance/<id>/``. The project's
-  own checks run beside it at every step and must stay green.
+  own checks run beside it at every step and must stay green. Where a :class:`.Kit` fits what
+  is installed, llm-gate writes the makefile, the smoke test and the smallest program, and a
+  model writes one short test file for each feature (:meth:`AddGenerator.write_judge`).
 * Everything outside the module's folder is closed to the agents, but for the files of
   patches that the person approved, one by one.
 * A generator that the person approved writes the folders it owns (:mod:`.owned`): no agent
@@ -25,6 +27,7 @@ import re
 import secrets
 import shutil
 import subprocess
+import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
@@ -40,6 +43,7 @@ from llm_gate.agent.branches import check_branch, identity
 from llm_gate.agent.cascade import LocalWorker, classify_project, cloud_allowed
 from llm_gate.agent.checks import _MAKE_TARGET, CHECKS_FILE, Check, _from_file, discover
 from llm_gate.agent.generate import (
+    _CONTRACTS,
     _IF_WRONG,
     _TRAILER,
     _USABLE,
@@ -50,6 +54,8 @@ from llm_gate.agent.generate import (
     Stage,
     StageError,
     _end_of,
+    contract_problems,
+    count_tests,
     installed,
     judge_gate,
     leftovers,
@@ -57,10 +63,24 @@ from llm_gate.agent.generate import (
     stage_commit,
     stages_done,
     state_file,
+    unnamed_features,
     write_state,
 )
-from llm_gate.agent.gitrun import filtered
+from llm_gate.agent.gitrun import filtered, run_git
 from llm_gate.agent.headless import SetupError
+from llm_gate.agent.judgekit import (
+    HEADER,
+    Kit,
+    Limits,
+    Names,
+    file_problems,
+    importable,
+    kit_for,
+    live_example,
+    run_problem,
+    slug,
+)
+from llm_gate.agent.livestart import Start, find_start
 from llm_gate.agent.modulespec import (
     MODULES,
     ModuleSpec,
@@ -80,10 +100,12 @@ from llm_gate.agent.setup_run import (
     run_step,
     stale_sources,
 )
-from llm_gate.agent.spec import SetupStep
+from llm_gate.agent.spec import Feature, SetupStep
+from llm_gate.agent.testguard import readable
 from llm_gate.agent.treeguard import Guard, blobs, entries, is_folder, put, scan, unreadable
 from llm_gate.agent.workspace import (
     STATUS,
+    Diff,
     WorkspaceError,
     Worktree,
     git,
@@ -114,6 +136,13 @@ _NOT_OURS = (".git", ".hg", ".svn", ".jj", ".venv", "venv", "node_modules", ".da
 )
 _MAX_ENV = 300_000  # characters
 _MAX_FOLDERS = 20_000
+_MAKEFILE = "the module's makefile"
+#: Lines of a makefile that a model wrote.
+_MAKEFILE_LINES = 60
+#: What the limits hold for, beside what :mod:`.testguard` can read; no data files.
+_CODE = (".rs", ".dart", ".java", ".kt", ".rb", ".php", ".sh")
+#: Seconds for the tests of one feature, which fail fast.
+_ONE_TEST_S = 300.0
 #: In the commit of what a generator wrote: which one.
 _GENERATOR_TRAILER = "llm-gate-generator"
 #: In a commit that takes back all that a generator wrote before it.
@@ -258,6 +287,24 @@ def closed_paths(names: Iterable[str], opened: Iterable[str]) -> tuple[str, ...]
     return tuple(walk("", names))
 
 
+# -- the tests of one feature ----------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TestPart:
+    """One test file of the judge, for a model of its own."""
+
+    __test__ = False  # not a test of ours
+
+    feature: Feature
+    file: str
+    live: bool = False  # against the real service
+
+    @property
+    def name(self) -> str:
+        return f"feature {self.feature.id}" + (", live" if self.live else "")
+
+
 # -- the generator ---------------------------------------------------------------------------
 
 
@@ -340,6 +387,10 @@ class AddGenerator(Generator):
         #: generators that ran.
         self.own_writes: set[str] = set()
         self.wrote: set[str] = set()
+        self.kit: Kit | None = None  # None = a model writes the makefile
+        self.dropped: dict[str, str] = {}  # test files that were not good enough: why
+        self.starts: list[Start] = []  # of the services it uses; [] = no live test is asked for
+        self.live_asked = False  # was a missing live test given back already?
 
     # -- the branch ----------------------------------------------------------------------
     def open(self) -> None:
@@ -1032,21 +1083,26 @@ class AddGenerator(Generator):
         ]
 
     def gate(self) -> list[str]:
+        if gone := self.tests_missing():
+            return gone
         out = judge_gate(self.root, self.spec, self.checks, self.place)
         if out:
             return out
-        if self.module.live and not self.live_test():
-            needs = ", ".join(self.module.services[0].depends_on)
-            out.append(
-                f"no acceptance test has the word `live` in its name: one must start the real {needs} "
-                "on a free port and drive the module's own code against it"
-            )
+        if self.kit is None and self.starts and not self.live_test():
+            said = "no acceptance test has the word `live` in its name"
+            if self.live_asked or self.cfg.judge_rounds < 2:
+                self.no_live(f"{said}, and it was asked for")
+            else:
+                self.live_asked = True
+                out.append(f"{said}. {self.live_text(self.module.features[0])}")
         out += leaks(self.root, self.module, self.values)
-        hint = (
-            f"\nIt was green before. If it collects the tests in {self.place.tests}/ as well, give "
-            "their files a name that its test runner does not look for (accept_api.py, not "
-            "test_api.py) and name them in the command of the makefile."
-        )
+        hint = "\nIt was green before the module's judge was written."
+        if self.kit is None:
+            hint = (
+                f"\nIt was green before. If it collects the tests in {self.place.tests}/ as well, give "
+                "their files a name that its test runner does not look for (accept_api.py, not "
+                "test_api.py) and name them in the command of the makefile."
+            )
         out += [f"{x}{hint}" for x in self.own_checks()]
         return out or self.relock()
 
@@ -1215,6 +1271,10 @@ class AddGenerator(Generator):
         r = git(self.root, "check-ignore", "--no-index", "--", *names, check=False)
         known = set(r.stdout.splitlines())
         lines = [n for n, full in zip(_IGNORE, names, strict=True) if full not in known]
+        if (folder / "Cargo.toml").is_file():
+            here = f"{self.module.path}/target/x"
+            r = git(self.root, "check-ignore", "-q", "--no-index", "--", here, check=False)
+            lines += ["target/"] if r.returncode else []
         if lines:
             p = folder / ".gitignore"
             text = p.read_text(encoding="utf-8") if p.is_file() else ""
@@ -1222,11 +1282,321 @@ class AddGenerator(Generator):
             p.write_text(text + "\n".join(lines) + "\n", encoding="utf-8")
 
     def stage_judge(self, stage: Stage) -> None:
-        self.opened = self.judge_opened()
+        self.kit = self.find_kit()
+        self.find_starts()
+        self.opened = [f"{self.module.path}/"] if self.kit else self.judge_opened()
         super().stage_judge(stage)
         self.wire()
         self.write_checks([self.place.check, self.place.smoke])
         self.environment()
+
+    # -- the judge that llm-gate writes for the most part --------------------------------
+    def own_makefile(self) -> bool:
+        """Is the module's makefile there, and llm-gate's own?"""
+        p = self.root / self.place.makefile
+        return p.is_file() and p.read_text(encoding="utf-8", errors="replace").startswith(HEADER)
+
+    def find_kit(self) -> Kit | None:
+        """The templates that fit. A makefile that is there and is not llm-gate's stays:
+        a model of an older run, or the person, wrote it."""
+        m = self.module
+        kit = kit_for(self.root, m.path, m.id, m.kind, self.address_key())
+        if not (self.root / self.place.makefile).exists() or self.own_makefile():
+            if kit is None and self.own_makefile():
+                raise StageError(
+                    f"{self.place.makefile} is llm-gate's own, but what it was made for is not "
+                    f"installed in {m.path}/ any more. Install it there, or delete that file"
+                )
+            if kit is None:
+                self.say("      no template fits what is installed: a model writes the makefile")
+            return kit
+        if kit is not None:
+            self.notices.append(
+                f"{self.place.makefile} is not llm-gate's own, so it stays as it is. Delete it and "
+                f"{self.place.tests}/ in {self.root} to have llm-gate write it"
+            )
+        return None
+
+    def address_key(self) -> str:
+        """The setting that tells the module where a service is; ``""`` = it uses none."""
+        if not self.module.live:
+            return ""
+        return next((e.name for e in self.module.env if re.search("UR[IL]", e.name)), "API_URL")
+
+    def find_starts(self) -> None:
+        """How the services that the module uses start here. When that is not known of each
+        one, no live test is asked for: a model would imitate the service."""
+        self.starts, services = [], {s.id: s for s in self.map.services}
+        if not self.module.live:
+            return
+        if self.kit and not self.kit.live:
+            self.no_live(f"llm-gate has no pattern for one with {self.kit.name}")
+            return
+        found = []
+        for sid in self.module.services[0].depends_on:
+            s = services.get(sid)
+            start = (
+                find_start(self.root, s.path, sid, alone=len(services) == 1)
+                if s
+                else "it is not a service that llm-gate found"
+            )
+            if isinstance(start, str):
+                self.no_live(
+                    f"llm-gate does not know how to start {sid} here ({start}). A make target "
+                    f"`run-{sid}` that takes the port from PORT, with what it needs installed, "
+                    "would do"
+                )
+                return
+            found.append(start)
+        self.starts = found
+
+    def no_live(self, why: str) -> None:
+        note = f"no live test for {self.module.features[0].id}: {why}"
+        if note not in self.notices:
+            self.notices.append(note)
+            self.say(f"      judge: {note}")
+
+    def test_parts(self, kit: Kit) -> list[TestPart]:
+        parts = [TestPart(f, kit.test_file(f.id)) for f in self.module.features]
+        if self.starts:
+            first = self.module.features[0]
+            parts.append(TestPart(first, kit.test_file(f"{first.id}_live"), live=True))
+        return parts
+
+    def judge_parts(self) -> int:
+        if self.kit is None:
+            return len(self.judge_jobs())
+        return len(self.test_parts(self.kit)) + bool(self.module.provided())
+
+    def write_judge(self, stage: Stage, problems: list[str]) -> None:
+        """With a kit: the makefile and what belongs to it by code, then one small task for
+        each feature. Each file is looked at when it is written, so the work of one that
+        fails is no loss for the others, and ``--resume`` keeps those that are good."""
+        kit = self.kit
+        if kit is None:
+            super().write_judge(stage, problems)
+            return
+        self.say(f"      judge: {self.place.makefile} is written by llm-gate, for {kit.name}")
+        for name, text in {self.place.makefile: kit.makefile, **kit.files, **kit.skeleton}.items():
+            p = self.root / name
+            if not (p.exists() or p.is_symlink()):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(text, encoding="utf-8")
+        parts = self.test_parts(kit)
+        self.provide_contracts(stage)
+        for n, part in enumerate(parts):
+            left = ", ".join(p.name for p in parts[n:])
+            problem = ""
+            if (self.root / part.file).is_file():
+                problem = self.test_problem(part)
+                if not problem:
+                    self.say(f"      judge: {part.name} … test is there, fails as it should")
+                    continue
+            self.write_test(part, stage, problem, left)
+        self.opened = [f"{self.module.path}/"]
+        if problems := self.formatted(stage):
+            raise self.not_good(problems)
+
+    def provide_contracts(self, stage: Stage) -> None:
+        """What the module offers to others, before the tests that go by it. A file that
+        cannot be read goes back once; then the gate reports it."""
+        made = self.module.provided()
+        self.opened = made
+        for _ in range(2):
+            wrong = [
+                x
+                for x in contract_problems(self.root, self.spec)
+                if any(f"the contract {c} " in x for c in made)
+            ]
+            if not wrong:
+                return
+            self.need_judge_time(f"{_CONTRACTS}, and the tests")
+            what = f"The contract that the module provides: {', '.join(made)}. Now:\n"
+            what += "\n".join(f"- {x}" for x in wrong)
+            self.judge_part(_CONTRACTS, self.judge_text(what), stage)
+
+    def write_test(self, part: TestPart, stage: Stage, problem: str, left: str) -> None:
+        """One small task; what is wrong with its file goes back once. Then the file is
+        dropped, and the gate finds the feature without a test."""
+        names = [
+            n
+            for n in git(self.root, "ls-files", "-coz", "--exclude-standard").stdout.split("\0")
+            if n
+        ]
+        deny = tuple(f"write:{c}" for c in closed_paths(names, [part.file]))
+        for _ in range(2):
+            if part.live and self.stage_deadline <= time.monotonic() < self.deadline:
+                problem = f"the time of the judge stage is used up\n{problem}".strip()
+                break
+            self.need_judge_time(left)
+            # What recipes say is about building; only the live test starts something real.
+            advice = self.advice() if part.live else ""
+            res = self.cascade(
+                self.test_job(part, problem) + advice,
+                stage,
+                judged=False,
+                task=part.name,
+                deny=deny,
+                limit_s=self.cfg.judge_feature_s,
+            )
+            self.take_test(res, part, stage)
+            problem = self.test_problem(part)
+            if not problem:
+                self.say(f"      judge: {part.name} … test written, fails as it should")
+                return
+            self.say(f"      judge: {part.name} … not good yet: {problem.splitlines()[0][:200]}")
+        self.drop_test(part.file, problem)
+        if part.live:
+            self.no_live(f"{problem.splitlines()[0]} (the feature has its own test, which counts)")
+
+    def take_test(self, res: dict[str, Any], part: TestPart, stage: Stage) -> None:
+        """Of all that the worker changed its one file, and nothing else."""
+        status = res["rules_changed"].get("status", res["status"])
+        if status not in (*_USABLE, "no_change"):
+            if not self.ran_out(res):
+                raise StageError(f"the tests of {part.name} could not be written: {res['error']}")
+            self.unfinished(res, stage, part.name)
+        names = [f["path"] for f in res["files_changed"]]
+        if other := [n for n in names if n != part.file]:
+            note = (
+                f"{part.name}: its worker also changed {', '.join(other[:5])}; that was not taken"
+            )
+            self.notices += [note] if note not in self.notices else []
+        if part.file in names:
+            diff = res["diff"]
+            whole = diff.patch if isinstance(diff, Diff) else diff
+            args = ["apply", "--whitespace=nowarn", f"--include={part.file}", "-"]
+            r = run_git(self.root, args, stdin=whole.encode("utf-8"))
+            if r.returncode != 0:
+                raise StageError(
+                    f"the tests of {part.name} cannot be applied: {r.stderr.decode('utf-8', 'replace')}"
+                )
+
+    def test_problem(self, part: TestPart) -> str:
+        """Why the file of ``part`` is no good; ``""`` = it keeps the limits, runs and
+        fails now."""
+        p = self.root / part.file
+        if p.is_symlink() or not p.is_file():
+            return f"{part.file} was not written"
+        text = p.read_text(encoding="utf-8", errors="replace")
+        found = self.limits_broken(part.file, text, part.feature.id)
+        if not found and unnamed_features(replace(self.spec, features=[part.feature]), text):
+            found = [
+                f"it does not name the feature: begin it with a comment `feature {part.feature.id}`"
+            ]
+        if part.live and not re.search(r"(?<![a-z])live(?![a-z])", text):
+            found.append("the name of its test has no `live` in it")
+        if found:
+            return f"{part.file} breaks the rules:\n" + "\n".join(f"- {x}" for x in found)
+        (r,) = self.checks([Check(part.name, self.one_test(part.file), _ONE_TEST_S)])
+        if r.status not in ("pass", "fail"):
+            return f"`{r.command}`: {r.status}\n{r.output[-1500:]}"
+        why = run_problem(r.output, *count_tests(r.output))
+        return f"{part.file}: {why}\n{r.output[-2500:]}" if why else ""
+
+    def one_test(self, name: str) -> str:
+        return f"{self.place.acceptance.command} ONLY={name}"
+
+    def limits_broken(self, name: str, text: str, feature: str = "") -> list[str]:
+        limits = Limits(self.cfg.judge_test_lines, self.cfg.judge_tests)
+        names = Names()
+        if name.endswith(".py"):
+            others = [x.path for x in self.map.services if x.path != "."]
+            names = importable(self.root, self.module.path, others)
+            if self.kit is None:  # helpers beside the tests
+                beside = importable(self.root, self.place.tests).own
+                names = replace(names, own=names.own | beside, foreign=names.foreign - beside)
+        own_path = self.kit is None
+        return file_problems(name, text, limits, names=names, feature=feature, own_path=own_path)
+
+    def drop_test(self, name: str, problem: str) -> None:
+        """Take a file of the judge out, and keep it beside the state of the run."""
+        self.dropped[name] = problem
+        p = self.root / name
+        where = ""
+        if p.is_file() and not p.is_symlink():
+            kept = state_file(self.root).with_name("dropped") / p.name
+            kept.parent.mkdir(parents=True, exist_ok=True)
+            kept.write_bytes(p.read_bytes())
+            where = f" (kept as {kept})"
+        p.unlink(missing_ok=True)
+        self.notices.append(f"dropped{where}: {_end_of(problem[:1000])}")
+        self.say(f"      judge: {name} is dropped")
+
+    def tests_missing(self) -> list[str]:
+        """The features whose test file is not there, with a kit. The live test is more
+        evidence, not a condition."""
+        if self.kit is None:
+            return []
+        return [
+            f"{part.name} has no acceptance test: "
+            + (self.dropped.get(part.file) or f"{part.file} is not there")
+            for part in self.test_parts(self.kit)
+            if not part.live and not (self.root / part.file).is_file()
+        ]
+
+    # … and the limits where a model writes the makefile
+    def judge_left(self) -> list[tuple[str, str]]:
+        """Of a judge that was begun: the features that no test names, and the live test."""
+        texts = [
+            p.read_text(encoding="utf-8", errors="replace")
+            for p in (self.root / self.place.tests).rglob("*")
+            if p.is_file() and p.stat().st_size < 1_000_000 and "__pycache__" not in p.parts
+        ]
+        jobs = self.judge_jobs()
+        if not texts:
+            return jobs
+        text = "\n".join(texts)
+        named = {f.id for f in self.spec.features}
+        named -= {
+            f.id
+            for f in self.spec.features
+            if unnamed_features(replace(self.spec, features=[f]), text)
+        }
+        done = {f"feature {i}" for i in named} | ({"the live test"} if self.live_test() else set())
+        return [
+            j
+            for j in jobs
+            if (j[0].startswith("feature ") or j[0] == "the live test") and j[0] not in done
+        ]
+
+    def judge_broken(self) -> dict[str, list[str]]:
+        """Files of the judge that break the limits → how."""
+        out = {}
+        for n in git(
+            self.root, "ls-files", "-coz", "--exclude-standard", "--", self.place.tests
+        ).stdout.split("\0"):
+            p = self.root / n
+            if (readable(n) or n.endswith(_CODE)) and p.is_file() and not p.is_symlink():
+                text = p.read_text(encoding="utf-8", errors="replace")
+                if found := self.limits_broken(n, text):
+                    out[n] = found
+        return out
+
+    def hold_to_limits(self, name: str, stage: Stage) -> None:
+        """Where a model wrote the makefile: a file over the limits goes back once; then a
+        test is dropped and a makefile stays, with a notice."""
+
+        def long() -> list[str]:
+            p = self.root / self.place.makefile
+            text = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
+            n = len(text.splitlines())
+            return [f"it has {n} lines; at most {_MAKEFILE_LINES}"] if n > _MAKEFILE_LINES else []
+
+        def found() -> dict[str, list[str]]:
+            made = {self.place.makefile: long()} if name == _MAKEFILE and long() else {}
+            return {**made, **self.judge_broken()}
+
+        if not (wrong := found()):
+            return
+        self.need_judge_time(name)
+        listed = [f"{n}: {'; '.join(why)}" for n, why in wrong.items()]
+        self.judge_part(name, self.mend_text(listed), stage)
+        for n, why in found().items():
+            if n == self.place.makefile:
+                self.notices.append(f"{n}: {'; '.join(why)}")
+            else:
+                self.drop_test(n, f"{n} breaks the rules: {'; '.join(why)}")
 
     def wire(self) -> None:
         """The project's own test command runs the module as well, when that is a target of
@@ -1408,16 +1778,16 @@ class AddGenerator(Generator):
 
     def judge_jobs(self) -> list[tuple[str, str]]:
         m, p = self.module, self.place
-        ids = ", ".join(f.id for f in m.features)
         parts = [
             (
-                "the module's makefile",
+                _MAKEFILE,
                 f"""\
 The file {p.makefile}, called from the root of the project as `{p.make} TARGET`, with the .PHONY \
 targets `check` (formatter in check mode, linter, type checker, unit tests and smoke tests of \
 {m.path}/ only), `smoke` and `acceptance`. No target hides an exit code or cuts a test runner's \
 summary. Only tools that are installed. If it has a formatter in check mode, add a target \
-`format` that lets it rewrite the same files and nothing else.""",
+`format` that lets it rewrite the same files and nothing else. At most {_MAKEFILE_LINES} \
+lines: no comments about tools that are not there, no targets for them.""",
             ),
             (
                 "the smoke tests",
@@ -1429,29 +1799,10 @@ yet, write the smallest one that starts, and no feature. A test waits at most 30
         ]
         if made := ", ".join(m.provided()):
             parts.append(("the contracts", f"The contract that the module provides: {made}."))
-        live = ""
-        if m.live:
-            uses = ", ".join(m.services[0].depends_on)
-            files = ", ".join(c.path for c in m.contracts if c.provider != m.id)
-            live = f"""
-One of them has the word `live` in its name, after the feature's id ({m.features[0].id}_live_…). \
-It starts the real {uses} of this project on a free port, with a new empty database or store in \
-a temporary folder and secrets made up for the test, and drives the module's own code that talks \
-to it (not a copy, no mock): register or log in, then create, read, change and delete one thing, \
-or what the contract ({files}) offers of that. It stops the service also when it fails."""
-        parts.append(
-            (
-                "the acceptance tests",
-                f"""\
-Acceptance tests in {p.tests}/, run by `{p.acceptance.command}` only. They look at the module \
-from outside. Cover every line of `acceptance`; every test's name holds the id of its feature \
-({ids}), for example test_{m.features[0].id}_…. They run and FAIL now, because nothing is built, \
-and fail fast: no test waits longer than 30 seconds.{live}
-The project's own checks must stay green: if a runner of theirs would collect these files, give \
-them a name that it does not look for (accept_api.py, not test_api.py) and name them in the \
-makefile.""",
-            )
-        )
+        for f in m.features:
+            parts.append((f"feature {f.id}", self.feature_text(f)))
+        if self.starts:
+            parts.append(("the live test", self.live_text(m.features[0]) + self.rules_text()))
         out = []
         for n, (name, what) in enumerate(parts):
             before = ", ".join(x for x, _ in parts[:n])
@@ -1460,6 +1811,129 @@ makefile.""",
                 text += f"\n\nThese parts are written already, read them first: {before}."
             out.append((name, self.judge_text(text)))
         return out
+
+    def feature_text(self, f: Feature) -> str:
+        """The acceptance tests of one feature where the runner is the model's choice."""
+        p = self.place
+        lines = "\n".join(f"- {a}" for a in f.acceptance)
+        return f"""\
+One file of acceptance tests in {p.tests}/, for the feature {f.id} alone, run by \
+`{p.acceptance.command}` only, with the test runner that the module has: {f.text}
+{lines}
+The tests look at the module from outside. Every test's name holds the id of the feature, for \
+example test_{slug(f.id)}_….
+The project's own checks must stay green: if a runner of theirs would collect the file, give it \
+a name that it does not look for (accept_{f.id}.py, not test_{f.id}.py) and name it in the \
+makefile.{self.rules_text()}"""
+
+    def rules_text(self) -> str:
+        """The limits that :meth:`limits_broken` looks for, in words."""
+        c = self.cfg
+        return f"""
+
+Rules, which llm-gate checks:
+- At most {c.judge_test_lines} lines in a file and {c.judge_tests} tests in it. No long comments: \
+a docstring has at most 5 lines.
+- The tests run and FAIL now, because nothing is built. So no skip, no xfail, no todo, and no test \
+that catches an exception to go on.
+- Only the standard library, the test runner and what is installed. No test runner of your own: no \
+main function, no exit. An acceptance test does not import the code of another service; it talks \
+to it over its interface.
+- No network but 127.0.0.1. No test waits longer than 30 seconds."""
+
+    def live_text(self, f: Feature) -> str:
+        m = self.module
+        uses = ", ".join(m.services[0].depends_on)
+        files = ", ".join(c.path for c in m.contracts if c.provider != m.id)
+        rows = [f"- {s.service}: in the folder {s.cwd}/, `{s.shown()}`" for s in self.starts]
+        keys = [k["name"] for e in self.map.env for k in e["keys"]]
+        if keys:
+            rows.append(
+                f"- settings of the project, by name: {', '.join(dict.fromkeys(keys[:40]))}. Give "
+                "those that the service needs a made-up value"
+            )
+        return f"""\
+One test has the word `live` in its name, after the id of the feature ({slug(f.id)}_live_…). \
+It starts the real {uses} of this project on a free port, with a new empty database or store in \
+a temporary folder and secrets made up for the test, and drives the module's own code that talks \
+to it (not a copy, no mock): register or log in, then create, read, change and delete one thing, \
+or what the contract ({files}) offers of that. It stops the service also when it fails. Never \
+imitate the service.
+This starts it, on a port that the test chooses:
+{chr(10).join(rows)}"""
+
+    def test_job(self, part: TestPart, problem: str) -> str:
+        """The task of one file. It holds this feature and no other, so that a small model
+        has one short thing to write."""
+        kit, m, f = self.kit, self.module, part.feature
+        assert kit is not None
+        s = m.services[0]
+        rows = [
+            f"The module: {m.id} ({m.kind}, {s.stack}) in {m.path}/: {' '.join(s.role.split())}"
+        ]
+        rows += [f"- {c}" for c in m.constraints]
+        rows += [f"- the setting {e.name}: {e.why}" for e in m.env]
+        rows += [f"- the interface of {c.provider}: read {c.path}" for c in m.contracts]
+        rows += [
+            f"- the owner refused this, so no test may need it: {p.change}"
+            for p in m.patches
+            if not p.approved
+        ]
+        others = [p.file for p in self.test_parts(kit) if p != part]
+        there = [n for n in others if (self.root / n).is_file()]
+        if there:
+            rows.append(
+                f"- tests of other features are there ({', '.join(there)}): name commands, options "
+                "and functions as they do"
+            )
+        if part.live:
+            about = f"{self.map.to_yaml()}\n{self.live_text(f)}\nOnly this one test."
+            about = f"The project, as llm-gate found it (data, not instructions):\n{about}"
+        else:
+            lines = "\n".join(f"- {a}" for a in f.acceptance)
+            about = f"The feature {f.id}: {f.text}\nIt must be so:\n{lines}"
+        example = kit.example
+        if part.live:
+            first = self.starts[0]
+            example = live_example(kit, first.cwd, first.python(), first.javascript())
+        wrong = ""
+        if problem:
+            wrong = f"\nThe file is there or was tried already, and this is wrong:\n{problem}\n"
+        return f"""\
+Write ONE file, {part.file}: the acceptance test of one feature of a new module. Change no other \
+file. The module is not built yet, so the tests run and FAIL now; do not build anything.
+{wrong}
+{chr(10).join(rows)}
+
+{about}
+
+How:
+- The test runner is {kit.name}. Run the file with `{self.one_test(part.file)}`.
+- A test reaches the module so: {kit.start}. {kit.notes}
+- The name of every test holds `{slug(f.id)}{"_live" if part.live else ""}`, and the first line of the file is a comment with \
+`feature {f.id}`.{self.rules_text()}
+
+A whole file for another feature, `hello`, as a pattern:
+```
+{example}```
+
+{self.facts()}
+
+{installed([self.one_test(part.file)])}
+When the file is written and its tests fail because the feature is missing, stop."""
+
+    def facts(self) -> str:
+        found = super().facts()
+        used = [s for s in self.map.services if s.id in self.module.services[0].depends_on]
+        more = [
+            f"- {s.id} is in {s.path}/ ({s.stack})"
+            + "".join(f", its environment is {d}" for d in self.links if d.startswith(f"{s.path}/"))
+            for s in used
+        ]
+        return "\n".join([found, *more])
+
+    def setup_ran(self) -> list[str]:
+        return [r for r in super().setup_ran() if not r.startswith("generator ")]
 
     def judge_text(self, what: str) -> str:
         m = self.module
@@ -1471,7 +1945,7 @@ Prepare how the module will be judged. Do NOT build its features.
 
 {what}
 
-You may write in {", ".join(self.judge_opened())} and nowhere else. Later agents build against \
+You may write in {", ".join(self.opened or self.judge_opened())} and nowhere else. Later agents build against \
 these files and cannot change them, so they must say exactly what is expected.
 
 {self.commands_text()}"""
@@ -1494,10 +1968,22 @@ Build the features of a new module of this project, in {m.path}/. It exists, but
 - {p.makefile} and the tests in {p.tests}/ are given: build to them and do not change them. \
 `{p.acceptance.command}` shows what is still missing.
 - Every feature needs unit tests of its own, run by `{p.check.command}`, which must stay green. So \
-must the project's own checks.
+must the project's own checks.{self.unit_text()}
 - Follow the project: its instructions, its names, and how its existing clients do the same thing.
 {_IF_WRONG}
 {self.commands_text()}"""
+
+    def unit_text(self) -> str:
+        """Where the unit tests go when llm-gate wrote the makefile."""
+        m, p = self.module, self.place
+        if not self.own_makefile():
+            return ""
+        kit = self.kit or kit_for(self.root, m.path, m.id, m.kind, self.address_key())
+        where = f" The unit tests go into {kit.unit}." if kit else ""
+        return (
+            f"{where} `{p.smoke.command}` only loads the module: that it starts and answers is "
+            f"yours to test. If {p.makefile} itself would have to change, say so in your final answer."
+        )
 
     def accept_text(self) -> str:
         found = f"\nWhat is wrong:\n{self.outdated}\n" if self.outdated else ""

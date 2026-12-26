@@ -28,6 +28,7 @@ import ast
 import io
 import itertools
 import json
+import math
 import os
 import re
 import secrets
@@ -75,6 +76,7 @@ from llm_gate.agent.checks import (
     run_checks,
 )
 from llm_gate.agent.headless import SetupError
+from llm_gate.agent.judgekit import Facts
 from llm_gate.agent.ladder import Ladder, LadderConfig
 from llm_gate.agent.permissions import Policy, merge_by_rule
 from llm_gate.agent.settings import Settings, user_permissions_file
@@ -188,6 +190,10 @@ class NewConfig:
     max_time_s: float = 21600.0
     max_supervisor_calls: int = 12
     judge_rounds: int = 3
+    judge_base_s: float = 1800.0
+    judge_feature_s: float = 900.0
+    judge_test_lines: int = 120
+    judge_tests: int = 6
     accept_repairs: int = 1
     repair_tests: str = "off"
     repair_max_tests: int = 3
@@ -204,6 +210,14 @@ class NewConfig:
                 c.get("max_supervisor_calls", cls.max_supervisor_calls), "new.max_supervisor_calls"
             ),
             judge_rounds=max(1, count(c.get("judge_rounds", cls.judge_rounds), "new.judge_rounds")),
+            judge_base_s=amount(c.get("judge_base_s", cls.judge_base_s), "new.judge_base_s"),
+            judge_feature_s=amount(
+                c.get("judge_feature_s", cls.judge_feature_s), "new.judge_feature_s"
+            ),
+            judge_test_lines=max(
+                1, count(c.get("judge_test_lines", cls.judge_test_lines), "new.judge_test_lines")
+            ),
+            judge_tests=max(1, count(c.get("judge_tests", cls.judge_tests), "new.judge_tests")),
             accept_repairs=count(c.get("accept_repairs", cls.accept_repairs), "new.accept_repairs"),
             repair_tests=repair_mode(c.get("repair_tests", cls.repair_tests)),
             repair_max_tests=count(
@@ -956,6 +970,7 @@ class Generator:
         self.root = Path(os.path.realpath(self.root))
         self.started = time.monotonic()
         self.deadline = self.started + self.cfg.max_time_s
+        self.stage_deadline = math.inf  # of the judge stage, while it runs
         self.calls_left = self.cfg.max_supervisor_calls
         self.stages: list[Stage] = []
         self.notices: list[str] = []
@@ -1057,7 +1072,7 @@ class Generator:
         return not self.local_only and cloud_allowed(self.privacy[0], self.cascade_cfg)
 
     def remaining(self) -> float:
-        return self.deadline - time.monotonic()
+        return min(self.deadline, self.stage_deadline) - time.monotonic()
 
     def result(self, error: str) -> GenerateResult:
         unreviewed = any(s.status == "unreviewed" for s in self.stages)
@@ -1139,11 +1154,12 @@ class Generator:
         deny: tuple[str, ...] = (),
         local_only: bool = False,
         review: bool = False,
+        limit_s: float = math.inf,
     ) -> dict[str, Any]:
         """One cascade on the project. ``judged: False`` = the checks it is
         there to write do not exist yet, so none are looked for. ``task`` names
         the job in the result. ``deny``: rules for this one alone. ``review``:
-        any change is reviewed, not only a large or a risky one."""
+        any change is reviewed, not only a large or a risky one. ``limit_s``: its time."""
         parent = Parent("new", stage.name, self.root, self.privacy, (), "none")
         c = self.cascade_cfg
         if review:
@@ -1157,7 +1173,7 @@ class Generator:
                 replace(
                     c,
                     max_supervisor_calls=min(c.max_supervisor_calls, self.calls_left),
-                    max_time_s=max(1.0, min(c.max_time_s, self.remaining())),
+                    max_time_s=max(1.0, min(c.max_time_s, self.remaining(), limit_s)),
                 ),
                 worker=worker,
                 settings=self.settings,
@@ -1401,13 +1417,44 @@ class Generator:
         return drop_nested_repos(self.root)
 
     def stage_judge(self, stage: Stage) -> None:
-        there = (self.root / self.place.makefile).is_file()
-        problems = self.formatted(stage) if there else []
-        if there and not problems:
-            stage.detail = "the judge was there already"
-        else:
-            self.write_judge(stage, problems)
+        self.stage_deadline = time.monotonic() + self.judge_time()
+        try:
+            there = (self.root / self.place.makefile).is_file()
+            problems = self.formatted(stage) if there else []
+            if there and not problems:
+                stage.detail = "the judge was there already"
+            else:
+                self.write_judge(stage, problems)
+        finally:
+            self.stage_deadline = math.inf
         self.write_checks([self.place.check, self.place.smoke])
+
+    def judge_parts(self) -> int:
+        """How many pieces of it models write, a feature's tests as one: its time."""
+        return len(self.judge_jobs()) - 1 + len(self.spec.features)
+
+    def judge_time(self) -> float:
+        return self.cfg.judge_base_s + self.judge_parts() * self.cfg.judge_feature_s
+
+    def need_judge_time(self, left: str) -> None:
+        """Stop the stage before the next model starts when its time is used up."""
+        if self.stage_deadline <= time.monotonic() < self.deadline:
+            c = self.cfg
+            raise StageError(
+                f"the judge stage has used up its {self.judge_time() / 60:g} minutes "
+                f"(new.judge_base_s {c.judge_base_s:g} + {self.judge_parts()} × "
+                f"new.judge_feature_s {c.judge_feature_s:g}). Not written or not good yet: {left}. "
+                "What is written is kept, uncommitted; --resume goes on with the rest and gives "
+                "the stage the same time again"
+            )
+
+    def facts(self) -> str:
+        """What a worker of the judge would otherwise look for with its first steps."""
+        folders = [s.path for s in self.spec.services]
+        return Facts(self.root, folders, self.setup_ran()).text()
+
+    def setup_ran(self) -> list[str]:
+        return read_state(self.root)["ran"]
 
     def gate(self) -> list[str]:
         return judge_gate(self.root, self.spec, self.checks, self.place) or self.relock()
@@ -1461,10 +1508,9 @@ class Generator:
         finally:
             tree.remove()
 
-    def unfinished(self, res: Mapping[str, Any], stage: Stage, part: str) -> bool:
-        """Did this judge cascade fail only because its worker ran out of steps
-        or time, and leave a change? Then the gate decides, not the worker's
-        last word. What Claude was asked about is never taken this way."""
+    def ran_out(self, res: Mapping[str, Any]) -> str:
+        """Did this judge cascade fail only because its worker ran out of steps or time?
+        ``""``, or which. Not when Claude was asked."""
         end = res["chain_end"]
         cut = end["cut"] or {}
         # A run kept local, by its options or by the project's class: nothing leaves
@@ -1472,16 +1518,19 @@ class Generator:
         local = cut.get("kind") in ("local_only", "privacy")
         bounds = local or end["reason"] in ("round limit", "time limit")
         stop = next((h["verdict"] for h in reversed(res["levels"]) if h["role"] == "worker"), "")
-        if (
-            res["status"] != "failed"
-            or not res["diff"].strip()
-            or res["supervisor_calls"]
-            or stop not in RAN_OUT
-            or not bounds
-        ):
+        if res["status"] != "failed" or res["supervisor_calls"] or not bounds:
+            return ""
+        return RAN_OUT.get(stop, "")
+
+    def unfinished(self, res: Mapping[str, Any], stage: Stage, part: str) -> bool:
+        """Did its worker run out (:meth:`ran_out`) and leave a change? Then the gate
+        decides, not the worker's last word."""
+        why = self.ran_out(res)
+        if not why or not res["diff"].strip():
             return False
+        cut = res["chain_end"]["cut"] or {}
         note = (
-            f"{part}: not finished by its worker ({RAN_OUT[stop]}, {res['rounds']} round(s)); "
+            f"{part}: not finished by its worker ({why}, {res['rounds']} round(s)); "
             "its work was taken as it is and judged by the gate"
         )
         self.notices.append(note)
@@ -1492,7 +1541,7 @@ class Generator:
 
     def judge_part(self, name: str, job: str, stage: Stage) -> bool:
         """One cascade of the judge; False = its change was not taken."""
-        job += self.advice()
+        job += f"{self.advice()}\n\n{self.facts()}"
         res = self.cascade(job, stage, judged=False, task=name)
         rules = any(f["path"].startswith(".llm-gate/") for f in res["files_changed"])
         rules = rules or bool(self.outside(res["files_changed"]))
@@ -1511,11 +1560,9 @@ class Generator:
         """The first round writes the parts one by one; a later one mends what
         the gate found. A resumed run does the parts again unless the last one is
         there. A contract that cannot be read is mended before the next part."""
-        steps = []
-        if not any((self.root / self.place.tests).glob("*")):
-            steps = self.judge_jobs()
+        steps = self.judge_left()
         for _ in range(self.cfg.judge_rounds):
-            if self.remaining() <= 0:
+            if self.deadline <= time.monotonic():
                 break
             if not steps:
                 problems = problems or self.gate()
@@ -1525,12 +1572,14 @@ class Generator:
                     job += "\n\nSome of it is there already, but this is wrong:\n" + "\n".join(
                         f"- {p}" for p in problems
                     )
+                self.need_judge_time(", ".join(n for n, _ in steps) or "; ".join(problems)[:1500])
                 taken = self.judge_part(name, job, stage)
                 if not taken:
                     note = f"{self.not_yours}, so none of it was taken"
                     problems = [note, *(p for p in problems if p != note)]
                     break
                 steps = steps[1:]
+                self.hold_to_limits(name, stage)
                 if name == _CONTRACTS and (bad := contract_problems(self.root, self.spec)):
                     # Once; what is still wrong then, the gate reports.
                     self.judge_part(name, self.mend_text(bad), stage)
@@ -1539,7 +1588,17 @@ class Generator:
             problems = self.formatted(stage)
             if not problems:
                 return
-        raise StageError(
+        raise self.not_good(problems)
+
+    def judge_left(self) -> list[tuple[str, str]]:
+        """The parts that nobody has written yet."""
+        return [] if any((self.root / self.place.tests).glob("*")) else self.judge_jobs()
+
+    def hold_to_limits(self, name: str, stage: Stage) -> None:
+        """A look at what the part ``name`` left, before the next one."""
+
+    def not_good(self, problems: list[str]) -> StageError:
+        return StageError(
             "the judge is not good enough to build on (its files are left uncommitted; mend them "
             "and use --resume):\n" + "\n".join(f"- {p}" for p in problems)
         )

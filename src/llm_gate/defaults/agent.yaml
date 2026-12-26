@@ -437,7 +437,13 @@ new:
   max_turns: 12               # turns of the conversation, then the model decides the rest
   max_time_s: 21600           # of the whole generation, setup included
   max_supervisor_calls: 12    # Claude calls of the whole generation
-  judge_rounds: 3             # tries to write checks that pass the gate
+  judge_rounds: 3             # tries to write checks that pass the gate (not where llm-gate itself
+                              # writes a module's makefile: there each test file is given back once)
+  judge_base_s: 1800          # the judge stage may take this long, and …
+  judge_feature_s: 900        # … this much more for each feature and each other part a model writes.
+                              # It is also the most that one try at a feature's test file may take
+  judge_test_lines: 120       # `llm-gate add`: lines of one file of acceptance tests, and
+  judge_tests: 6              # … tests in it. A file over it goes back once, then it is dropped
   accept_repairs: 1           # ladders to mend red acceptance tests
   repair_tests: "off"         # who may correct a wrong acceptance test: off | local | supervised
   repair_max_tests: 3         # tests and helpers that one correction may change

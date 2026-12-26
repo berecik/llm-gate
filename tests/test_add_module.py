@@ -820,15 +820,21 @@ def test_the_module_recipe_comes_before_those_of_the_project(tmp_path: Path) -> 
     assert [r.name for r in rec.load(root).select(stack="Flutter")] == ["flutter"]
 
 
-def test_a_judge_without_a_live_test_is_not_accepted(tmp_path: Path) -> None:
-    root = make_project(tmp_path / "p")
-    judge = {**JUDGE, "acceptance/mobile/accept_live.py": ACCEPT.replace("live", "x")}
-    judge["acceptance/mobile/accept_live.py"] = judge["acceptance/mobile/accept_live.py"].replace(
-        "Live", "Round"
-    )
+@pytest.mark.parametrize("known", [True, False])
+def test_a_live_test_is_asked_for_once_when_the_service_can_start(
+    tmp_path: Path, known: bool
+) -> None:
+    more = {"apps/api/pyproject.toml": '[project]\nname = "api"\n'} if known else {}
+    root = make_project(tmp_path / "p", **more)
+    test = ACCEPT.replace("live", "x").replace("Live", "Round")
+    judge = {**JUDGE, "acceptance/mobile/accept_live.py": test}
     with FakeModel(script(judge=judge)) as fake:
-        code, r = add(fake, root, tmp_path, "--allow-setup", spec=SPEC)
-    assert code == 1 and r["error"].startswith("judge:") and "`live`" in r["error"], r
+        _, r = add(fake, root, tmp_path, "--allow-setup", spec=SPEC)
+        told = "\n".join(str(b["messages"]) for b in fake.bodies)
+    assert r["error"] == "", r
+    assert ("this is wrong" in told and "no acceptance test has the word `live`" in told) == known
+    (note,) = [n for n in r["notices"] if n.startswith("no live test for f1")]
+    assert ("it was asked for" if known else "does not know how to start api here") in note
 
 
 def test_a_secret_in_a_client_fails_the_build(tmp_path: Path) -> None:

@@ -142,6 +142,13 @@ written with its smoke test. A later round is one cascade that is told only what
 gate found, and to change nothing else. The gate looks at everything together,
 after each round.
 
+**Its time.** The stage may take `new.judge_base_s` and `new.judge_feature_s` more for each feature
+and each other part that a model writes. When that is used up, no further model starts, and the
+stage fails and says what is not written yet. Its files stay, and `--resume` gives the stage the
+same time again. Every worker of the judge is told what it would look for first: the targets of the root
+`Makefile`, the files of the services, the setup commands that ran, and the installed packages with
+their versions. llm-gate reads that from files and starts nothing for it.
+
 The contracts are parsed right after their part (`.json` as JSON, `.yaml` and `.yml`
 as YAML). One that is missing or cannot be read goes back once, with the parser's
 message, before the acceptance tests are written; what is still wrong then, the
@@ -444,7 +451,11 @@ agent.
 | `max_turns` | 12 | turns of the conversation |
 | `max_time_s` | 21600 | the whole generation; a resumed run starts again at zero |
 | `max_supervisor_calls` | 12 | Claude calls of the whole generation |
-| `judge_rounds` | 3 | tries to write a judge that passes the gate |
+| `judge_rounds` | 3 | tries to write a judge that passes the gate (not where llm-gate writes a module's makefile, §9) |
+| `judge_base_s` | 1800 | the time of the judge stage (§4), and … |
+| `judge_feature_s` | 900 | … this much more for each feature and each other part a model writes. Also the most for one try at a feature's test file (§9) |
+| `judge_test_lines` | 120 | lines of one file of acceptance tests; `llm-gate add` only (§9) |
+| `judge_tests` | 6 | tests in one such file; `llm-gate add` only |
 | `accept_repairs` | 1 | ladders to mend red acceptance tests |
 | `repair_tests` | `"off"` | who may correct a wrong acceptance test: `off`, `local`, `supervised` (§4) |
 | `repair_max_tests` | 3 | tests and helpers that one correction may change |
@@ -583,7 +594,7 @@ fails, because llm-gate cannot tell who did it: **do not commit or stage there w
 |---|---|
 | `init` | the project's own checks must be green first |
 | `setup` | a command that changes anything outside the module's folder fails the stage, also a file that git ignores; all that the commands of this try did is then taken back, and `--resume` runs them again. Approved generators run here too, and may write in the folders they own |
-| `judge` | writes `acceptance/<id>.mk` (`check`, `smoke`, `acceptance`) and `acceptance/<id>/`. At least one test with `live` in its name must start the real service on a free port and drive the module's own client code: log in, then create, read, change, delete |
+| `judge` | `acceptance/<id>.mk` (`check`, `smoke`, `acceptance`) and `acceptance/<id>/`, for the most part without a model (below). Where llm-gate knows how a used service starts, one test with `live` in its name is asked for: it starts the real service on a free port and drives the module's own client code: log in, then create, read, change, delete |
 | `build` | everything but the module's folder and the files of approved patches is protected, and so are the folders of generators, wherever they are. After every round the generators run again |
 | `accept` | the project's own checks must be green too, and the `check` of every generator |
 | `docs` | an agent writes the module's `README.md` only |
@@ -593,6 +604,81 @@ change fails the run, however it came there.
 
 The project's checks run after `judge`, for every task of `build`, in `accept` and at the
 end. When one goes red, the run fails.
+
+### The judge of a module
+
+A small local model that has to write a whole judge writes too much of it. So llm-gate writes what it
+can know, and a model writes one short test file for each feature.
+
+**What llm-gate writes**, without a model, when a template fits what is installed in the module's folder:
+
+* the makefile: `check` (which runs `smoke`, `unit`, and `format-check` and `lint` where the setup
+  installed a tool for them), `smoke`, `unit`, `acceptance` and, with a formatter, `format`.
+  `make -f acceptance/<id>.mk acceptance ONLY=FILE` runs one file;
+* the settings of the test runner, and a smoke test that only loads or builds the module. The gate (§4) wants one
+  smoke test that passes. That the module starts and answers is for the builders' unit tests to show;
+* when the setup left no source file: the smallest program, which ends with an error ("not built yet").
+
+| Module | Runner | The file of the feature `f1` |
+|---|---|---|
+| Python with pytest in its `.venv` (or the project's) | pytest | `test_f1.py` |
+| `package.json`, vitest installed | vitest | `accept_f1.ts` |
+| `package.json`, none of vitest, jest, mocha or Playwright | `node --test` | `accept_f1.mjs` |
+| `go.mod`, not a library | `go test`, each file alone | `f1_test.go` |
+| `Cargo.toml`, not a library | `cargo test`, each file alone | `tests/test_f1.rs` |
+
+The project's own test run does not collect these files. No agent can change the makefile. A builder that
+needs another one can only say so. A makefile that is there already and does not begin with
+llm-gate's own first line stays as it is, and the judge goes on as under "No template" below.
+
+**One task for each feature.** Its worker gets this feature, the module in a few lines, how a test reaches it, a
+short example, and what is there (§4). Of what it changes, llm-gate takes that one file. A module that uses a
+service may get one more task, for the live test (below). A contract that the module provides is written before. The file must keep
+these rules, which llm-gate checks before it runs it:
+
+* at most `new.judge_test_lines` lines and `new.judge_tests` tests, each with the feature's id in its name;
+* no `skip`, `xfail`, `only` or `todo`; no test that catches an exception; in Python no helper that catches all of them;
+* no runner of its own (`main`, `exit`, `if __name__`);
+* in Python no import of what is not installed (the worker is told what is), no `sys.path`, and never the code of
+  another service: an acceptance test talks to a service over its interface;
+* no address but this machine's and the reserved example names.
+
+Then it must run and fail, by itself: a file that cannot be loaded, one whose tests all pass, and in Python a
+test that fails by a mistake of its own (`NameError`, an attribute that a `str` or a `CompletedProcess` does not have)
+are not taken. What is wrong goes back **once**, with the exact reason. Then the file is dropped, with a notice
+that says where a copy is. The gate (§4) decides about all of it as before, and a feature without a
+test fails it. There is no further round here: `--resume` keeps each file that is good and
+writes only the others. Progress is said for each feature (`judge: feature f1 … test written, fails as it should`).
+
+**The live test is more evidence, not a condition.** It is asked for only when llm-gate can read in the
+project how each used service starts, on a port of the test's choice, and that what it needs is installed. Nothing
+is started to find out. It looks for, in this order:
+
+* a make target that takes the port from `PORT`: `run`, `start`, `serve` or `dev` in the service's own `Makefile`, or with its
+  id in the root one (`run-api`, `api-run`; without the id when it is the only service);
+* in `package.json` a script `start`, `serve` or `dev` of Vite, Next.js or Astro, or one whose code reads `process.env.PORT`;
+* in Python the only file that is a program and reads `PORT`, or the only one with `x = FastAPI(`, `Starlette(` or `Flask(`.
+
+The packages of `pyproject.toml` (or `requirements.txt`) and those that this file imports must be in the `.venv` of the service or
+of the project, those of `package.json` in `node_modules`. For a make target only the packages of the manifest are
+looked at. When something is missing, a notice says so (*no live test for f1: llm-gate does not know how to
+start api here (…)*) and the stage goes on. Otherwise the worker gets the command, the port and a
+whole example that starts and stops the service. A test in which the service does not answer is not taken.
+A live test that is still not good after it went back once is dropped with a notice; when the time of the stage is used up, none is
+written. Neither fails the stage: the feature's own test is what the gate asks for. Go and Rust modules get no live test.
+
+**Folders that the setup made.** The program that the tests start is the package that is there
+(`shopctl/` or `src/shopctl/`), else a `main.py`. When the setup left no source file, the package
+gets the name of the project in `pyproject.toml`, else the module's id. When `uv init shopctl` made a
+project one folder below the module's, that folder counts.
+
+**No template** (Flutter and Dart, jest, Python without pytest, libraries in Go and Rust, other languages): a model
+writes the makefile (at most 60 lines are asked for) and the smoke tests, and then again one task follows for each
+feature. The same rules hold, but llm-gate does not know the runner, so it cannot run one file alone. A test file that breaks
+them goes back once and is then dropped; a makefile that is too long stays, with a notice. A live test that is missing is asked for once more. `new.judge_rounds` counts here.
+
+`llm-gate new` shares the gate, the time limit and what the workers are told. Its judge is for several services at once, so its
+root `Makefile` and tests are still written by models, in the parts of §4, without the limits above.
 
 ### Commands that own folders
 
@@ -728,6 +814,10 @@ changed, or when a file that git ignores is in the way.
 * With `new.setup.sandbox: false` a generator has all of your rights, so it could also change
   llm-gate's own records of the run. The look afterwards then finds mistakes, not an attack.
 * Generators were tested with small scripts, in bubblewrap; with no real framework and not on macOS.
+* The templates of the judge have run with small modules only, and the judge with a scripted model
+  only. The rules for a test file are read from its text: they find what small models do by habit, not
+  a test that means to deceive. A live test that starts the service in
+  another way than the example can fail for that reason, and nobody notices before `accept`.
 * That a test has `live` in its name does not prove that it starts the service. Read it.
 * No emulator or device is started. A mobile module is tested on this machine only.
 * A secret is not found when it is encoded, split or shorter than eight characters, when its key
