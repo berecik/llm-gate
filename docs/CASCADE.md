@@ -370,6 +370,7 @@ route; `llm-gate code trace [ID] [--json] [--list]` shows one cascade.
 `final_from` (the round that `final` is from: `round`, `level`, `model`, and `changed`:
 `false` when the worker said it was done and that round left the files as they were, or
 as they were before any work; `null` when no worker gave a last reply),
+`wrong_tests` (the lines `WRONG TEST: …` with which a worker of any round called a test wrong),
 `levels` (every hop), `by_level` (hops, tokens and dollars per level),
 `worker_end` (why the last worker stopped: `done`, `max_steps`, `no_progress`, `time_limit`, …),
 `no_change_reason` (§2; empty unless `no_change`),

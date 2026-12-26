@@ -1,0 +1,278 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""The judge kit of a module with a package.json: the settings of its vitest, its own scripts
+in ``check``, and the types of a test. The packages are stand-ins; no real vitest runs here."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+import test_judge_kit as jk
+from agent_fake import FakeModel
+from test_add_module import add, make_project
+from test_cascade import _env  # noqa: F401 — autouse fixture
+from test_ladder import rules
+from test_new_project import files, git, reply
+
+from llm_gate.agent import setup_run as sr
+from llm_gate.agent.judgekit import (
+    Kit,
+    Limits,
+    file_problems,
+    kit_for,
+    type_problems,
+    without_target,
+)
+from llm_gate.agent.spec import SetupStep
+
+pytestmark = pytest.mark.skipif(
+    not (shutil.which("node") and shutil.which("npm")), reason="node and npm are not installed"
+)
+
+WEB = "apps/page"
+CONFIG = """\
+export default () => ({
+  plugins: [{ name: "own" }],
+  resolve: { alias: { "@": "/src" } },
+  test: { environment: "jsdom", setupFiles: ["src/setup.ts"], include: ["src/*.test.ts"] },
+});
+"""
+#: What the template asks of vite: the settings of a file, functions called.
+VITE = """\
+exports.loadConfigFromFile = async (env, file) => {
+  const own = (await import(require("node:url").pathToFileURL(file).href)).default;
+  return { config: typeof own === "function" ? own(env) : own };
+};
+"""
+
+
+def package(folder: Path, name: str, main: str = "", version: str = "1.0.0") -> None:
+    at = folder / "node_modules" / name
+    at.mkdir(parents=True)
+    (at / "package.json").write_text(json.dumps({"name": name, "version": version}))
+    (at / "index.js").write_text(main)
+
+
+def tool(folder: Path, name: str, text: str) -> None:
+    p = folder / "node_modules/.bin" / name
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(f"#!/bin/sh\n{text}\n")
+    p.chmod(0o755)
+
+
+def page(root: Path, scripts: dict[str, str] | None = None, *more: str) -> Path:
+    folder = root / WEB
+    (folder / "src").mkdir(parents=True)
+    names = ("vitest", "vite", "typescript", *more)
+    manifest = {
+        "name": "page",
+        "scripts": scripts or {},
+        "devDependencies": dict.fromkeys(names, "1"),
+    }
+    (folder / "package.json").write_text(json.dumps(manifest))
+    for n in names:
+        package(folder, n, VITE if n == "vite" else "")
+    (folder / "src/App.tsx").write_text("export const App = () => null;\n")
+    (folder / "tsconfig.json").write_text(
+        '{\n  // the aliases\n  "compilerOptions": {"paths": {"@/*": ["./src/*"],}, /* x */ }\n}\n'
+    )
+    return folder
+
+
+def kit_of(root: Path) -> Kit:
+    kit = kit_for(root, WEB, "page", "web")
+    assert kit is not None
+    return kit
+
+
+def write(root: Path, kit: Kit) -> None:
+    jk.write(root, kit, "acceptance/page.mk")
+
+
+@pytest.mark.parametrize("own", ["vitest.config.mjs", "vite.config.js", ""])
+def test_the_tests_have_the_settings_of_the_module(tmp_path: Path, own: str) -> None:
+    folder = page(tmp_path)
+    kit = kit_of(tmp_path)
+    write(tmp_path, kit)
+    if own:  # also one that the builders write later
+        (folder / own).write_text(CONFIG)
+        if own.endswith(".js"):
+            (folder / own).write_text(CONFIG.replace("export default", "module.exports ="))
+    script = """\
+const c = (await import(process.argv[1])).default;
+const p = c.plugins.at(-1);
+const asked = [];
+const self = { resolve: (s, from) => asked.push([s, from]) };
+const test = process.argv[2];
+for (const s of ["react", "@x/y", "../z", "node:fs", "/abs"]) p.resolveId.call(self, s, test, {});
+p.resolveId.call(self, "react", c.root + "/src/App.tsx", {});
+console.log(JSON.stringify({ ...c, plugins: c.plugins.map((x) => x.name), asked }));
+"""
+    at = tmp_path / "acceptance/page"
+    r = subprocess.run(
+        ["node", "--input-type=module", "-e", script, str(at / "vitest.config.mjs"), str(at / "a.ts")],
+        capture_output=True, text=True, check=False,
+    )  # fmt: skip
+    assert r.returncode == 0, r.stderr
+    c = json.loads(r.stdout)
+    assert c["root"] == str(folder) and c["test"]["dir"] == str(at)
+    assert c["test"]["include"] == ["**/accept_*.{ts,tsx}"]
+    assert c["server"]["fs"]["allow"] == [f"{tmp_path}/"]
+    # Packages come from the module, and only what a test names is looked up there.
+    manifest = f"{folder}/package.json"
+    assert c["asked"] == [["react", manifest], ["@x/y", manifest]]
+    assert c["test"].get("environment") == ("jsdom" if own else None)
+    assert c["test"].get("setupFiles") == (["src/setup.ts"] if own else None)
+    assert c["plugins"] == (["own"] if own else []) + ["llm-gate-packages"]
+    assert ("resolve" in c) == bool(own)
+
+
+def test_the_check_runs_the_scripts_of_the_module(tmp_path: Path) -> None:
+    scripts = {
+        "lint": "oxlint",
+        "type-check": "tsc --noEmit",
+        "build": "NODE_ENV=production bundle build",
+        "typecheck": "npx tsc",
+    }
+    folder = page(tmp_path, scripts)
+    tool(folder, "tsc", "echo types $NODE_ENV; [ ! -f src/bad.ts ]")
+    tool(folder, "bundle", "echo bundled in $NODE_ENV")
+    tool(folder, "vitest", "echo unit")
+    kit = kit_of(tmp_path)
+    assert kit.scripts == ("typecheck", "build")  # oxlint is not installed, npx may fetch
+    write(tmp_path, kit)
+
+    def make(target: str) -> tuple[int, str]:
+        r = subprocess.run(
+            ["make", "-f", "acceptance/page.mk", target],
+            cwd=tmp_path, capture_output=True, text=True, check=False,
+        )  # fmt: skip
+        return r.returncode, r.stdout + r.stderr
+
+    code, out = make("check")
+    assert code == 0 and "types" in out and "bundled in production" in out, out
+    (folder / "src/bad.ts").write_text("x")
+    assert make("check")[0] != 0
+    (tmp_path / "acceptance/page.mk").write_text(without_target(kit.makefile, "typecheck"))
+    code, out = make("check")
+    assert code == 0 and "bundled" in out and "types" not in out, out
+    assert make("typecheck")[0] != 0 and make("types")[0] == 0  # another target
+
+
+def test_a_script_that_rewrites_files_is_no_check(tmp_path: Path) -> None:
+    folder = page(tmp_path, {"lint": "eslint . --fix", "build": "node build.mjs"})
+    tool(folder, "eslint", "true")
+    assert kit_of(tmp_path).scripts == ("build",)
+
+
+def test_the_types_of_the_tests(tmp_path: Path) -> None:
+    folder = page(tmp_path)
+    kit = kit_of(tmp_path)
+    data = json.loads(kit.files["acceptance/page/tsconfig.json"])
+    assert data["extends"] == "../../apps/page/tsconfig.json"
+    assert data["compilerOptions"]["paths"] == {
+        "@/*": ["../../apps/page/src/*"],
+        "*": ["../../apps/page/node_modules/@types/*", "../../apps/page/node_modules/*"],
+    }
+    assert kit.types == "types"
+    (folder / "tsconfig.json").unlink()
+    assert kit_of(tmp_path).types == ""
+
+
+def test_what_the_compiler_says_about_a_test() -> None:
+    name = "acceptance/page/accept_f1.ts"
+    out = f"""\
+{name}(3,1): error TS2307: Cannot find module '../../apps/page/src/login.ts'.
+{name}(4,1): error TS2339: Property 'Gone' does not exist on type 'x'.
+{name}(5,1): error TS2304: Cannot find name 'expect'.
+{name}(6,1): error TS6133: 'n' is declared but its value is never read.
+{name}(9,17): error TS2322: Type 'string[]' is not assignable to type 'string'.
+{name}(10,1): error TS1005: ';' expected.
+apps/page/src/App.tsx(1,1): error TS2322: Type 'a' is not assignable to type 'b'.
+"""
+    assert type_problems(out, name) == [
+        "line 9: Type 'string[]' is not assignable to type 'string' (TS2322)".replace(
+            "' (", "'. ("
+        ),
+        "line 10: ';' expected. (TS1005)",
+    ]
+
+
+def test_a_python_test_that_does_not_compile_goes_back() -> None:
+    text = "# feature f1\ndef test_f1():\n    nonlocal x\n    assert x\n"
+    (said,) = file_problems("acceptance/x/test_f1.py", text, Limits(), feature="f1")
+    assert said.startswith("it cannot be read: ")
+
+
+# -- the stage -------------------------------------------------------------------------------------
+
+F1 = "acceptance/page/accept_f1.ts"
+SPEC: dict[str, Any] = {
+    "summary": "a page",
+    "module": {
+        "id": "page",
+        "path": WEB,
+        "kind": "web",
+        "stack": "TypeScript, vitest",
+        "role": "x",
+    },
+    "features": [{"id": "f1", "text": "greets", "acceptance": ["it says hello"]}],
+    "setup": [{"command": "npm create vite", "cwd": ".", "why": "the page"}],
+}
+GOOD = '// feature f1\nimport { expect, test } from "vitest";\ntest("f1 greets", () => {\n  expect(1).toBe(2);\n});\n'
+#: Stand-ins that decide by the text of the files.
+VITEST = f"""\
+case "$*" in
+  *passWithNoTests*) echo "no tests"; exit 0;;
+esac
+if grep -q hello ../../{WEB}/src/App.tsx 2>/dev/null || grep -q hello {WEB}/src/App.tsx; then
+  echo " Tests  1 passed (1)"; exit 0
+fi
+echo " FAIL  ../../{F1} > f1 greets"; echo " Tests  1 failed (1)"; exit 1"""
+TSC = f"""\
+case "$*" in
+  *acceptance*) grep -n 'password: \\[' {F1} && echo "{F1}(3,1): error TS2322: Type 'string[]' is not assignable to type 'string'."; exit 1;;
+  *) ! grep -q wrong src/App.tsx;;
+esac"""
+
+
+def test_types_and_scripts_in_a_whole_run(tmp_path: Path) -> None:
+    root = make_project(tmp_path / "p")
+
+    def setup(step: SetupStep, at: Path, cfg: Any, deadline: float) -> sr.SetupResult:
+        folder = page(at, {"lint": "lint", "typecheck": "tsc --noEmit", "build": "node -e 0"})
+        tool(folder, "vitest", VITEST)
+        tool(folder, "tsc", TSC)
+        tool(folder, "lint", "echo a rule that nothing keeps; exit 1")
+        return sr.SetupResult(step.command, step.cwd, "ok", 0)
+
+    app = f"{WEB}/src/App.tsx"
+    bad = GOOD.replace("expect(1)", "const x = { password: [] }; expect(1)")
+    tests = jk.in_turn(files(**{F1: bad}), files(**{F1: GOOD}))
+    mend = files(**{app: "export const App = () => 'hello';\n"})
+    script = rules(
+        ("You split a job into tasks", reply()),
+        (jk.task(F1), tests),
+        ("The project's checks fail", mend),
+        ("Build the features", files(**{app: "export const App: wrong = () => 'hello';\n"})),
+        (
+            f"Write {WEB}/README.md",
+            files(**{f"{WEB}/README.md": "`make -f acceptance/page.mk check`\n"}),
+        ),
+    )
+    with FakeModel(script) as fake:
+        _, r = add(fake, root, tmp_path, "--allow-setup", spec=SPEC, setup_runner=setup)
+        asked = jk.tasks(fake)
+        told = "\n".join(str(b["messages"]) for b in fake.bodies)
+    assert r["error"] == "", r
+    assert len(asked) == 2 and "does not fit the types" in asked[1] and "TS2322" in asked[1]
+    made = git(root, "show", "add/page:acceptance/page.mk")
+    assert "check: smoke unit typecheck build" in made
+    assert any("own script for `lint` is not part of" in n for n in r["notices"]), r["notices"]
+    # The type error of the first build was red in `check`, not only seen by somebody later.
+    assert "The project's checks fail" in told
+    assert "hello" in git(root, "show", f"add/page:{app}")

@@ -267,6 +267,8 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   each feature and each other part a model writes; also the most for one try at a feature's test file),
   `judge_test_lines` (120) and `judge_tests` (6: the most in one file of acceptance tests, `llm-gate add` only; tests of a Django app use the
   project's own settings and test database, NEW-PROJECT.md §9),
+  `judge_review` (true: a second local model compares each new acceptance test of `llm-gate add` with the
+  specification) and `judge_review_s` (300: its time for each test, added to the stage's),
   `accept_repairs` (1), `repair_tests` (`"off"`; `local` or `supervised`: who may correct
   an acceptance test that contradicts the specification), `repair_max_tests` (3) and
   `setup` (`timeout_s` 900, `sandbox` true: bubblewrap, on

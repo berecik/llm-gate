@@ -34,6 +34,7 @@ from llm_gate.agent.spec import (
     _text,
     _texts,
     _unique,
+    feature_rows,
     missing,
     parse_spec,
 )
@@ -117,6 +118,7 @@ class ModuleSpec(ProjectSpec):
         d = asdict(self)
         for k in ("services", "name", "privacy", "kind", "port", "inside", "version"):
             d.pop(k)
+        d["features"] = feature_rows(self.features)
         module = asdict(self.services[0]) if self.services else {}
         if module:
             module["kind"] = self.kind

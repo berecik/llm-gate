@@ -113,6 +113,10 @@ run lists the recipes it used, with source and path, under `recipes`.
 * A recipe cannot put a module into the folder of an existing service; only the specification can, with
   `inside`, and only for an app of a Django project ([NEW-PROJECT.md](NEW-PROJECT.md) §9). If your framework is built on
   Django, say in the text when a module is such an app.
+* If your framework has a running service that modules change, give its `Makefile` a target `e2e` or `smoke` that starts it and
+  asks it something. `llm-gate add` runs it before and after the build ([NEW-PROJECT.md](NEW-PROJECT.md) §9).
+* In a template with a `package.json`, name the scripts `lint`, `typecheck` and `build`, and let them be green in the empty
+  project: then they are part of the module's check.
 * Run `llm-gate recipes check` on it in your tests.
 
 ## 4. Limits

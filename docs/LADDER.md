@@ -58,6 +58,12 @@ answers with at most `ladder.max_tasks` tasks:
 * `files` is a hint to the worker, not a limit.
 * A list with unknown or circular dependencies, repeated ids or too many tasks
   is sent back once with the reason.
+* So is a list with a task that would change a protected file (§10, and what `llm-gate new` and `add` protect):
+  one that names it in `files`, or orders it in its words ("fix `acceptance/x.mk`"). The planner is
+  told these files with the job. If its second list does it again, a task that has only such files is left
+  out with a notice, and what depended on it depends on what it depended on. The names are taken out of the other tasks.
+* `llm-gate new` and `add` know which features need others. A task whose id, title or instruction names such a
+  feature gets the tasks for those as dependencies.
 * One task means the job is small: it runs as a plain cascade on your own words.
   What the planner wrote about it goes into the prompt below them, marked as a
   planner's view that may be wrong (`planner_note` in the result).
@@ -190,7 +196,7 @@ shows the ladder, then its cascades (`--json`: the ladder's records only).
   `cascades`, `rounds`, `worker_end` and `no_change_reason` ([CASCADE.md](CASCADE.md) §7;
   the second also of the whole ladder), `by_level`, `files_changed`, `planner_note` (§2), `final` and
   `final_from` (the worker's last reply and the round it is from,
-  [CASCADE.md](CASCADE.md) §7), `checks` (as they last ran in the task's own worktree,
+  [CASCADE.md](CASCADE.md) §7), `wrong_tests` (the `WRONG TEST` lines of all its rounds), `checks` (as they last ran in the task's own worktree,
   in the shape of `baseline`; the ladder's `checks` do not see a failed task's
   change), and for a failed or dropped task its `diff`;
 * `levels` (the ladder's own hops), `by_level`, `cost` and `cost_by_route`

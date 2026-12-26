@@ -48,6 +48,8 @@ class Feature:
     id: str
     text: str
     acceptance: list[str] = field(default_factory=list)
+    #: Features that must be built before this one: it reads what they create.
+    needs: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -81,10 +83,34 @@ class ProjectSpec:
 
     def as_dict(self) -> dict[str, Any]:
         d = asdict(self)
-        return {"version": d.pop("version"), **d}
+        return {"version": d.pop("version"), **d, "features": feature_rows(self.features)}
 
     def to_yaml(self) -> str:
         return yaml.safe_dump(self.as_dict(), sort_keys=False, allow_unicode=True, width=88)
+
+
+def feature_rows(features: Iterable[Feature]) -> list[dict[str, Any]]:
+    """As they stand in a specification: ``needs`` only where there is one."""
+    return [{k: v for k, v in asdict(f).items() if v or k != "needs"} for f in features]
+
+
+def needs_all(features: Iterable[Feature]) -> dict[str, set[str]]:
+    """Feature → all that must be built before it, also by way of others.
+    :class:`SpecError` for a feature that would have to wait for itself."""
+    direct = {f.id: list(f.needs) for f in features}
+    out: dict[str, set[str]] = {}
+    for fid, first in direct.items():
+        seen: set[str] = set()
+        todo = list(first)
+        while todo:
+            n = todo.pop()
+            if n not in seen:
+                seen.add(n)
+                todo += direct.get(n, [])
+        if fid in seen:
+            raise SpecError(f"features {fid}: it needs itself, by way of {', '.join(first)}")
+        out[fid] = seen
+    return out
 
 
 # -- reading ---------------------------------------------------------------------------------
@@ -203,12 +229,17 @@ def parse_spec(data: Any, *, there: Iterable[str] = ()) -> ProjectSpec:
             _id(f.get("id") or f"f{i}", f"features[{i}].id"),
             _text(f.get("text"), f"features[{i}].text"),
             _texts(f.get("acceptance"), f"features[{i}].acceptance"),
+            _texts(f.get("needs"), f"features[{i}].needs"),
         )
         for i, f in enumerate(
             _items(data.get("features"), "features", tuple(Feature.__dataclass_fields__)), 1
         )
     ]
     _unique([f.id for f in features], "features")
+    for f in features:
+        if unknown := [n for n in f.needs if n not in {x.id for x in features}]:
+            raise SpecError(f"features {f.id} needs an unknown feature: {', '.join(unknown)}")
+    needs_all(features)
     conventions = []
     for i, c in enumerate(
         _items(data.get("conventions"), "conventions", tuple(Convention.__dataclass_fields__)), 1
@@ -284,7 +315,9 @@ __all__ = [
     "Service",
     "SetupStep",
     "SpecError",
+    "feature_rows",
     "load_spec",
     "missing",
+    "needs_all",
     "parse_spec",
 ]

@@ -96,7 +96,9 @@ with \"installs_app\" adds it to INSTALLED_APPS", "kind": "backend | web | mobil
 storage, test tool", "role": "what it does", "depends_on": ["ids of existing services it \
 calls"], "port": a free port, only for something that listens}}
 - "features": [{{"id": "f1", "text": "…", "acceptance": ["what one can see from outside when it \
-works"]}}]. The first one of a client is the whole way: log in, then create, read, change and \
+works"], "needs": ["ids of the features that create what this one reads"]}}]. A feature that \
+reads or counts what another one creates (an average of ratings: the ratings) must name it in \
+"needs": it is built after it. The first one of a client is the whole way: log in, then create, read, change and \
 delete one thing against the real service
 - "contracts": [{{"path": "contracts/x.yaml", "provider": "x", "consumers": ["…"]}}]. Only for an \
 API that the NEW module provides; llm-gate adds the files of the services it uses
@@ -870,6 +872,10 @@ def summary(r: dict[str, Any], say: Callable[[str], None]) -> None:
             f"{x['files_changed']} file(s) changed"
             + ("" if x["current"] is None else ", current" if x["current"] else ", NOT current")
         )
+    if (kept := r["permissions"]) and kept["written"]:
+        say(f"  {kept['file']} now has these rules, for every later run in the project:")
+        for what, patterns in kept["rules"].items():
+            say(f"    {what}: {'; '.join(patterns)}")
     for n in r["notices"]:
         say(f"  notice: {n}")
     if r["refused_installs"]:

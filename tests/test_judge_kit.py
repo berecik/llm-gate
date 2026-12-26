@@ -494,7 +494,8 @@ def test_the_stage_stops_when_its_time_is_used_up(
     monkeypatch.setattr(AddGenerator, "write_test", slow)
     with FakeModel(script(one(F1, test_of("f1")), one(F2, test_of("f2")))) as fake:
         code, r = run(fake, root, tmp_path)
-        assert code == 1 and "has used up its 60 minutes" in r["error"], r
+        assert code == 1 and "has used up its 70 minutes" in r["error"], r
+        assert "2 × new.judge_review_s 300" in r["error"]
         assert "Not written or not good yet: feature f2" in r["error"] and "--resume" in r["error"]
         assert (Path(r["branch"]["worktree"]) / F1).read_text() == test_of("f1")
         monkeypatch.setattr(AddGenerator, "write_test", real)
@@ -750,19 +751,24 @@ def test_the_package_is_the_one_that_the_setup_made(
 # -- where no template fits -----------------------------------------------------------------------
 
 
-def test_a_model_written_judge_keeps_the_limits_too(tmp_path: Path) -> None:
+@pytest.mark.parametrize("fault", ["long", "extra"])
+def test_a_model_written_judge_keeps_the_limits_too(tmp_path: Path, fault: str) -> None:
     from test_add_module import JUDGE
     from test_add_module import SPEC as MOBILE
 
     root = make_project(tmp_path / "p")
     name = "acceptance/mobile/accept_live.py"
-    long = {**JUDGE, name: JUDGE[name] + "# more\n" * 130}
-    with FakeModel(rules(("Prepare how the module will be judged", files(**long)))) as fake:
+    more, said = "# more\n" * 130, "at most 120"
+    if fault == "extra":  # nobody asked for a page of statistics
+        more = "    def test_statistics(self):\n        self.fail('nothing there')\n"
+        said = "for no feature of the specification"
+    wrong = {**JUDGE, name: JUDGE[name] + more}
+    with FakeModel(rules(("Prepare how the module will be judged", files(**wrong)))) as fake:
         code, r = add(fake, root, tmp_path, "--allow-setup", spec=MOBILE)
         told = "\n".join(str(b["messages"]) for b in fake.bodies)
     assert code == 1 and r["error"].startswith("judge:"), r
-    assert any(n.startswith("dropped") and "at most 120" in n for n in r["notices"]), r["notices"]
-    assert "What is there (looked up for you" in told and "at most 120" in told
+    assert any(n.startswith("dropped") and said in n for n in r["notices"]), r["notices"]
+    assert "What is there (looked up for you" in told and said in told
 
 
 def test_the_settings() -> None:

@@ -98,6 +98,7 @@ from llm_gate.agent.supervisor import (
     Supervisor,
     Verdict,
 )
+from llm_gate.agent.testguard import wrong_tests
 from llm_gate.agent.tools import render_todos
 from llm_gate.agent.trace import Trace
 from llm_gate.agent.webtools import WebJob, known_values, without_values
@@ -1569,6 +1570,9 @@ class Cascade:
             "error": error,
             "final": redact(without_values(st.final, [s.token, *known_values()])),
             "final_from": st.final_from,
+            "wrong_tests": [
+                redact(without_values(x, [s.token, *known_values()])) for x in st.wrong_tests
+            ],
             "model": st.model,
             "project": str(project),
             "worktree": {"path": str(root), "kept": self.keep_worktree or bool(wt.broken)},
@@ -1736,6 +1740,7 @@ class _State:
     undone: str = ""  # the stop reason of a last worker that was cut with nothing changed
     final: str = ""
     final_from: dict[str, Any] | None = None  # the round that ``final`` is from
+    wrong_tests: list[str] = field(default_factory=list)  # that any round's last reply names
     model: str = ""
     tokens_in: int = 0
     tokens_out: int = 0
@@ -1753,6 +1758,7 @@ class _State:
         self.last_stop = wr.stop_reason
         if wr.final:
             self.final = wr.final
+            self.wrong_tests += [x for x in wrong_tests(wr.final) if x not in self.wrong_tests]
         self.model = wr.model
         self.tokens_in += wr.tokens_in
         self.tokens_out += wr.tokens_out

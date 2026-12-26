@@ -74,7 +74,9 @@ may have the path "."
 - "contracts": [{{"path": "contracts/api.yaml", "provider": "api", "consumers": ["web"]}}]. \
 Needed when one service uses another
 - "features": [{{"id": "f1", "text": "…", "acceptance": ["what one can see from outside \
-when it works: a request and its answer, a command and its output"]}}]
+when it works: a request and its answer, a command and its output"], "needs": ["ids of the \
+features that create what this one reads"]}}]. A feature that reads or counts what another one \
+creates (an average of ratings: the ratings) must name it in "needs": it is built after it
 - "constraints": ["what must or must not be"]
 - "assumptions": ["what you decided without asking"]
 - "setup": [{{"command": "…", "cwd": ".", "why": "…"}}]. The commands that create the empty \

@@ -14,10 +14,12 @@ from __future__ import annotations
 import ast
 import json
 import keyword
+import posixpath
 import re
 import shutil
 import sys
 import tomllib
+import warnings
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -53,6 +55,10 @@ class Kit:
     notes: str = ""
     package: str = ""  # what a Python test imports of the module
     django: str = ""  # the folder of the manage.py that runs the tests; "" = it is no Django app
+    types: str = ""  # the target that holds the tests' own types against the module's; "" = none
+    #: Targets of ``check`` that run the module's own scripts. What is red before anything is
+    #: built is left out (:func:`without_target`): no agent could make it green.
+    scripts: tuple[str, ...] = ()
 
     def test_file(self, fid: str) -> str:
         return self.pattern.format(id=fid, slug=slug(fid))
@@ -236,6 +242,14 @@ def _makefile(tests: str, *, one: str, more: Mapping[str, str], **parts: str) ->
         **parts,
     )
     return text + "".join(f"\n{name}:\n{body}\n" for name, body in more.items())
+
+
+def without_target(makefile: str, name: str) -> str:
+    """A makefile of :func:`_makefile` without one of its targets."""
+    text = re.sub(rf"\n{re.escape(name)}:\n(?:\t.*\n)+", "\n", makefile)
+    word = re.compile(rf" {re.escape(name)}(?= |$)")
+    rows = [word.sub("", r) if r.startswith((".PHONY:", "check:")) else r for r in text.split("\n")]
+    return "\n".join(rows).rstrip("\n") + "\n"
 
 
 # -- Python ----------------------------------------------------------------------------------
@@ -783,14 +797,57 @@ test("every script can be parsed", () => {{
 }});
 """
 _JS_VITEST = """\
-// Written by llm-gate: the module's own vitest, for the tests in this folder.
-import {{ fileURLToPath }} from "node:url";
+// Written by llm-gate: the module's own vitest and its own settings, for the tests in this folder.
+import {{ existsSync, realpathSync }} from "node:fs";
+import {{ createRequire }} from "node:module";
+import {{ fileURLToPath, pathToFileURL }} from "node:url";
 
 const project = fileURLToPath(new URL("../../", import.meta.url));
+const root = `${{project}}{path}`;
+const tests = `${{project}}{tests}`;
 
+// The settings of the module as they are now: its environment, setup files, plugins, aliases.
+async function own() {{
+  const kinds = ["ts", "mts", "cts", "js", "mjs", "cjs"];
+  const files = ["vitest", "vite"].flatMap((name) => kinds.map((k) => `${{root}}/${{name}}.config.${{k}}`));
+  const file = files.find((f) => existsSync(f));
+  if (!file) return {{}};
+  const vitest = createRequire(`${{root}}/package.json`).resolve("vitest/package.json");
+  const vite = createRequire(realpathSync(vitest)).resolve("vite");
+  const api = await import(pathToFileURL(vite).href);
+  const load = api.loadConfigFromFile ?? api.default.loadConfigFromFile;
+  const found = await load({{ command: "serve", mode: "test" }}, file, root);
+  return found?.config ?? {{}};
+}}
+
+// A package that a test here names is the one that the module has installed.
+const packages = {{
+  name: "llm-gate-packages",
+  enforce: "pre",
+  resolveId(source, importer, options) {{
+    if (!importer?.startsWith(tests) || /^([./\\0]|node:|[a-z]+:)/i.test(source)) return null;
+    return this.resolve(source, `${{root}}/package.json`, {{ ...options, skipSelf: true }});
+  }},
+}};
+
+const mine = await own();
 export default {{
-  root: `${{project}}{path}`,
-  test: {{ dir: `${{project}}{tests}`, include: ["**/accept_*.ts"], globals: true, watch: false }},
+  ...mine,
+  root,
+  plugins: [...(mine.plugins ?? []), packages],
+  server: {{ ...mine.server, fs: {{ ...mine.server?.fs, allow: [project] }} }},
+  test: {{
+    ...mine.test,
+    dir: tests,
+    include: ["**/accept_*.{{ts,tsx}}"],
+    exclude: ["**/node_modules/**"],
+    projects: undefined,
+    globals: true,
+    watch: false,
+    passWithNoTests: false,
+    coverage: {{ enabled: false }},
+    reporters: ["default"],
+  }},
 }};
 """
 _JS_RUN = """\
@@ -866,6 +923,86 @@ test("hello_live greets", async () => {
 """
 
 
+#: The settings for the types of the tests: those of the module, with its packages, which are
+#: in no folder above the tests.
+_TS_CONFIGS = ("tsconfig.app.json", "tsconfig.json")
+
+
+def _ts_paths(folder: Path, name: str, up: str) -> dict[str, list[str]]:
+    """The module's own aliases (``@/*``) as seen from the tests. Those of a file that its
+    settings extend are not followed."""
+    try:
+        text = (folder / name).read_text(encoding="utf-8")
+        plain = _LEX.sub(lambda m: "" if m[0].startswith(("//", "/*")) else m[0], text)
+        options = json.loads(re.sub(r",(\s*[}\]])", r"\1", plain)).get("compilerOptions") or {}
+        base = f"{up}/{options.get('baseUrl') or '.'}"
+        return {
+            str(k): [posixpath.normpath(f"{base}/{x}") for x in v]
+            for k, v in (options.get("paths") or {}).items()
+        }
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {}
+
+
+def _ts_config(folder: Path, path: str) -> str:
+    """``""`` when the module has no settings for TypeScript."""
+    name = next((n for n in _TS_CONFIGS if (folder / n).is_file()), "")
+    if not name:
+        return ""
+    up = f"../../{path}"
+    packages = f"{up}/node_modules"
+    options = {
+        "noEmit": True,
+        "composite": False,
+        "incremental": False,
+        "typeRoots": [f"{packages}/@types", packages],
+        "paths": {
+            **_ts_paths(folder, name, up),
+            "*": [f"{packages}/@types/*", f"{packages}/*"],
+        },
+    }
+    data = {
+        "extends": f"{up}/{name}",
+        "compilerOptions": options,
+        "files": [],
+        "include": ["./accept_*.ts", "./accept_*.tsx"],
+    }
+    return json.dumps(data, indent=2) + "\n"
+
+
+#: Scripts of a package.json that belong to its check: our target → their names.
+_NODE_SCRIPTS = {
+    "lint": ("lint",),
+    "typecheck": ("typecheck", "type-check", "check-types"),
+    "build": ("build",),
+}
+
+
+def node_scripts(folder: Path) -> list[str]:
+    """The names of the scripts in a package.json."""
+    said = _json(folder / "package.json").get("scripts")
+    return [one_line(str(k), 60) for k in said][:40] if isinstance(said, dict) else []
+
+
+def _node_scripts(folder: Path) -> dict[str, str]:
+    """Target → the script to run. Only one whose first program is installed: `npx` could
+    fetch it; and none that rewrites files."""
+    said = _json(folder / "package.json").get("scripts")
+    said = said if isinstance(said, dict) else {}
+    out = {}
+    for target, names in _NODE_SCRIPTS.items():
+        for name in names:
+            command = said.get(name)
+            if not isinstance(command, str) or re.search(r"--(?:fix|write)\b", command):
+                continue
+            words = [w for w in command.split() if not re.fullmatch(r"\w+=\S*", w)]
+            tool = words[0] if words else ""
+            if tool == "node" or (tool and (folder / "node_modules/.bin" / tool).exists()):
+                out[target] = name
+                break
+    return out if shutil.which("npm") else {}
+
+
 def _node(root: Path, path: str, module: str, key: str) -> Kit | None:
     folder = root / path
     if not (folder / "package.json").is_file() or shutil.which("node") is None:
@@ -890,6 +1027,9 @@ def _node(root: Path, path: str, module: str, key: str) -> Kit | None:
         more["format"] = f"\t{at}/prettier --write ."
     if "eslint" in here and any(folder.glob("eslint.config.*")):
         more["lint"] = f"\t{at}/eslint ."
+    scripts = _node_scripts(folder)
+    for target, script in scripts.items():
+        more[target] = f"\tcd {path} && npm run --silent {script}"
     if vitest:
         head, status, stdout = (
             'import { expect, test } from "vitest";',
@@ -923,8 +1063,28 @@ def _node(root: Path, path: str, module: str, key: str) -> Kit | None:
     files = {f"{tests}/smoke.mjs": _JS_SMOKE.format(path=path)}
     if vitest:
         files[f"{tests}/vitest.config.mjs"] = _JS_VITEST.format(path=path, tests=tests)
+    types = ""
+    if vitest and "typescript" in here and (settings := _ts_config(folder, path)):
+        files[f"{tests}/tsconfig.json"] = settings
+        types = (
+            f"\n# Not part of `check`: it says what is wrong with the tests, not with the module.\n"
+            f".PHONY: types\ntypes:\n\t{path}/node_modules/.bin/tsc --noEmit --pretty false "
+            f"-p {tests}/tsconfig.json\n"
+        )
+    static = "A static import of a file that is not there yet stops the whole file: use `await "
+    static += "import(…)` inside the test. "
+    packages = "Packages in node_modules cannot be imported from this folder."
+    if vitest:
+        packages = "Packages that the module has installed can be imported by their names."
+        if (folder / "node_modules/@testing-library").is_dir():
+            packages += (
+                " What a page loads is there later than the page: wait for it (`await "
+                "screen.findBy…`, `await waitFor(…)`), never read it at once."
+            )
     return Kit(
         name="vitest" if vitest else "node --test",
+        types="types" if types else "",
+        scripts=tuple(scripts),
         makefile=_makefile(
             tests,
             one=f"{tests}/accept_ID.{suffix}",
@@ -934,7 +1094,8 @@ def _node(root: Path, path: str, module: str, key: str) -> Kit | None:
             unit=unit,
             acceptance=accept,
             more=more,
-        ),
+        )
+        + types,
         files=files,
         skeleton=skeleton,
         pattern=f"{tests}/accept_{{id}}.{suffix}",
@@ -945,8 +1106,7 @@ def _node(root: Path, path: str, module: str, key: str) -> Kit | None:
         .replace("@USE@", use)
         .replace("@TIMEOUT@", ", 60000" if vitest else ""),
         unit=f"{path}/, named *.test.{'ts' if vitest else 'mjs'}",
-        notes="A static import of a file that is not there yet stops the whole file: use `await "
-        "import(…)` inside the test. Packages in node_modules cannot be imported from this folder.",
+        notes=static + packages,
     )
 
 
@@ -1273,6 +1433,9 @@ def file_problems(
             tests, bodies = [], []
         if kind == ".py":
             out += _python_problems(text, names, own_path)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                compile(text, name, "exec", dont_inherit=True)  # what no syntax tree shows
     except (SyntaxError, ValueError, RecursionError) as exc:
         return [*out, f"it cannot be read: {exc}"]
     if len(tests) > limits.tests:
@@ -1294,6 +1457,27 @@ def file_problems(
         if bad := [t for t in tests if not word.search(t.replace("-", "_"))]:
             out.append(f"the name of the test {bad[0]!r} has no `{slug(feature)}` in it")
     return list(dict.fromkeys(out))
+
+
+_TS_ERROR = re.compile(r"^(\S+?)\((\d+),\d+\): error TS(\d+): (.*)$", re.MULTILINE)
+#: What the types say about a module that is not built yet, about packages whose types are not
+#: installed, and about style: no mistake of the test.
+_TS_NOT_YET = frozenset(
+    {2305, 2306, 2307, 2339, 2503, 2551, 2580, 2582, 2591, 2614, 2688, 2724, 2875}
+)
+_TS_GLOBAL = re.compile(r"Cannot find name '(?:expect|test|it|vi|describe|(?:before|after)\w+)'")
+
+
+def type_problems(output: str, name: str) -> list[str]:
+    """What the compiler of TypeScript says is wrong in the test ``name`` itself, while
+    nothing is built: broken syntax, and values that the types it knows do not take."""
+    out = []
+    for file, line, code, said in _TS_ERROR.findall(output):
+        n = int(code)
+        counts = n < 1190 or (2000 <= n < 3000 and n not in _TS_NOT_YET)
+        if posixpath.normpath(file) == name and counts and not _TS_GLOBAL.match(said):
+            out.append(f"line {line}: {said} (TS{code})")
+    return out
 
 
 #: A failure that is the test's own mistake: no program that is built later mends it.
@@ -1428,6 +1612,7 @@ __all__ = [
     "importable",
     "kit_for",
     "live_example",
+    "node_scripts",
     "not_built",
     "own_database",
     "package_name",

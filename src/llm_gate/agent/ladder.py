@@ -26,6 +26,7 @@ task (:class:`~.cascade.Parent`).
 from __future__ import annotations
 
 import http.client
+import os
 import random
 import re
 import socket
@@ -33,7 +34,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from itertools import takewhile
@@ -213,6 +214,11 @@ def parse_tasks(raw: list[dict[str, Any]], max_tasks: int) -> list[Task]:
     for t in tasks:
         if unknown := [d for d in t.depends_on if d not in ids]:
             raise ValueError(f"task {t.id} depends on unknown tasks: {', '.join(unknown)}")
+    return in_order(tasks)
+
+
+def in_order(tasks: list[Task]) -> list[Task]:
+    """Each task behind those that it depends on, else as they came."""
     out: list[Task] = []
     while len(out) < len(tasks):
         placed = {t.id for t in out}
@@ -223,6 +229,59 @@ def parse_tasks(raw: list[dict[str, Any]], max_tasks: int) -> list[Task]:
             raise ValueError("the dependencies have a cycle")
         out.append(nxt)
     return out
+
+
+def add_needs(tasks: list[Task], needs: Mapping[str, Collection[str]]) -> list[Task]:
+    """``needs``: a feature → all features that must be there before it. A task for one gets
+    the tasks for those as dependencies, whatever its planner said. What a task is for is read
+    from its id and title, else it is the first feature that its instruction names."""
+    if not any(needs.values()):
+        return tasks
+    ids = "|".join(re.escape(f) for f in sorted(needs, key=len, reverse=True))
+    word = re.compile(rf"(?<![A-Za-z0-9])({ids})(?![A-Za-z0-9])", re.IGNORECASE)
+
+    def features(t: Task) -> set[str]:
+        named = word.findall(f"{t.id} {t.title}") or word.findall(t.instruction)[:1]
+        return {x.lower() for x in named}
+
+    of = {t.id: features(t) for t in tasks}
+    by = {t.id: t for t in tasks}
+
+    def waits(t: Task, other: str) -> bool:
+        return any(d == other or waits(by[d], other) for d in t.depends_on)
+
+    for t in tasks:
+        want = {n for f in of[t.id] for n in needs.get(f, ())}
+        for o in tasks:
+            if not of[o.id] & want or of[o.id] & of[t.id] or waits(t, o.id):
+                continue
+            if waits(o, t.id):  # the planner had it the wrong way round
+                if t.id not in o.depends_on:
+                    continue
+                o.depends_on.remove(t.id)
+                if waits(o, t.id):
+                    o.depends_on.append(t.id)
+                    continue
+            t.depends_on.append(o.id)
+    return in_order(tasks)
+
+
+#: An order to change a file, in the words of a task. Only a verb right before the name
+#: counts: "make acceptance/x.mk pass" is about something else.
+_ORDER = re.compile(
+    r"\b(?:change|edit|modify|update|fix|add|extend|rewrite|adjust|write|create|delete|remove"
+    r"|correct|amend)(?:\s+(?:the|a|an|in|of|to|file|files|line|makefile|targets?|tests?|rule"
+    r"|`[\w-]+`))*\s+[`'\"]?([\w.@-]*[/.][\w./@-]*\w)",
+    re.IGNORECASE,
+)
+_NOT = re.compile(r"\b(?:not|never|without|don't|cannot)\s+(?:\w+,?\s+){0,3}$", re.IGNORECASE)
+
+
+def ordered_files(t: Task) -> list[str]:
+    """The files that a task says it changes: its list, and orders in its words."""
+    said = f"{t.title}\n{t.instruction}"
+    found = [m[1] for m in _ORDER.finditer(said) if not _NOT.search(said[: m.start()][-40:])]
+    return list(dict.fromkeys([*t.files, *found]))
 
 
 _TASK_KEYS = ("id", "title", "instruction", "files", "depends_on", "size", "risk")
@@ -650,6 +709,8 @@ class Ladder:
     protected: tuple[str, ...] = ()  # path globs no task may change (contracts, the judge)
     #: Some of these globs → who writes there instead, for the message.
     owners: Mapping[str, str] = field(default_factory=dict)
+    #: The features of the job → those that must be built before them (:func:`add_needs`).
+    needs: Mapping[str, Collection[str]] = field(default_factory=dict)
     tasks: list[Task] | None = None  # the caller's own (read_tasks): nobody splits
     branch: str = ""  # leave the result as this branch
     branch_force: bool = False
@@ -724,6 +785,9 @@ class _Outcome:
             "files_changed": self.files,
             "final": last.get("final", ""),
             "final_from": last.get("final_from"),
+            "wrong_tests": list(
+                dict.fromkeys(x for r in self.results for x in r.get("wrong_tests") or [])
+            ),
             # in the task's own worktree; the ladder's are those of the whole result
             "checks": baseline_report([CheckResult(**c) for c in last.get("checks", [])]),
             # a change that is part of the result is in the ladder's own diff
@@ -908,9 +972,12 @@ class _Run:
         if self.meter.remaining() <= 0:
             self.planned_by = {"level": "none", "model": "", "route": "", "why": self.meter.reason}
             return [single_task(self.job)]
+        closed = ""
+        if self.protected:
+            closed = f"\n\nNo task can change these files, so give none that would: {', '.join(self.protected[:60])}."
         req = Request(
             "split",
-            self.job,
+            self.job + closed,
             self.wt.path,
             checks=self.before,
             model=self.ccfg.level3_model,
@@ -925,7 +992,45 @@ class _Run:
             tasks = [single_task(self.job)]
         elif len(tasks) == 1:  # small: the job as it was given
             tasks = [single_task(self.job, tasks[0])]
-        return self.mend_first(tasks)
+        return self.mend_first(add_needs(tasks, self.ladder.needs))
+
+    def closed_in(self, t: Task) -> list[str]:
+        """The protected files that a task of a planner says it changes."""
+        root, out = self.wt.path, []
+        for n in ordered_files(t):
+            p = Path(os.path.normpath(root / n))
+            if "/" not in n and not p.exists():
+                continue  # a name without its folder, not a file at the top
+            if p.is_relative_to(root) and any(path_matches(g, p, root) for g in self.protected):
+                out.append(n)
+        return out
+
+    def usable(self, raw: list[dict[str, Any]], *, last: bool) -> list[Task]:
+        """A planner's list (:func:`parse_tasks`), without orders to change protected files:
+        no worker could carry them out. The first such list goes back. Of the ``last`` one
+        the tasks that would change nothing else are left out."""
+        tasks = parse_tasks(raw, self.cfg.max_tasks)
+        closed = {t.id: hit for t in tasks if (hit := self.closed_in(t))}
+        if closed and not last:
+            listed = "; ".join(f"task {i} changes {', '.join(n[:3])}" for i, n in closed.items())
+            raise ValueError(f"no task can change protected files, but {listed}")
+        for t in [t for t in tasks if t.id in closed]:
+            bad = closed[t.id]
+            t.files, only = [f for f in t.files if f not in bad], bool(t.files)
+            if t.files or not only:
+                continue
+            tasks.remove(t)
+            for o in tasks:
+                if t.id in o.depends_on:
+                    rest = [d for d in (*o.depends_on, *t.depends_on) if d != t.id]
+                    o.depends_on = list(dict.fromkeys(rest))
+            self.notices.append(
+                f"the planner's task {t.id} ({t.title}) was left out: it changes only files that "
+                f"no task can change ({', '.join(bad[:5])})"
+            )
+        if not tasks:
+            raise ValueError("every task would change only protected files")
+        return tasks
 
     def mend_first(self, tasks: list[Task]) -> list[Task]:
         """A planner is told to put the repair of red checks into its first task."""
@@ -944,12 +1049,12 @@ class _Run:
 
     def split_cloud(self, req: Request) -> tuple[list[Task] | None, str]:
         why = ""
-        for _ in range(2):
+        for last in (False, True):
             v = self.ask(replace(req, trail=[why] if why else []))
             if v.outcome != "split":
                 return None, f"{v.outcome}: {v.detail}"[:400]
             try:
-                tasks = parse_tasks(v.tasks, self.cfg.max_tasks)
+                tasks = self.usable(v.tasks, last=last)
             except ValueError as exc:
                 why = f"your last task list could not be used: {exc}"
                 continue
@@ -976,7 +1081,7 @@ class _Run:
                 continue
             session: str | None = None
             prompt = build_prompt(req, max_chars=_LOCAL_SPLIT_CHARS)
-            for _ in range(2):
+            for last in (False, True):
                 limit = max(30.0, min(self.ccfg.worker_max_time_s, self.meter.left()))
                 try:
                     with gpu_round(self.ladder.slot, self.meter.deadline):
@@ -1011,7 +1116,7 @@ class _Run:
                     v = verdict_from(find_verdict_json(wr.final) or {}, "split")
                     if v.outcome != "split":
                         raise ValueError("no JSON object with verdict 'split' and tasks")
-                    tasks = parse_tasks(v.tasks, self.cfg.max_tasks)
+                    tasks = self.usable(v.tasks, last=last)
                 except ValueError as exc:
                     problem = str(exc)
                     prompt = (

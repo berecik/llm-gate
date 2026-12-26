@@ -75,6 +75,7 @@ from llm_gate.agent.checks import (
     discover,
     run_checks,
 )
+from llm_gate.agent.docsclaims import false_claims
 from llm_gate.agent.headless import SetupError
 from llm_gate.agent.judgekit import Facts
 from llm_gate.agent.ladder import Ladder, LadderConfig
@@ -91,7 +92,7 @@ from llm_gate.agent.setup_run import (
     run_step,
     stale_sources,
 )
-from llm_gate.agent.spec import SPEC_FILE, ProjectSpec
+from llm_gate.agent.spec import SPEC_FILE, ProjectSpec, needs_all
 from llm_gate.agent.supervisor import Supervisor
 from llm_gate.agent.testguard import (
     Change,
@@ -99,7 +100,6 @@ from llm_gate.agent.testguard import (
     used_by,
     verdicts,
     weakened,
-    wrong_tests,
 )
 from llm_gate.agent.topics import INTERVIEWS
 from llm_gate.agent.trace import LEVELS
@@ -184,6 +184,12 @@ def interview_mode(value: Any) -> str:
     return str(value)
 
 
+def _flag(value: Any, where: str) -> bool:
+    if value is True or value is False:
+        return bool(value)
+    raise ValueError(f"{where} is true or false, not {value!r}")
+
+
 @dataclass
 class NewConfig:
     max_turns: int = 12
@@ -194,6 +200,8 @@ class NewConfig:
     judge_feature_s: float = 900.0
     judge_test_lines: int = 120
     judge_tests: int = 6
+    judge_review: bool = True
+    judge_review_s: float = 300.0
     accept_repairs: int = 1
     repair_tests: str = "off"
     repair_max_tests: int = 3
@@ -218,6 +226,10 @@ class NewConfig:
                 1, count(c.get("judge_test_lines", cls.judge_test_lines), "new.judge_test_lines")
             ),
             judge_tests=max(1, count(c.get("judge_tests", cls.judge_tests), "new.judge_tests")),
+            judge_review=_flag(c.get("judge_review", cls.judge_review), "new.judge_review"),
+            judge_review_s=amount(
+                c.get("judge_review_s", cls.judge_review_s), "new.judge_review_s"
+            ),
             accept_repairs=count(c.get("accept_repairs", cls.accept_repairs), "new.accept_repairs"),
             repair_tests=repair_mode(c.get("repair_tests", cls.repair_tests)),
             repair_max_tests=count(
@@ -423,13 +435,14 @@ def judge_gate(
 
 
 def describe(spec: ProjectSpec) -> str:
-    """The specification as the agents read it."""
-    d = spec.as_dict()
-    for k in ("version", "privacy", "setup"):
-        d.pop(k)
-    return yaml.safe_dump(
-        {k: v for k, v in d.items() if v}, sort_keys=False, allow_unicode=True, width=100
-    )
+    """The specification as the agents read it, of a project or of a module of one."""
+    d = {k: v for k, v in spec.as_dict().items() if v and k not in _NOT_SHOWN}
+    return yaml.safe_dump(d, sort_keys=False, allow_unicode=True, width=100)
+
+
+#: Keys of a specification that say nothing about what is to be built. The last two are
+#: those of a module alone.
+_NOT_SHOWN = ("version", "privacy", "setup", "generators", "derived")
 
 
 def installed(commands: Iterable[str]) -> str:
@@ -609,12 +622,20 @@ def dispute_job(
     said: str,
     place: Place = ROOT_PLACE,
     commands: str = "",
+    *,
+    built: bool = True,
 ) -> str:
     contracts = ", ".join(c.path for c in spec.contracts)
     more = f" and the contracts ({contracts})" if contracts else ""
+    whole = "this new project" if place is ROOT_PLACE else "the new module"
+    state = (
+        f"The features of {whole} are built, and these acceptance tests fail:"
+        if built
+        else f"The features of {whole} are not built yet, so all its acceptance tests fail. Those "
+        "who were to build them stopped, because they say that these tests are wrong:"
+    )
     return f"""\
-The features of {"this new project" if place is ROOT_PLACE else "the new module"} are built, \
-and these acceptance tests fail:
+{state}
 {chr(10).join(f"- {f}::{t}" for f, t in bad)}
 
 You are the judge, not the builder. For each of them decide from the specification{more} alone \
@@ -800,7 +821,7 @@ def findings(res: Mapping[str, Any], hint: str = "") -> str:
             out.append("So the tests may be wrong, not the code: read what it says first.")
     out += [
         f"the worker says an acceptance test is wrong: {_end_of(line)}{hint}"
-        for line in dict.fromkeys(x for t in tasks for x in wrong_tests(t["final"]))
+        for line in dict.fromkeys(x for t in tasks for x in t.get("wrong_tests") or [])
     ]
     out += [f"still failing: {c['name']} ({c['status']})\n{c['output_tail']}" for c in failing]
     return "\n".join(out)
@@ -831,6 +852,8 @@ class Stage:
     format: dict[str, Any] = field(default_factory=dict)
     # Disputed acceptance tests: test, file, verdict (kept | corrected | refused), reason.
     repairs: list[dict[str, str]] = field(default_factory=list)
+    # The second look at each acceptance test: file, model, found, left, error.
+    reviews: list[dict[str, Any]] = field(default_factory=list)
 
     def add(self, res: Mapping[str, Any]) -> None:
         """Count one cascade or ladder."""
@@ -888,12 +911,16 @@ def state_file(root: Path) -> Path:
     return git_dir / "llm-gate" / "new.json"
 
 
+#: ``claims``: the tests that builders called wrong, for the stage after them.
+_STATE_KEYS = ("approved", "ran", "claims")
+
+
 def read_state(root: Path) -> dict[str, list[str]]:
     try:
         data = json.loads(state_file(root).read_text(encoding="utf-8"))
-        return {k: [str(x) for x in data.get(k) or []] for k in ("approved", "ran")}
+        return {k: [str(x) for x in data.get(k) or []] for k in _STATE_KEYS}
     except (OSError, ValueError, AttributeError, TypeError):
-        return {"approved": [], "ran": []}
+        return {k: [] for k in _STATE_KEYS}
 
 
 def write_state(root: Path, state: dict[str, list[str]]) -> None:
@@ -965,6 +992,7 @@ class Generator:
     base = ""
     not_yours = "the change touched .llm-gate/"
     outdated = ""  # what the check of a generator said last (:mod:`.addmodule`)
+    outdated_what = "generated files are not current"
 
     def __post_init__(self) -> None:
         self.root = Path(os.path.realpath(self.root))
@@ -982,11 +1010,13 @@ class Generator:
         self._rules: Policy | None = None
         self.red = ""  # what `make acceptance` said last
         self.claims: list[str] = []  # the tests that the builders call wrong
+        self.judged: set[tuple[str, str]] = set()  # tests that a dispute decided: file, name
 
     # -- the run -------------------------------------------------------------------------
     def run(self) -> GenerateResult:
         done = stages_done(self.root, self.base)
         self.classify(done)
+        self.claims = read_state(self.root)["claims"] if done else []
         allow = tuple(f"bash:{c.command}" for c in self.place.all())
         # Code written after private passages could reach Claude in a diff.
         private = False if cloud_allowed(self.privacy[0], self.cascade_cfg) else None
@@ -1235,6 +1265,7 @@ class Generator:
                 worktree_link=self.links,
                 protected=self.protected(),
                 owners=self.owners(),
+                needs=needs_all(self.spec.features),
                 fix_baseline=red,
                 climb_unchanged=red,
             )
@@ -1256,12 +1287,15 @@ class Generator:
 
     def account(self, res: dict[str, Any], stage: Stage, task: str = "") -> None:
         stage.add(res)
-        self.claims += [
+        said = [
             line
             for t in res.get("tasks") or []
-            for line in wrong_tests(redact(t["final"]))
+            for line in self.clean(t.get("wrong_tests") or [])
             if line not in self.claims
         ]
+        if said:
+            self.claims += said
+            write_state(self.root, {**read_state(self.root), "claims": self.claims})
         self.calls_left -= int(res["supervisor_calls"])
         self.notices += [n for n in res["notices"] if n not in self.notices]
         self.by_rule = merge_by_rule([*self.by_rule, *res["refused_by_rule"]])
@@ -1456,17 +1490,24 @@ class Generator:
         """How many pieces of it models write, a feature's tests as one: its time."""
         return len(self.judge_jobs()) - 1 + len(self.spec.features)
 
+    def judge_reviews(self) -> int:
+        """How many of the tests a second model looks at (``llm-gate add`` only)."""
+        return 0
+
     def judge_time(self) -> float:
-        return self.cfg.judge_base_s + self.judge_parts() * self.cfg.judge_feature_s
+        c = self.cfg
+        writing = self.judge_parts() * c.judge_feature_s
+        return c.judge_base_s + writing + self.judge_reviews() * c.judge_review_s
 
     def need_judge_time(self, left: str) -> None:
         """Stop the stage before the next model starts when its time is used up."""
         if self.stage_deadline <= time.monotonic() < self.deadline:
-            c = self.cfg
+            c, n = self.cfg, self.judge_reviews()
+            looks = f" + {n} × new.judge_review_s {c.judge_review_s:g}" if n else ""
             raise StageError(
                 f"the judge stage has used up its {self.judge_time() / 60:g} minutes "
                 f"(new.judge_base_s {c.judge_base_s:g} + {self.judge_parts()} × "
-                f"new.judge_feature_s {c.judge_feature_s:g}). Not written or not good yet: {left}. "
+                f"new.judge_feature_s {c.judge_feature_s:g}{looks}). Not written or not good yet: {left}. "
                 "What is written is kept, uncommitted; --resume goes on with the rest and gives "
                 "the stage the same time again"
             )
@@ -1626,11 +1667,23 @@ class Generator:
             "and use --resume):\n" + "\n".join(f"- {p}" for p in problems)
         )
 
-    def stage_build(self, stage: Stage) -> None:
-        res = self.ladder(self.build_text() + self.advice(), stage)
+    def build_ladder(self, stage: Stage) -> dict[str, Any]:
+        """The ladder of the features. When it fails and its workers call acceptance tests
+        wrong, those are judged, and after a correction the ladder runs once more."""
+        job = self.build_text() + self.advice()
+        res = self.ladder(job, stage)
+        if res["status"] not in _USABLE and (said := self.called_wrong()):
+            (r,) = self.checks([self.place.acceptance])
+            self.red = r.output
+            if not self.dispute(stage, said, built=False):
+                stage.status, stage.detail = "ok", ""
+                res = self.ladder(job, stage)
         if res["status"] not in _USABLE:
             raise StageError(self.why(res))
-        self.take(res)
+        return res
+
+    def stage_build(self, stage: Stage) -> None:
+        self.take(self.build_ladder(stage))
         names = git(self.root, "ls-files", "-coz", "--exclude-standard").stdout.split("\0")
         self.notices += leftovers(sorted(n for n in names if (self.root / n).is_file()))[:10]
         self.relock()  # what it cannot mend is the next stage's to repair
@@ -1654,8 +1707,12 @@ class Generator:
             self.write_checks(self.place.all())
             left = self.cfg.accept_repairs
             while (problem := self.not_accepted()) or (stale := "\n".join(self.relock())):
+                # A builder's word starts the dispute before another ladder works on a test
+                # that nothing can pass. Tests that are kept go to that ladder.
+                if problem and (said := self.called_wrong()) and not self.dispute(stage, said):
+                    continue
                 what = "the acceptance tests fail" if problem else "a lock file is out of date"
-                what = "generated files are not current" if self.outdated else what
+                what = self.outdated_what if self.outdated else what
                 if left <= 0:
                     error = f"{what}:\n{problem or stale}"
                 else:
@@ -1687,10 +1744,35 @@ class Generator:
             )
 
     # -- is the test wrong? --------------------------------------------------------------
-    def dispute(self, stage: Stage) -> str:
+    def called_wrong(self) -> set[tuple[str, str]]:
+        """The tests that a builder called wrong (``WRONG TEST``) and nobody judged yet: the
+        file's name without its folder, and the test. None while nobody may correct one."""
+        if self.cfg.repair_tests == "off":
+            return set()
+        out = set()
+        for line in self.claims:
+            file, _, name = line.partition(" — ")[0].partition("::")
+            name = name.rpartition("::")[2].rpartition(" > ")[2]
+            out.add((Path(file).name, name))
+        return out - {(Path(f).name, t) for f, t in self.judged}
+
+    def dispute(
+        self, stage: Stage, said: set[tuple[str, str]] | None = None, *, built: bool = True
+    ) -> str:
         """Ask a judge, not the builder, whether the failing acceptance tests or the
         product is wrong, and take its correction when it weakens nothing. ``""``,
-        or why no test was corrected."""
+        or why no test was corrected. ``said``: only these, as :meth:`called_wrong` has
+        them; then the answer is a notice too, for the run goes on without it."""
+        why = self.settled(stage, said, built)
+        if said:
+            self.judged |= said
+            if why:
+                names = ", ".join(f"{f}::{t}" for f, t in sorted(said)[:5])
+                note = f"a builder calls these acceptance tests wrong: {names}. Not corrected: "
+                self.notices.append(note + _end_of(why))
+        return why
+
+    def settled(self, stage: Stage, said: set[tuple[str, str]] | None, built: bool) -> str:
         mode = self.cfg.repair_tests
         if mode == "supervised" and not self.cloud():
             kept = "--local-only" if self.local_only else f"the class {self.privacy[0]}"
@@ -1700,18 +1782,32 @@ class Generator:
         if self.remaining() <= 0:
             return "no time is left"
         try:
-            return self.disputed(stage, mode)
+            return self.disputed(stage, mode, said, built)
         except (
             *(SetupError, WorkspaceError, ChecksError),
             *(OSError, ValueError, subprocess.SubprocessError),
         ) as exc:
             return str(exc)
 
-    def disputed(self, stage: Stage, mode: str) -> str:
+    def disputed(
+        self, stage: Stage, mode: str, claimed: set[tuple[str, str]] | None, built: bool
+    ) -> str:
         files = self.acceptance_files()
-        bad = failing_tests(self.red, files)
+        failing = failing_tests(self.red, files)
+        if not failing:
+            run = self.place.acceptance.command
+            return f"the output of `{run}` names no failing test that llm-gate can read"
+        judged = {(Path(f).name, t) for f, t in self.judged}
+        bad = {
+            (f, t)
+            for f, t in failing
+            if (claimed is None or (Path(f).name, t) in claimed) and (Path(f).name, t) not in judged
+        }
         if not bad:
-            return "the output of `make acceptance` names no failing test that llm-gate can read"
+            if claimed is None:
+                return "all that fail were held against the specification already"
+            return "they do not fail, or are no tests of the project"
+        self.judged |= bad
         allowed = used_by(files, {f for f, _ in bad})
         # An early refusal; the change itself is looked at in repair_problem(). `*` is
         # every file at the top, a new one too.
@@ -1732,6 +1828,7 @@ class Generator:
                 "\n".join(_end_of(x) for x in self.claims[:10]),
                 self.place,
                 self.commands_text(),
+                built=built,
             ),
             stage,
             judged=False,
@@ -1916,10 +2013,21 @@ class Generator:
             return f"`{res[-1].command}` shows only {passed} passed test(s)"
         return ""
 
+    def unproved(self, stage: Stage, wrong: Mapping[str, list[str]]) -> None:
+        """What a document still names that is not there: for the person, who can cross it out
+        or build it. llm-gate rewrites no prose."""
+        if not wrong:
+            return
+        for name, claims in wrong.items():
+            self.notices.append(f"{name} names what does not exist: {'; '.join(claims[:20])}")
+        stage.status = "unreviewed"
+        stage.detail = stage.detail or "the documentation names what does not exist (see notices)"
+
     def stage_docs(self, stage: Stage) -> None:
         problems: list[str] = []
+        wrong: dict[str, list[str]] = {}
         for _ in range(2):
-            job = docs_job(self.spec)
+            job = f"{docs_job(self.spec)}\n\n{self.facts()}"
             if problems:
                 job += "\n\nThis was wrong:\n" + "\n".join(f"- {p}" for p in problems)
             stage.status, stage.detail = "ok", ""
@@ -1934,14 +2042,18 @@ class Generator:
                 or f["path"].startswith(("acceptance/", ".llm-gate/"))
             ]
             if other:
-                problems = [f"only documentation may change, not {', '.join(other[:5])}"]
+                problems = hard = [f"only documentation may change, not {', '.join(other[:5])}"]
                 continue
             self.take(res)
-            problems = docs_problems(self.root)
+            hard = docs_problems(self.root)
+            names = ("README.md", "AGENTS.md")
+            wrong = {n: said for n in names if (said := false_claims(self.root, n))}
+            problems = [*hard, *(f"{n}: {x}" for n, said in wrong.items() for x in said)]
             if not problems:
                 break
-        if problems:
-            raise StageError("; ".join(problems))
+        if hard:
+            raise StageError("; ".join(hard))
+        self.unproved(stage, wrong)
         if problem := self.not_accepted():
             raise StageError(f"the finished project does not pass its checks:\n{problem}")
 
