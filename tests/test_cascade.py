@@ -26,7 +26,7 @@ from llm_gate.agent.cascade import (
     classify_project,
     review_triggers,
 )
-from llm_gate.agent.cascade_cli import cost_main, run_cascade, trace_main
+from llm_gate.agent.cascade_cli import applied_words, cost_main, run_cascade, trace_main
 from llm_gate.agent.settings import Settings, agent_config
 from llm_gate.agent.supervisor import ApiSupervisor, Request, Verdict, build_prompt
 from llm_gate.routing.cloud_budget import CloudBudget
@@ -613,6 +613,23 @@ def test_run_cascade_text_json_and_apply(tmp_path: Path, capsys: Any) -> None:
         )
     assert code == 4  # already good: the checks pass, but nothing was changed
     assert "[cascade " in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("wanted", [True, False])
+def test_an_unreviewed_change_is_applied_and_said_so(
+    tmp_path: Path, capsys: Any, wanted: bool
+) -> None:
+    repo = make_repo(tmp_path / "proj")
+    with FakeModel(by_model(gate_code_fast=[tools(FIX), text("Fixed.")])) as fake:
+        run = cascade(fake, repo, tmp_path, review_lines=1 if wanted else 0)
+        run.local_only = True
+        out = io.StringIO()
+        code = run_cascade(repo, "fix", output="json", apply=True, out=out, cascade=run)
+    res = json.loads(out.getvalue())
+    assert (code, res["status"]) == ((3, "unreviewed") if wanted else (0, "ok"))
+    assert res["applied"] is True and res["applied_without_review"] is wanted
+    assert (repo / "calc.py").read_text() == GOOD
+    assert ("applied without review" in applied_words(res)) is wanted
 
 
 def test_cli_cascade_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

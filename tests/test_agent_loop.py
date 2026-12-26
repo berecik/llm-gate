@@ -476,6 +476,16 @@ def test_headless_refuses_what_would_ask(root: Path) -> None:
     assert agent.refused[0]["tool"] == "bash" and "headless" in agent.refused[0]["reason"]
 
 
+def test_a_refused_here_document_says_what_to_do(root: Path) -> None:
+    line = "python -m pytest - <<'E'\nx = 1\nE"
+    with FakeModel([tools(("bash", {"command": line})), text("ok")]) as fake:
+        agent = make_agent(fake, root)
+        agent.run("go")
+    said = tool_msgs(agent)[0]
+    assert said.startswith("Error: not permitted") and said.count("write tool") == 1
+    assert "then run the command on the file" in said and len(agent.refused) == 1
+
+
 def test_denied_command_is_refused_even_interactive(root: Path) -> None:
     ev = Recorder(["yes"])
     script = [tools(("bash", {"command": "git push origin main"})), text("ok")]

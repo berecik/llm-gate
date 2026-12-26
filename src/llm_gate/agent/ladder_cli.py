@@ -15,7 +15,7 @@ from typing import Any, TextIO
 
 from llm_gate.agent.allowance import for_caller
 from llm_gate.agent.cascade import CASCADE_EXIT, LocalWorker, apply_diff, config_from, slot_for
-from llm_gate.agent.cascade_cli import for_terminal, with_result
+from llm_gate.agent.cascade_cli import applied_words, for_terminal, with_result
 from llm_gate.agent.checks import ChecksError
 from llm_gate.agent.headless import RESULT_SCHEMA_VERSION, SetupError, load_settings
 from llm_gate.agent.ladder import LADDER_SCHEMA, Ladder, LadderConfig, Task, read_tasks
@@ -126,11 +126,12 @@ def _run(
         return usage(str(exc), output, out)
     with signals_held(drop=True):  # the result is there: it is applied and written whole
         applied = ""
-        result["applied"] = False
+        result["applied"] = result["applied_without_review"] = False
         if apply and result["status"] in ("ok", "unreviewed") and result["diff"]:
             err = apply_diff(find_root(cwd), result["diff"])
             result["applied"] = not err
-            applied = err or "applied to the working tree"
+            result["applied_without_review"] = not err and result["status"] == "unreviewed"
+            applied = err or applied_words(result)
             if err:
                 result["apply_error"] = err
         if output == "json":

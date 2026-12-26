@@ -34,6 +34,14 @@ from llm_gate.slots import SlotBusy
 NOT_APPLIED = "not applied (--apply applies it when the checks pass)"
 
 
+def applied_words(result: dict[str, Any]) -> str:
+    """What the summary says about a diff that was applied."""
+    if not result["applied_without_review"]:
+        return "applied to the working tree"
+    wanted = "; ".join(result["review"]["wanted"])
+    return "applied without review to the working tree" + (f" (wanted: {wanted})" if wanted else "")
+
+
 def with_result(run: Callable[[], int], usage: Callable[..., int]) -> int:
     """``run()``; when it cannot give its own result, ``usage`` writes a short one:
     after a signal, and after an error nobody expected (its traceback goes to
@@ -120,11 +128,12 @@ def _run(
         if apply and result["status"] in ("ok", "unreviewed") and result["diff"]:
             err = apply_diff(find_root(cwd), result["diff"])
             result["applied"] = not err
-            applied = err or "applied to the working tree"
+            result["applied_without_review"] = not err and result["status"] == "unreviewed"
+            applied = err or applied_words(result)
             if err:
                 result["apply_error"] = err
         else:
-            result["applied"] = False
+            result["applied"] = result["applied_without_review"] = False
         if output == "json":
             out.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
         else:
@@ -229,6 +238,7 @@ def trace_main(argv: list[str]) -> int:
 
 
 __all__ = [
+    "applied_words",
     "cascade_for",
     "cost_main",
     "for_terminal",

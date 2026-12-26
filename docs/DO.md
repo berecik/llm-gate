@@ -51,6 +51,18 @@ ai() { llm-gate do "$@"; }      # ai find the three biggest files
 alias ai='noglob llm-gate do'   # instead, in zsh: * and ? stay as they are typed
 ```
 
+Everything after such a name is a task, so `ai doctor` asks a model about doctors. To reach
+other commands by the same name, let their first words through:
+
+```sh
+ai() {
+  case "$1" in
+    code|job|health|doctor|clients) llm-gate "$@" ;;
+    *) llm-gate do "$@" ;;
+  esac
+}
+```
+
 `do` alone cannot be the name: it is a reserved word of bash and zsh (`for … do`).
 
 ## 2. What it may touch

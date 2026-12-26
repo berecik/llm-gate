@@ -276,7 +276,8 @@ options are normalised (`git -C . --no-pager push` is `git push`); a program
 given by path in a system bin folder or in the project's `.venv/bin` /
 `node_modules/.bin` is matched by its name, linked or not. A rule may also spell
 the program as it is typed, or by its path from the project's root. Anything it cannot read with
-confidence **asks** — here-documents, `if`/`for`/`case`, arithmetic, an
+confidence **asks** — here-documents (headless, the refusal says to put the text into a
+file with the `write` tool and to run the command on it), `if`/`for`/`case`, arithmetic, an
 unbalanced quote, `eval`, `source`, `xargs`, a program name or a path that
 is only known when the shell runs (`$CMD`, `~/x`, `$HOME`), assignments that
 change what runs (`PATH=…`, `LD_PRELOAD=…`, `GIT_EXTERNAL_DIFF=…`; `PAGER=…` and
@@ -484,8 +485,8 @@ not merged); add to the allow list in the per-user file instead.
 
 ### Pytest on chosen files, with a linked virtual environment
 
-A cascade or a ladder works in a worktree, where `.venv` is there only when
-`worktree.link: [.venv]` says so. Then these run without any `--allow`, because
+A cascade or a ladder works in a worktree, where `.venv` is there when it
+is linked (`worktree.link`, §7). Then these run without any `--allow`, because
 `python -m pytest` is on the shipped list:
 
 ```sh
@@ -536,7 +537,8 @@ what a `write` wrote is in the file, so its line names the file to read instead 
 quoting the text. A model that sends such a line back as the text of a `write`, an
 `edit`, a `bash` command or a note is refused and told to read the file again (a line
 that the file already had may stay), and a worker's change that adds one is not
-applied. Every compaction costs the model server its
+applied. The same holds for the mark in the middle of a tool's long output
+(`… [N characters cut] …`, with a number for N). Every compaction costs the model server its
 prompt cache, so the next answer is slow; the gap between the two shares keeps
 it rare. The newest `keep_tool_results` results and their calls stay whole, unless
 the context is still above 95 %: then only the newest two do, and old long replies are
@@ -621,11 +623,18 @@ decide.
 | 0 | done |
 | 1 | the gate or the model failed (`upstream_error`), or the gate was away and did not come back (`gate_unreachable`, §8) |
 | 2 | `usage`: bad options or configuration (no token, unknown session, `--worktree` outside git) |
-| 3 | done, but one or more actions were refused (the result may be incomplete) |
+| 3 | done, but one or more actions were refused (the result may be incomplete, see below) |
 | 4 | step limit (`max_steps`) |
 | 5 | time limit (`time_limit`) |
 | 6 | the model could not go on (`context_full`, `empty_reply`) |
 | 130 | interrupted (Ctrl-C, SIGTERM or SIGHUP; a running command is stopped too) |
+
+**Exit code 3 is no verdict.** The model came to its own end (`stop_reason` is `done`),
+and nobody but it knows whether what was refused mattered: one harmless command that it
+could do without gives 3 as well. A script that wants to decide reads `refused` (each
+call with `tool`, `target`, `reason`) and `refused_by_rule`, and runs its own check on the
+files; or it names the command with `--allow`. The cascade does not have this question: its
+checks judge the result, and a refusal alone does not change its exit code.
 
 **`--output json`** — one object (schema version 1):
 
@@ -706,10 +715,19 @@ with `git apply`), and removes the worktree (`--keep-worktree` keeps it). It is 
 when its changes cannot be read, for example because a program made a repository in a
 folder of it: the run ends with exit code 1, and `error` and `worktree` say where the
 work is. A repository with filters (git-lfs, git-crypt) is taken as its files are on disk.
-Git-ignored folders are not in a worktree; `agent.worktree.link` lists ones to
-symlink in (e.g. `node_modules`). Careful with a virtualenv: a project
-installed in editable mode imports the *original* sources, so tests in the
-worktree would test the wrong code.
+Git-ignored folders are not in a worktree. What is installed is linked into it, here and in
+the cascade and the ladder, by `worktree.link` in `agent.yaml`:
+
+* `auto` (the default): each `.venv` and `node_modules` of the project, and `.dart_tool` of a
+  Dart package, as `llm-gate new` and `add` do. Left out, with a line in `notices`, is one in
+  which the project itself is installed (editable mode, npm workspaces): it leads to the
+  *original* sources, so tests in the worktree would test the wrong code.
+* a list, e.g. `[.venv]`: exactly these, also with that risk; `[]`: none.
+
+The agent can read them and run what is in them, not write there (§3). A program can: a
+test runner that keeps a cache in `node_modules` keeps it in yours. They are no part of the
+diff, and git does not show them in the worktree, also where `.gitignore` says `.venv/`, which
+does not match a link (not when the repository sets a `core.excludesFile` of its own).
 
 ## 8. Configuration — `agent.yaml`
 
@@ -734,7 +752,7 @@ file in `/etc/llm-gate/` or `~/.config/llm-gate/` overrides what it lists.
 | `tools.move.max_files`, `tools.copy.max_files`, `max_bytes`, `tools.delete.max_files` | 1000, 1000, 50000000, 200 | files and folders in one call, §2 |
 | `knowledge.enabled`, `scope`, `top_k`, `max_chars`, `include_private` | true, `project`, 6, 8000, true | §2; `scope`: `project` or `all` |
 | `web.*` | off | the internet tools, §11 |
-| `worktree.link` | `[]` | §7 |
+| `worktree.link` | `auto` | §7 |
 | `permissions` | see §3 | the base layer |
 | `do.*` | see [DO.md](DO.md) §9 | `llm-gate do` |
 | `jobs.*` | see [JOBS.md](JOBS.md) §4 | `llm-gate job` |

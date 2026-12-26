@@ -59,7 +59,7 @@ from llm_gate.agent.permissions import Policy, parse_rule
 from llm_gate.agent.procgroup import orderly_stop
 from llm_gate.agent.projectmap import ProjectMap, inspect_project, look, verified_routes
 from llm_gate.agent.settings import Settings, user_permissions_file
-from llm_gate.agent.setup_run import PROBED
+from llm_gate.agent.setup_run import PROBED, interpreter_problem
 from llm_gate.agent.spec import ProjectSpec, SpecError
 from llm_gate.agent.toolchain import missing_toolchain
 from llm_gate.agent.topics import INTERVIEWS
@@ -311,6 +311,8 @@ class AddCommand(NewCommand):
             raise Usage(f"{self.root} is not in a git repository; `llm-gate new` makes a project")
         self.root = find_root(self.root)
         if why := self.cfg.setup.writable_problem(self.root):
+            raise Usage(why)
+        if why := interpreter_problem(self.root, self.cfg.setup):
             raise Usage(why)
         if git(self.root, "rev-parse", "--verify", "-q", "HEAD", check=False).returncode != 0:
             raise Usage(f"{self.root} has no commit yet")

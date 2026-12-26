@@ -197,7 +197,7 @@ shows the ladder, then its cascades (`--json`: the ladder's records only).
   ([CASCADE.md](CASCADE.md) §7), all with every task's; `purpose`;
 * `chain_end`, `privacy`, `checks`, `checks_before`, `checks_source`,
   `review`, `replans`, `rounds`, `supervisor_calls`, `notices`, `trail`,
-  `applied`;
+  `applied`, `applied_without_review`;
 * `baseline`: the checks before any work, `[{name, status, output_tail}]` (at most
   2000 characters each), also when they passed;
 * `branch` (§8): `null` without `--branch`; `project_moved` ([CASCADE.md](CASCADE.md) §7);

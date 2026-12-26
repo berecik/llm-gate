@@ -39,7 +39,7 @@ from llm_gate.agent.permissions import KEPT, Decision, Policy, path_matches, tre
 from llm_gate.agent.procgroup import drain, start_group, stop_group
 from llm_gate.agent.searches import TooMany
 from llm_gate.agent.settings import Settings
-from llm_gate.agent.stubs import REFUSED, is_stub, new_stub
+from llm_gate.agent.stubs import REFUSED, cut_mark, is_stub, new_stub
 from llm_gate.agent.webtext import one_line, visible
 from llm_gate.knowledge.secrets import is_forbidden
 from llm_gate.mesh import own_address
@@ -346,7 +346,7 @@ def _cap(text: str, limit: int) -> str:
     head = text[: limit * 2 // 3]
     tail = text[-(limit // 3) :]
     cut = len(text) - len(head) - len(tail)
-    return f"{head}\n… [{cut} characters cut] …\n{tail}"
+    return f"{head}\n{cut_mark(cut)}\n{tail}"
 
 
 def project_files(ctx: ToolContext, base: Path) -> list[Path]:
@@ -523,7 +523,8 @@ def _grep(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
 
 
 def _no_stub(key: str, text: str, before: str = "", then: str = "") -> None:
-    """Refuse a placeholder of the compacted conversation (:mod:`.stubs`) in ``text``,
+    """Refuse a placeholder of the compacted conversation or of a shortened output
+    (:mod:`.stubs`) in ``text``,
     unless it is in ``before``, the text that is replaced."""
     if stub := new_stub(text, before):
         then = then or "Read the file again and send the full text"
@@ -953,7 +954,7 @@ def _bash(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        env=child_env(),
+        env=child_env(ctx.root),
     )
     timed_out = False
     try:

@@ -15,7 +15,7 @@ from agent_fake import FakeModel
 from llm_gate.agent.client import ChatClient
 from llm_gate.agent.permissions import Policy, RuleSet
 from llm_gate.agent.settings import Settings, agent_config
-from llm_gate.agent.stubs import call_stub, reply_stub, result_stub
+from llm_gate.agent.stubs import call_stub, cut_mark, reply_stub, result_stub
 from llm_gate.agent.tools import (
     ToolContext,
     ToolError,
@@ -206,6 +206,7 @@ STUBS = [
     call_stub("x = 1\n" * 90, "src/calc.py"),
     call_stub("x = 1\n" * 90, "d/" * 300),
     reply_stub("words " * 90),
+    f"first line\n{cut_mark(4711)}\nlast line",
 ]
 
 
@@ -251,6 +252,20 @@ def test_the_source_of_the_placeholders_can_be_edited(ctx: ToolContext, name: st
     r = run(ctx, "edit", path="x.txt", old_string=line, new_string=f"{line} ", replace_all=True)
     assert r.ok, r.text
     assert run(ctx, "write", path="y.py", content='f"[compacted: {n} characters of an"\n').ok
+
+
+def test_a_shortened_output_is_no_text_of_a_file(ctx: ToolContext) -> None:
+    ctx.settings.tools["bash"]["output_chars"] = 300
+    shown = run(ctx, "bash", command="seq 1 5000").text
+    assert not run(ctx, "write", path="numbers.txt", content=shown).ok
+    # What makes the mark, or speaks of it, has no number in it.
+    for name in (
+        "src/llm_gate/agent/stubs.py",
+        "docs/CODING-AGENT.md",
+        "tests/test_agent_tools.py",
+    ):
+        text = (Path(__file__).parents[1] / name).read_text(encoding="utf-8")
+        assert "characters cut" in text and run(ctx, "write", path="x.txt", content=text).ok, name
 
 
 def test_delete_follows_the_write_rules(ctx: ToolContext) -> None:

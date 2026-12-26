@@ -40,6 +40,7 @@ from llm_gate.agent.settings import (
     user_instructions_file,
     user_permissions_file,
 )
+from llm_gate.agent.setup_run import worktree_links
 from llm_gate.agent.tools import ToolContext, ToolResult
 from llm_gate.agent.webtools import WebJob, guidance, open_web
 from llm_gate.agent.workspace import Tracker, WorkspaceError, Worktree
@@ -54,6 +55,7 @@ EXIT_CODES: dict[str, int] = {
     "usage": 2,
     "done_with_refusals": 3,
     "max_steps": 4,
+    "no_progress": 4,
     "time_limit": 5,
     "context_full": 6,
     "empty_reply": 6,
@@ -125,6 +127,7 @@ class Options:
     remember: str = ""  # ask, auto or off; "" = by memory.auto
     #: False: the text of this run may go to a cloud model, so it gets no private notes.
     private_notes: bool = True
+    idle_steps: int = 0  # Agent.idle_steps; only for a run that has to change something
 
 
 @dataclass
@@ -250,6 +253,7 @@ def build(
         interactive=interactive,
     )
     agent.cloud = cloud
+    agent.idle_steps = opts.idle_steps
     if resumed:
         agent.resume(session)
     if memory is not None:
@@ -364,7 +368,9 @@ def run_headless(
         if opts.worktree:
             from llm_gate.agent.session import new_id
 
-            wt = Worktree.create(project, f"wt-{new_id()}", s.worktree_link)
+            link, unlinked = worktree_links(project, s.worktree_link)
+            wt = Worktree.create(project, f"wt-{new_id()}", link)
+            wt.unlinked = unlinked
             root, opts = wt.path, replace(opts, links=wt.targets, returns_diff=True)
         else:
             root = project
@@ -462,7 +468,7 @@ def result_json(
         # only where the memory is on (docs/MEMORY.md)
         **({"memory": built.memory.report()} if built.memory is not None else {}),
         # only where there are any: what happened to the project meanwhile
-        **({"notices": list(wt.notices)} if wt is not None and wt.notices else {}),
+        **({"notices": said} if wt is not None and (said := [*wt.unlinked, *wt.notices]) else {}),
     }
 
 
@@ -492,6 +498,8 @@ def _text_summary(report: dict[str, Any], err: TextIO) -> None:
         f"[{report['stop_reason']}] steps {report['steps']}, "
         f"{report['tokens']['total']} tokens, {report['wall_s']} s; files changed: {files}\n"
     )
+    if report["exit_code"] == EXIT_CODES["done_with_refusals"]:
+        err.write("  the model said it is done; exit code 3 is only for what was refused:\n")
     err.writelines(
         f"  refused {r['tool']}: {r['target']} ({r['reason']})\n" for r in report["refused"]
     )

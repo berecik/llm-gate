@@ -27,7 +27,7 @@ clients (``POST /v1/messages``) — see ``anthropic.py``.
 ``llm-gate add …`` adds a module to an existing one (:mod:`llm_gate.agent.add_cli`),
 ``llm-gate clients …`` gives other machines tokens of their own (:mod:`llm_gate.gateway.clients_cli`),
 ``llm-gate recipes …`` shows what both know about stacks (:mod:`llm_gate.agent.recipes`) and
-``llm-gate health`` is the health check (:mod:`llm_gate.health`), not the gateway;
+``llm-gate health`` (or ``doctor``) is the health check (:mod:`llm_gate.health`), not the gateway;
 every other invocation starts the gateway as before.
 """
 
@@ -106,7 +106,7 @@ def main(argv: list[str] | None = None) -> int:
         from llm_gate.agent.recipes import main as recipes_main
 
         return recipes_main(list(args[1:]))
-    if args[:1] == ["health"]:  # `llm-gate health` — look at the running stack
+    if args[:1] in (["health"], ["doctor"]):  # one command: look at the running stack
         from llm_gate.health import main as health_main
 
         return health_main(list(args[1:]))

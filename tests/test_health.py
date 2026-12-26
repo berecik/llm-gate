@@ -221,3 +221,12 @@ def test_the_command(monkeypatch, capsys):
     parts.pop()
     assert main(["health", "--sentence", "--lang", "en"]) == 0
     assert "everything is fine" in capsys.readouterr().out
+
+
+def test_doctor_is_another_word_for_health(monkeypatch: pytest.MonkeyPatch) -> None:
+    from llm_gate.gateway.__main__ import main as gate_main
+
+    seen: list[list[str] | None] = []
+    monkeypatch.setattr(health, "main", lambda argv: seen.append(argv) or 0)
+    assert gate_main(["doctor", "--json"]) == gate_main(["health", "--json"]) == 0
+    assert seen == [["--json"], ["--json"]]

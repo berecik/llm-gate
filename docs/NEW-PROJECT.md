@@ -295,6 +295,10 @@ and `.llm-gate` are read-only. Toolchains outside `/usr` go into
 `new.setup.tool_dirs` (for Rust from rustup: `~/.rustup`). Without bubblewrap nothing runs, unless you set
 `new.setup.sandbox: false`: the commands then have all of your rights.
 
+**A Python outside the system folders.** A `.venv` made from one (a Python that uv
+brought, for example) cannot start in the sandbox. `llm-gate add` says so before any
+stage, and names the folder to put in `new.setup.tool_dirs`.
+
 **Tools that write into their own installation.** The Flutter tool writes into
 `<sdk>/bin/cache` whenever it starts, so `flutter create` fails in the sandbox
 when the SDK is read-only there. llm-gate says so beside the setup commands,

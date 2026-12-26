@@ -20,7 +20,13 @@ import pytest
 from agent_fake import FakeModel, Reply, text, tools
 
 from llm_gate.agent import cli
-from llm_gate.agent.headless import EXIT_CODES, Options, exit_code, run_headless
+from llm_gate.agent.headless import (
+    EXIT_CODES,
+    Options,
+    _text_summary,
+    exit_code,
+    run_headless,
+)
 from llm_gate.agent.session import Session, close_open_calls, list_sessions, sessions_dir
 
 REPO = Path(__file__).resolve().parents[1]
@@ -182,6 +188,17 @@ def test_bad_rule_exit_2(proj: Path) -> None:
     with FakeModel([]) as fake:
         code, _res = headless(fake, proj, allow=("net:x",))
     assert code == 2
+
+
+def test_a_harmless_refusal_is_listed_and_explained(proj: Path) -> None:
+    script = [tools(("bash", {"command": "curl -s https://example.invalid"})), text("Done.")]
+    with FakeModel(script) as fake:
+        code, res = headless(fake, proj)
+    assert (code, res["status"], res["stop_reason"]) == (3, "incomplete", "done")
+    assert [r["target"] for r in res["refused"]] == ["curl -s https://example.invalid"]
+    said = io.StringIO()
+    _text_summary(res, said)
+    assert "the model said it is done" in said.getvalue()
 
 
 def test_exit_code_table() -> None:

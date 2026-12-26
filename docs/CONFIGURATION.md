@@ -221,7 +221,8 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   `max_chars`; private passages allowed for the local coding models); `web` (the internet tools
   `web_search`, `web_fetch`, `download`: off; provider, hosts, caps, `allow_private`,
   `project_rules`, `mcp_workers`;
-  CODING-AGENT.md §11); `worktree.link`; and
+  CODING-AGENT.md §11); `worktree.link` (`auto`: the installed `.venv` and
+  `node_modules` are linked into worktrees; or a list; CODING-AGENT.md §7); and
   `permissions`, the base allow / ask / deny rules (CODING-AGENT.md §3).
   Per-user rules live in a separate `~/.config/llm-gate/permissions.yaml`,
   per-project rules in the project's `.llm-gate/permissions.yaml`.
@@ -244,6 +245,7 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   an error. Your own words for every project are in `~/.config/llm-gate/ai.md`.
   [MEMORY.md](MEMORY.md) §8.
 * **The cascade** (`cascade:`): models per level, rounds and escalation,
+  when a worker that only reads is stopped (`worker.idle_steps`, 10),
   review triggers, the supervisors (`claude -p` on the subscription; the API
   backup off by default, with its ledger purpose `cascade` and daily cap),
   budget lines of a caller's own (`purpose`, `purposes`, `api.max_usd_per_run`),

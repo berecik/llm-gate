@@ -129,11 +129,14 @@ web:
   # The other limits: docs/CODING-AGENT.md §11.
 
 # --headless --worktree: runs in a fresh git worktree under the state
-# directory. `link` lists git-ignored folders to symlink into it from the
-# project (e.g. .venv, node_modules). Careful: a virtualenv with the project
-# installed in editable mode imports the ORIGINAL sources, not the worktree's.
+# directory; so do the cascade and the ladder. `link` lists git-ignored folders to
+# symlink into it from the project, read-only for the agent (.venv, node_modules).
+# auto = those that are installed, as `llm-gate new` and `add` do; one in which the
+# project itself is installed (editable mode, npm workspaces) is left out, with a
+# notice: it would run the ORIGINAL sources, not the worktree's. A list links
+# exactly what it names; [] = nothing.
 worktree:
-  link: []
+  link: auto
 
 # The base permission policy. Rules: allow / ask / deny, each by kind:
 #   bash:  command prefixes, word by word, `*` and `?` as globs inside a word
@@ -366,6 +369,8 @@ cascade:
   changes_to: fast            # where a supervisor's changes go: fast | deep
   worker:
     max_steps: 40             # model turns per local round
+    idle_steps: 10            # after so many turns in a row that only read, one reminder; after
+                              # as many again the round ends and the next level goes on. 0 = off
     max_time_s: 900
   checks:
     baseline: true            # run the checks once before the work (reported)

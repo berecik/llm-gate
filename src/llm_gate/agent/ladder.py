@@ -87,6 +87,7 @@ from llm_gate.agent.headless import (
 from llm_gate.agent.permissions import path_matches, refused_by_rule
 from llm_gate.agent.procgroup import all_stopped, run_group
 from llm_gate.agent.settings import NoGateError, Settings
+from llm_gate.agent.setup_run import worktree_links
 from llm_gate.agent.supervisor import (
     Request,
     Supervisor,
@@ -673,7 +674,9 @@ class Ladder:
         s = self.settings or load_settings()
         trace = Trace(directory=self.trace_dir, say=self.say)
         link = s.worktree_link if self.worktree_link is None else self.worktree_link
+        link, unlinked = worktree_links(project, link)
         wt = Worktree.create(project, f"ladder-{trace.id}", link)
+        wt.unlinked = unlinked
         try:
             if self.on_start is not None:
                 self.on_start(trace.id, wt)
@@ -1589,7 +1592,7 @@ class _Run:
         if self.rules_changed:
             status = status if status == "interrupted" else "failed"
             error = "; ".join(x for x in (error, self.rules_changed) if x)
-        self.notices += self.wt.notices
+        self.notices += [*self.wt.unlinked, *self.wt.notices]
         results = [r for o in self.outcomes for r in o.results]
         own = [r for r in read(self.trace.path) if r.get("type") == "hop"]
         by_level = _merge_levels([_by_level(own), *(r["by_level"] for r in results)])

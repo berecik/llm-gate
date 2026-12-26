@@ -256,7 +256,7 @@ def run_check(
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            env=child_env(),
+            env=child_env(root),
         )
     except OSError as exc:
         return CheckResult(check.name, check.shown, "error", output=str(exc))

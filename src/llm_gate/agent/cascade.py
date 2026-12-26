@@ -47,7 +47,7 @@ import os
 import random
 import re
 import time
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -89,6 +89,7 @@ from llm_gate.agent.headless import (
 from llm_gate.agent.loop import Events
 from llm_gate.agent.permissions import Policy, parse_rule, refused_by_rule
 from llm_gate.agent.settings import Settings, user_permissions_file
+from llm_gate.agent.setup_run import worktree_links
 from llm_gate.agent.stubs import stub_added
 from llm_gate.agent.supervisor import (
     ApiSupervisor,
@@ -130,10 +131,15 @@ LOCAL_FAILED = "local levels could not make the checks pass"
 #: Why it ended when git could not tell what was changed. The worktree is then kept.
 WORK_LOST = "the changes could not be read"
 #: A worker's stop reason when it ran out of its own bounds, in words.
-RAN_OUT = {"max_steps": "steps ran out", "time_limit": "time ran out"}
+RAN_OUT = {
+    "max_steps": "steps ran out",
+    "no_progress": "it only read",
+    "time_limit": "time ran out",
+}
 #: What cut a worker that did not come to its own end, in words.
 WORKER_CUT = {
     "max_steps": "the worker ran out of steps",
+    "no_progress": "the worker only read and was stopped",
     "time_limit": "the worker ran out of time",
     "context_full": "the worker ran out of context",
     "empty_reply": "the worker stopped answering",
@@ -211,6 +217,7 @@ class CascadeConfig:
     changes_to: str = "fast"
     worker_max_steps: int = 40
     worker_max_time_s: float = 900.0
+    worker_idle_steps: int = 10  # 0 = a worker may read until its steps run out
     checks_baseline: bool = True
     checks_output_chars: int = 6000
     plan_enabled: bool = True
@@ -280,6 +287,9 @@ class CascadeConfig:
             ),
             worker_max_time_s=amount(
                 worker.get("max_time_s", d.worker_max_time_s), "cascade.worker.max_time_s"
+            ),
+            worker_idle_steps=count(
+                worker.get("idle_steps", d.worker_idle_steps), "cascade.worker.idle_steps"
             ),
             checks_baseline=bool(checks.get("baseline", d.checks_baseline)),
             checks_output_chars=count(
@@ -591,6 +601,9 @@ class LocalWorker:
     #: The permission rules of the whole job, read before its first round: a round may
     #: have written other ones, or a program that it started.
     rules: Policy | None = None
+    #: :attr:`.loop.Agent.idle_steps`. Set by the cascade, whose rounds have to change
+    #: something; a planner or ``local_prepare`` only reads.
+    idle_steps: int = 0
     events: Events | None = None  # who watches the rounds (nobody can be asked)
 
     def bound_wait(self, s: Settings) -> None:
@@ -633,6 +646,7 @@ class LocalWorker:
             returns_diff=True,
             memory="worker" if self.memory else "off",
             private_notes=self._keeps_private(s),
+            idle_steps=self.idle_steps,
         )
         started = time.monotonic()
         try:
@@ -750,7 +764,7 @@ def fix_prompt(results: list[CheckResult], note: str = "") -> str:
     )
 
 
-def undone_prompt(task: str, wr: WorkerRun) -> str:
+def undone_prompt(task: str, wr: WorkerRun, results: Sequence[CheckResult] = ()) -> str:
     """The next round after a worker that was cut before it changed anything."""
     why = WORKER_CUT.get(wr.stop_reason, "the worker was cut")
     out = [
@@ -761,6 +775,8 @@ def undone_prompt(task: str, wr: WorkerRun) -> str:
         out.append("Files read so far: " + ", ".join(wr.looked))
     if wr.note:
         out.append(f"The last words of the round before:\n{wr.note}")
+    if not all_pass(list(results)):
+        out.append(f"The project's checks fail:\n\n{failure_report(list(results))}")
     out.append(
         "Do not start the search again. Read only what you still need, then make the change. "
         "If you are sure that nothing has to change, say so and why. Finish with a short summary."
@@ -981,7 +997,9 @@ class Cascade:
         s = self.settings or load_settings()
         trace = Trace(directory=self.trace_dir, say=self.say)
         link = s.worktree_link if self.worktree_link is None else self.worktree_link
+        link, unlinked = worktree_links(project, link)
         wt = Worktree.create(project, f"cascade-{trace.id}", link)
+        wt.unlinked = unlinked
         try:
             if self.on_start is not None:
                 self.on_start(trace.id, wt)
@@ -1057,6 +1075,10 @@ class Cascade:
                 project=parent.project if parent else project,
                 privacy=privacy,
                 rules=policy,
+                # A run that may not write is a question.
+                idle_steps=0
+                if policy.check_write(root / "new-file").verdict == "deny"
+                else cfg.worker_idle_steps,
             )
 
         def checks_now(role: str = "checks") -> list[CheckResult]:
@@ -1343,14 +1365,19 @@ class Cascade:
                         + ("; it changed nothing" if idle else "")
                         + (f"; {undone_words(wr)}" if undone else "")
                     )
+                    stalled = wr.stop_reason == "no_progress"
                     st.prompt = (
-                        undone_prompt(task, wr)
-                        if undone and all_pass(results)
+                        undone_prompt(task, wr, results)
+                        if undone and (stalled or all_pass(results))
                         else fix_prompt(results)
                         if checks
                         else "You did not finish the task. Continue it and finish with a summary."
                     )
-                    if st.fails < cfg.escalate_after and not (idle and self.climb_unchanged):
+                    # One that only read does so again: the next level gets what it found.
+                    # Where there is none, the note is worth another try here.
+                    helper = may_ask() and st.supervisor_calls < cfg.max_supervisor_calls
+                    climb = (idle and self.climb_unchanged) or (stalled and (nxt or helper))
+                    if st.fails < cfg.escalate_after and not climb:
                         continue
                     if nxt:
                         st.level_idx, st.fails = nxt[0], 0
@@ -1591,7 +1618,7 @@ class Cascade:
             },
             "cost_by_route": routes(hops),
             "purpose": cfg.ledger_purpose,
-            "notices": [*st.notices, *([] if parent else wt.notices)],
+            "notices": [*st.notices, *([] if parent else [*wt.unlinked, *wt.notices])],
             "trail": st.trail,
         }
         return CascadeResult(data)
@@ -1749,8 +1776,8 @@ def apply_diff(project: Path, diff: str, *, reverse: bool = False) -> str:
         return "the diff only names secret-looking files; their content is left out of it"
     if not reverse and (name := stub_added(whole)):
         return (
-            f"{name} would get a placeholder of the agent's compacted conversation instead of "
-            "its text; nothing was applied"
+            f"{name} would get a placeholder of the agent's own (of its compacted conversation or "
+            "of a shortened output) instead of the text; nothing was applied"
         )
     args = ["apply", "--whitespace=nowarn", *(["-R"] if reverse else []), "-"]
     r = run_git(project, args, stdin=whole.encode("utf-8"))

@@ -7,6 +7,7 @@ without calling a tool (``done``), or at a limit: ``max_steps`` model turns,
 the budget (``context_full``), an upstream that keeps failing
 (``upstream_error``), a gate that is away and does not come back within
 ``gate_wait_s`` (``gate_unreachable``), a model that keeps answering nothing (``empty_reply``),
+where a change is expected a run of steps that only read (``no_progress``, :mod:`.idle`),
 a GPU slot that another job took (``slot_lost``), or Ctrl-C (``interrupted``).
 
 * **Models.** ``agent.model`` first; when the gate does not know it or none of
@@ -50,6 +51,7 @@ from llm_gate.agent.client import (
     ToolCall,
 )
 from llm_gate.agent.cloud import stays_inside
+from llm_gate.agent.idle import acts, nudge
 from llm_gate.agent.permissions import (
     BROKEN_RULES,
     GREP_TOOL,
@@ -59,6 +61,7 @@ from llm_gate.agent.permissions import (
 )
 from llm_gate.agent.session import MEMORY, Session, close_open_calls
 from llm_gate.agent.settings import Settings
+from llm_gate.agent.shellparse import HEREDOC
 from llm_gate.agent.spec import SPEC_FILE
 from llm_gate.agent.stubs import call_stub, reply_stub, result_stub
 from llm_gate.agent.tools import (
@@ -78,6 +81,7 @@ CHARS_PER_TOKEN = 3.5
 STOP_REASONS = (
     "done",
     "max_steps",
+    "no_progress",
     "time_limit",
     "context_full",
     "upstream_error",
@@ -224,6 +228,10 @@ class Agent:
         ctx.may_leave = lambda: not self.private
         self.private_notes = False  # did the system prompt get private notes (memory_run.py)?
         self.cloud_answers = 0
+        #: After so many steps in a row that only read: one reminder, and after as many
+        #: again the end. 0 = off: only the caller knows whether a change is expected.
+        self.idle_steps = 0
+        self._acted = False  # did a call of this step do more than read?
         self._logged = 0  # messages already written to the session
         self._log_new()
 
@@ -534,10 +542,14 @@ class Agent:
                             "needs": [{"rule": r, "allow": a} for r, a in decision.needs],
                         }
                         self.refused.append(self.without_secrets(row))
-                        # A search has a way that is meant to be taken; else none is.
+                        # A search and a here-document have a way that is meant to be
+                        # taken; else none is.
                         lead = (
                             "Search with the grep tool now, and do not"
                             if GREP_TOOL in decision.reason
+                            else "Put that text into a file with the write tool, then run the "
+                            "command on the file; do not"
+                            if HEREDOC in decision.reason
                             else "Do not"
                         )
                         result = ToolResult(
@@ -550,6 +562,7 @@ class Agent:
                         # Before and after: a command may remove the link it read.
                         if not stays_inside(name, args, self.ctx.policy):
                             self._note_private(name, args)
+                        self._acted = self._acted or acts(name, args)
                         asked = len(self.ctx.web.requests) if self.ctx.web else 0
                         result = self._run_tool(tool, args)
                         if self.ctx.broken_rules:
@@ -611,6 +624,7 @@ class Agent:
         self._add({"role": "user", "content": task})
         steps = 0
         nudged = False
+        idle = 0
         final = ""
         try:
             while True:
@@ -641,9 +655,15 @@ class Agent:
                         continue
                     final = content
                     raise _Stop("done")
+                self._acted = False
                 for call in calls:
                     out = self._call(call)
                     self._add({"role": "tool", "tool_call_id": call.id, "content": out})
+                idle = 0 if self._acted else idle + 1
+                if self.idle_steps and idle == self.idle_steps:
+                    self._add({"role": "user", "content": nudge(idle)})
+                elif self.idle_steps and idle >= 2 * self.idle_steps:
+                    raise _Stop("no_progress", f"{idle} steps in a row changed nothing")
         except _Stop as stop:
             result = RunResult(stop.reason, final, steps, self.clock() - started, stop.error)
         except KeyboardInterrupt:

@@ -22,7 +22,8 @@ llm-gate code trace                               # the last cascade, hop by hop
 ```
 
 The work happens in a fresh git worktree of the project (uncommitted changes
-included, as `--worktree` does, [CODING-AGENT.md](CODING-AGENT.md) §7). Your
+included, as `--worktree` does, [CODING-AGENT.md](CODING-AGENT.md) §7); the installed `.venv` and `node_modules` are
+linked into it (`worktree.link`, there). Your
 working tree is untouched unless you pass `--apply` (or answer yes when
 `/cascade` asks). The result is the change of the files, so the worker cannot commit,
 switch branches, tag or stash there; the refusal tells it so
@@ -86,6 +87,7 @@ check's output is kept trimmed (`cascade.checks.output_chars`, head and tail).
 | Stop at a local level | — | the checks pass and no review trigger fires |
 | Escalate | `escalate_after: 2` | after this many failed rounds at a level: 1 → 1b → 2 (a level whose model does not answer is skipped) |
 | Nothing done is a failed round | — | a worker that is **cut** (steps, time, context) before it changed anything did not do the task, also when the checks pass: the round counts as failed. The next one gets the files it read and its last words; a supervisor is told the files only. A worker that **says** it is done without a change ends the chain, as before |
+| Only reading is stopped | `worker.idle_steps: 10` | a worker that only read for so many steps in a row (files, searches, commands such as `ls` or `git log`, refused calls) is told once to make the change or to say what blocks it. After as many again the round ends (`no_progress`), and the next level goes on at once with the list of files it read; where there is no next level it is tried again here. A test run, a script or any edit starts the count again. Not for a run that may not write (`--deny 'write:**'`), which is a question, nor for `local_prepare` and the ladder's planner. For other questions use `llm-gate code -p`; 0 = off |
 | Fix rounds | — | carry the failing checks' output and resume the same session |
 | Review triggers | `review.lines: 300`, `review.files: 10`, `review.sample_rate: 0.0`, the risk areas below | a change whose checks pass goes to level 3 for review when any fires |
 | Stop rule | — | the chain ends at the first supervisor that answers `approve`; a level-2 fix counts when the checks pass after it |
@@ -126,7 +128,7 @@ out*, or *time ran out*); its `stop_reason` is the same as with checks.
 | `ok` | 0 | the checks pass (and a wanted review approved, or none wanted) |
 | `failed` | 1 | the checks still fail where the chain ended |
 | `error` | 2 | bad options or configuration (an unknown option, no git repository, unreadable `checks.yaml`): a short result with `stop_reason: "usage"` and `error` |
-| `unreviewed` | 3 | the checks pass, a review was wanted but the chain was cut before it |
+| `unreviewed` | 3 | the checks pass, a review was wanted but the chain was cut before it, as always in a local-only run. `--apply` applies it all the same, because the checks pass: the summary then says *applied without review* and why one was wanted, and the JSON has `applied_without_review: true`. To hold such a change back, leave `--apply` out and apply the `diff` of an `ok` result |
 | `no_change` | 4 | the checks pass but the project is unchanged (nothing was done); `no_change_reason` says which: `said_done`, the last one to look at it said that nothing has to change, or `ran_out`, every level that could try was cut before it changed anything. Neither is a success; the second is work that is still open |
 | `busy` | 5 | the GPU slot (`--slot`) was not free in time: nothing was run and Claude was not called ([SLOTS.md](SLOTS.md)) |
 | `interrupted` | 130 | Ctrl-C, SIGTERM or SIGHUP: running commands and `claude` are stopped, the result has what was done so far and is never applied |
@@ -302,6 +304,7 @@ models are local); nothing the supervisor sees comes from the knowledge base.
 | `max_rounds`, `escalate_after`, `max_supervisor_calls`, `max_time_s` | 6, 2, 3, 3600 | §2 |
 | `changes_to` | `fast` | `fast` or `deep` |
 | `worker.max_steps`, `worker.max_time_s` | 40, 900 | per local round |
+| `worker.idle_steps` | 10 | §2, *Only reading is stopped* |
 | `checks.baseline`, `checks.output_chars` | true, 6000 | |
 | `plan.enabled`, `plan.task_chars` | true, 2000 | |
 | `review.enabled`, `review.lines`, `review.files`, `review.sample_rate`, `review.risk` | true, 300, 10, 0.0, built in | §2 |
@@ -368,13 +371,14 @@ route; `llm-gate code trace [ID] [--json] [--list]` shows one cascade.
 `false` when the worker said it was done and that round left the files as they were, or
 as they were before any work; `null` when no worker gave a last reply),
 `levels` (every hop), `by_level` (hops, tokens and dollars per level),
-`worker_end` (why the last worker stopped: `done`, `max_steps`, `time_limit`, …),
+`worker_end` (why the last worker stopped: `done`, `max_steps`, `no_progress`, `time_limit`, …),
 `no_change_reason` (§2; empty unless `no_change`),
 `chain_end`, `privacy`, `checks`, `baseline`, `checks_before`, `checks_source`, `plan`,
 `review` (`wanted` triggers, `done`), `rounds`, `supervisor_calls`, `cost`
 (`usd`, `usd_notional`), `cost_by_route` (`subscription`: `calls`,
 `usd_notional`; `api`: `calls`, `usd` and `usd_unsettled`, the part of `usd`
-that is an upper estimate), `purpose`, `notices`, `trail`, and `applied`.
+that is an upper estimate), `purpose`, `notices`, `trail`, `applied` and
+`applied_without_review` (§2, `unreviewed`).
 Calls that did no work (a plan limit, no login, no budget) are not in `calls`.
 When a run moved a branch, a tag, the stash, `HEAD` or the index of your repository, or
 changed its `.git/config`, hooks or `info/`, the

@@ -20,6 +20,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 MAX_DEPTH = 8
+#: Why a line with a here-document is not read: its text could hold expansions that run.
+HEREDOC = "here-documents are not read"
 
 # Connectors between simple commands.
 _OPERATORS = ("||", "&&", "|&", ";;", "|", ";", "&")
@@ -151,7 +153,7 @@ class _Parser:
             op, fd = self.pending_redirect
             self.pending_redirect = None
             if op == "<<":
-                raise ParseError("here-documents are not read")
+                raise ParseError(HEREDOC)
             self.cur.redirects.append(Redirect(op, w, fd))
             return
         if not self.cur.words and _is_assignment(w.value):
@@ -437,4 +439,4 @@ def _is_assignment(word: str) -> bool:
     )
 
 
-__all__ = ["ParseError", "Redirect", "SimpleCommand", "Word", "parse"]
+__all__ = ["HEREDOC", "ParseError", "Redirect", "SimpleCommand", "Word", "parse"]

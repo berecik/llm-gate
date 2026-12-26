@@ -151,7 +151,7 @@ def hardened(
 ) -> tuple[list[str], dict[str, str]]:
     """The command line and the environment with which ``git ARGS`` in ``at`` runs no
     program of the repository."""
-    base = child_env()
+    base = child_env(at)
     if not own_env:
         base = {k: v for k, v in base.items() if not k.startswith("GIT_")}
     base.pop("GIT_EXTERNAL_DIFF", None)

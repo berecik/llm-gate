@@ -7,6 +7,7 @@ from __future__ import annotations
 import os
 import sys
 from collections.abc import Mapping
+from pathlib import Path
 
 # Environment variables the agent's commands never see.
 SECRET_ENV = (
@@ -62,7 +63,22 @@ def with_git_settings(env: Mapping[str, str], settings: Mapping[str, str]) -> di
     return out
 
 
-def child_env() -> dict[str, str]:
+#: Working trees of a run -> a file with ignore rules that git gets there, for the folders
+#: that llm-gate linked into them (:meth:`.workspace.Worktree.create`).
+_IGNORES: dict[str, str] = {}
+
+
+def ignore_in(root: Path, rules: Path | None) -> None:
+    """From now on git gets the file ``rules`` as ``core.excludesFile`` in ``root``;
+    ``None`` = no more."""
+    if rules is None:
+        _IGNORES.pop(os.path.realpath(root), None)
+    else:
+        _IGNORES[os.path.realpath(root)] = str(rules)
+
+
+def child_env(root: Path | None = None) -> dict[str, str]:
+    """``root``: the project or worktree in which the command starts."""
     env = {k: v for k, v in os.environ.items() if not is_secret_var(k)}
     env.pop("CDPATH", None)  # `cd x` means the folder x here, as the rules read it
     env.update({"PAGER": "cat", "GIT_PAGER": "cat", "GIT_TERMINAL_PROMPT": "0"})
@@ -70,7 +86,17 @@ def child_env() -> dict[str, str]:
     env.update({"GIT_EDITOR": "true", "GIT_SEQUENCE_EDITOR": "true"})
     # A plain folder with HEAD, objects/ and refs/ in it is a repository to git, with a
     # configuration that names programs. git takes one only where it is told to.
-    return with_git_settings(env, {"safe.bareRepository": "explicit"})
+    settings = {"safe.bareRepository": "explicit"}
+    if root is not None and (rules := _IGNORES.get(os.path.realpath(root))):
+        settings["core.excludesFile"] = rules
+    return with_git_settings(env, settings)
 
 
-__all__ = ["SECRET_ENV", "child_env", "is_secret_var", "shield_process", "with_git_settings"]
+__all__ = [
+    "SECRET_ENV",
+    "child_env",
+    "ignore_in",
+    "is_secret_var",
+    "shield_process",
+    "with_git_settings",
+]

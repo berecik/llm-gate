@@ -25,7 +25,7 @@ import tempfile
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import yaml
@@ -36,6 +36,7 @@ from llm_gate.agent.permissions import Policy, RuleSet
 from llm_gate.agent.procgroup import start_group, stop_group
 from llm_gate.agent.spec import SetupStep
 from llm_gate.agent.tools import _cap, _kill, _shell, child_env
+from llm_gate.agent.workspace import git, is_repo
 from llm_gate.config import PACKAGE_DEFAULTS
 from llm_gate.eval import sandbox
 from llm_gate.limits import amount
@@ -55,6 +56,8 @@ PROBED = (*INSTALLERS, "npx", "poetry", "composer", "dotnet", "mvn", "gradle", "
 SANDBOX_PATH = ("/usr/local/bin", "/usr/bin", "/bin")
 _BUILTINS = frozenset({"cd", "echo", "true", "false", "test", "[", "export", "set", "pwd"})
 _OUTPUT = 6000
+#: What the bubblewrap sandbox has of the system.
+_BWRAP_SEES = (*sandbox.SYSTEM_RO, *(link for _, link in sandbox.SYSTEM_LINKS))
 
 
 @dataclass
@@ -399,6 +402,60 @@ def _execute(
     )
 
 
+def interpreter_problem(root: Path, cfg: SetupConfig) -> str:
+    """Why no command of the sandbox could start the Python of an environment of the
+    project; ``""`` = it could, as far as its links tell. ``.venv/bin/python`` leads to the
+    Python that it was made from; one that uv brought lies in the home folder."""
+    backend = sandbox_backend() if cfg.sandbox else ""
+    if not backend:
+        return ""
+    root = root.resolve()
+    opened = [root, cache_dir().resolve(), *(d.resolve() for d in cfg.dirs()), *cfg.writable()]
+    home = Path.home().resolve()
+
+    def readable(p: Path) -> bool:
+        if any(setup_writable.within(p, d) for d in opened):
+            return True
+        if backend == "bwrap":
+            return any(p.is_relative_to(d) for d in _BWRAP_SEES)
+        return not any(p.is_relative_to(d) for d in (*setup_macos.HIDDEN, home))
+
+    def found(link: Path) -> bool:
+        if readable(link.parent.resolve()):
+            return True
+        # bubblewrap has the system's own links, and a tool folder also under a linked name.
+        return backend == "bwrap" and (link in cfg.dirs() or str(link) in _BWRAP_SEES)
+
+    for rel in dependency_dirs(root):
+        python = root / rel / "bin" / "python"
+        if Path(rel).name != ".venv" or not python.exists():
+            continue
+        # Each link on the way counts, not only its end: uv links `cpython-3.12-…` to the
+        # release that it stands for.
+        at, real, installs = python, python.resolve(), list[Path]()
+        for _ in range(40):
+            installs += [p.parent for p in (at, *at.parents) if p.is_symlink() and not found(p)]
+            if not at.is_symlink():
+                break
+            at = Path(os.path.normpath(at.parent / os.readlink(at)))
+        if not readable(real):
+            installs.append(real.parent.parent)
+        if not installs:
+            continue
+        folder = Path(os.path.commonpath(installs))
+        add = (
+            ""
+            if setup_writable.within(home, folder)
+            else f"add {setup_writable.shown(folder)} to new.setup.tool_dirs in agent.yaml, or "
+        )
+        return (
+            f"{rel}/bin/python leads to {setup_writable.shown(real)}, which the sandbox does not "
+            f"let a command read, so nothing could run with it: {add}make the environment again "
+            "with a Python of the system"
+        )
+    return ""
+
+
 Runner = Callable[[SetupStep, Path, SetupConfig, float], SetupResult]
 
 
@@ -466,6 +523,31 @@ def dependency_dirs(root: Path) -> list[str]:
     return sorted(out)
 
 
+def worktree_links(project: Path, configured: list[str] | None) -> tuple[list[str], list[str]]:
+    """The folders to link into a worktree of ``project``, and what to say about those that
+    are not. ``configured``: ``worktree.link``; ``None`` = auto, by the rule of ``llm-gate
+    new`` and ``add``: what is installed (:func:`dependency_dirs`), but nothing that would
+    make tests run the project's own sources instead of the worktree's."""
+    if configured is not None or not is_repo(project):
+        return list(configured or []), []
+    names = git(project, "ls-files", "-coz", "--exclude-standard").stdout.split("\0")
+    # Not below what git leaves out, nor in another repository: a worktree has none of it.
+    there = {p.as_posix() for n in names if n for p in PurePosixPath(n).parents}
+    links, said = [], []
+    for d in dependency_dirs(project):
+        if PurePosixPath(d).parent.as_posix() not in there:
+            continue
+        if stale := stale_sources(project, [d]):
+            said.append(
+                f"{d} is not in the worktree: the project itself is installed in it ({stale[0]}), "
+                "so tests would run the old code. A check that needs it fails; install the "
+                "dependencies only, or name it in worktree.link"
+            )
+        else:
+            links.append(d)
+    return links, said
+
+
 def stale_sources(root: Path, linked: list[str]) -> list[str]:
     """Places where installed dependencies point back at the project's own
     sources. A worktree shares those folders, so its tests would import the
@@ -504,6 +586,7 @@ __all__ = [
     "SetupResult",
     "dependency_dirs",
     "drop_nested_repos",
+    "interpreter_problem",
     "missing_programs",
     "programs",
     "refusal",
@@ -514,4 +597,5 @@ __all__ = [
     "sandbox_backend",
     "sandbox_problem",
     "stale_sources",
+    "worktree_links",
 ]

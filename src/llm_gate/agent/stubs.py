@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""What compaction leaves in place of an old text, and how to know it again.
+"""What compaction leaves in place of an old text, and what stands for the middle of a long
+output, and how to know both again.
 
 A model may take such a placeholder for the text itself and write it into a file. So
-:mod:`.loop` makes every placeholder here, and what writes files asks
+:mod:`.loop` and :mod:`.tools` make every placeholder here, and what writes files asks
 :func:`new_stub` first. A placeholder is known by its beginning with a real number in
 it: source code or a page that only speaks of placeholders is no placeholder.
 """
@@ -13,6 +14,7 @@ import re
 
 _STUB = re.compile(
     r"\[compacted: (?:an earlier result of \d+ characters|\d+ characters of an earlier (?:call|reply))"
+    r"|… \[\d+ characters cut"
 )
 _LONG_PATH = 200  # characters; a longer one is not named
 
@@ -39,6 +41,11 @@ def call_stub(text: str, path: str = "") -> str:
 
 def reply_stub(left_out: str) -> str:
     return f"[compacted: {len(left_out)} characters of an earlier reply, left out here]"
+
+
+def cut_mark(n: int) -> str:
+    """Between the head and the tail of a text that was too long to show."""
+    return f"… [{n} characters cut] …"
 
 
 def new_stub(text: str, before: str = "") -> str:
@@ -72,6 +79,7 @@ def stub_added(diff: str) -> str:
 __all__ = [
     "REFUSED",
     "call_stub",
+    "cut_mark",
     "is_stub",
     "new_stub",
     "reply_stub",

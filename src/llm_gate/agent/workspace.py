@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -24,6 +25,7 @@ from pathlib import Path, PurePath
 from typing import Self
 
 from llm_gate import paths
+from llm_gate.agent.childenv import ignore_in
 from llm_gate.agent.gitrun import TIMEOUT_S, run_git
 from llm_gate.agent.tools import content_of, unified
 from llm_gate.knowledge.secrets import is_forbidden
@@ -358,6 +360,29 @@ class Tracker:
         return edits_diff(self.root, originals)
 
 
+def _hide_links(project: Path, tree: Path, linked: Sequence[str]) -> None:
+    """Keep the linked folders out of what git says in the worktree ``tree``. A project
+    ignores them as ``.venv/``, which does not match a link, and ``info/exclude`` is one file
+    for the repository and all its worktrees. So git gets the owner's own global rules and
+    the links as a file in the worktree's git folder, which goes away with it. Not where the
+    repository names a ``core.excludesFile`` of its own: that one counts."""
+    args = ["config", "--show-scope", "--path", "--get", "core.excludesFile"]
+    scope, _, name = git(project, *args, check=False).stdout.rstrip("\n").partition("\t")
+    if scope in ("local", "worktree"):
+        return
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    own = Path(name) if name else Path(base) / "git" / "ignore"
+    rules = Path(_PINNED[str(tree)]) / "llm-gate-ignore"
+    try:
+        text = own.read_text(encoding="utf-8", errors="surrogateescape") if own.is_file() else ""
+        lines = [re.sub(r"([\\*?\[\] ])", r"\\\1", f"/{e}") for e in linked]
+        text = "\n".join([text, *lines, ""])
+        rules.write_text(text, encoding="utf-8", errors="surrogateescape")
+    except OSError:
+        return  # they are then shown, but never part of a change
+    ignore_in(tree, rules)
+
+
 @dataclass
 class Worktree:
     """A detached worktree of the project's current state (uncommitted
@@ -371,6 +396,7 @@ class Worktree:
     shared: dict[str, str] = field(default_factory=dict)
     broken: str = ""  # why the state of its files could not be read
     notices: list[str] = field(default_factory=list)  # what moved() saw that is no fault
+    unlinked: list[str] = field(default_factory=list)  # installed, not linked, and why
 
     @property
     def targets(self) -> dict[str, Path]:
@@ -402,6 +428,8 @@ class Worktree:
                 linked.append(entry)
         path = Path(os.path.realpath(path))
         pin(path)
+        if linked:
+            _hide_links(project, path, linked)
         return cls(project, path, tree, linked, shared_state(project))
 
     def tree(self) -> str:
@@ -465,6 +493,7 @@ class Worktree:
 
     def remove(self) -> None:
         unpin(self.path)
+        ignore_in(self.path, None)
         r = git(self.project, "worktree", "remove", "--force", str(self.path), check=False)
         if r.returncode != 0 and self.path.exists():
             shutil.rmtree(self.path, ignore_errors=True)

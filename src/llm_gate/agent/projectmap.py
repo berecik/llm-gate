@@ -30,6 +30,10 @@ from llm_gate.agent.workspace import git
 from llm_gate.knowledge.secrets import is_forbidden, redact
 
 MAP_CHARS = 12_000
+#: Folders with other people's projects, copied in or installed.
+_VENDORED = frozenset(
+    ("vendor", "vendored", "third_party", "third-party", "node_modules", "site-packages", ".venv")
+)
 _MAX_FILE = 300_000
 _MAX_READ = 400  # source files looked at for one question
 _DEPTH = 4
@@ -309,21 +313,42 @@ def _dependencies(files: _Files, folder: str) -> list[str]:
     return list(dict.fromkeys(d for d in out if d))
 
 
+def _foreign(files: _Files) -> Callable[[PurePosixPath], bool]:
+    """Is this folder in a project of somebody else: a vendored one, or the place of a
+    submodule, also where its files were copied in?"""
+    paths = re.findall(r"^\s*path\s*=\s*(.+?)\s*$", files.text(".gitmodules"), re.MULTILINE)
+    modules = {PurePosixPath(p.strip('"')) for p in paths}
+    return lambda folder: (
+        not _VENDORED.isdisjoint(x.lower() for x in folder.parts)
+        or not modules.isdisjoint((folder, *folder.parents))
+    )
+
+
 def _services(root: Path, files: _Files) -> list[Found]:
     folders: dict[str, str] = {}  # folder -> language
+    foreign = _foreign(files)
     for name in files.names:
         p = PurePosixPath(name)
         language = dict(_MANIFESTS).get(p.name)
-        if language and len(p.parts) <= _DEPTH:
+        if language and len(p.parts) <= _DEPTH and not foreign(p.parent):
             folders.setdefault(p.parent.as_posix(), language)
+    below = tuple(f"{f}/" for f in folders if f != ".")
+
+    def code_at_root() -> bool:
+        """Has the root code of its own, beside that of the services below it?"""
+        return any(
+            n.endswith(_SOURCE) and not n.startswith(below) and not foreign(PurePosixPath(n).parent)
+            for n in files.names
+        )
+
     out: list[Found] = []
     for folder in sorted(folders, key=lambda f: (f.count("/"), f)):
         if any(folder.startswith(f"{s.path}/") for s in out):
             continue  # android/ of a Flutter app
         deps = _dependencies(files, folder)
         known = [(label, kind) for dep, label, kind in _FRAMEWORKS if dep in deps]
-        if folder == "." and not known and len(folders) > 1:
-            continue  # a workspace, or tools for all of them
+        if folder == "." and below and not (known and code_at_root()):
+            continue  # a workspace, or tools or requirements for all of them
         language = folders[folder]
         if any(n.endswith((".ts", ".tsx")) for n in files.below(folder)):
             language = "TypeScript" if language == "JavaScript" else language

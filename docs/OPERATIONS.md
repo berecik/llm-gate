@@ -295,7 +295,7 @@ machine, `llm-gate clients revoke` the first. Both count without a restart
 
 ## 7. When something is wrong
 
-`llm-gate health` prints `OK`, `WARN`, `FAIL` or `OFF` per part and ends with 1 when
+`llm-gate health` (or `llm-gate doctor`, the same command) prints `OK`, `WARN`, `FAIL` or `OFF` per part and ends with 1 when
 there is a `WARN` or `FAIL`. Run it with the gateway's settings (`site.env`), or it
 looks at another state directory. "Log" is
 `journalctl --user -u llm-gate.service -n 50`.

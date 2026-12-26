@@ -292,6 +292,15 @@ class Limits:
     stream_retries: int = 1
 
 
+def _links(value: Any) -> list[str] | None:
+    """``worktree.link``: names, or ``None`` = ``auto`` (:func:`.setup_run.worktree_links`)."""
+    if value == "auto":
+        return None
+    if value is not None and not isinstance(value, list):
+        raise GateConfigError(f"agent.yaml: worktree.link is {value!r}, not a list or auto")
+    return [str(x) for x in value or []]
+
+
 def _limits(cfg: Mapping[str, Any]) -> Limits:
     """``agent.yaml limits``."""
     out = Limits()
@@ -320,7 +329,7 @@ class Settings:
     instructions_max_chars: int
     tools: dict[str, dict[str, Any]]
     knowledge: dict[str, Any]
-    worktree_link: list[str]
+    worktree_link: list[str] | None  # None = auto
     permissions: dict[str, Any]
     web: dict[str, Any] = field(default_factory=dict)  # read by webtools.WebSettings
     raw: dict[str, Any] = field(default_factory=dict)
@@ -371,7 +380,7 @@ class Settings:
             instructions_max_chars=int(ins.get("max_chars", 12000)),
             tools={str(k): dict(v or {}) for k, v in (c.get("tools") or {}).items()},
             knowledge=knowledge,
-            worktree_link=[str(x) for x in ((c.get("worktree") or {}).get("link") or [])],
+            worktree_link=_links((c.get("worktree") or {}).get("link", "auto")),
             permissions=dict(c.get("permissions") or {}),
             web=c.get("web") or {},
             raw=c,
