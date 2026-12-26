@@ -171,7 +171,7 @@ _FLAG = re.compile(
     r"(?=[^\s\"']*\d)[^\s\"'\-][^\s\"']{7,}"
 )
 # scheme://user:password@host
-_URL_PASSWORD = re.compile(r"\b([a-zA-Z][a-zA-Z0-9+.\-]*://[^\s:/@\"']*:)[^\s/@\"']{3,}(?=@)")
+_URL_PASSWORD = re.compile(r"\b([a-zA-Z][a-zA-Z0-9+.\-]*://[^\s:/@\"']*:)[^\s/@\"']+(?=@)")
 # Long opaque blobs after "=": hex ≥ 32 or base64-ish ≥ 40.
 _BLOB = re.compile(r"(=\s*)([A-Fa-f0-9]{32,}|[A-Za-z0-9+/_\-]{40,}={0,2})(?=\s|$)")
 

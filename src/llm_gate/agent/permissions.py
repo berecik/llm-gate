@@ -1844,6 +1844,11 @@ class Policy:
             return base
         return name
 
+    def place(self, name: str, cwd: Path) -> str:
+        """Where ``name`` leads, seen from the root as :meth:`_view` does; ``""`` = outside."""
+        rel = self._view(self.resolve(name, cwd))
+        return "" if rel is None else rel.as_posix()
+
     def describe(self) -> dict[str, Any]:
         return {
             "root": str(self.root),

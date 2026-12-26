@@ -13,7 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -576,7 +576,13 @@ def main(
 
 
 def _usage(
-    message: str, output: str, out: TextIO, reason: str = "usage", *, kind: str = "new"
+    message: str,
+    output: str,
+    out: TextIO,
+    reason: str = "usage",
+    *,
+    kind: str = "new",
+    more: Mapping[str, Any] | None = None,
 ) -> int:
     code = CASCADE_EXIT[reason]
     if output == "json":
@@ -588,6 +594,7 @@ def _usage(
             "stop_reason": reason,
             "exit_code": code,
             "error": message,
+            **(more or {}),
         }
         out.write(json.dumps(row) + "\n")
     else:

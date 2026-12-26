@@ -396,7 +396,7 @@ Exit codes: 0 `ok`, 1 `failed` (also when the gate stays away for `gate_wait_s`,
 [CODING-AGENT.md](CODING-AGENT.md) §8), 2 bad options or nothing created, 3
 `unreviewed` (§5: often the normal end), 130 `interrupted` (Ctrl-C, SIGTERM or
 SIGHUP; the JSON then has only `version`, `schema`, `kind`, `status`, `stop_reason`,
-`exit_code` and `error`).
+`exit_code` and `error`, and from `llm-gate add` also `notices`: what was noticed until then).
 
 `--output json` prints:
 
@@ -531,7 +531,7 @@ tool or a library. The project must be a git repository with a commit and a clea
 | `--plan-only` | print the map, the specification and the plan; write nothing in the project |
 | `--allow-patches IDS` | approve changes to existing services: ids with commas, only together with `--spec` (a plan you have seen; `--spec-only` prints one), or `all`: whatever the plan of this run asks for, unseen (default: none) |
 | `--allow-generators IDS` | approve commands that own folders (below): ids with commas, only together with `--spec`, or `all`, unseen (default: none). `--allow-setup` does not approve them |
-| `--allow KIND:PATTERN` | a permission for this run, for a check of the project that would be refused: `'bash:make verify'` |
+| `--allow KIND:PATTERN` | a permission for this run, for a check of the project that would be refused: `'bash:make verify'`. It counts for the project's checks in every stage and for the builders. A rule is a prefix, so they may add words to it. It is not stored: give it again with `--resume` (the command that is printed has it, unless it looks like it holds a secret) |
 | `--allow-dirty` | start although the tree has changes. The branch begins at the last commit, *without* them |
 | `--branch NAME` | default `add/<module>`; it must not exist |
 | `--apply` | move your branch forward to the result when every check passed |
@@ -570,6 +570,9 @@ generators:            # most modules need none: "Commands that own folders", be
 
 * The **folder** follows the project (`apps/x` where the others are in `apps/`), a **port** is
   one that is free. You can change both.
+* A module may be in the folder of an existing service only when the specification says so: see
+  "An app of a Django project" below. No module may be behind a symbolic link, in a hidden folder, or in
+  `node_modules`, `.venv`, `venv`, `site-packages`, `__pycache__`, `.tox`, `target`, `dist` or `build`.
 * The **contract** is the backend's own file. When there is none, the routes are read from
   its code, and a file marked `derived` is written. A route whose path is not in the source
   file it names is dropped; request and answer are the model's reading, so look at them.
@@ -610,7 +613,7 @@ end. When one goes red, the run fails.
 A small local model that has to write a whole judge writes too much of it. So llm-gate writes what it
 can know, and a model writes one short test file for each feature.
 
-**What llm-gate writes**, without a model, when a template fits what is installed in the module's folder:
+**What llm-gate writes**, without a model, when a template fits what is installed for the module:
 
 * the makefile: `check` (which runs `smoke`, `unit`, and `format-check` and `lint` where the setup
   installed a tool for them), `smoke`, `unit`, `acceptance` and, with a formatter, `format`.
@@ -621,11 +624,18 @@ can know, and a model writes one short test file for each feature.
 
 | Module | Runner | The file of the feature `f1` |
 |---|---|---|
-| Python with pytest in its `.venv` (or the project's) | pytest | `test_f1.py` |
+| an app of a Django project (`inside`, or a `stack` that is Django below a `manage.py`), or one with its own `manage.py`; Django in a `.venv` (below) | `manage.py test` | `test_f1.py` |
+| other Python with pytest in a `.venv` (below) | pytest | `test_f1.py` |
 | `package.json`, vitest installed | vitest | `accept_f1.ts` |
 | `package.json`, none of vitest, jest, mocha or Playwright | `node --test` | `accept_f1.mjs` |
 | `go.mod`, not a library | `go test`, each file alone | `f1_test.go` |
 | `Cargo.toml`, not a library | `cargo test`, each file alone | `tests/test_f1.rs` |
+
+**Which `.venv` counts.** The one in the module's folder, then those of the folders above it, up to the root of
+the project: the first that has the runner. For a Django app it is looked for from the folder of `manage.py`
+upwards. Only folders named `.venv` are seen, because only those are linked into the worktree. A folder counts as
+Python when it has a source file, a `.venv` or a manifest; when it is still empty, the `stack` of the
+specification decides.
 
 The project's own test run does not collect these files. No agent can change the makefile. A builder that
 needs another one can only say so. A makefile that is there already and does not begin with
@@ -643,12 +653,15 @@ these rules, which llm-gate checks before it runs it:
   another service: an acceptance test talks to a service over its interface;
 * no address but this machine's and the reserved example names.
 
-Then it must run and fail, by itself: a file that cannot be loaded, one whose tests all pass, and in Python a
+Then it must run and fail, by itself. An import of what is not built yet (`from reviews.models import Review`)
+is a good reason to fail *inside* a test. At the top of a Python file it stops the whole file and no test runs, so
+the file goes back with exactly that reason, and so it does from `setUpTestData` or `setUpClass`. This is the same for pytest and Django. A file that cannot be loaded, one whose tests all pass, and in Python a
 test that fails by a mistake of its own (`NameError`, an attribute that a `str` or a `CompletedProcess` does not have)
 are not taken. What is wrong goes back **once**, with the exact reason. Then the file is dropped, with a notice
 that says where a copy is. The gate (§4) decides about all of it as before, and a feature without a
 test fails it. There is no further round here: `--resume` keeps each file that is good and
-writes only the others. Progress is said for each feature (`judge: feature f1 … test written, fails as it should`).
+writes only the others. Progress is said for each feature, with the reason of the failure (`judge: feature f1 … test
+written, fails as it should (reviews.models is not built yet)`), and a dropped file with the reason why.
 
 **The live test is more evidence, not a condition.** It is asked for only when llm-gate can read in the
 project how each used service starts, on a port of the test's choice, and that what it needs is installed. Nothing
@@ -665,7 +678,7 @@ looked at. When something is missing, a notice says so (*no live test for f1: ll
 start api here (…)*) and the stage goes on. Otherwise the worker gets the command, the port and a
 whole example that starts and stops the service. A test in which the service does not answer is not taken.
 A live test that is still not good after it went back once is dropped with a notice; when the time of the stage is used up, none is
-written. Neither fails the stage: the feature's own test is what the gate asks for. Go and Rust modules get no live test.
+written. Neither fails the stage: the feature's own test is what the gate asks for. Go, Rust and Django modules get no live test.
 
 **Folders that the setup made.** The program that the tests start is the package that is there
 (`shopctl/` or `src/shopctl/`), else a `main.py`. When the setup left no source file, the package
@@ -679,6 +692,67 @@ them goes back once and is then dropped; a makefile that is too long stays, with
 
 `llm-gate new` shares the gate, the time limit and what the workers are told. Its judge is for several services at once, so its
 root `Makefile` and tests are still written by models, in the parts of §4, without the limits above.
+
+### An app of a Django project
+
+A Django app usually lives in the project's folder and is no service of its own. Say so with `inside`, the id of
+the existing service:
+
+```yaml
+module: {id: reviews, path: backend/reviews, inside: backend, kind: backend, stack: "Python, Django", role: keeps reviews}
+patches:
+- {id: p1, service: backend, files: [backend/config/settings.py], change: add reviews to INSTALLED_APPS,
+   reason: Django finds the app only then, installs_app: true}
+- {id: p2, service: backend, files: [backend/config/urls.py], change: include reviews.urls under /reviews/,
+   reason: its addresses}
+```
+
+Without `inside`, a folder in an existing service is refused. With it, `path` must be in that service's folder and below a
+`manage.py`, not in a program apart from it (a folder with its own `pyproject.toml`, `package.json`, …), not in `migrations/`, and
+new or empty; other frameworks are refused, because llm-gate knows no way to judge a part of them alone. Nothing else is
+opened: agents write in `backend/reviews/` and in the files of approved patches only, and a generator
+cannot own a folder that holds the module. The project's own checks must stay green as always. When the
+project has none at its root, those of the service count, run in its folder (`cwd` in
+`.llm-gate/checks.yaml`, [CASCADE.md](CASCADE.md) §1) and under the same rules as at the root. The module gets no port.
+
+**No setup command is needed.** When there is no source file, llm-gate writes the empty app: `__init__.py`, `apps.py` and
+`migrations/__init__.py`. Each folder of `path` below `manage.py` must have a name that Python can import (`product_reviews`, not `product-reviews`).
+
+**`INSTALLED_APPS`.** Django does not find the models of an app that is not in this list. Builders make the
+approved patches, but they come after the judge. So one patch may have `installs_app: true`. Its `files` is then exactly the
+one settings file with the list. When you are asked about it, you read what follows from your yes: *llm-gate itself adds
+"reviews" to INSTALLED_APPS in backend/config/settings.py before the tests are written*. That line is in the commit of `judge`, so
+tests, builders and the project's checks all see it. Nothing else in the file changes. The words of
+`change` decide nothing: without `installs_app`, or without your yes, llm-gate writes nothing, and a notice says that the app
+is not in the list.
+
+llm-gate changes only a list that is plain: `INSTALLED_APPS = [...]` with names in quotes, assigned once, at the top level, and
+not used in another place of the file. With `+=`, a second assignment, `if`, a list made of other lists, or
+`from … import *` behind it, it says that this cannot be done safely and leaves the line to the builders. The tests then fail
+for that reason too, until they are built.
+
+The other patches, and the rest of this one, are the builders' work, because they usually need code that is not there
+yet (`include("reviews.urls")`). A yes that you take back before `judge` is finished takes the line back. When you change this
+patch later, `--resume` says that you have to start again.
+
+**The tests** run with `manage.py test`, in the project's own settings. It needs nothing beside Django, and a
+project that has pytest-django is judged in the same way. `manage.py` is the one in the module's folder or the nearest above it.
+A module beside the Django project, such as a program that calls its API, is no app of it and gets the template of
+its own runner.
+
+**The test database.** Django makes an empty database beside the real one and deletes it afterwards. It is called
+`test_` and the name of the real one, or what `DATABASES[…]["TEST"]["NAME"]` says; with SQLite it is in memory unless that is set. The tests run
+with `--noinput`: **a database of that name that is there already is deleted without a question.** So:
+
+* before any test, each target of the makefile asks Django for these names. When one is the `NAME` of any database in the settings, nothing runs,
+  and it says which setting to change. The same when the name cannot be found out and `TEST.NAME` is set;
+* llm-gate knows only the databases in the settings. When another program has a database `test_shop` on the same server,
+  give `TEST.NAME` a name that nobody uses. A `TEST_RUNNER` of your own may choose other names;
+* do not run the project's tests on the same server at the same time.
+
+Before any model starts, llm-gate runs the smoke test: the project loads with the empty app in it, and the
+test database answers. When it does not, the stage ends at once and says what Django said. llm-gate never writes
+settings for the tests. An error of the database in one feature's test only sends that file back.
 
 ### Commands that own folders
 
@@ -814,6 +888,11 @@ changed, or when a file that git ignores is in the way.
 * With `new.setup.sandbox: false` a generator has all of your rights, so it could also change
   llm-gate's own records of the run. The look afterwards then finds mistakes, not an attack.
 * Generators were tested with small scripts, in bubblewrap; with no real framework and not on macOS.
+* **The Django template was tried by hand with a real Django on SQLite only**, never with PostgreSQL or
+  another server, and never with a live model. Its own tests use a small stand-in for `manage.py test`,
+  written from the source of Django 5.2. A project with a `TEST_RUNNER` of its own may print other counts, which
+  the gate then does not believe. mypy is not part of the `check` of a Django app. Nothing looks for a missing migration by itself: a test
+  that uses the table of a model without one fails.
 * The templates of the judge have run with small modules only, and the judge with a scripted model
   only. The rules for a test file are read from its text: they find what small models do by habit, not
   a test that means to deceive. A live test that starts the service in

@@ -861,3 +861,31 @@ def test_a_derived_contract_is_written_and_marked(tmp_path: Path) -> None:
     assert r["error"] == "" and any("derived from the code" in n for n in r["notices"]), r
     made = yaml.safe_load(git(root, "show", "add/mobile:contracts/api.yaml"))
     assert list(made["paths"]) == ["/login"] and made["info"]["x-llm-gate"] == "derived"
+
+
+CHECKS = "checks: [{name: own, command: python3 tools/own.py --fast}]\n"
+
+
+@pytest.mark.parametrize(
+    ("given", "runs"),
+    [
+        ((), False),
+        (("bash:python3 tools/own.py",), True),
+        (("bash:python tools/own.py --fast",), True),
+        (("bash:python3 tools/o.py",), False),
+    ],
+)
+def test_the_projects_checks_follow_allow(
+    tmp_path: Path, given: tuple[str, ...], runs: bool
+) -> None:
+    more = {".llm-gate/checks.yaml": CHECKS, "tools/own.py": "print('fine')\n"}
+    root = make_project(tmp_path / "p", **more)
+    flags = [x for rule in given for x in ("--allow", rule)]
+    with FakeModel(script()) as fake:
+        _, r = add(fake, root, tmp_path, "--allow-setup", *flags, spec=SPEC)
+    if runs:
+        assert r["error"] == "", r
+        return
+    assert r["error"].startswith("init: ") and "refused" in r["error"], r
+    # The rules know python3 as python; the flag works as it is printed (the third case).
+    assert "--allow 'bash:python tools/own.py --fast'" in r["error"]

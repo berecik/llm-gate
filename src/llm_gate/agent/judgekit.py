@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """The part of a module's judge that needs no model (``llm-gate add``,
 docs/NEW-PROJECT.md §9): the makefile, the settings of its test runner, a smoke test and the
-smallest program that can be asked something, from what is installed in the module.
+smallest program that can be asked something, from what is installed for the module.
 
 A :class:`Kit` is that for one test runner. :func:`kit_for` finds the one that fits by the
 files that are there; no program is started for it. When none fits, a model writes the
@@ -45,15 +45,17 @@ class Kit:
     makefile: str
     files: Mapping[str, str]  # beside the makefile: path in the project → text
     skeleton: Mapping[str, str]  # the same, in the module's folder; {} = there is a program
-    pattern: str  # of a test file, with {id}
+    pattern: str  # of a test file, with {id} or {slug}
     start: str  # how a test reaches the module
     example: str  # a test of a feature `hello`
     unit: str  # where the builders' unit tests go
     live: str = ""  # a test against a real service, see :func:`live_example`; "" = none is known
     notes: str = ""
+    package: str = ""  # what a Python test imports of the module
+    django: str = ""  # the folder of the manage.py that runs the tests; "" = it is no Django app
 
     def test_file(self, fid: str) -> str:
-        return self.pattern.format(id=fid)
+        return self.pattern.format(id=fid, slug=slug(fid))
 
 
 def slug(fid: str) -> str:
@@ -97,6 +99,22 @@ def python_packages(venv: Path) -> dict[str, str]:
             name, _, version = info.name.removesuffix(".dist-info").partition("-")
             out[name.lower().replace("_", "-")] = version
     return out
+
+
+def venvs(root: Path, path: str) -> list[Path]:
+    """The environments that count for the folder ``path``: its own ``.venv``, then those of
+    the folders above it, up to the project's. A service or a whole project often has one for
+    all that is in it."""
+    here = PurePosixPath(path)
+    return [v for f in (here, *here.parents) if (v := root / f / ".venv").is_dir()]
+
+
+def venv_with(places: Iterable[Path], package: str) -> Path | None:
+    """The first of these environments that has a Python and ``package``."""
+    return next(
+        (v for v in places if package in python_packages(v) and (v / "bin" / "python").exists()),
+        None,
+    )
 
 
 def _python_version(venv: Path) -> str:
@@ -160,15 +178,21 @@ class Names:
         return "; ".join(p for p in parts if p)
 
 
-def importable(root: Path, path: str, others: Iterable[str] = ()) -> Names:
+def importable(
+    root: Path, path: str, others: Iterable[str] = (), *, django: str = "", package: str = ""
+) -> Names:
     """The names a test of the Python module in ``path`` may import. ``others``: the folders
-    of other services."""
-    home, installed = python_home(root, path), set()
-    for venv in (root / home / ".venv", root / ".venv"):
+    of other services. ``django``: the folder of the ``manage.py`` that runs the tests of the
+    app ``package``. They run inside that project, so its other apps can be imported, and the
+    files of the new app only through its package."""
+    home, installed = django or python_home(root, path), set()
+    for venv in venvs(root, home):
         for site in site_packages(venv):
             installed |= _tops(site)
     skipped = {*_SKIPPED, "src", "tests"}
-    own = {n for p in (home, f"{home}/src") for n in _tops(root / p) if n} - skipped
+    folders = [home] if django else [home, f"{home}/src"]
+    own = {n for p in folders for n in _tops(root / p) if n} - skipped
+    own |= {package.split(".")[0]} if package else set()
     foreign = {n for o in others for p in (o, f"{o}/src") for n in _tops(root / p) if n}
     known = {*sys.stdlib_module_names, *own, *installed}
     return Names(frozenset(own), frozenset(installed), frozenset(foreign - skipped - known))
@@ -377,7 +401,7 @@ def package_name(root: Path, path: str, module: str) -> str:
     name = _project_name(root / path)
     name = name if name.isidentifier() and name.isascii() else slug(module)
     taken = set(sys.stdlib_module_names) | {"src", "tests", "acceptance", "coverage", *_SKIPPED}
-    for venv in (root / path / ".venv", root / ".venv"):
+    for venv in venvs(root, path):
         for site in site_packages(venv):
             taken |= _tops(site)
     return f"{name}_app" if name in taken or keyword.iskeyword(name) else name
@@ -389,17 +413,42 @@ def _packages(sources: Iterable[str]) -> list[str]:
     return [f for f in found if "/" not in f.removeprefix("src/") and not f.startswith("test")]
 
 
-def _python(root: Path, path: str, module: str, kind: str, key: str) -> Kit | None:
+#: Words of a stack that say that the module is Python, where its folder does not yet.
+_PYTHON_STACK = re.compile(r"\b(?:python|fastapi|flask|litestar|starlette|typer)\b", re.IGNORECASE)
+_OTHER_MANIFESTS = ("package.json", "go.mod", "Cargo.toml", "pubspec.yaml")
+
+
+def _other_language(folder: Path) -> bool:
+    return any((folder / n).is_file() for n in _OTHER_MANIFESTS)
+
+
+def _python_tools(have: Mapping[str, str], path: str, *, types: bool = True) -> dict[str, str]:
+    """The targets for the formatter and the linters that are installed."""
+    at, more = f"cd {path} && $(PY) -m", {}
+    tool = next((t for t in ("ruff", "black") if t in have), "")
+    if tool:
+        command = "ruff format" if tool == "ruff" else "black"
+        more["format-check"] = f"\t{at} {command} --check ."
+        more["format"] = f"\t{at} {command} ."
+    lint = [f"\t{at} ruff check ."] if "ruff" in have else []
+    if types and "mypy" in have:
+        lint.append(f"\t{at} mypy .")
+    if lint:
+        more["lint"] = "\n".join(lint)
+    return more
+
+
+def _python(root: Path, path: str, module: str, kind: str, key: str, stack: str) -> Kit | None:
     path = python_home(root, path)
     folder = root / path
     sources = _sources(folder, (".py",))
     marks = (".venv", "pyproject.toml", "setup.py", "requirements.txt")
-    if not sources and not any((folder / n).exists() for n in marks):
+    # Of an empty folder the stack says what it is, and the environment is one above it.
+    said = bool(_PYTHON_STACK.search(stack)) and not _other_language(folder)
+    if not sources and not said and not any((folder / n).exists() for n in marks):
         return None
-    venv = next(
-        (v for v in (folder / ".venv", root / ".venv") if "pytest" in python_packages(v)), None
-    )
-    if venv is None or not (venv / "bin" / "python").exists():
+    venv = venv_with(venvs(root, path), "pytest")
+    if venv is None:
         return None
     have, tests = python_packages(venv), f"acceptance/{module}"
     name = package_name(root, path, module)
@@ -423,18 +472,6 @@ def _python(root: Path, path: str, module: str, kind: str, key: str) -> Kit | No
     shown = _PY_LIBRARY if kind == "library" else _PY_API if key else _PY_RUN
     own = folder / "pyproject.toml"
     config = f" -c {path}/pyproject.toml" if own.is_file() else f" --rootdir {path}"
-    at = f"cd {path} && $(PY) -m"
-    more: dict[str, str] = {}
-    tool = next((t for t in ("ruff", "black") if t in have), "")
-    if tool:
-        command = "ruff format" if tool == "ruff" else "black"
-        more["format-check"] = f"\t{at} {command} --check ."
-        more["format"] = f"\t{at} {command} ."
-    lint = [f"\t{at} ruff check ."] if "ruff" in have else []
-    if "mypy" in have:
-        lint.append(f"\t{at} mypy .")
-    if lint:
-        more["lint"] = "\n".join(lint)
     venv_path = venv.relative_to(root).as_posix()
     return Kit(
         name="pytest",
@@ -454,7 +491,7 @@ def _python(root: Path, path: str, module: str, kind: str, key: str) -> Kit | No
                 f'else echo "no unit tests in {path}/tests yet"; fi'
             ),
             acceptance=f"\tLLM_GATE_ACCEPTANCE=1 $(PYTEST) -c {tests}/pytest.ini $(ONLY)",
-            more=more,
+            more=_python_tools(have, path),
         ),
         files={
             f"{tests}/pytest.ini": "[pytest]\n",
@@ -473,9 +510,256 @@ def _python(root: Path, path: str, module: str, kind: str, key: str) -> Kit | No
             .replace("@KEY@", key),
         ).replace("@IMPORT@", f"\nimport {package or name}" if kind == "library" else ""),
         unit=f"{path}/tests/test_*.py",
+        package=package or script,
         notes="Take names that are not there yet inside a test (`table.show()`), not in an import at "
         "the top: a file that cannot be loaded now does not count.",
     )
+
+
+# -- Django ----------------------------------------------------------------------------------
+
+_DJ_SMOKE = """\
+# Written by llm-gate: the project loads with this module in it, and the test database that
+# Django makes answers. What the module does is asked elsewhere.
+import pathlib
+
+from django.db import connection
+from django.test import SimpleTestCase, TestCase
+
+FOLDER = pathlib.Path("@PATH@")
+NO_DATABASE = connection.settings_dict["ENGINE"] == "django.db.backends.dummy"
+
+
+class Loads(SimpleTestCase):
+    def test_every_file_compiles(self):
+        for p in FOLDER.rglob("*.py"):
+            if not {".venv", "node_modules"} & set(p.parts):
+                compile(p.read_text(encoding="utf-8"), str(p), "exec")
+@LOADS@
+
+class Database(SimpleTestCase if NO_DATABASE else TestCase):
+    def test_the_test_database_answers(self):
+        if not NO_DATABASE:
+            connection.ensure_connection()
+"""
+#: Starts as the test runner of `manage.py test`, so the settings are those of the tests:
+#: some projects choose others by that word. It makes no database and runs no test.
+_DJ_NAMES = """\
+# Written by llm-gate. Django deletes a test database that is there already, unasked
+# (--noinput). So no test runs when that is one of the project's own databases.
+import os
+
+from django.db import connections
+
+MEMORY = (":memory:", "mode=memory")
+
+
+def name_of(value):
+    text = str(value or "")
+    return (os.path.realpath(text) if os.sep in text or os.path.exists(text) else text).casefold()
+
+
+def problems():
+    settings = {alias: connections[alias].settings_dict for alias in connections}
+    own = {name_of(s["NAME"]): alias for alias, s in settings.items() if s.get("NAME")}
+    for alias, s in settings.items():
+        test = s.get("TEST") or {}
+        if s["ENGINE"] == "django.db.backends.dummy" or test.get("MIRROR"):
+            continue
+        try:
+            used = str(connections[alias].creation._get_test_db_name())
+        except Exception:
+            if test.get("NAME"):
+                yield (
+                    f"the name of the test database of {alias!r} is not known, and "
+                    f"DATABASES[{alias!r}]['TEST']['NAME'] is set. Take that setting out"
+                )
+            continue
+        if any(m in used for m in MEMORY):
+            continue
+        if name_of(used) in own:
+            yield (
+                f"the test database of {alias!r} would be {os.path.basename(used)!r}, which is "
+                f"the real database of {own[name_of(used)]!r}. Give "
+                f"DATABASES[{alias!r}]['TEST']['NAME'] a name that no database has"
+            )
+
+
+class Look:
+    def __init__(self, **options):
+        pass
+
+    def run_tests(self, *labels, **options):
+        found = list(problems())
+        for text in found:
+            print(f"llm-gate: no test was run: {text}", flush=True)
+        return len(found)
+"""
+_DJ_LOADS = """
+    def test_the_app_can_be_imported(self):
+        import importlib
+
+        importlib.import_module("@PACKAGE@")
+"""
+_DJ_APP = """\
+from django.apps import AppConfig
+
+
+class @CLASS@Config(AppConfig):
+    name = "@PACKAGE@"
+"""
+_DJ_EXAMPLE = """\
+# feature hello: greets by name
+from django.test import TestCase
+
+
+class HelloTests(TestCase):
+@MODEL@    def test_hello_is_served(self):
+        r = self.client.get("/hello/", {"name": "Ada"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json(), {"text": "hello Ada"})
+"""
+_DJ_MODEL = """\
+    def test_hello_greets_by_name(self):
+        from @PACKAGE@.models import Greeting
+
+        greeting = Greeting.objects.create(name="Ada")
+        self.assertEqual(greeting.text(), "hello Ada")
+
+"""
+#: Django as a part of the stack itself: not "reads the Django API", which any program may.
+_DJANGO_STACK = re.compile(
+    r"(?:^|[,;/+&(]|\b(?:with|and|on)\b)\s*django\b(?!['-]|\s+(?:api|service|backend|server|site|"
+    r"project|app)\b)",
+    re.IGNORECASE,
+)
+
+
+def says_django(stack: str) -> bool:
+    return bool(_DJANGO_STACK.search(stack))
+
+
+def django_home(root: Path, path: str, stack: str, *, inside: bool = False) -> str:
+    """The folder of the ``manage.py`` that runs the tests of the module in ``path``: its own,
+    or the nearest above it when the specification puts the module ``inside`` a service or
+    its stack is Django. ``""`` = the module is no part of a Django project. A project that is
+    elsewhere could not import it."""
+
+    def there(folder: str) -> bool:
+        return (root / folder / "manage.py").is_file()
+
+    if there(path):
+        return path
+    if not inside and not says_django(stack):
+        return ""
+    if _other_language(root / path) and not _sources(root / path, (".py",)):
+        return ""
+    return next((f for f in map(str, PurePosixPath(path).parents) if there(f)), "")
+
+
+def django_package(path: str, home: str) -> str:
+    """The name by which the project in ``home`` imports the app in ``path``; ``""`` when that
+    folder is the project itself. ``ValueError`` when it cannot have one."""
+    here = PurePosixPath(path)
+    if path == home:
+        return ""
+    parts = here.relative_to(home).parts if here.is_relative_to(home) else here.parts[-1:]
+    if bad := [p for p in parts if not (p.isidentifier() and p.isascii()) or keyword.iskeyword(p)]:
+        raise ValueError(
+            f"{path}: a Django app is a Python package, and none can be called {bad[0]!r}. Give "
+            f"module.path a name such as {re.sub(r'[^A-Za-z0-9_]', '_', bad[0])!r}"
+        )
+    return ".".join(parts)
+
+
+def _django(root: Path, path: str, module: str, home: str) -> Kit | None:
+    """Django's own test runner, through the project's ``manage.py``: it needs nothing beside
+    Django, and it makes the test database from the project's settings."""
+    venv = venv_with(venvs(root, home), "django")
+    if venv is None or (home != "." and not _PLAIN.fullmatch(home)):
+        return None
+    package, tests = django_package(path, home), f"acceptance/{module}"
+    skeleton: dict[str, str] = {}
+    if package and not _sources(root / path, (".py",)):  # as `manage.py startapp` makes it
+        name = "".join(w.capitalize() for w in package.rpartition(".")[2].split("_"))
+        skeleton = {
+            f"{path}/__init__.py": "",
+            f"{path}/apps.py": _DJ_APP.replace("@CLASS@", name).replace("@PACKAGE@", package),
+            f"{path}/migrations/__init__.py": "",
+        }
+    manage = "manage.py" if home == "." else f"{home}/manage.py"
+    loads = _DJ_LOADS.replace("@PACKAGE@", package) if package else ""
+    model = _DJ_MODEL.replace("@PACKAGE@", package) if package else ""
+    how = f"import it inside the test (`from {package}.models import …`), or " if package else ""
+    makefile = (
+        _makefile(
+            tests,
+            one=f"{tests}/test_ID.py",
+            only="test_*.py",
+            head=(
+                f'PY := "$(CURDIR)/{venv.relative_to(root).as_posix()}/bin/python"\n'
+                "export PYTHONDONTWRITEBYTECODE := 1\n"
+                "# --noinput: a test database that a stopped run left is made anew, unasked.\n"
+                f"DJANGO := $(PY) {manage} test --noinput\n"
+                "# The test database may be none of the project's own: see the file named here.\n"
+                f'NAMES := PYTHONPATH="$(CURDIR)/{tests}$${{PYTHONPATH:+:$$PYTHONPATH}}" '
+                "$(DJANGO) --testrunner llm_gate_databases.Look"
+            ),
+            smoke=f"\t$(DJANGO) --pattern smoke.py {tests}",
+            unit=f"\t$(DJANGO) {package or path}",
+            # Django takes a folder and a pattern, not the path of a file.
+            acceptance=f'\t$(DJANGO) --pattern "$(notdir $(ONLY))" {tests}',
+            more=_python_tools(python_packages(venv), path, types=False),
+        )
+        + "\n.PHONY: databases\nsmoke unit acceptance: databases\ndatabases:\n\t@$(NAMES)\n"
+    )
+    return Kit(
+        name="Django's own (`manage.py test`)",
+        makefile=makefile,
+        files={
+            f"{tests}/llm_gate_databases.py": _DJ_NAMES,
+            f"{tests}/conftest.py": _PY_CONFTEST,  # for a project that runs pytest itself
+            f"{tests}/smoke.py": _DJ_SMOKE.replace("@PATH@", path).replace("@LOADS@", loads),
+        },
+        skeleton=skeleton,
+        pattern=f"{tests}/test_{{slug}}.py",
+        start=f"{how}ask its addresses with `self.client` of `django.test.TestCase`. It runs inside "
+        f"the Django project of {manage}, whose other apps can be imported too",
+        example=_DJ_EXAMPLE.replace("@MODEL@", model),
+        unit=f"{path}/tests/ (test_*.py and an empty __init__.py; not beside a tests.py)",
+        package=package,
+        django=home,
+        notes="Import what is not built yet inside the test, not at the top and not in "
+        "setUpTestData: then no test of the file runs, and it does not count. The database is "
+        "the empty one that Django makes for the tests: create what a test needs in it. Write no "
+        "settings and no conftest.",
+    )
+
+
+#: The errors of a database that does not answer, not those of a missing table.
+_NO_DATABASE = re.compile(
+    r"^(?:django\.db\.utils|psycopg2?(?:\.\w+)*|MySQLdb(?:\.\w+)*|pymysql(?:\.\w+)*|sqlite3)\."
+    r"(?:OperationalError|InterfaceError|DatabaseError): .*(?:connect|refused|timeout "
+    r"expired|authentication failed|[Aa]ccess denied|could not translate|does not exist|"
+    r"unable to open).*$"
+    r"|^Got an error (?:re)?creating the test database: (?!.*already exists).*$"
+    r"|^django\.core\.exceptions\.ImproperlyConfigured: Error loading \w+.*\b(?:module|driver)\b.*$",
+    re.MULTILINE,
+)
+
+
+_OWN_DATABASE = re.compile(r"^llm-gate: no test was run: .*$", re.MULTILINE)
+
+
+def own_database(output: str) -> str:
+    """What :data:`_DJ_NAMES` said: a test database is a real one; ``""`` = it is not."""
+    return " ".join(m[0].removeprefix("llm-gate: ") for m in _OWN_DATABASE.finditer(output))
+
+
+def database_problem(output: str) -> str:
+    """The line in which Django says that it cannot have its test database; ``""`` = none."""
+    m = _NO_DATABASE.search(output)
+    return one_line(m[0], 300) if m else ""
 
 
 # -- Node.js ---------------------------------------------------------------------------------
@@ -827,13 +1111,25 @@ def _rust(root: Path, path: str, module: str) -> Kit | None:
     )
 
 
-def kit_for(root: Path, path: str, module: str, kind: str, key: str = "") -> Kit | None:
-    """The kit for the module in ``path``, by its manifest and what is installed in it;
+def kit_for(
+    root: Path,
+    path: str,
+    module: str,
+    kind: str,
+    key: str = "",
+    *,
+    stack: str = "",
+    django: str = "",
+) -> Kit | None:
+    """The kit for the module in ``path``, by its manifest and what is installed for it;
     ``None`` when no known runner is there. ``key``: the setting that gives the module the
-    address of a service it uses."""
+    address of a service it uses. ``stack``: the words of the specification, which count
+    where the folder is still empty. ``django``: see :func:`django_home`."""
     if not _PLAIN.fullmatch(path) or path == ".":
         return None
-    kits = [_python(root, path, module, kind, key), _node(root, path, module, key)]
+    if django:
+        return _django(root, path, module, django)
+    kits = [_python(root, path, module, kind, key, stack), _node(root, path, module, key)]
     if kind != "library":  # a package of another module could not be imported by the tests
         kits += [_go(root, path, module), _rust(root, path, module)]
     found = [k for k in kits if k is not None]
@@ -870,7 +1166,7 @@ _RUST_TEST = re.compile(r"#\[test\]\s*(?:#\[[^\]]*\]\s*)*fn\s+(\w+)")
 _URL = re.compile(r"\b(?:https?|wss?|ftp)://(?:[^\s\"'`/@]*@)?(\[[^\]]*\]|[^\s\"'`/:?#\\)<>,;]+)")
 _LOCAL = re.compile(
     r"localhost|127(?:\.\d+){3}|0\.0\.0\.0|\[::1?\]|[{$%].*"
-    r"|(?:.*\.)?(?:example|invalid|test|localhost|example\.(?:com|org|net))",
+    r"|testserver|(?:.*\.)?(?:example|invalid|test|localhost|example\.(?:com|org|net))",
     re.IGNORECASE,
 )
 #: Names of Python that leave a test out, or run the tests themselves.
@@ -1001,21 +1297,59 @@ def file_problems(
 
 
 #: A failure that is the test's own mistake: no program that is built later mends it.
-_OWN_MISTAKE = re.compile(
-    r"^E\s+(?:NameError|UnboundLocalError|AttributeError: '(?:CompletedProcess|Popen|str|bytes|int"
-    r"|float|list|dict|tuple|set)' object)\b.*",
-    re.MULTILINE,
+_MISTAKE = (
+    r"((?:NameError|UnboundLocalError|AttributeError: '(?:CompletedProcess|Popen|str|bytes|int"
+    r"|float|list|dict|tuple|set)' object)\b.*)"
+)
+_OWN_MISTAKE = re.compile(rf"^E\s+{_MISTAKE}", re.MULTILINE)  # as pytest prints it
+_OWN_MISTAKE_BARE = re.compile(rf"^{_MISTAKE}", re.MULTILINE)  # … and unittest
+_UNITTEST = re.compile(r"^Ran \d+ tests? in ", re.MULTILINE)
+_CLASS_FAILS = re.compile(r"^ERROR: setUp(?:Class|Module) \(", re.MULTILINE)
+_ABSENT = re.compile(
+    r"No module named '([\w.]+)'|cannot import name '(\w+)' from '([\w.]+)'"
+    r"|cannot import name '(\w+)' from partially initialized module '([\w.]+)'"
 )
 #: node --test counts a file that it cannot load as a failed test with the file's name.
 _NOT_LOADED = re.compile(r"^\W*(\S*accept_\S+\.mjs)(?: \(.*\))?$", re.MULTILINE)
 
 
-def run_problem(output: str, passed: int, failed: int) -> str:
-    """What is wrong with one test file by its run, while nothing is built yet."""
+def not_built(output: str, package: str) -> str:
+    """The part of the module's own ``package`` that an import did not find; ``""`` = none.
+    Before the build that is how a right test fails; another missing package is not."""
+    for m in _ABSENT.finditer(output) if package else ():
+        name = m[1] or f"{m[3] or m[5]}.{m[2] or m[4]}"
+        if name == package or name.startswith(f"{package}."):
+            return name
+    return ""
+
+
+def how_it_fails(output: str, package: str) -> str:
+    """For the person: why the tests of a good file are red now."""
+    part = not_built(output, package)
+    return f"{part} is not built yet" if part else "what they ask for is not there"
+
+
+def run_problem(output: str, passed: int, failed: int, package: str = "") -> str:
+    """What is wrong with one test file by its run, while nothing is built yet. An import of
+    what is not built (:func:`not_built`) is a good failure inside a test. At the top of the
+    file no test runs, so that is said, and it goes back."""
+    mistake = _OWN_MISTAKE_BARE if _UNITTEST.search(output) else _OWN_MISTAKE
     if "Error: the service does not answer" in output:  # as the live examples say it
         return "the service does not start as the test starts it"
-    if m := _OWN_MISTAKE.search(output):
-        return f"a test fails by a mistake of its own: {m[0][1:].strip()}"
+    if m := mistake.search(output):
+        return f"a test fails by a mistake of its own: {m[1].strip()}"
+    if not passed + failed and _CLASS_FAILS.search(output):
+        part = not_built(output, package)
+        what = f"needs {part}, which is not built yet" if part else "fails"
+        return (
+            f"no test in it runs: what prepares them all (setUpTestData, setUpClass) {what}. Do "
+            "that inside each test, or in setUp"
+        )
+    if not passed + failed and (part := not_built(output, package)):
+        return (
+            f"it cannot be loaded: it imports {part}, which is not built yet, outside of its "
+            "tests. Move that import into each test that needs it"
+        )
     if not passed + failed or _NOT_LOADED.search(output):
         return "it cannot be loaded, or no test in it runs"
     return "" if failed else "all its tests pass although nothing is built, so they prove nothing"
@@ -1041,11 +1375,7 @@ class Facts:
             else "the project has no root Makefile"
         ]
         for folder in dict.fromkeys(self.folders):
-            at = ("ls-files", "-coz", "--exclude-standard", "--", folder)
-            names = sorted({n for n in git(self.root, *at).stdout.split("\0") if n})
-            more = f" and {len(names) - _MAX_LISTED} more" if len(names) > _MAX_LISTED else ""
-            listed = ", ".join(one_line(n, 200) for n in names[:_MAX_LISTED])
-            rows.append(f"all files in {folder}/: {listed or 'none'}{more}")
+            rows.append(self.files(folder))
         if self.ran:
             commands = [r.partition(": ") for r in self.ran]
             listed = "; ".join(
@@ -1058,6 +1388,17 @@ class Facts:
         return "What is there (looked up for you, no command is needed):\n" + "\n".join(
             f"- {r}" for r in rows
         )
+
+    def files(self, folder: str) -> str:
+        at = ("ls-files", "-coz", "--exclude-standard", "--", folder)
+        names = sorted({n for n in git(self.root, *at).stdout.split("\0") if n})
+        more = f" and {len(names) - _MAX_LISTED} more" if len(names) > _MAX_LISTED else ""
+        listed = ", ".join(one_line(n, 200) for n in names[:_MAX_LISTED])
+        return f"all files in {folder}/: {listed or 'none'}{more}"
+
+    def folder(self, folder: str) -> list[str]:
+        """The rows of one folder alone; the packages of the project's own are elsewhere."""
+        return [self.files(folder), *(self.installed(folder) if folder != "." else [])]
 
     def installed(self, folder: str) -> list[str]:
         here, where = self.root / folder, f"{folder}/" if folder else ""
@@ -1079,12 +1420,20 @@ __all__ = [
     "Kit",
     "Limits",
     "Names",
+    "database_problem",
+    "django_home",
+    "django_package",
     "file_problems",
+    "how_it_fails",
     "importable",
     "kit_for",
     "live_example",
+    "not_built",
+    "own_database",
     "package_name",
     "python_home",
     "run_problem",
+    "says_django",
     "slug",
+    "venvs",
 ]

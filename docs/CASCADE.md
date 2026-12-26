@@ -47,7 +47,11 @@ checks:
     timeout_s: 600
   - name: lint
     command: ruff check .
+    cwd: backend          # a folder of the project; default: its root
 ```
+
+With `cwd` the rules see the command as it runs in that folder, and a program of that folder's
+`.venv/bin/` by its bare name, as at the root. A `cwd` outside the project or behind a link is refused.
 
 YAML aliases (`*name`) are not read in this file: it may come from a stranger, and a few lines
 of them can stand for gigabytes.

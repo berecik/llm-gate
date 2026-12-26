@@ -95,7 +95,7 @@ def readable(name: str) -> bool:
 
 
 def read_tests(name: str, text: str) -> Suite:
-    """``ValueError`` (a ``SyntaxError`` too) when it cannot be read."""
+    """``ValueError`` when it cannot be read, also for a syntax error."""
     kind = _KIND.get(PurePosixPath(name).suffix)
     if kind is None:
         raise ValueError(f"llm-gate cannot read tests in {PurePosixPath(name).suffix} files")
@@ -158,7 +158,10 @@ def _frame(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
 
 
 def _python(text: str) -> Suite:
-    tree = ast.parse(text)
+    try:
+        tree = ast.parse(text)
+    except SyntaxError as exc:  # it is no ValueError of its own
+        raise ValueError(str(exc)) from exc
     out = Suite()
     out.asserts, out.always, _ = _measure([tree])
 
@@ -372,7 +375,7 @@ def _python_uses(f: str, text: str, g: str) -> bool:
     names: set[str] = set()
     try:
         nodes = list(ast.walk(ast.parse(text)))
-    except (ValueError, RecursionError):
+    except (SyntaxError, ValueError, RecursionError):
         return False
     for n in nodes:
         if isinstance(n, ast.Import | ast.ImportFrom):

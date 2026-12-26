@@ -12,6 +12,7 @@ Which checks a project has:
            timeout_s: 600
          - name: lint
            command: ruff check .
+           cwd: backend          # default: the root of the project
 
    (a mapping ``name: command`` or ``name: {command, timeout_s}`` works too);
 2. else detection from common files, in this order:
@@ -40,11 +41,11 @@ import subprocess
 import time
 import tomllib
 from dataclasses import asdict, dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from llm_gate.agent import plainyaml
-from llm_gate.agent.permissions import Policy, allow_options
+from llm_gate.agent.permissions import Decision, Policy, allow_options
 from llm_gate.agent.procgroup import start_group, stop_group
 from llm_gate.agent.tools import _cap, _kill, _shell, child_env
 from llm_gate.limits import amount
@@ -53,6 +54,7 @@ CHECKS_FILE = ".llm-gate/checks.yaml"
 DEFAULT_TIMEOUT_S = 600.0
 DEFAULT_OUTPUT_CHARS = 6000
 _MAKE_TARGET = re.compile(r"^([A-Za-z0-9_.-]+)\s*:(?!=)", re.MULTILINE)
+_VENV_BIN = ".venv/bin/"
 _NPM_NO_TEST = "no test specified"
 
 
@@ -61,12 +63,22 @@ class Check:
     name: str
     command: str
     timeout_s: float = DEFAULT_TIMEOUT_S
+    cwd: str = ""  # a folder of the project that it runs in; "" = its root
+
+    @property
+    def shown(self) -> str:
+        return f"{self.command} (in {self.cwd}/)" if self.cwd else self.command
+
+    def row(self) -> dict[str, Any]:
+        """As it stands in ``checks.yaml``."""
+        d = {"name": self.name, "command": self.command, "timeout_s": self.timeout_s}
+        return {**d, "cwd": self.cwd} if self.cwd else d
 
 
 @dataclass(slots=True)
 class CheckResult:
     name: str
-    command: str
+    command: str  # with the folder it ran in, when that is not the root
     status: str  # pass | fail | timeout | refused | error
     exit_code: int | None = None
     seconds: float = 0.0
@@ -109,9 +121,19 @@ def _from_file(path: Path) -> list[Check]:
                 str(it.get("name") or it["command"].split()[0]),
                 it["command"].strip(),
                 timeout,
+                _folder(it.get("cwd"), i + 1),
             )
         )
     return out
+
+
+def _folder(v: Any, n: int) -> str:
+    p = PurePosixPath(v) if isinstance(v, str) else None
+    if v in (None, "", "."):
+        return ""
+    if p is None or p.is_absolute() or ".." in p.parts:
+        raise ChecksError(f"{CHECKS_FILE}: check {n}: cwd must be a folder of the project")
+    return str(p)
 
 
 def _tool(root: Path, name: str) -> str:
@@ -182,6 +204,20 @@ def discover(root: Path) -> tuple[list[Check], str]:
     return [], "none"
 
 
+def _decide(check: Check, at: Path, policy: Policy) -> Decision:
+    """What the rules say about ``check``, run in ``at``. At the root they know a program of
+    ``.venv/bin/`` by its bare name. So they do here for a check with a folder of its own, for
+    the ``.venv`` of that folder and for this one program."""
+    d = policy.check_bash(check.command, at)
+    head, rest = _VENV_BIN, check.command.removeprefix(_VENV_BIN)
+    if d.verdict != "ask" or not check.cwd or rest == check.command:
+        return d
+    if policy.place(head, at) != f"{check.cwd}/{head}".rstrip("/"):
+        return d
+    bare = policy.check_bash(rest, at)
+    return bare if bare.verdict == "allow" else d
+
+
 def run_check(
     check: Check,
     root: Path,
@@ -190,8 +226,13 @@ def run_check(
     output_chars: int = DEFAULT_OUTPUT_CHARS,
     deadline: float | None = None,
 ) -> CheckResult:
-    """Run one check in ``root`` if the policy allows it without asking."""
-    d = policy.check_bash(check.command, root)
+    """Run one check in ``root``, or its folder there, if the policy allows it without
+    asking."""
+    at = root / check.cwd
+    if check.cwd and (not at.is_dir() or at.resolve() != root.resolve() / check.cwd):
+        why = f"{check.cwd} is no folder of the project, or is reached through a link"
+        return CheckResult(check.name, check.shown, "error", output=f"not run: {why}")
+    d = _decide(check, at, policy)
     if d.verdict != "allow":
         if d.verdict == "deny":
             why, rules = "denied", f"--allow 'bash:{check.command}'"
@@ -200,7 +241,7 @@ def run_check(
         hint = f"allow it with {rules}" if rules else "no --allow rule can allow it"
         return CheckResult(
             check.name,
-            check.command,
+            check.shown,
             "refused",
             output=f"not run: {why} ({d.reason}); {hint}",
         )
@@ -211,14 +252,14 @@ def run_check(
     try:
         proc = start_group(
             [*_shell(), check.command],
-            cwd=root,
+            cwd=at,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             env=child_env(),
         )
     except OSError as exc:
-        return CheckResult(check.name, check.command, "error", output=str(exc))
+        return CheckResult(check.name, check.shown, "error", output=str(exc))
     try:
         out, _ = proc.communicate(timeout=timeout)
         stop_group(proc)  # what it left in the background
@@ -227,7 +268,7 @@ def run_check(
         text = _cap(out.decode("utf-8", errors="replace"), output_chars)
         return CheckResult(
             check.name,
-            check.command,
+            check.shown,
             "timeout",
             None,
             round(time.monotonic() - started, 2),
@@ -239,7 +280,7 @@ def run_check(
     text = _cap(out.decode("utf-8", errors="replace"), output_chars)
     return CheckResult(
         check.name,
-        check.command,
+        check.shown,
         "pass" if proc.returncode == 0 else "fail",
         proc.returncode,
         round(time.monotonic() - started, 2),

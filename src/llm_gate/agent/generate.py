@@ -78,7 +78,7 @@ from llm_gate.agent.checks import (
 from llm_gate.agent.headless import SetupError
 from llm_gate.agent.judgekit import Facts
 from llm_gate.agent.ladder import Ladder, LadderConfig
-from llm_gate.agent.permissions import Policy, merge_by_rule
+from llm_gate.agent.permissions import Policy, merge_by_rule, parse_rule
 from llm_gate.agent.settings import Settings, user_permissions_file
 from llm_gate.agent.setup_run import (
     INSTALLERS,
@@ -1013,7 +1013,9 @@ class Generator:
                 *(OSError, ValueError, subprocess.SubprocessError),
             ) as exc:
                 stage.status, stage.detail = "failed", str(exc)
-                error = f"{name}: {exc}"
+                error = self.clean(f"{name}: {exc}")
+            # Both may quote the output of a program, which may print an address with its password.
+            stage.detail = self.clean(stage.detail)
             stage.seconds = round(time.monotonic() - t0, 2)
             if stage.status == "unreviewed" and not self.cloud():
                 self.say("      done, not reviewed")  # the summary says why, once
@@ -1022,6 +1024,18 @@ class Generator:
             if error:
                 break
         return self.result(error)
+
+    def clean(self, what: Any) -> Any:
+        """What the person reads, or the state of the run keeps, without secrets. A message of
+        ours that has `secret: NAME` would lose the name: write it in other words."""
+        if isinstance(what, dict):
+            return {k: self.clean(v) for k, v in what.items()}
+        if isinstance(what, list):
+            return [self.clean(v) for v in what]
+        return redact(what) if isinstance(what, str) else what
+
+    def noticed(self) -> list[str]:
+        return list(self.clean(self.notices))
 
     def classify(self, done: list[str]) -> None:
         """Decide the privacy class, and write it down for a project that no list knows."""
@@ -1093,12 +1107,12 @@ class Generator:
                     "source": why,
                     "cloud_allowed": self.cloud(),
                 },
-                "stages": [vars(s) for s in self.stages],
+                "stages": self.clean([vars(s) for s in self.stages]),
                 "supervisor_calls": self.cfg.max_supervisor_calls - self.calls_left,
                 "refused": self.refused,
                 "refused_by_rule": self.by_rule,
                 "refused_installs": self.refused_installs,
-                "notices": self.notices,
+                "notices": self.noticed(),
                 "recipes": [r.row() for r in self.recipes],
                 "wall_s": round(time.monotonic() - self.started, 2),
             }
@@ -1129,12 +1143,21 @@ class Generator:
             return self.worker
         return replace(self.worker, rules=self.rules())
 
-    def checks(self, checks: list[Check], *, grant: bool = True) -> list[CheckResult]:
+    def targets(self) -> dict[str, Path]:
+        """The folders of installed packages that are links here → where they lead."""
+        return {}
+
+    def checks(
+        self, checks: list[Check], *, grant: bool = True, allow: Iterable[str] = ()
+    ) -> list[CheckResult]:
         """Run checks in the project; files they leave behind are taken out.
-        ``grant``: they are llm-gate's own, so no rule has to name them."""
-        policy = self.rules().for_run(self.root)
+        ``grant``: they are llm-gate's own, so no rule has to name them. ``allow``: rules
+        that the person gave for this run (``--allow``)."""
+        policy = self.rules().for_run(self.root, links=self.targets())
         for c in checks if grant else ():
             policy.grant("bash", c.command)
+        for text in allow:
+            policy.grant(*parse_rule(text))
         before = snapshot(self.root)
         res = run_checks(
             checks, self.root, policy, output_chars=_GATE_OUTPUT, deadline=self.deadline
@@ -1352,7 +1375,7 @@ class Generator:
             tree.remove()
 
     def write_checks(self, checks: list[Check]) -> None:
-        rows = [{"name": c.name, "command": c.command, "timeout_s": c.timeout_s} for c in checks]
+        rows = [c.row() for c in checks]
         head = "# What judges every change. Agents cannot edit this folder.\n"
         text = head + yaml.safe_dump({"checks": rows}, sort_keys=False)
         (self.root / CHECKS_FILE).write_text(text, encoding="utf-8")

@@ -13,12 +13,13 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, field
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import yaml
 
 from llm_gate.agent import owned
+from llm_gate.agent.judgekit import django_package, says_django
 from llm_gate.agent.projectmap import ProjectMap, env_key, is_example_env, propose_path
 from llm_gate.agent.projectmap import propose_port as _port_for
 from llm_gate.agent.recipes import KINDS
@@ -42,7 +43,16 @@ from llm_gate.knowledge.secrets import is_forbidden
 MODULES = ".llm-gate/modules"
 #: Kinds whose files end up with people who may read them.
 CLIENTS = ("web", "mobile")
-_MODULE = ("id", "path", "stack", "role", "depends_on", "kind", "port")
+_MODULE = ("id", "path", "stack", "role", "depends_on", "kind", "port", "inside")
+#: Folders that hold no source of the project: what is written there is lost, or changes
+#: what is installed for all.
+_NOT_OURS = frozenset(
+    {*(".git", ".venv", "venv", "node_modules", "site-packages", "__pycache__")}
+    | {*(".tox", "target", "dist", "build")}
+)
+_MANIFESTS = ("manage.py", "pyproject.toml", "setup.py", "package.json", "go.mod", "Cargo.toml") + (
+    "pubspec.yaml",
+)
 _ROUTE = ("method", "path", "summary", "request", "response", "auth", "source")
 
 
@@ -64,6 +74,9 @@ class Patch:
     change: str
     reason: str
     without: str = ""  # what does not work when it is refused
+    #: Of an app of a Django project: llm-gate itself writes the line in INSTALLED_APPS of
+    #: the one file of this patch, before the tests are written (:mod:`.djangoapp`).
+    installs_app: bool = False
     approved: bool = False
 
 
@@ -71,6 +84,8 @@ class Patch:
 class ModuleSpec(ProjectSpec):
     kind: str = ""
     port: int | None = None
+    #: The existing service that the module is a part of: only then may it be in that folder.
+    inside: str = ""
     env: list[EnvKey] = field(default_factory=list)
     patches: list[Patch] = field(default_factory=list)
     #: Commands that own folders outside the module (:mod:`.owned`).
@@ -100,13 +115,15 @@ class ModuleSpec(ProjectSpec):
 
     def as_dict(self) -> dict[str, Any]:
         d = asdict(self)
-        for k in ("services", "name", "privacy", "kind", "port", "version"):
+        for k in ("services", "name", "privacy", "kind", "port", "inside", "version"):
             d.pop(k)
         module = asdict(self.services[0]) if self.services else {}
         if module:
             module["kind"] = self.kind
             if self.port is not None:
                 module["port"] = self.port
+            if self.inside:
+                module["inside"] = self.inside
         return {"version": self.version, "module": module, **d}
 
     def to_yaml(self) -> str:
@@ -166,12 +183,14 @@ def parse_module(data: Any, m: ProjectMap, *, default_id: str = "") -> ModuleSpe
         raise SpecError(
             f"module has unknown keys: {', '.join(extra)} (known: {', '.join(_MODULE)})"
         )
-    service = {k: v for k, v in row.items() if k not in ("kind", "port")}
+    service = {k: v for k, v in row.items() if k not in ("kind", "port", "inside")}
     sid = _id(service.get("id") or default_id, "module.id") if row else ""
+    inside = _id(row["inside"], "module.inside") if row.get("inside") else ""
     if row:
         service["id"] = sid
         if str(service.get("path") or "") in ("", "."):
-            service["path"] = propose_path(m, sid)
+            host = m.service(inside) if inside else None
+            service["path"] = _inner_path(host.path, sid) if host else propose_path(m, sid)
     there = [s.id for s in m.services]
     base = parse_spec(
         {"name": sid or "module", **d, "services": [service] if row else []}, there=there
@@ -182,7 +201,7 @@ def parse_module(data: Any, m: ProjectMap, *, default_id: str = "") -> ModuleSpe
     if not kind and row:
         kind = kind_of(f"{row.get('stack') or ''} {row.get('role') or ''}")
     port = row.get("port")
-    if port is None and row:
+    if port is None and row and not inside:  # a part of a service listens nowhere itself
         port = _port_for(m, kind)
     if port is not None and (
         isinstance(port, bool) or not isinstance(port, int) or not 1023 < port < 65536
@@ -233,6 +252,7 @@ def parse_module(data: Any, m: ProjectMap, *, default_id: str = "") -> ModuleSpe
                 change,
                 reason,
                 without,
+                _flag(p.get("installs_app", False), f"patches[{i}].installs_app"),
             )
         )
     _unique([p.id for p in patches], "patches")
@@ -246,6 +266,7 @@ def parse_module(data: Any, m: ProjectMap, *, default_id: str = "") -> ModuleSpe
         **{k: getattr(base, k) for k in ProjectSpec.__dataclass_fields__},
         kind=kind,
         port=port,
+        inside=inside,
         env=env,
         patches=patches,
         generators=owned.parse(own["generators"]),
@@ -254,6 +275,12 @@ def parse_module(data: Any, m: ProjectMap, *, default_id: str = "") -> ModuleSpe
     out.privacy = "private"  # not asked here: the project's own class counts
     _attach_contracts(out, m)
     return out
+
+
+def _inner_path(host: str, sid: str) -> str:
+    """A folder in the service that Python can import."""
+    name = sid.replace("-", "_")
+    return name if host == "." else f"{host}/{name}"
 
 
 def _attach_contracts(spec: ModuleSpec, m: ProjectMap) -> None:
@@ -296,8 +323,10 @@ def module_problems(spec: ModuleSpec, m: ProjectMap, names: list[str]) -> list[s
         out.append(f"module.id: the project has a service {sid!r} already")
     if any(n == path or n.startswith(f"{path}/") for n in names):
         out.append(f"module.path: {path} is there already; a module gets a folder of its own")
-    if any(path.startswith(f"{s.path}/") for s in m.services if s.path != "."):
-        out.append(f"module.path: {path} is inside an existing service")
+    if why := path_problem(path):
+        out.append(f"module.path: {path} {why}")
+    out += inside_problems(spec, m, names)
+    out += django_problems(spec, names)
     if PurePosixPath(path).parts[0] == "acceptance":
         out.append("module.path: acceptance/ is the folder of the tests")
     if spec.port is not None and spec.port in m.ports:
@@ -322,6 +351,107 @@ def module_problems(spec: ModuleSpec, m: ProjectMap, names: list[str]) -> list[s
             elif is_forbidden(f) and not is_example_env(f):
                 out.append(f"patches {p.id}: {f} is a file for secrets")
     return out + generator_problems(spec, names)
+
+
+def path_problem(path: str) -> str:
+    """Why no module may have the folder ``path``, by its name alone; ``""`` = it may."""
+    for part in PurePosixPath(path).parts:
+        if part.casefold() in _NOT_OURS or part.endswith(".egg-info"):
+            return f"is in {part}/: installed packages, or what a build makes"
+        if part.startswith("."):
+            return f"is in the hidden folder {part}/"
+    return ""
+
+
+def link_in(root: Path, path: str) -> str:
+    """The first part of ``path`` that is a link in ``root``; ``""`` = none. What is written
+    through one may land anywhere."""
+    at = root
+    for part in PurePosixPath(path).parts:
+        at = at / part
+        if at.is_symlink():
+            return at.relative_to(root).as_posix()
+    return ""
+
+
+def app_of(spec: ModuleSpec, names: Iterable[str]) -> tuple[str, str]:
+    """The folder of the Django project (of these files) that the module is an app of, and
+    the name by which that imports it. ``("", "")`` = it is none. ``ValueError`` when it can
+    have no such name."""
+    have, path = set(names), PurePosixPath(spec.path)
+    if not spec.services or not (spec.inside or says_django(spec.services[0].stack)):
+        return "", ""
+    home = next((f for f in path.parents if (f / "manage.py").as_posix() in have), None)
+    return ("", "") if home is None else (str(home), django_package(spec.path, str(home)))
+
+
+def django_problems(spec: ModuleSpec, names: Iterable[str]) -> list[str]:
+    have, out, home = set(names), [], ""
+    try:
+        home, _ = app_of(spec, have)
+        if spec.inside and "migrations" in PurePosixPath(spec.path).parts:
+            out.append(f"module.path: {spec.path} is in the migrations of an app")
+    except ValueError as exc:
+        out.append(f"module.path: {exc}")
+    asked = [p for p in spec.patches if p.installs_app]
+    if len(asked) > 1:
+        out.append(f"patches {', '.join(p.id for p in asked)}: only one can have installs_app")
+    for p in asked:
+        if not home and not out:
+            out.append(f"patches {p.id}: installs_app is only for an app of a Django project")
+        if len(p.files) != 1 or not p.files[0].endswith(".py") or p.files[0] not in have:
+            out.append(
+                f"patches {p.id}: with installs_app, files is exactly the one settings file "
+                "that has INSTALLED_APPS"
+            )
+    return out
+
+
+def inside_problems(spec: ModuleSpec, m: ProjectMap, names: Iterable[str]) -> list[str]:
+    """A module may be in the folder of an existing service only as a named part of it, and
+    only of a Django project: for others llm-gate knows no way to judge the part alone."""
+    path, have = PurePosixPath(spec.path), set(names)
+    around = [s for s in m.services if s.path != "." and path.is_relative_to(s.path)]
+    around.sort(key=lambda s: -len(PurePosixPath(s.path).parts))  # the innermost first
+
+    def django(top: str) -> bool:
+        """Is there a ``manage.py`` between the module's folder and the service's?"""
+        return any(
+            (f / "manage.py").as_posix() in have for f in path.parents if f.is_relative_to(top)
+        )
+
+    if not spec.inside:
+        return [
+            f"module.path: {path} is inside an existing service"
+            + (
+                f". If the module is an app of that Django project, say so: `inside: {s.id}`"
+                if django(s.path)
+                else ""
+            )
+            for s in around[:1]
+        ]
+    host = m.service(spec.inside)
+    if host is None:
+        known = ", ".join(s.id for s in m.services) or "none"
+        return [f"module.inside: the project has no service {spec.inside!r} (it has: {known})"]
+    if host.path != "." and host not in around:
+        return [f"module.path: {path} is not in {host.path}/, the folder of {host.id}"]
+    if around and host is not around[0]:
+        return [f"module.path: {path} is in the service {around[0].id}, not in {host.id} itself"]
+    if not django(host.path):
+        what = f"module.inside: no manage.py is above {path} in {host.id}. Only an app of a Django "
+        what += "project can be a part of an existing service; give the module a folder beside it"
+        return [what]
+    # The map names no service within a service, so look for what would make it one.
+    tops = [f for f in reversed(path.parents) if f.is_relative_to(host.path)]
+    first = next(i for i, f in enumerate(tops) if (f / "manage.py").as_posix() in have)
+    for f in tops[first + 1 :]:
+        if own := next((n for n in _MANIFESTS if (f / n).as_posix() in have), ""):
+            what = f"module.path: {path} is in {f}/, which has a {own} of its own: a program apart"
+            return [f"{what} from {host.id}"]
+    if spec_file(spec.id) in have:
+        return [f"module.id: {spec_file(spec.id)} is there: a module {spec.id!r} was added before"]
+    return []
 
 
 def generator_problems(spec: ModuleSpec, names: Iterable[str]) -> list[str]:
@@ -391,10 +521,14 @@ __all__ = [
     "EnvKey",
     "ModuleSpec",
     "Patch",
+    "app_of",
     "contract_text",
+    "django_problems",
     "generator_problems",
+    "link_in",
     "map_file",
     "module_problems",
     "parse_module",
+    "path_problem",
     "spec_file",
 ]

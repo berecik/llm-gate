@@ -735,7 +735,7 @@ def first_prompt(task: str, checks: list[Check], steps: list[str]) -> str:
     if checks:
         out.append(
             "When you are done, the project's checks will be run: "
-            + "; ".join(c.command for c in checks)
+            + "; ".join(c.shown for c in checks)
             + ". Run them yourself before you finish if you can. Do not weaken, skip or "
             "delete tests to make them pass."
         )
@@ -1022,8 +1022,8 @@ class Cascade:
             )
         except ChecksError as exc:
             raise SetupError(str(exc)) from exc
-        known = {c.command for c in checks}
-        checks = checks + [c for c in self.extra_checks if c.command not in known]
+        known = {(c.command, c.cwd) for c in checks}
+        checks = checks + [c for c in self.extra_checks if (c.command, c.cwd) not in known]
         privacy, privacy_why = parent.privacy if parent else classify_project(project, cfg)
         cloud = not self.local_only and cloud_allowed(privacy, cfg)
         tuned = parent.private_weights if parent else False
@@ -1040,7 +1040,7 @@ class Cascade:
                 "project": str(parent.project if parent else project),
                 **({"ladder": parent.ladder, "ladder_task": parent.task} if parent else {}),
                 "privacy": privacy,
-                "checks": [c.command for c in checks],
+                "checks": [c.shown for c in checks],
                 "checks_source": checks_source,
                 "local_only": self.local_only,
             }
@@ -1383,7 +1383,7 @@ class Cascade:
                         results,
                         list(st.trail),
                         allow_edits=cfg.level2_edit,
-                        check_commands=[c.command for c in checks],
+                        check_commands=[c.shown for c in checks],
                         model=cfg.level2_model,
                         undone=bool(st.undone) and all_pass(results),
                     ),

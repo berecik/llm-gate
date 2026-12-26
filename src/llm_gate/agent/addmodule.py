@@ -21,6 +21,7 @@ The stages are those of a new project (:mod:`.generate`). What differs:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -38,7 +39,7 @@ from urllib.parse import unquote
 import yaml
 
 from llm_gate import paths
-from llm_gate.agent import owned, privacy_registry
+from llm_gate.agent import djangoapp, owned, privacy_registry
 from llm_gate.agent.branches import check_branch, identity
 from llm_gate.agent.cascade import LocalWorker, classify_project, cloud_allowed
 from llm_gate.agent.checks import _MAKE_TARGET, CHECKS_FILE, Check, _from_file, discover
@@ -70,13 +71,18 @@ from llm_gate.agent.gitrun import filtered, run_git
 from llm_gate.agent.headless import SetupError
 from llm_gate.agent.judgekit import (
     HEADER,
+    Facts,
     Kit,
     Limits,
     Names,
+    database_problem,
+    django_home,
     file_problems,
+    how_it_fails,
     importable,
     kit_for,
     live_example,
+    own_database,
     run_problem,
     slug,
 )
@@ -86,7 +92,9 @@ from llm_gate.agent.modulespec import (
     ModuleSpec,
     Patch,
     contract_text,
+    link_in,
     map_file,
+    path_problem,
     spec_file,
 )
 from llm_gate.agent.permissions import Policy
@@ -103,6 +111,7 @@ from llm_gate.agent.setup_run import (
 from llm_gate.agent.spec import Feature, SetupStep
 from llm_gate.agent.testguard import readable
 from llm_gate.agent.treeguard import Guard, blobs, entries, is_folder, put, scan, unreadable
+from llm_gate.agent.webtext import one_line
 from llm_gate.agent.workspace import (
     STATUS,
     Diff,
@@ -114,7 +123,7 @@ from llm_gate.agent.workspace import (
     snapshot,
     tree_diff,
 )
-from llm_gate.knowledge.secrets import TOKEN_PATTERNS
+from llm_gate.knowledge.secrets import REDACTED, TOKEN_PATTERNS, redact
 
 #: Of the rules of a new project those that only look; no target of the owner's Makefile.
 _LOOKING = tuple(r for r in PROJECT_RULES if r.startswith("python "))
@@ -225,7 +234,7 @@ def secret_values(
     if notices is not None and (missed or not whole):
         more = "" if whole else " and folders beyond the first " + str(_MAX_FOLDERS)
         notices.append(
-            f"not all environment files were read for secrets: {', '.join(missed[:5])}{more}"
+            f"not all environment files were read for secrets, namely not these: {', '.join(missed[:5])}{more}"
         )
     return out
 
@@ -285,6 +294,19 @@ def closed_paths(names: Iterable[str], opened: Iterable[str]) -> tuple[str, ...]
         return out
 
     return tuple(walk("", names))
+
+
+def _through(link: str) -> str:
+    return f"goes through a link ({link}), so it may lead out of the project" if link else ""
+
+
+def in_short(problem: str) -> str:
+    """The reason in one line. Where the first line only says that there are some (``… breaks
+    the rules:``), with those that follow it."""
+    head, _, rest = redact(problem).partition("\n")
+    if head.endswith(":"):
+        head = f"{head} {rest}"
+    return one_line(head, 300)
 
 
 # -- the tests of one feature ----------------------------------------------------------------
@@ -389,6 +411,7 @@ class AddGenerator(Generator):
         self.wrote: set[str] = set()
         self.kit: Kit | None = None  # None = a model writes the makefile
         self.dropped: dict[str, str] = {}  # test files that were not good enough: why
+        self.red_by: dict[str, str] = {}  # test files that are good: why they fail now
         self.starts: list[Start] = []  # of the services it uses; [] = no live test is asked for
         self.live_asked = False  # was a missing live test given back already?
 
@@ -400,6 +423,9 @@ class AddGenerator(Generator):
                 f"a git filter rewrites {', '.join(raw[:3])} when they are committed, and llm-gate "
                 "runs no filter: a branch made here would hold them wrongly"
             )
+        path = self.module.path
+        if why := path_problem(path) or _through(link_in(self.project, path)):
+            raise SetupError(f"module.path: {path} {why}")
         self.before = shared_state(self.project)
         if self.resume:
             kept = branch_worktree(self.project, self.branch)
@@ -493,16 +519,40 @@ class AddGenerator(Generator):
         try:
             res = super().run()
         except BaseException:
+            self.keep_notices()
             if self.settle(failed=True):
                 self.say(f"The branch {self.branch} and its worktree {self.root} are kept.")
             raise
         if moved := self.moved():
             res.data["error"] = "; ".join(x for x in (res.data["error"], moved) if x)
             res.data["status"], res.data["exit_code"] = "failed", 1
+        if res.data["error"]:
+            self.keep_notices()
         written = self.settle(failed=bool(res.data["error"]))
         res.data["branch"]["worktree"] = str(self.root) if self.root.exists() else ""
         res.data["branch"]["written"] = written
         return res
+
+    def clean(self, what: Any) -> Any:
+        """Also without the values of the project's own environment files."""
+        what = super().clean(what)
+        if isinstance(what, str):
+            for value in sorted(self.values, key=len, reverse=True):
+                what = what.replace(value, REDACTED)
+        return what
+
+    def own_file(self, name: str) -> Path:
+        """Where llm-gate itself writes the file ``name``: in the worktree, through no link."""
+        p = self.root / name
+        why = _through(link_in(self.root, name))
+        if why or not p.resolve().is_relative_to(self.root.resolve()):
+            raise StageError(f"llm-gate does not write {name}: it {why or 'is outside'}")
+        return p
+
+    def keep_notices(self) -> None:
+        """What was noticed so far, beside the state of a run that did not end well."""
+        with contextlib.suppress(OSError, WorkspaceError, subprocess.SubprocessError):
+            self.save({"notices": self.noticed()})
 
     def moved(self) -> str:
         """As in a ladder with ``--branch``: the owner's repository is what it was, but for
@@ -699,6 +749,17 @@ class AddGenerator(Generator):
                     "--allow-generators, or answer the question"
                 )
 
+    def targets(self) -> dict[str, Path]:
+        """Only the links that :meth:`open` made: with them the rules know a program of the
+        project's ``.venv`` as they do in the worktree of an agent."""
+        return {
+            d: (self.root / d).resolve()
+            for d in dependency_dirs(self.project)
+            if (self.root / d).is_symlink()
+            and os.readlink(self.root / d) == str(self.project / d)
+            and not link_in(self.root, str(PurePosixPath(d).parent))
+        }
+
     def tree_step(
         self, g: owned.TreeGenerator, step: SetupStep, *, network: bool, after_agents: bool
     ) -> SetupResult:
@@ -706,9 +767,7 @@ class AddGenerator(Generator):
         installed can be read, for a generator that is part of it. Only through the links
         that :meth:`open` made: an agent may have made another one, to anywhere.
         ``after_agents``: see :func:`.run_step`."""
-        links = [d for d in self.links if (self.root / d).is_symlink()]
-        ours = [d for d in links if os.readlink(self.root / d) == str(self.project / d)]
-        ro = [(self.root / d).resolve() for d in ours]
+        ro = list(self.targets().values())
         (r,) = run_setup(
             [step],
             self.root,
@@ -802,13 +861,13 @@ class AddGenerator(Generator):
             now = scan(self.root)
         files = [n for n in guard.changed(now) if n in now and not is_folder(now[n])]
         mine = [n for n in files if g.owner_of(n)]
-        bad("wrote files for secrets", [n for n in mine if owned.new_secret(n)])
+        bad("wrote files for secrets, namely these", [n for n in mine if owned.new_secret(n)])
         if wrong:
             raise StageError("\n".join(wrong))
         after = snapshot(self.root, exclude=links, base=guard.before)
         changes = self.changes(guard.before, after)
         bad("changed files that are not its own", [n for n in changes if not guard.may_write(n)])
-        bad("wrote a secret", self.secrets_in(guard.before, after, guard.inside))
+        bad("wrote a secret, in this place", self.secrets_in(guard.before, after, guard.inside))
         if wrong:
             raise StageError("\n".join(wrong))
         row["files"] = len(changes)
@@ -1072,14 +1131,25 @@ class AddGenerator(Generator):
 
     # -- the checks ----------------------------------------------------------------------
     def own_checks(self) -> list[str]:
-        """The project's own checks that are not green. By its own rules: nobody allowed
-        them for this run."""
+        """The project's own checks that are not green. By its own rules and those that the
+        person gave with ``--allow``, as for the builders: nothing else allows them."""
         if not self.existing:
             return []
         return [
             f"the project's own check `{r.command}`: {r.status}\n{r.output[-2500:]}"
-            for r in self.checks(self.existing, grant=False)
+            for r in self.checks(self.existing, grant=False, allow=self.allow)
             if not r.ok
+        ]
+
+    def host_checks(self) -> list[Check]:
+        """Where the project has no checks: those of the service that the module is a part of,
+        run in its folder."""
+        host = self.map.service(self.module.inside) if self.module.inside else None
+        if host is None or host.path == ".":
+            return []
+        return [
+            replace(c, cwd=str(PurePosixPath(host.path) / c.cwd))
+            for c in discover(self.root / host.path)[0]
         ]
 
     def gate(self) -> list[str]:
@@ -1126,8 +1196,8 @@ class AddGenerator(Generator):
         by = re.search(rf"^(\w+): check-{re.escape(self.module.id)}$", text, re.MULTILINE)
         wired = by is not None and any(c.command == f"make {by[1]}" for c in self.existing)
         more = [c for c in checks if not (wired and c == self.place.check)]
-        rows = [{"name": c.name, "command": c.command, "timeout_s": c.timeout_s} for c in more]
-        p = self.root / CHECKS_FILE
+        rows = [c.row() for c in more]
+        p = self.own_file(CHECKS_FILE)
         p.parent.mkdir(exist_ok=True)
         self.own_writes.add(CHECKS_FILE)
         whole = [*self.existing, *more]
@@ -1145,9 +1215,7 @@ class AddGenerator(Generator):
                     continue
             note = f"{CHECKS_FILE} was written anew: a section at its end would not have been read"
             self.notices += [note] if note not in self.notices else []
-        everything = [
-            {"name": c.name, "command": c.command, "timeout_s": c.timeout_s} for c in whole
-        ]
+        everything = [c.row() for c in whole]
         head = "# What judges every change. Agents cannot edit this folder.\n"
         text = head + yaml.safe_dump({"checks": everything}, sort_keys=False)
         p.write_text(text, encoding="utf-8")
@@ -1174,7 +1242,7 @@ class AddGenerator(Generator):
     def stage_init(self, stage: Stage) -> None:
         write_state(self.root, {"approved": self.approved, "ran": []})
         self.rules()
-        self.existing = discover(self.root)[0]
+        self.existing = discover(self.root)[0] or self.host_checks()
         self.save({"checks": [asdict(c) for c in self.existing]})
         if not self.existing:
             self.notices.append(
@@ -1192,7 +1260,7 @@ class AddGenerator(Generator):
                 f"the project is installed into its own environment ({', '.join(stale[:3])}): its "
                 "checks here run the code of your working tree, not that of the branch"
             )
-        own = self.root / MODULES
+        own = self.own_file(MODULES)
         own.mkdir(parents=True, exist_ok=True)
         (self.root / spec_file(self.module.id)).write_text(self.spec.to_yaml(), encoding="utf-8")
         (self.root / map_file(self.module.id)).write_text(
@@ -1202,7 +1270,7 @@ class AddGenerator(Generator):
         )
         if self.module.derived:
             for c in self.module.contracts:
-                p = self.root / c.path
+                p = self.own_file(c.path)
                 if c.provider != self.module.id and not p.exists():
                     p.parent.mkdir(parents=True, exist_ok=True)
                     p.write_text(contract_text(c.provider, self.module.derived), encoding="utf-8")
@@ -1276,7 +1344,7 @@ class AddGenerator(Generator):
             r = git(self.root, "check-ignore", "-q", "--no-index", "--", here, check=False)
             lines += ["target/"] if r.returncode else []
         if lines:
-            p = folder / ".gitignore"
+            p = self.own_file(f"{self.module.path}/.gitignore")
             text = p.read_text(encoding="utf-8") if p.is_file() else ""
             text += "\n" if text and not text.endswith("\n") else ""
             p.write_text(text + "\n".join(lines) + "\n", encoding="utf-8")
@@ -1284,6 +1352,8 @@ class AddGenerator(Generator):
     def stage_judge(self, stage: Stage) -> None:
         self.kit = self.find_kit()
         self.find_starts()
+        if self.kit and self.kit.django:
+            self.install_app(self.kit)
         self.opened = [f"{self.module.path}/"] if self.kit else self.judge_opened()
         super().stage_judge(stage)
         self.wire()
@@ -1296,19 +1366,41 @@ class AddGenerator(Generator):
         p = self.root / self.place.makefile
         return p.is_file() and p.read_text(encoding="utf-8", errors="replace").startswith(HEADER)
 
+    def django(self) -> str:
+        """The folder of the Django project that the module is an app of; ``""`` = none."""
+        m = self.module
+        return django_home(self.root, m.path, m.services[0].stack, inside=bool(m.inside))
+
+    def fitting(self) -> Kit | None:
+        m = self.module
+        return kit_for(
+            self.root,
+            m.path,
+            m.id,
+            m.kind,
+            self.address_key(),
+            stack=m.services[0].stack,
+            django=self.django(),
+        )
+
     def find_kit(self) -> Kit | None:
         """The templates that fit. A makefile that is there and is not llm-gate's stays:
         a model of an older run, or the person, wrote it."""
         m = self.module
-        kit = kit_for(self.root, m.path, m.id, m.kind, self.address_key())
+        kit = self.fitting()
         if not (self.root / self.place.makefile).exists() or self.own_makefile():
             if kit is None and self.own_makefile():
                 raise StageError(
                     f"{self.place.makefile} is llm-gate's own, but what it was made for is not "
-                    f"installed in {m.path}/ any more. Install it there, or delete that file"
+                    f"installed for {m.path}/ any more. Install it there, or delete that file"
                 )
             if kit is None:
-                self.say("      no template fits what is installed: a model writes the makefile")
+                why = ""
+                if home := self.django():
+                    why = f" (Django is in no .venv of {home}/ or of a folder above it)"
+                self.say(
+                    f"      no template fits what is installed{why}: a model writes the makefile"
+                )
             return kit
         if kit is not None:
             self.notices.append(
@@ -1316,6 +1408,85 @@ class AddGenerator(Generator):
                 f"{self.place.tests}/ in {self.root} to have llm-gate write it"
             )
         return None
+
+    def install_app(self, kit: Kit) -> None:
+        """The empty app, and its line in ``INSTALLED_APPS`` when the person approved the
+        patch with ``installs_app``: Django finds no model of an app without it, so the tests
+        would fail for a reason that has nothing to do with them. The builders make the rest
+        of the patch. It is a change of this stage, in its commit. Without that word nothing
+        is written, and what an earlier try wrote is taken back."""
+        app = kit.package
+        if not app:
+            return
+        self.write_missing(kit.skeleton)
+        patch = next((p for p in self.approved_patches() if p.installs_app), None)
+        row = {"patch": patch.id, "file": patch.files[0], "app": app} if patch else {}
+        before = _state(self.root).get("registered") or {}
+        if before and before != row:
+            self.write_app(before["file"], before["app"], take_back=True)
+            self.save({"registered": {}})
+        why = "no approved change has `installs_app`, so Django may not find its models"
+        if patch:
+            name = patch.files[0]
+            if self.write_app(name, app):
+                self.save({"registered": row})
+                self.say(f"      judge: {app} is in INSTALLED_APPS of {name}, as approved")
+                return
+            old = run_git(self.root, ["show", f"HEAD:{name}"]).stdout
+            why = djangoapp.why_not(old, app) or "it was changed meanwhile"
+            why = f"in {name} that cannot be done safely ({why}); the builders have to do it"
+        note = f"the app {app} was not added to INSTALLED_APPS: {why}"
+        if note not in self.notices:
+            self.notices.append(note)
+            self.say(f"      judge: {note}")
+
+    def write_app(self, name: str, app: str, *, take_back: bool = False) -> bool:
+        """Is ``app`` in ``INSTALLED_APPS`` of this file now? Only a file that is as in the
+        last commit, or as this wrote it, is changed."""
+        p = self.own_file(name)
+        r = run_git(self.root, ["show", f"HEAD:{name}"])
+        if r.returncode != 0 or not p.is_file():
+            return False
+        old, now = r.stdout, p.read_bytes()
+        new = djangoapp.with_app(old, app)
+        if new is None or now not in (old, new):
+            return False
+        want = old if take_back else new
+        if now != want:
+            p.write_bytes(want)
+        if want != old:
+            self.own_writes.add(name)
+        return True
+
+    def write_missing(self, files: Mapping[str, str]) -> None:
+        for name, text in files.items():
+            p = self.own_file(name)
+            if not p.exists():
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(text, encoding="utf-8")
+
+    def django_runs(self) -> None:
+        """Before any model starts: does the project load with the empty app, is its test
+        database no real one, and does it answer? A model can mend none of that."""
+        smoke = self.place.smoke
+        (r,) = self.checks([smoke])
+        if said := own_database(r.output):
+            raise StageError(
+                f"{said}. Django deletes a test database that is there already. Change that in the "
+                "settings, commit it and start again; llm-gate changes no settings for this"
+            )
+        if said := database_problem(r.output):
+            raise StageError(
+                "the tests of a Django app need a test database, which Django makes beside the "
+                f"project's own from its settings, and that does not work: {said}\nStart the "
+                "database, or let its user create databases, and use --resume. llm-gate changes "
+                "no settings for this"
+            )
+        if not r.ok:
+            raise StageError(
+                "the Django project does not run with the new, still empty app in it. No model "
+                f"was asked. `{smoke.command}`: {r.status}\n{r.output[-3000:]}"
+            )
 
     def address_key(self) -> str:
         """The setting that tells the module where a service is; ``""`` = it uses none."""
@@ -1377,11 +1548,9 @@ class AddGenerator(Generator):
             super().write_judge(stage, problems)
             return
         self.say(f"      judge: {self.place.makefile} is written by llm-gate, for {kit.name}")
-        for name, text in {self.place.makefile: kit.makefile, **kit.files, **kit.skeleton}.items():
-            p = self.root / name
-            if not (p.exists() or p.is_symlink()):
-                p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_text(text, encoding="utf-8")
+        self.write_missing({self.place.makefile: kit.makefile, **kit.files, **kit.skeleton})
+        if kit.django:
+            self.django_runs()
         parts = self.test_parts(kit)
         self.provide_contracts(stage)
         for n, part in enumerate(parts):
@@ -1390,7 +1559,7 @@ class AddGenerator(Generator):
             if (self.root / part.file).is_file():
                 problem = self.test_problem(part)
                 if not problem:
-                    self.say(f"      judge: {part.name} … test is there, fails as it should")
+                    self.say(f"      judge: {part.name} … test is there, {self.fails(part)}")
                     continue
             self.write_test(part, stage, problem, left)
         self.opened = [f"{self.module.path}/"]
@@ -1442,12 +1611,15 @@ class AddGenerator(Generator):
             self.take_test(res, part, stage)
             problem = self.test_problem(part)
             if not problem:
-                self.say(f"      judge: {part.name} … test written, fails as it should")
+                self.say(f"      judge: {part.name} … test written, {self.fails(part)}")
                 return
-            self.say(f"      judge: {part.name} … not good yet: {problem.splitlines()[0][:200]}")
+            self.say(f"      judge: {part.name} … not good yet: {in_short(problem)}")
         self.drop_test(part.file, problem)
         if part.live:
-            self.no_live(f"{problem.splitlines()[0]} (the feature has its own test, which counts)")
+            self.no_live(f"{in_short(problem)} (the feature has its own test, which counts)")
+
+    def fails(self, part: TestPart) -> str:
+        return f"fails as it should ({self.red_by[part.file]})"
 
     def take_test(self, res: dict[str, Any], part: TestPart, stage: Stage) -> None:
         """Of all that the worker changed its one file, and nothing else."""
@@ -1489,10 +1661,17 @@ class AddGenerator(Generator):
         if found:
             return f"{part.file} breaks the rules:\n" + "\n".join(f"- {x}" for x in found)
         (r,) = self.checks([Check(part.name, self.one_test(part.file), _ONE_TEST_S)])
+        output = self.clean(r.output)
         if r.status not in ("pass", "fail"):
-            return f"`{r.command}`: {r.status}\n{r.output[-1500:]}"
-        why = run_problem(r.output, *count_tests(r.output))
-        return f"{part.file}: {why}\n{r.output[-2500:]}" if why else ""
+            return f"`{r.command}`: {r.status}\n{output[-1500:]}"
+        if self.kit and self.kit.django:
+            said = own_database(output) or database_problem(output)
+            if said:  # the smoke test had it: this is the test's own doing, or bad luck
+                return f"{part.file}: the test database did not answer this test: {said}"
+        package = self.kit.package if self.kit else ""
+        why = run_problem(r.output, *count_tests(r.output), package)
+        self.red_by[part.file] = how_it_fails(r.output, package)
+        return f"{part.file}: {why}\n{output[-2500:]}" if why else ""
 
     def one_test(self, name: str) -> str:
         return f"{self.place.acceptance.command} ONLY={name}"
@@ -1502,7 +1681,11 @@ class AddGenerator(Generator):
         names = Names()
         if name.endswith(".py"):
             others = [x.path for x in self.map.services if x.path != "."]
-            names = importable(self.root, self.module.path, others)
+            django, app = (self.kit.django, self.kit.package) if self.kit else ("", "")
+            others = [x for x in others if x != django]
+            names = importable(
+                self.root, self.module.path, others, django=django, package=app if django else ""
+            )
             if self.kit is None:  # helpers beside the tests
                 beside = importable(self.root, self.place.tests).own
                 names = replace(names, own=names.own | beside, foreign=names.foreign - beside)
@@ -1511,7 +1694,7 @@ class AddGenerator(Generator):
 
     def drop_test(self, name: str, problem: str) -> None:
         """Take a file of the judge out, and keep it beside the state of the run."""
-        self.dropped[name] = problem
+        self.dropped[name] = problem = self.clean(problem)
         p = self.root / name
         where = ""
         if p.is_file() and not p.is_symlink():
@@ -1521,7 +1704,7 @@ class AddGenerator(Generator):
             where = f" (kept as {kept})"
         p.unlink(missing_ok=True)
         self.notices.append(f"dropped{where}: {_end_of(problem[:1000])}")
-        self.say(f"      judge: {name} is dropped")
+        self.say(f"      judge: {name} is dropped: {in_short(problem)}")
 
     def tests_missing(self) -> list[str]:
         """The features whose test file is not there, with a kit. The live test is more
@@ -1762,6 +1945,10 @@ class AddGenerator(Generator):
             listed = "\n".join(
                 f"- {p.id}, {p.service}, {', '.join(p.files)}: {p.change} ({p.reason})" for p in yes
             )
+            if done := _state(self.root).get("registered"):
+                listed += (
+                    f"\nOf these, the line in INSTALLED_APPS of {done['file']} is there already."
+                )
             out.append(f"Approved changes to what exists, these and no other:\n{listed}")
         if no:
             listed = "\n".join(f"- {p.change}. Without it: {p.without or p.reason}" for p in no)
@@ -1924,6 +2111,9 @@ When the file is written and its tests fail because the feature is missing, stop
 
     def facts(self) -> str:
         found = super().facts()
+        home = self.kit.django if self.kit else ""
+        if home and home != self.module.path:  # what the app is written into
+            found += "\n" + "\n".join(f"- {r}" for r in Facts(self.root).folder(home))
         used = [s for s in self.map.services if s.id in self.module.services[0].depends_on]
         more = [
             f"- {s.id} is in {s.path}/ ({s.stack})"
@@ -1975,10 +2165,10 @@ must the project's own checks.{self.unit_text()}
 
     def unit_text(self) -> str:
         """Where the unit tests go when llm-gate wrote the makefile."""
-        m, p = self.module, self.place
+        p = self.place
         if not self.own_makefile():
             return ""
-        kit = self.kit or kit_for(self.root, m.path, m.id, m.kind, self.address_key())
+        kit = self.kit or self.fitting()
         where = f" The unit tests go into {kit.unit}." if kit else ""
         return (
             f"{where} `{p.smoke.command}` only loads the module: that it starts and answers is "

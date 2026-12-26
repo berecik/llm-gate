@@ -494,7 +494,7 @@ def inspect_project(root: Path) -> ProjectMap:
         ports=_ports(files, compose),
         make_targets=list(dict.fromkeys(_MAKE_TARGET.findall(files.text("Makefile")))),
         compose=list(compose),
-        checks=[c.command for c in checks],
+        checks=[c.shown for c in checks],
         checks_source=source,
         auth=list(dict.fromkeys(auth)),
         cors=files.grep(backends, _CORS),

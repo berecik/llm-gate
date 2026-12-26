@@ -31,7 +31,14 @@ from test_new_project import (
 from llm_gate.agent.generate import Generator, NewConfig, docs_problems, repair_mode, stages_done
 from llm_gate.agent.setup_run import SetupConfig
 from llm_gate.agent.supervisor import Verdict
-from llm_gate.agent.testguard import failing_tests, used_by, verdicts, weakened, wrong_tests
+from llm_gate.agent.testguard import (
+    failing_tests,
+    read_tests,
+    used_by,
+    verdicts,
+    weakened,
+    wrong_tests,
+)
 from llm_gate.agent.workspace import WorkspaceError
 
 DISPUTE = "You are the judge, not the builder"
@@ -488,3 +495,16 @@ def test_docs_may_say_that_a_target_does_not_exist(tmp_path: Path) -> None:
     assert docs_problems(tmp_path) == []
     (tmp_path / "AGENTS.md").write_text(README + "There is no `make test`. Use `make unit`.\n")
     assert docs_problems(tmp_path) == ["AGENTS.md names make targets that do not exist: unit"]
+
+
+def test_a_syntax_error_is_an_answer_and_no_crash() -> None:
+    good, broken = "def test_a():\n    assert x\n", "def test_a(:\n"
+    with pytest.raises(ValueError, match="line 1"):
+        read_tests("t.py", broken)
+    for pair in ((good, broken), (broken, good)):
+        assert "cannot be read" in weakened("t.py", *pair, {"test_a"}).problems[0]
+    files = {"a/t.py": broken, "a/u.py": good}
+    assert failing_tests("FAILED a/t.py::test_a\nFAILED a/u.py::test_a", files) == {
+        ("a/u.py", "test_a"): True
+    }
+    assert used_by(files, ["a/t.py"]) == {"a/t.py"}

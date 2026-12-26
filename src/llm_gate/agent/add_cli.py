@@ -18,7 +18,7 @@ from typing import Any, TextIO
 
 import yaml
 
-from llm_gate.agent import owned, plainyaml
+from llm_gate.agent import djangoapp, owned, plainyaml
 from llm_gate.agent import recipes as rec
 from llm_gate.agent.addmodule import AddGenerator, apply_branch, branch_worktree, kept_runs
 from llm_gate.agent.cascade import CASCADE_EXIT, LocalWorker, classify_project, cloud_allowed
@@ -38,7 +38,10 @@ from llm_gate.agent.ladder import LadderConfig, check_branch
 from llm_gate.agent.modulespec import (
     ModuleSpec,
     Patch,
+    app_of,
+    django_problems,
     generator_problems,
+    link_in,
     module_problems,
     parse_module,
     spec_file,
@@ -62,6 +65,7 @@ from llm_gate.agent.toolchain import missing_toolchain
 from llm_gate.agent.topics import INTERVIEWS
 from llm_gate.agent.webtext import neutralise, one_line, visible
 from llm_gate.agent.workspace import STATUS, WorkspaceError, find_root, git, is_repo
+from llm_gate.knowledge.secrets import redact
 
 HELP = "yes | edit | talk | quit"
 
@@ -86,7 +90,9 @@ Answer every time with ONE JSON object and nothing else:
 Keys of "spec":
 - "summary": what the module is for, in a few sentences
 - "module": {{"id": "mobile", "path": "folder beside its siblings, or empty: llm-gate proposes \
-one", "kind": "backend | web | mobile | worker | cli | library", "stack": "language, framework, \
+one", "inside": "only for an app of an existing Django project: the id of that service; the \
+folder is then in the service's, no setup command is needed for the empty app, and one patch \
+with \"installs_app\" adds it to INSTALLED_APPS", "kind": "backend | web | mobile | worker | cli | library", "stack": "language, framework, \
 storage, test tool", "role": "what it does", "depends_on": ["ids of existing services it \
 calls"], "port": a free port, only for something that listens}}
 - "features": [{{"id": "f1", "text": "…", "acceptance": ["what one can see from outside when it \
@@ -100,7 +106,10 @@ you read in its code
 - "env": [{{"name": "KEY", "public": false, "why": "…", "example": "only for a public key"}}]. New \
 environment keys. In a web or mobile client only public values exist: never a secret
 - "patches": [{{"id": "p1", "service": "api", "files": ["api/app/main.py"], "change": "…", \
-"reason": "why the module needs it", "without": "what does not work when it is refused"}}]. Each \
+"reason": "why the module needs it", "without": "what does not work when it is refused", "installs_app": \
+false}}]. "installs_app": true only for an app of an existing Django project, on the ONE patch that \
+adds it to INSTALLED_APPS; "files" is then exactly that settings file. llm-gate writes that line \
+itself. Every other change to the settings is another patch. Each \
 change to what EXISTS that the module needs: an allowed CORS origin, a missing endpoint, the \
 address a server listens on, a compose entry. Look in the code whether it is needed. The person \
 decides on each one. List a patch ONLY when a file of an existing service must change for the \
@@ -209,6 +218,21 @@ def parser() -> ResultParser:
     return p
 
 
+def _still_said(words: Sequence[Patch], same_folder: bool) -> list[Patch]:
+    """The words that still hold. That of a patch with ``installs_app`` was given for an app
+    in one folder: in another it has another name."""
+    return [w for w in words if same_folder or not w.installs_app]
+
+
+def _again(args: argparse.Namespace, branch: str) -> str:
+    """The command that goes on. The rules of ``--allow`` are kept nowhere, so they are in it;
+    one that looks like it holds a secret is left for the person to add."""
+    said = [f" --allow {shlex.quote(r)}" for r in args.allow if redact(r) == r]
+    lost = "" if len(said) == len(args.allow) else "  # and the --allow with a secret in it"
+    head = f"llm-gate add {shlex.quote(str(args.dir))} --resume --branch {shlex.quote(branch)}"
+    return head + "".join(said) + lost
+
+
 def _indented(text: str) -> str:
     """Text of a model with every line but the first behind the margin."""
     return "\n".join(visible(text).splitlines()).replace("\n", "\n      ")
@@ -232,6 +256,7 @@ class AddCommand(NewCommand):
         self.given_before: list[dict[str, Any]] = []
         self.names: list[str] = []
         self.notes: list[str] = []
+        self.running: AddGenerator | None = None
         self.dry = a.spec_only or a.plan_only
         for rule in a.allow:
             parse_rule(rule)
@@ -362,6 +387,8 @@ class AddCommand(NewCommand):
         assert isinstance(spec, ModuleSpec)
         out = module_problems(spec, self.map, self.names)
         folder = self.root / spec.path
+        if spec.services and (link := link_in(self.root, spec.path)):
+            out.append(f"module.path: {spec.path} goes through a link ({link})")
         there = folder.exists() and not (folder.is_dir() and not any(folder.iterdir()))
         if spec.services and there and not any(x.startswith("module.path") for x in out):
             out.append(f"module.path: {spec.path} is there already (git ignores what is in it)")
@@ -479,7 +506,7 @@ class AddCommand(NewCommand):
             "shared": shared,
             "patches": [
                 {"id": p.id, "service": p.service, "files": p.files, "change": p.change}
-                | {"reason": p.reason, "without": p.without}
+                | {"reason": p.reason, "without": p.without, "installs_app": p.installs_app}
                 | {"status": "approved" if p.approved else "refused"}
                 for p in spec.patches
             ],
@@ -629,7 +656,10 @@ class AddCommand(NewCommand):
         # A generator may write in the module's folder as well: another one, another question.
         kept = [g for g in spec.generators if g.approved and new.path == spec.path]
         return self.decide_generators(
-            self.decide_patches(new, [p for p in spec.patches if p.approved]), kept
+            self.decide_patches(
+                new, _still_said([p for p in spec.patches if p.approved], spec.path == new.path)
+            ),
+            kept,
         )
 
     def decide_patches(self, spec: ModuleSpec, before: Sequence[Patch] = ()) -> ModuleSpec:
@@ -652,12 +682,30 @@ class AddCommand(NewCommand):
             self.term.say(f"  files: {one_line(', '.join(p.files), 2000)}")
             self.term.say(f"  why: {_indented(p.reason)}")
             self.term.say(f"  without it: {_indented(p.without) or 'not said'}")
+            if p.installs_app:
+                self.term.say(f"  {self.installs(spec, p)}")
             if not yes and old is None and self.interactive:
                 word = self.term.choose("  May it be made? [yes | no] > ").lower()
                 yes = word in ("y", "yes")
             self.term.say(f"  {'approved' if yes else 'refused'}")
             out.append(replace(p, approved=yes))
         return replace(spec, patches=out)
+
+    def installs(self, spec: ModuleSpec, p: Patch) -> str:
+        """What llm-gate itself will do when this patch is approved."""
+        name, app = p.files[0], app_of(spec, self.names)[1]
+        try:
+            why = djangoapp.why_not((self.root / name).read_bytes(), app)
+        except OSError:
+            why = "it cannot be read"
+        if why:
+            return (
+                f"llm-gate cannot safely add {app!r} to INSTALLED_APPS in {name} by itself ({why}): "
+                "the builders do that, after the tests are written"
+            )
+        return (
+            f'llm-gate itself adds "{app}" to INSTALLED_APPS in {name} before the tests are written'
+        )
 
     def decide_generators(
         self, spec: ModuleSpec, before: Sequence[owned.TreeGenerator] = ()
@@ -735,10 +783,17 @@ class AddCommand(NewCommand):
         # Whole patches: the same id may be another change by now.
         rows = [r for r in state.get("patches") or [] if isinstance(r, dict)]
         words = [Patch(**r) for r in rows]
+        if gaps := django_problems(spec, self.names):  # it may have been edited
+            raise Usage("the specification cannot be used: " + "; ".join(gaps))
         if spec.patches:
-            spec = self.decide_patches(spec, words)
+            spec = self.decide_patches(spec, _still_said(words, state.get("path") == spec.path))
         yes = [replace(p, approved=True) for p in spec.patches if p.approved]
-        if "build" in done and (gone := [w.id for w in words if w.approved and w not in yes]):
+        # The judge makes one line of a patch already (AddGenerator.install_app).
+        made = (state.get("registered") or {}).get("patch") if "judge" in done else None
+        gone = [
+            w.id for w in words if w.approved and w not in yes and ("build" in done or made == w.id)
+        ]
+        if gone:
             raise Usage(
                 f"the approved patch {', '.join(gone)} was changed or taken away after the stage "
                 "that made it: put it back in the specification, or start again without --resume"
@@ -762,7 +817,7 @@ class AddCommand(NewCommand):
     def build(
         self, spec: ModuleSpec, approved: list[str], branch: str, *, resume: bool = False
     ) -> GenerateResult:
-        res = AddGenerator(
+        self.running = AddGenerator(
             self.root,
             spec,
             self.cfg,
@@ -781,7 +836,8 @@ class AddCommand(NewCommand):
             allow=tuple(self.args.allow),
             resume=resume,
             **(self.generator or {}),
-        ).run()
+        )
+        res = self.running.run()
         res.data["notices"] = [*self.notes, *res.data["notices"]]
         if self.args.apply and res.status in ("ok", "unreviewed"):
             why = apply_branch(self.root, branch)
@@ -789,6 +845,10 @@ class AddCommand(NewCommand):
             if why:
                 res.data["notices"].append(f"not applied: {why}")
         return res
+
+    def noticed(self) -> list[str]:
+        """What is known when the run is stopped."""
+        return [*self.notes, *(self.running.noticed() if self.running else [])]
 
 
 def summary(r: dict[str, Any], say: Callable[[str], None]) -> None:
@@ -852,8 +912,10 @@ def main(
     quiet = args.output == "json" or args.spec_only or args.plan_only
     term = Terminal(sys.stderr if quiet else out, reader)
 
-    def failed(message: str, reason: str = "usage") -> int:
-        return _usage(message, args.output, out, reason, kind="add")
+    command: AddCommand | None = None
+
+    def failed(message: str, reason: str = "usage", **more: Any) -> int:
+        return _usage(message, args.output, out, reason, kind="add", more=more)
 
     headless = args.prompt is not None or args.spec is not None
     interactive = not headless and (reader is not input or sys.stdin.isatty())
@@ -882,7 +944,8 @@ def main(
     except KeyboardInterrupt as exc:
         term.say("\ninterrupted; if a branch was begun, go on with --resume")
         if args.output == "json":
-            failed(str(exc) or "stopped by a signal", "interrupted")
+            said = command.noticed() if command else []
+            failed(str(exc) or "stopped by a signal", "interrupted", notices=said)
         return 130
     if isinstance(got, (ModuleSpec, Plan)):
         data = got.as_dict() if isinstance(got, ModuleSpec) else got.data
@@ -891,9 +954,8 @@ def main(
         else:
             out.write(got.to_yaml() if isinstance(got, ModuleSpec) else plan_text(data))
         return 0
-    where, name = shlex.quote(str(args.dir)), shlex.quote(got.data["branch"]["name"])
     again = got.data["error"] and got.data["branch"]["worktree"]
-    got.data["resume"] = f"llm-gate add {where} --resume --branch {name}" if again else ""
+    got.data["resume"] = _again(args, got.data["branch"]["name"]) if again else ""
     if args.output == "json":
         out.write(json.dumps(got.data, ensure_ascii=False, indent=2) + "\n")
     else:

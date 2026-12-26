@@ -1356,7 +1356,7 @@ class _Run:
                 "task": self.job[:200],
                 "project": str(self.project),
                 "privacy": self.privacy[0],
-                "checks": [c.command for c in self.checks],
+                "checks": [c.shown for c in self.checks],
                 "checks_source": self.checks_source,
                 "local_only": self.ladder.local_only,
             }
@@ -1461,8 +1461,10 @@ class _Run:
         again: list[str] = []
         while True:
             try:  # checks that a task added count too
-                known = {c.command for c in self.checks}
-                self.checks += [c for c in discover(self.wt.path)[0] if c.command not in known]
+                known = {(c.command, c.cwd) for c in self.checks}
+                self.checks += [
+                    c for c in discover(self.wt.path)[0] if (c.command, c.cwd) not in known
+                ]
             except ChecksError as exc:
                 self.final_checks = "unknown"
                 return "failed", "the checks cannot be read", str(exc), None
