@@ -20,10 +20,11 @@ import os
 import re
 import stat
 import subprocess
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath
 
+from llm_gate.agent import searches
 from llm_gate.agent.gitrun import run_git
 from llm_gate.knowledge.secrets import is_forbidden
 
@@ -468,6 +469,129 @@ def published(at: Path, commits: Sequence[str]) -> bool:
     return own is None or own != new
 
 
+#: git commands that show nothing of what is in a commit: they change files only, or tell
+#: names and settings. Every other one is looked at.
+NO_HISTORY = frozenset(
+    ["", "merge-base", "describe", "name-rev", "remote", "config", "version", "help"]
+    + ["ls-files", "check-ignore", "check-attr", "count-objects", "add", "mv", "rm", "init"]
+    + ["status", "clean", "commit", "push", "fetch"]
+)
+#: Options with which git takes commits that no word names.
+_ALL_REFS = re.compile(
+    r"--(?:all|branches|remotes|tags|glob|reflog|walk-reflogs|alternate-refs|bisect|stdin"
+    r"|batch(?:-check|-command|-all-objects)?)(?:=.*)?"
+)
+#: They list the objects or the commits of all branches.
+_LISTS_ALL = frozenset({"for-each-ref", "show-ref", "show-branch", "fsck", "reflog"})
+#: Options of ``git log`` and its like whose value is the next word, and no commit.
+_TEXT_VALUES = frozenset(
+    ["-S", "-G", "--grep", "--author", "--committer", "--grep-reflog", "--since", "--until"]
+    + ["--after", "--before", "--date"]
+)
+_STASH = frozenset({"list", "show", "apply", "pop", "branch"})
+_LOGS = frozenset(
+    ["log", "show", "diff", "shortlog", "whatchanged", "rev-list", "diff-tree", "diff-index"]
+)
+#: A field of ``--format`` that tells more than names and dates.
+_TELLS_MORE = re.compile(
+    r"%\((?!(?:refname|HEAD|objecttype|creatordate|upstream|align|end|color|if|then|else)[:)=])"
+)
+
+
+def other_history(at: Path, argv: Sequence[str], unknown: Collection[str] = ()) -> str:
+    """What in this git command, run in ``at``, shows work that did not lead to ``HEAD``:
+    another branch, a stash, an earlier state; ``""`` = nothing. Commits that ``HEAD``
+    contains are its own, whatever names them. ``unknown``: words that are known only when
+    the shell runs."""
+    sub, args = argv[1] if len(argv) > 1 else "", list(argv[2:])
+    if sub in unknown:
+        return f"git {sub}"
+    if sub in _LISTS_ALL or (sub == "stash" and args[:1] and args[0] in _STASH):
+        return f"git {' '.join(argv[1:3])}" if sub == "stash" else f"git {sub}"
+    if sub in ("branch", "tag"):
+        for a in args:
+            if _TELLS_MORE.search(a):
+                return f"{a} (only names and dates)"
+            if sub == "tag" and re.match(r"-[afilsv]*n", a):
+                return "git tag -n"
+        return ""
+    if sub in NO_HISTORY or sub == "stash":
+        return ""
+    options, names = _revisions(sub, args)
+    for o in options:
+        if _ALL_REFS.fullmatch(o) or (o == "-g" and sub != "grep"):
+            return o
+        if sub == "cat-file" and o.startswith("--b"):  # --batch…, shortened or not
+            return o
+        if o in unknown and (sub == "restore" or re.match(r"-[$`]|--[^=]*[$`]", o)):
+            return o
+    for name in names:
+        if name in unknown:
+            return f"{name} is not known before the shell runs"
+        if bad := _not_in_head(at, "@{-1}" if name == "-" else name):
+            return bad
+    return ""
+
+
+def _revisions(sub: str, args: Sequence[str]) -> tuple[list[str], list[str]]:
+    """The options of a git command, and the words that it may read as commits."""
+    if sub == "grep":
+        plain, options = searches.grep_words(args)
+        return options, plain
+    options, names, i = [], list[str](), 0
+    while i < len(args) and args[i] != "--":
+        a = args[i]
+        i += 1
+        if not a.startswith("-") or a == "-":
+            names.append(a)
+            continue
+        options.append(a)
+        if sub == "restore":
+            # `--source=REV`, `-sREV`, `-WsREV`; after a space it is a word of its own.
+            value = a.partition("=")[2] if a[:2] == "--" else a[1:].partition("s")[2]
+            names += [value] if value else []
+        elif sub in _LOGS and a in _TEXT_VALUES:
+            i += 1
+    return options, names
+
+
+def _not_in_head(at: Path, word: str) -> str:
+    """The name in ``word`` (``A..B``, ``^A``, ``A:PATH``) of a commit that ``HEAD`` does
+    not contain, or of a tree or a file that is not in it now; ``""`` = none."""
+    names = [word, *re.split(r"\.{2,3}", word)]
+    names += [x for n in names if ":" in n[1:] for x in (n[: n.find(":", 1)], n[: n.rfind(":")])]
+    # `A^{tree}` and `A^@` are no commits, and show what is in one.
+    names += [re.sub(r"(?:\^(?:@|!|-\d*|\{[^{}]*\}))+\Z", "", n) for n in names]
+    for n in dict.fromkeys(names):
+        rev = n.lstrip("^")
+        if not rev or rev.startswith("-"):
+            continue
+        tries = [rev]
+        if re.fullmatch(r"[0-9a-fA-F]{4,}", rev):  # a short id may be one of several things
+            tries += [f"{rev}^{{commit}}", f"{rev}^{{tree}}"]
+        for t in tries:
+            sha = (_ask_git(at, ["rev-parse", "-q", "--verify", t]) or "").strip()
+            if not sha:
+                continue
+            if is_commit(at, sha):
+                if _ask_git(at, ["merge-base", "--is-ancestor", sha, "HEAD"]) is None:
+                    return rev
+            # Of `A:PATH` and `A^{tree}` the A is looked at by itself; `:PATH` is the index.
+            elif not re.search(r"[:^]", rev) and not _in_tree_of_head(at, sha):
+                return rev
+    return ""
+
+
+def _in_tree_of_head(at: Path, sha: str) -> bool:
+    """Is this the id of a file or folder of the current commit? (From an older one it is not
+    told: reading all of a long history for one word costs too much.)"""
+    top = _ask_git(at, ["rev-parse", "HEAD^{tree}"]) or ""
+    said = _ask_git(at, ["ls-tree", "-r", "-t", "-z", "--full-tree", "HEAD"]) or ""
+    return sha == top.strip() or any(
+        row.partition("\t")[0].endswith(f" {sha}") for row in said.split("\0")
+    )
+
+
 def is_commit(at: Path, name: str) -> bool:
     """Is it a commit, or a tag of one? A tag can also be given to a file."""
     if name.startswith("-"):
@@ -732,6 +856,7 @@ __all__ = [
     "is_commit",
     "is_tracked",
     "moves_refs",
+    "other_history",
     "published",
     "read_write",
     "shares_refs",

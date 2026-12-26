@@ -645,6 +645,7 @@ class LocalWorker:
             resume=resume,
             links=self.links,
             returns_diff=True,
+            own_history=True,
             memory="worker" if self.memory else "off",
             private_notes=self._keeps_private(s),
             idle_steps=self.idle_steps,
@@ -1780,10 +1781,17 @@ def apply_diff(project: Path, diff: str, *, reverse: bool = False) -> str:
     if all(line.startswith(MASKED) for line in whole.splitlines()):
         # Its text, without the patch: git would call it no patch at all.
         return "the diff only names secret-looking files; their content is left out of it"
-    if not reverse and (name := stub_added(whole)):
+
+    def now(name: str) -> str:
+        p = project / name
+        inside = p.resolve().is_relative_to(project.resolve())
+        return p.read_text("utf-8", "replace") if inside and p.is_file() else ""
+
+    if not reverse and (name := stub_added(whole, now)):
         return (
             f"{name} would get a placeholder of the agent's own (of its compacted conversation or "
-            "of a shortened output) instead of the text; nothing was applied"
+            "of a shortened output), or the mark of a redaction, instead of the text; nothing was "
+            "applied"
         )
     args = ["apply", "--whitespace=nowarn", *(["-R"] if reverse else []), "-"]
     r = run_git(project, args, stdin=whole.encode("utf-8"))

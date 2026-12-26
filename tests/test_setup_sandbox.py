@@ -1,0 +1,278 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""What a setup command reaches besides the project: the sockets of local database servers,
+what cargo installed; and how its paths are read. The profile for macOS is looked at as
+text only: nothing here runs on a Mac."""
+
+from __future__ import annotations
+
+import re
+import shutil
+import socket
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+from test_cascade import _env  # noqa: F401 — an autouse fixture
+
+from llm_gate.agent import setup_macos as mac
+from llm_gate.agent import setup_run as sr
+from llm_gate.agent.settings import agent_config
+from llm_gate.agent.spec import SetupStep
+from llm_gate.eval import sandbox
+
+BASE: dict[str, Any] = agent_config()["permissions"]
+needs_bwrap = pytest.mark.skipif(not sandbox.available(), reason="bubblewrap is not installed")
+
+
+# -- database sockets --------------------------------------------------------------------------
+
+
+def test_the_macos_profile_opens_the_sockets_of_databases_only_when_told() -> None:
+    plain = mac.profile(0, 0)
+    assert "PGSQL" not in plain and "mysql" not in plain and "network-outbound" in plain
+    text = mac.profile(0, 0, databases=True)
+    rules = [ln for ln in text.splitlines() if "PGSQL" in ln or "mysql" in ln]
+    assert len(rules) == 3 and all(r.startswith("(allow network-outbound (") for r in rules)
+    patterns = [re.compile(p) for r in rules for p in re.findall(r'\(regex #"([^"]+)"\)', r)]
+
+    def opened(path: str) -> bool:
+        return any(p.search(path) for p in patterns) or f'(literal "{path}")' in "".join(rules)
+
+    for path in (
+        "/tmp/.s.PGSQL.5432",
+        "/private/tmp/.s.PGSQL.5433",
+        "/var/run/postgresql/.s.PGSQL.5432",
+        "/private/var/run/postgresql/.s.PGSQL.5432",
+        "/tmp/mysql.sock",
+        "/private/tmp/mysql.sock",
+    ):
+        assert opened(path), path
+    for path in (
+        "/var/run/docker.sock",
+        "/tmp/x.PGSQL.5432",
+        "/tmp/.s.PGSQL.5432/x",
+        "/tmp/.s.PGSQL.5432.lock",
+        "/tmp/a/.s.PGSQL.5432",
+        "/Users/u/tmp/.s.PGSQL.5432",
+    ):
+        assert not opened(path), path
+    # Nothing there can be read or written as a file.
+    assert not any("PGSQL" in ln and "file-" in ln for ln in text.splitlines())
+    offline = mac.profile(0, 0, network=False, databases=True)
+    assert "PGSQL" not in offline and "mysql" not in offline and "network" not in offline
+
+
+@pytest.fixture
+def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Two sockets in a folder that stands for ``/tmp``: a database's, and another one."""
+    monkeypatch.chdir(tmp_path)  # the name of a socket is short
+    folder = tmp_path / "sockets"
+    folder.mkdir()
+    held = []
+    for name in (".s.PGSQL.5432", "engine.sock"):
+        s = socket.socket(socket.AF_UNIX)
+        s.bind(f"sockets/{name}")
+        s.listen()
+        held.append(s)
+    (folder / ".s.PGSQL.5433").symlink_to(folder / "engine.sock")
+    (folder / ".s.PGSQL.5434").write_text("no socket")
+    monkeypatch.setattr(sr, "DATABASE_SOCKETS", ((str(folder), r"\.s\.PGSQL\.[0-9]+"),))
+    yield folder
+    for s in held:
+        s.close()
+
+
+ON = sr.SetupConfig(database_sockets=True)
+
+
+def test_the_setting_is_off_by_default() -> None:
+    shipped = agent_config()["new"]["setup"]
+    assert shipped["database_sockets"] is False
+    assert sr.SetupConfig.from_config(shipped).database_sockets is False
+    assert sr.SetupConfig.from_config({"database_sockets": True}).database_sockets is True
+    assert sr.SetupConfig.from_config({"database_sockets": "no"}).database_sockets is False
+
+
+def test_bubblewrap_binds_them_only_when_told(server: Path, tmp_path: Path) -> None:
+    root = tmp_path / "p"
+    root.mkdir()
+    assert sr.database_sockets() == [server / ".s.PGSQL.5432"]  # no link, no plain file
+    on = sr.sandbox_argv(root, root, "true", ON)
+    at = on.index(str(server / ".s.PGSQL.5432"))
+    assert on[at - 1] == "--ro-bind-try" and not any("engine.sock" in a for a in on)
+    for off in (
+        sr.sandbox_argv(root, root, "true", sr.SetupConfig()),
+        sr.sandbox_argv(root, root, "true", ON, network=False),
+        sr.sandbox_argv(root, root, "true", ON, after_agents=True),  # code that agents wrote
+    ):
+        assert not any("PGSQL" in a for a in off)
+
+
+@needs_bwrap
+def test_a_command_connects_to_the_database_alone(server: Path, tmp_path: Path) -> None:
+    root = tmp_path / "p"
+    root.mkdir()
+    (root / "c.py").write_text(
+        "import os, socket, sys\n"
+        "os.chdir(sys.argv[1])\n"
+        "print(sorted(os.listdir('.')))\n"
+        "socket.socket(socket.AF_UNIX).connect('.s.PGSQL.5432')\n"
+        "print('connected')\n"
+    )
+    step = SetupStep(f"python3 c.py {server}")
+    r = sr.run_step(step, root, ON, time.monotonic() + 60)
+    if r.status != "ok" and "namespace" in r.output:
+        pytest.skip("no user namespaces here")
+    assert r.output.splitlines() == ["['.s.PGSQL.5432']", "connected"]
+    for cfg, more in (
+        (sr.SetupConfig(), {}),
+        (ON, {"network": False}),
+        (ON, {"after_agents": True}),
+    ):
+        r = sr.run_step(step, root, cfg, time.monotonic() + 60, **more)
+        assert r.status == "failed" and "connected" not in r.output
+
+
+@needs_bwrap
+def test_a_refused_socket_of_a_database_gets_a_hint(tmp_path: Path) -> None:
+    says = "echo 'socket \"/tmp/.s.PGSQL.5432\" failed: No such file or directory'; false"
+    step, end = SetupStep(says), time.monotonic() + 60
+    r = sr.run_step(step, tmp_path, sr.SetupConfig(), end)
+    if "namespace" in r.output:
+        pytest.skip("no user namespaces here")
+    assert "PGHOST=localhost" in r.output and "new.setup.database_sockets" in r.output
+    r = sr.run_step(step, tmp_path, sr.SetupConfig(), end, after_agents=True)
+    assert "PGHOST=localhost" in r.output and "database_sockets" not in r.output
+    r = sr.run_step(SetupStep("echo no such file; false"), tmp_path, sr.SetupConfig(), end)
+    assert "PGHOST" not in r.output
+
+
+# -- what cargo installed ----------------------------------------------------------------------
+
+
+@pytest.fixture
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    h = tmp_path / "home"
+    (h / ".cargo" / "bin").mkdir(parents=True)
+    (h / ".cargo" / "credentials.toml").write_text("x")
+    tool = h / ".cargo" / "bin" / "wasm-pack"
+    tool.write_text("#!/bin/sh\necho packed\n")
+    tool.chmod(0o755)
+    (h / ".rustup" / "toolchains").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(h))
+    monkeypatch.setattr(sr, "SANDBOX_PATH", (str(tmp_path / "system"),))  # without a cargo
+    return h
+
+
+def test_cargos_programs_are_there_with_cargo(home: Path, tmp_path: Path) -> None:
+    bin_, step = home / ".cargo" / "bin", [SetupStep("wasm-pack build")]
+    assert sr.SetupConfig().dirs() == [] and str(bin_) not in sr.SetupConfig().path()
+    assert sr.missing_programs(step, sr.SetupConfig()) == ["wasm-pack"]
+    cfg = sr.SetupConfig(tool_dirs=["~/.rustup"])
+    assert cfg.dirs() == [home / ".rustup", bin_]  # not ~/.cargo, which has a token in it
+    assert cfg.path().split(":")[-1] == str(bin_) and sr.missing_programs(step, cfg) == []
+    system = tmp_path / "system"
+    system.mkdir()
+    (system / "cargo").write_text("#!/bin/sh\n")
+    (system / "cargo").chmod(0o755)
+    assert sr.SetupConfig().dirs() == [bin_]
+    shutil.rmtree(bin_)
+    assert sr.SetupConfig().dirs() == []
+    (home / "other").mkdir()
+    bin_.symlink_to(home / "other")  # no other folder of the home gets in this way
+    assert cfg.dirs() == [home / ".rustup"]
+
+
+def test_cargos_folder_is_only_read(home: Path, tmp_path: Path) -> None:
+    root = tmp_path / "p"
+    root.mkdir()
+    argv = sr.sandbox_argv(root, root, "true", sr.SetupConfig(tool_dirs=["~/.rustup"]))
+    bin_ = str(home / ".cargo" / "bin")
+    assert argv[argv.index(bin_) - 1] == "--ro-bind"
+    assert str(home / ".cargo") not in argv
+
+
+# -- paths of a command ------------------------------------------------------------------------
+
+
+def _refusal(command: str, root: Path, cwd: str = ".") -> str:
+    return sr.refusal(command, root, BASE, root / "none.yaml", cwd)
+
+
+def test_paths_are_read_from_the_folder_of_the_command(tmp_path: Path) -> None:
+    root = tmp_path / "p"
+    (root / "web").mkdir(parents=True)
+    (root / "wasm-node").mkdir()
+    copy = "cp -R ../wasm-node node_modules/wasm"
+    assert _refusal(copy, root, "web") == ""
+    assert "outside the project" in _refusal(copy, root)
+    assert "outside the project" in _refusal("cp -R ../../x y", root, "web")
+    assert "outside the project" in _refusal("cp x ../../y", root, "web")
+    assert "outside the project" in _refusal("cat ../../x", root, "web")
+    assert _refusal("ls", root, "..") == "cwd is outside the project"
+    (root / "away").symlink_to(tmp_path)
+    assert _refusal("ls", root, "away") == "cwd is outside the project"
+
+
+def test_a_step_is_checked_in_its_own_folder(tmp_path: Path) -> None:
+    root = tmp_path / "p"
+    (root / "wasm").mkdir(parents=True)
+    (root / "wasm" / "a.txt").write_text("a\n")
+    (root / "web").mkdir()
+    step = SetupStep("cp ../wasm/a.txt b.txt", "web")
+    out = sr.run_setup(
+        [step],
+        root,
+        sr.SetupConfig(sandbox=False),
+        approved=[step.command],
+        base=BASE,
+        user_file=root / "none.yaml",
+        deadline=time.monotonic() + 60,
+    )
+    assert out[0].status == "ok" and (root / "web" / "b.txt").read_text() == "a\n"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "sed -i 's/a/b/' x.txt",
+        "sed -i 's|../old/|../../new/|g; s/x/y/2' x.txt",
+        "sed -i '/etc/d' x.txt",
+        "sed -i '/a/,/b/d' x.txt",
+        "sed -n -e '/^x$/p' -e '5,$d' x.txt",
+        "sed -i '' 's|/../|/|' x.txt",
+        "sed -i.bak -E '/a/ s/(b)/\\1/g' x.txt",
+        "sed --in-place --expression '/b/{s/a/b/;p}' x.txt",
+        "sed -i '/x/a /opt/line' x.txt",
+    ],
+)
+def test_a_sed_script_is_no_path(tmp_path: Path, command: str) -> None:
+    (tmp_path / "x.txt").write_text("a\n")
+    assert _refusal(command, tmp_path) == ""
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "sed -i 's/a/b/' /etc/hosts",
+        "sed 's/a/b/' ../x",
+        "sed -e 's/a/b/' /etc/hosts",
+        "sed -i '' /etc/hosts",
+        "sed '' '/etc/hosts'",
+        "sed -f /etc/script x.txt",
+        "sed --expression='s/a/b/' /etc/hosts",
+        # A script that reads, writes or runs something is looked at as before.
+        "sed '/x/r /etc/passwd' x.txt",
+        "sed '/x/w /etc/x' x.txt",
+        "sed '/x/s/a/b/w /etc/x' x.txt",
+        "sed '/x/e ls' x.txt",
+        "sed '/x/{p;r /etc/passwd\n}' x.txt",
+        # Where a pattern with brackets ends is not certain.
+        "sed '/x/s/[/]/p;s/w /etc/x;/b/p' x.txt",
+        "sed -e '/x/s/[/]/p' -e '/etc/d' x.txt",
+    ],
+)
+def test_the_files_of_sed_are_still_checked(tmp_path: Path, command: str) -> None:
+    (tmp_path / "x.txt").write_text("a\n")
+    assert "outside the project" in _refusal(command, tmp_path)

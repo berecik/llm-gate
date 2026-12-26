@@ -120,6 +120,7 @@ class Options:
     keep_worktree: bool = False
     links: Mapping[str, Path] = field(default_factory=dict)  # Worktree.targets
     returns_diff: bool = False  # cwd is a worktree made for this run (permissions.Policy)
+    own_history: bool = False  # git shows only what led to this worktree (permissions.Policy)
     #: The notes of earlier runs (docs/MEMORY.md): "on" for a run that a person started,
     #: "worker" for one whose answer goes to a program (it gets notes only with
     #: ``memory.workers: recall``, and keeps none).
@@ -190,6 +191,7 @@ def build(
     how: dict[str, Any] = {
         "links": opts.links,
         "returns_diff": opts.returns_diff,
+        "own_history": opts.own_history,
         "project_web": web is not None and web.settings.project_rules,
     }
     try:

@@ -134,8 +134,16 @@ is moved, copied or removed itself; what it leads to stays.
 into a file beside it, which then takes its place. So a hard link to a file elsewhere
 stops being one, and the other file keeps its content. What a call names is looked at
 again when it runs. The answer to a change of a secret-shaped file shows no content.
+`write` ends a text file with a line end when the content has none, and says so; a file
+that was there without one keeps it so, and `edit` changes only what it names.
+`write` and `edit` refuse the mark of a redaction, `[REDACTED]`, in a file that has none, where
+it stands as the value of a name that says secret (after `password =`), as the password
+in an address, or without quotes in code: there it is the copy of a text from which something was
+taken out before the model saw it. A diff that adds it so is not applied either. Between quotes
+or in a page it is a text like any other (`MASK = "[REDACTED]"`).
 `grep` opens only files that `read` may open without asking: a secret-shaped file and a
 link that leaves the project are left out, and the answer counts them and names the first.
+That is no refusal, so a headless run does not end with exit code 3 for it.
 Common misspellings of tool and argument names (`read_file`, `file_path`,
 `old_str`, `str_replace`, `cmd`…) are accepted; arguments sent as a string
 inside a string are unpacked; tool calls that a model writes as
@@ -229,7 +237,9 @@ Built in:
   (`--exclude=.env`, `--glob '!.env'`); a search with none below it runs as before.
   At most 50 000 entries are looked at, more asks. `node_modules`, `site-packages` and
   `.git` below the searched folder are not looked into, nor does `rg` count as reading
-  hidden files unless it is told to (§10);
+  hidden files unless it is told to (§10). A source file called `secrets`
+  (`secrets.rs`, …) counts as secret-shaped, whatever it holds; the refusal names the `grep`
+  tool, which searches the others and skips it;
 * the same holds for git when it prints files nobody named: a patch (`git diff`,
   `git show REV`, `git log -p`, `git stash show -p`, `git format-patch --stdout`,
   `git status -v`) of the whole repository, and `git grep` (also with `-l` or `-c`, like
@@ -259,6 +269,10 @@ Built in:
 * options that follow links ask: `ls -L`/`-H`, `find -L`/`-H`/`-follow`, `du -L`/`-D`/`-H`,
   `tree -l`, `stat -L`. For `grep -R` and `rg -L` the files are looked at one by one, and it
   asks when one of them is outside or secret-shaped;
+* the script of `sed` (`s/a/b/`, `/x/d`; the first plain word, or after `-e`) is no path, its
+  files are. A script that may read or write a file or run a command (`r`, `w`, `e`), one
+  with a `[`, and one that llm-gate cannot read are looked at like any other word, and so are
+  the other scripts of that command;
 * `sudo`, `su`, `doas`, `pkexec` are denied; a download piped into an
   interpreter (`curl … | sh`) is denied;
 * a command that changes files (`rm`, `mv`, `cp`, `touch`, `tee`, `ln`,
@@ -388,6 +402,28 @@ the files. A `fetch` or `push` that writes a local branch or tag (`git fetch . H
 denied like them. What only touches files or the worktree's own index runs: `add`, `mv`,
 `rm`, `restore -- FILE`, `checkout -- FILE`, `reset`, `reset HEAD`, `reset -- FILE`. The
 `--` is needed: without it git may take the name for a branch.
+
+**The local workers of a cascade, a ladder, `llm-gate new` and `llm-gate add` are kept to their own
+history**: what `HEAD` of their worktree contains, which includes the commit your branch was at.
+Work that is not in it (an earlier attempt with its wrong tests, for example) is denied, and no
+rule lifts it:
+
+* a branch, tag, stash or commit outside it in `git show`, `log`, `diff`, `grep`, `rev-parse`,
+  `restore`, `checkout`, `worktree add`, …, also as `REV:PATH` or `REV^{tree}`; your own branch,
+  too, once it has moved on. `git diff HEAD~N` works;
+* the id of a file or folder that is not in the commit of `HEAD` (one of an older commit is
+  denied as well: use `REV:PATH`);
+* what takes all of them: `--all`, `--branches`, `--remotes`, `--tags`, `--glob`, `--reflog`, `-g`,
+  `git reflog`, `show-ref`, `for-each-ref`, `show-branch`, `fsck`, `cat-file --batch…`,
+  `git stash list`, `show`, `apply` and `pop`, `git tag -n`, and `--format` of `git branch` and
+  `git tag` with more than names and dates;
+* a commit that is only known when the shell runs (`git show $X`), and `{a,b}` or an unquoted
+  `*` before the `--`.
+
+`git branch` still lists the names, and the text that `git grep`, `--grep`, `-S` or `-G` looks for
+may be anything. This is a guard against accidents, not a wall: a program or a test that runs
+git itself, or reads `.git`, is not stopped. It does not hold for `llm-gate code` (also with
+`--worktree`) and `llm-gate do`: there the session is yours.
 
 A program or a test can still move them. So your branches, tags, stashes, `HEAD` and index,
 and `config`, `hooks/` and `info/` in `.git`, are compared before and after such a run. When

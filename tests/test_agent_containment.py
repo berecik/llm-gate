@@ -21,7 +21,7 @@ from llm_gate.agent.cascade import Cascade, CascadeConfig, WorkerRun, apply_diff
 from llm_gate.agent.client import ChatClient
 from llm_gate.agent.cloud import stays_inside
 from llm_gate.agent.headless import Options, run_headless
-from llm_gate.agent.permissions import RETURNS_DIFF, Decision, Policy, RuleSet
+from llm_gate.agent.permissions import OWN_HISTORY, RETURNS_DIFF, Decision, Policy, RuleSet
 from llm_gate.agent.settings import Settings, agent_config
 from llm_gate.agent.tools import ToolContext, ToolError, all_tools
 from llm_gate.agent.webtools import is_material
@@ -878,3 +878,167 @@ def test_an_edit_is_a_read(repo: Path) -> None:
     assert "ENVSECRET" not in out.text + out.display
     ctx.policy.forbid("read", "src/**")
     assert check(ctx, "edit", path="src/a.py", old_string="a", new_string="b").verdict == "deny"
+
+
+# -- the history that a worker sees --------------------------------------------------------
+
+
+@pytest.fixture
+def tried(repo: Path) -> Path:
+    """A repository with an earlier attempt on a branch, a tag, a stash and a remote."""
+    git(repo, "branch", "old/base")
+    git(repo, "switch", "-qc", "add/shop")
+    put(repo, "wrong_test.py", "assert False\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "attempt one")
+    git(repo, "tag", "try-1")
+    git(repo, "update-ref", "refs/remotes/origin/add/shop", "HEAD")
+    git(repo, "switch", "-q", "main")
+    put(repo, "b.txt", "stashed\n")
+    git(repo, "stash")
+    git(repo, "commit", "-q", "--allow-empty", "-m", "now")
+    return repo
+
+
+OTHERS = [
+    "git log --all",
+    "git log --oneline --branches=add/* -p",
+    "git log --remotes",
+    "git log --tags",
+    "git log --glob=add",
+    "git log -g",
+    "git log --reflog",
+    "git rev-list --all",
+    "git reflog",
+    "git reflog show main",
+    "git stash list",
+    "git stash show --stat",
+    "git log add/shop",
+    "git log main..add/shop",
+    "git log ^main add/shop",
+    "git show add/shop",
+    "git show add/shop:wrong_test.py",
+    "git show refs/heads/add/shop:wrong_test.py",
+    "git show 'add/shop^{tree}'",
+    "git show add/shop^!",
+    "git show origin/add/shop",
+    "git show try-1",
+    "git show ':/attempt one'",
+    "git show stash@{0}",
+    "git diff main add/shop",
+    "git diff add/shop -- wrong_test.py",
+    "git diff HEAD...add/shop",
+    "git -C . show add/shop",
+    "git grep assert add/shop",
+    "git ls-tree -r add/shop",
+    "git checkout add/shop -- wrong_test.py",
+    "git restore --source=add/shop -- wrong_test.py",
+    "git restore -s add/shop -- wrong_test.py",
+    "B=add/shop; git show $B",
+    "git show $(git branch --list 'add/*')",
+    "sh -c 'git show add/shop'",
+    "git show {add/shop,HEAD}",
+    "git log -p --{branches,oneline}",
+    "git show {HEAD,add/shop}:b.txt",
+    "git log ad*",
+    "git restore -Wsadd/shop -- wrong_test.py",
+    "git restore -qsadd/shop -- wrong_test.py",
+    "B=add/shop; git restore -s$B -- wrong_test.py",
+    "git restore -s$(cat x) -- b.txt",
+    "git rev-parse add/shop:wrong_test.py",
+    "git rev-parse --all",
+    "git rev-parse 'add/shop^{tree}'",
+    "git branch -a --format='%(tree)'",
+    "git branch -a --format '%(objectname)'",
+    "git tag --format='%(contents)'",
+    "git tag -n",
+    "git tag -n5",
+    "git for-each-ref",
+    "git show-ref",
+    "git fsck --lost-found",
+    "git cat-file --batch-all-objects --batch-check",
+    "git cat-file --batch-all",
+    "git stash apply",
+    "git worktree add ../w add/shop",
+    "git grep -e assert add/shop",
+    "git grep add/shop add/shop",
+    'git grep x "$(git branch)"',
+]
+
+
+@pytest.mark.parametrize("cmd", OTHERS)
+def test_a_worker_does_not_see_other_attempts(tried: Path, cmd: str) -> None:
+    pol = Policy(tried, base=RuleSet.of(RULES), returns_diff=True, own_history=True)
+    pol.grant("bash", "*")
+    d = pol.check_bash(cmd)
+    assert d.verdict == "deny" and OWN_HISTORY in d.reason, d
+
+
+@pytest.mark.parametrize("cmd", ["git log --all", "git show add/shop", "git stash list"])
+def test_whoever_owns_the_session_sees_all(tried: Path, cmd: str) -> None:
+    assert policy(tried).check_bash(cmd).allowed
+    assert policy(tried, returns_diff=True).check_bash(cmd).allowed
+
+
+def test_a_worker_sees_its_own_history(tried: Path) -> None:
+    pol = Policy(tried, base=RuleSet.of(RULES), returns_diff=True, own_history=True)
+    sha = git(tried, "rev-parse", "HEAD~1").strip()
+    for cmd in (
+        "git log --oneline -5",
+        "git log -p -- b.txt",
+        "git log main",
+        "git log old/base..HEAD",
+        "git show HEAD",
+        "git show HEAD~1:b.txt",
+        f"git show {sha}",
+        "git diff",
+        "git diff main -- b.txt",
+        "git diff HEAD~1 HEAD",
+        "git log --grep add/shop",
+        "git log -S add/shop",
+        "git status",
+        "git branch",
+        "git blame b.txt",
+        "git grep x",
+        "git grep add/shop",
+        "git grep -n add/shop -- b.txt",
+        "git grep -e add/shop",
+        'git grep "$x"',
+        "git log --author add/shop",
+        "git log -G add/shop",
+        "git show 'HEAD^{tree}'",
+        "git show HEAD@{0}",
+        "git rev-parse HEAD",
+        "git rev-parse --abbrev-ref HEAD",
+        "git branch --format='%(refname:short)'",
+        "git restore -- b.txt",
+        "git diff -- '*.txt'",
+        "git ls-files",
+        "git checkout HEAD -- b.txt",
+    ):
+        assert pol.check_bash(cmd).allowed, (cmd, pol.check_bash(cmd))
+    blob = git(tried, "rev-parse", "HEAD:b.txt").strip()
+    pol.grant("bash", "git cat-file *")
+    for name in (blob, "HEAD:b.txt"):
+        assert pol.check_bash(f"git cat-file -p {name}").allowed
+    assert pol.for_run(tried).own_history is False
+    assert pol.for_run(tried, own_history=True).own_history is True
+
+
+def test_a_worker_does_not_see_files_and_folders_by_their_ids(tried: Path) -> None:
+    pol = Policy(tried, base=RuleSet.of(RULES), returns_diff=True, own_history=True)
+    pol.grant("bash", "*")
+    for name in ("add/shop:wrong_test.py", "add/shop^{tree}", "add/shop"):
+        sha = git(tried, "rev-parse", name).strip()
+        for cmd in (f"git show {sha}", f"git cat-file -p {sha[:12]}", f"git ls-tree {sha}"):
+            assert pol.check_bash(cmd).verdict == "deny", (name, cmd)
+
+
+def test_a_branch_that_moved_on(tried: Path) -> None:
+    git(tried, "switch", "-q", "--detach", "HEAD~1")
+    pol = Policy(tried, base=RuleSet.of(RULES), returns_diff=True, own_history=True)
+    for cmd in ("git diff main", "git log HEAD..main"):
+        d = pol.check_bash(cmd)
+        assert d.verdict == "deny" and "moved on" in d.reason and "HEAD~N" in d.reason
+    for cmd in ("git grep main", 'git grep -n "main" -- b.txt', "git log --grep main"):
+        assert pol.check_bash(cmd).allowed, cmd

@@ -15,7 +15,9 @@ The profile denies everything, then allows what a package manager needs:
 * writing in the project, the package cache and ``new.setup.writable_dirs``,
   except the project's ``.git`` and ``.llm-gate``;
 * TCP and UDP to anywhere. Of the Unix sockets only the resolver's: a container
-  engine listens on one, and whoever reaches it has all of the user's files.
+  engine listens on one, and whoever reaches it has all of the user's files. With
+  ``new.setup.database_sockets`` also those of a local PostgreSQL or MySQL, by their usual
+  names, to connect to.
 
 A rule the system does not know makes ``sandbox-exec`` fail, so nothing runs
 outside the sandbox by mistake. Everything here is a pure function of its
@@ -58,6 +60,12 @@ _NETWORK = """\
 (allow network-bind (local ip "*:*"))
 (allow network-inbound (local ip "*:*"))
 """
+# `new.setup.database_sockets`. As setup_run.DATABASE_SOCKETS.
+_DATABASES = """\
+(allow network-outbound (regex #"^(/private)?/tmp/\\.s\\.PGSQL\\.[0-9]+$"))
+(allow network-outbound (regex #"^(/private)?/var/run/postgresql/\\.s\\.PGSQL\\.[0-9]+$"))
+(allow network-outbound (literal "/tmp/mysql.sock") (literal "/private/tmp/mysql.sock"))
+"""
 
 
 def available() -> bool:
@@ -71,6 +79,7 @@ def profile(
     *,
     network: bool = True,
     cache_writable: bool = True,
+    databases: bool = False,
 ) -> str:
     """The profile's text. Paths come in as parameters (``-D``), never as text.
     The last rule that matches wins, so the order counts."""
@@ -80,7 +89,7 @@ def profile(
     parents = "".join(f' (literal (param "PARENT_{i}"))' for i in range(n_parents))
     hidden = " ".join(f'(subpath "{p}")' for p in HIDDEN)
     services = " ".join(f'(global-name "{s}")' for s in _SERVICES)
-    online = _NETWORK if network else ""
+    online = _NETWORK + (_DATABASES if databases else "") if network else ""
     own = "CACHE" if cache_writable else "TMP"  # the second lies in the first
     return f"""\
 (version 1)
@@ -117,12 +126,14 @@ def argv(
     home: Path | None = None,
     network: bool = True,
     cache_writable: bool = True,
+    databases: bool = False,
 ) -> list[str]:
     """The ``sandbox-exec`` command line. ``root``, ``cache`` and ``tmp`` (an
     empty folder in the cache, the command's home and temporary folder) are
     real paths: the sandbox compares paths after links are followed. ``ro`` and ``rw`` are
     more folders it may read, and read and write. ``cache_writable=False``: of the cache
-    only ``tmp`` is writable."""
+    only ``tmp`` is writable. ``databases``: it may connect to a local database server's
+    socket, if it has the network."""
     readonly = [p.resolve() for p in ro]
     writable = [p.resolve() for p in rw]
     # Programs look at each folder above the one they work in.
@@ -139,7 +150,7 @@ def argv(
         **{f"PARENT_{i}": p for i, p in enumerate(parents)},
     }
     counts = (len(readonly), len(parents), len(writable))
-    text = profile(*counts, network=network, cache_writable=cache_writable)
+    text = profile(*counts, network=network, cache_writable=cache_writable, databases=databases)
     out = [SANDBOX_EXEC, "-p", text]
     for k, v in params.items():
         out += ["-D", f"{k}={v}"]

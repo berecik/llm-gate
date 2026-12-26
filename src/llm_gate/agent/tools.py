@@ -39,9 +39,16 @@ from llm_gate.agent.permissions import KEPT, Decision, Policy, path_matches, tre
 from llm_gate.agent.procgroup import drain, start_group, stop_group
 from llm_gate.agent.searches import TooMany
 from llm_gate.agent.settings import Settings
-from llm_gate.agent.stubs import REFUSED, cut_mark, is_stub, new_stub
+from llm_gate.agent.stubs import (
+    REDACTION,
+    REFUSED,
+    cut_mark,
+    is_stub,
+    new_stub,
+    redaction_added,
+)
 from llm_gate.agent.webtext import one_line, visible
-from llm_gate.knowledge.secrets import is_forbidden
+from llm_gate.knowledge.secrets import REDACTED, is_forbidden
 from llm_gate.mesh import own_address
 
 if TYPE_CHECKING:
@@ -531,6 +538,27 @@ def _no_stub(key: str, text: str, before: str = "", then: str = "") -> None:
         raise ToolError(f"{key} {REFUSED.format(stub=stub)}{then}.")
 
 
+_READ_IT = (
+    "Read {name} (or the file that you copied from) with the read tool and use what is really "
+    "there. A text of its own goes between quotes."
+)
+
+
+def _no_redaction(key: str, text: str, file: str, name: str) -> None:
+    """Refuse the mark of a redaction in ``text`` where the ``file`` has none: it was
+    copied from something the model was shown, and would take the place of the code."""
+    if redaction_added(text, file, name):
+        raise ToolError(f"{key} {REDACTION}{_READ_IT.format(name=name)}")
+
+
+def _final_newline(content: str, old: str) -> str:
+    """The line end to add to ``content``, a whole text file; ``""`` = none. A file that
+    was there without one keeps it so."""
+    if not content or content.endswith("\n") or (old and not old.endswith("\n")):
+        return ""
+    return "\r\n" if "\r\n" in content else "\n"
+
+
 def _line_of(text: str, index: int) -> int:
     return text.count("\n", 0, index) + 1
 
@@ -551,6 +579,10 @@ def _edit(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     text = _read_text(p, follow=False)
     _no_stub("old_string", old, text)  # one that is in the file can be taken out
     _no_stub("new_string", new, old)
+    if REDACTED in old and REDACTED not in text:
+        raise ToolError(f"old_string {REDACTION}{_READ_IT.format(name=_rel(ctx, p))}")
+    changed = text.replace(old, new)
+    _no_redaction("new_string", changed, text, _rel(ctx, p))
     count = text.count(old)
     replace_all = args.get("replace_all") in (True, "true", 1)
     if count == 0:
@@ -617,6 +649,9 @@ def _write(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     old = _read_text(p, follow=False) if existed else ""
     # A page that quotes one can be written again; a file that is only that is lost.
     _no_stub("content", content, "" if is_stub(content) else old)
+    _no_redaction("content", content, old, _rel(ctx, p))
+    ending = _final_newline(content, old)
+    content += ending
     data = content.encode("utf-8")
     _still_ours(ctx, p)
     _remember(ctx, p)
@@ -627,7 +662,8 @@ def _write(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     lines = content.count("\n") + (0 if content.endswith("\n") or not content else 1)
     what = "replaced" if existed else "created"
     return ToolResult(
-        f"Wrote {_rel(ctx, p)} ({what}, {lines} lines).",
+        f"Wrote {_rel(ctx, p)} ({what}, {lines} lines)."
+        + (" The last line had no line end; one was added." if ending else ""),
         display=diff,
         changed=[_rel(ctx, p)],
     )

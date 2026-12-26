@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime
@@ -27,7 +28,12 @@ from llm_gate.knowledge.compute_pool import (
 )
 from llm_gate.knowledge.embed import FOREIGN_VRAM_MIB, nvidia_busy
 from llm_gate.knowledge.knowledge import Knowledge, render
-from llm_gate.knowledge.secrets import REDACTED, is_forbidden, redact, root_forbidden
+from llm_gate.knowledge.secrets import (
+    REDACTED,
+    is_forbidden,
+    redact,
+    root_forbidden,
+)
 from llm_gate.knowledge.sources import Source, iter_files, load_sources
 from llm_gate.knowledge.store import Hit, Store, fts_query
 from llm_gate.llm.localllm import LlmError
@@ -77,6 +83,204 @@ def test_tokens_are_redacted_before_storage():
     assert "zwykły tekst o radiu Trójka" in out
     chunks = chunk_text(text, path="x.env.md", source="dev", private=False)
     assert all("sk-ant" not in c.text for c in chunks)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        # The name only looks like one that says secret.
+        "books = Book.objects.filter(Q(author=Caller) | Q(author=request.user))",
+        "authority = 'example'; authored_by: somebody",
+        "tokenizer = whitespace_splitter",
+        "authors: everybody",
+        "hashlib = something",
+        "secretary: Somebody",
+        "f(token=caller)",
+        'password=request.POST["p"]',
+        "token = get_token()",
+        "digest = hashlib.sha256(data)",
+        # The name does, the value is code.
+        "Q(auth=Caller)",
+        "login(token=request.user, password=None)",
+        'SECRET_KEY = os.environ["SECRET_KEY"]',
+        'SECRET_KEY = env.str("SECRET_KEY")',
+        "token = get_token(user)",
+        "        token=request.auth,",
+        "        password=password,",
+        "    api_key: SecretStr",
+        "password_hash: Mapped[str] = mapped_column()",
+        "if token == expected_token:",
+        "interface A { password: string; }",
+        "  authToken: this.config.authToken,",
+        "const apiKey = process.env.API_KEY!;",
+        "if (user.token===session.token) {",
+        "let token: Option<String> = None;",
+    ],
+)
+def test_code_is_not_redacted(line: str) -> None:
+    assert redact(line) == line
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "PASSWORD={s}",
+        "export AUTH_TOKEN={s}",
+        "  - DB_PASSWORD={s}",
+        "docker run -e PGPASSWORD={s} image",
+        "TS_AUTHKEY={s}",
+        "OAUTH2_SECRET={s}",
+        "auth-token: {s}",
+        "password: {s}",
+        "password = {s}",
+        "the login (password: {s})",
+        "host=db;password={s};",
+        "tool --password={s}",
+        "https://example.org/x?token={s}&y=1",
+        "authority: https://example.org/x?token={s}",
+        'apiKey: "{s}",',
+        '"password": "{s}"',
+        'login(password="{s}")',
+        'SECRET_KEY = "{s}"',
+        "//registry.example.org/:_authToken={s}",
+        "Authorization: {s}",
+        "secret_hash = {s}",
+    ],
+)
+@pytest.mark.parametrize(
+    "secret", ["correcthorse", "p4ssw0rd!x", "3f9a1c7e5b2d4f6a", "Zk3.Cl2FMQ.xY9z"]
+)
+def test_secrets_are_still_redacted(line: str, secret: str) -> None:
+    assert secret not in redact(line.format(s=secret))
+
+
+@pytest.mark.parametrize(
+    "line",
+    """db.password=my_dog
+ password=my_dog
+# password=my_dog
+password: myDogRex
+password: hunter.two
+POSTGRES_PASSWORD: my.secret.pw
+MYSQL_ROOT_PASSWORD: rootpassword
+- postgres_password=my_dog
+api_key: AbCdEfGhIjKl
+token = AbCdEfGhIjKlMnOp
+client_secret = GOCSPX_abcdefg
+token: eyJhbGciOi.eyJzdWIi.abcDEFghi
+//registry.npmjs.org/:_auth=dXNlcjpwYXNz
+Authorization: AbcDefGhi
+X-Auth-Token: AbcDefGhi
+X-Api-Key: AbcDefGhiJkl
+host=x user=me password=my_dog
+Server=x;User Id=me;Password=my_dog;
+curl -d password=my_dog
+12:password=my_dog
+.env:3:db_password=my_dog
++password = my_dog
+password = Sunshine
+SECRET_KEY = Django_insecure
+TOKEN = AbcDefGhi
+secret = change_me
+token = default_token
+@override_settings(SECRET_KEY=other.key)
+connect(password=hunter2x)
+token = pass(12345)
+password=my_dog,""".splitlines(),
+)
+def test_a_value_that_could_be_a_name_is_redacted(line: str) -> None:
+    out = redact(line)
+    assert REDACTED in out
+    for value in ("dog", "Dog", "bCdE", "bcDe", "nshine", "insecure", "hunter", "12345", "wYXNz"):
+        assert value not in out
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "AUTHPASS",
+        "SMTPAUTHPASS",
+        "authpw",
+        "authcookie",
+        "authinfo",
+        "authid",
+        "authuser",
+        "HASHSALT",
+        "hashsalt",
+        "hashedpw",
+        "hashed",
+        "authed_cookie",
+        "AUTHENTICATOR",
+        "authenticator_seed",
+        "TOKENISSUER",
+        "SECRETARN",
+        "SECRETARGS",
+        "APITOKENIS",
+        "tokenize_key",
+        "authorization",
+        "authorisation",
+        "oauth",
+        "DB_PASSWORD",
+        "author_token",
+        "AuthorPassword",
+    ],
+)
+def test_names_that_say_secret(name: str) -> None:
+    for value in ("myDogRex", "my_dog_rex", "Sunshine", "my.secret.pw", "hunter2x"):
+        for form in ("{}={}", "  {} = {}", "{}: {}", "# {}={}", "x=1 {}={}", '{}: "{}"'):
+            assert value not in redact(form.format(name, value)), (form, value)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "author",
+        "authors",
+        "authored",
+        "authorship",
+        "authority",
+        "authorities",
+        "authorized",
+        "hashlib",
+        "hashmap",
+        "hashtable",
+        "tokenizer",
+        "Tokenizer",
+        "tokenize",
+        "tokenization",
+        "secretary",
+    ],
+)
+def test_names_that_only_contain_such_a_word(name: str) -> None:
+    assert redact(f"{name} = something") == f"{name} = something"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Password: " + "_" * 5000 + ".",
+        "token = " + "a_" * 3000 + "#",
+        "token = " + "a." * 3000 + "#",
+        "token = " + "a(" * 3000,
+        "token = f(a)" + ".a()" * 2000 + "#",
+        "token: A<" + ">" * 5000 + "x",
+        "token: " + "A<]" * 2000,
+        "password=f(" + ")" * 5000 + "x",
+        "token" + " " * 5000,
+        "auth-" * 2000,
+        "hash" * 3000,
+        "token=" * 3000,
+        "token==" * 3000,
+        "author=" * 3000,
+        "authorize" * 2000 + "=abcdefgh",
+        "f(token=a_bcdef," * 1000,
+    ],
+    ids=lambda line: line[:12],
+)
+def test_no_line_takes_long_to_redact(line: str) -> None:
+    start = time.perf_counter()
+    redact(line)
+    assert time.perf_counter() - start < 0.8
 
 
 # -- chunking / reading -------------------------------------------------------------------

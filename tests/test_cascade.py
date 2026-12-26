@@ -27,6 +27,7 @@ from llm_gate.agent.cascade import (
     review_triggers,
 )
 from llm_gate.agent.cascade_cli import applied_words, cost_main, run_cascade, trace_main
+from llm_gate.agent.permissions import OWN_HISTORY
 from llm_gate.agent.settings import Settings, agent_config
 from llm_gate.agent.supervisor import ApiSupervisor, Request, Verdict, build_prompt
 from llm_gate.routing.cloud_budget import CloudBudget
@@ -842,3 +843,25 @@ def test_every_round_keeps_the_rules_of_the_start(tmp_path: Path) -> None:
     assert any(r["target"] == "touch made" for r in res["refused"])
     assert res["status"] == "failed" and "permissions.yaml" in res["rules_changed"]["why"]
     assert "made" not in res["diff"]
+
+
+def test_a_worker_does_not_see_the_branch_of_an_earlier_run(tmp_path: Path) -> None:
+    root = make_repo(tmp_path / "p")
+    for args in (
+        ["switch", "-qc", "add/shop"],
+        ["commit", "-q", "--allow-empty", "-m", "earlier try"],
+        ["switch", "-q", "main"],
+    ):
+        subprocess.run(["git", *args], cwd=root, check=True)
+    said: list[str] = []
+
+    def look(body: dict[str, Any], _idx: int) -> Reply:
+        said[:] = [m["content"] for m in body["messages"] if m["role"] == "tool"]
+        if len(said) == 2:
+            return text("done")
+        return tools(("bash", {"command": ["git log --all", "git log -1"][len(said)]}))
+
+    with FakeModel(look) as fake:
+        cascade(fake, root, tmp_path).run("look")
+    assert OWN_HISTORY in said[0] and "[exit code 0]" in said[1]
+    assert "earlier try" not in "".join(said)

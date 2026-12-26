@@ -382,7 +382,7 @@ class NewCommand:
         out = [sandbox_problem(self.cfg.setup)]
         base, user = self.settings.permissions, user_permissions_file()
         for s in steps:
-            if why := refusal(s.command, self.root, base, user):
+            if why := refusal(s.command, self.root, base, user, cwd=s.cwd):
                 out.append(f"`{s.command}` is refused: {why}")
         out += [
             f"{n} is not found where setup commands run ({self.cfg.setup.path()}); "

@@ -18,7 +18,9 @@ other deny holds, and so does what the policy cannot read with confidence.
 from __future__ import annotations
 
 import os
+import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -54,6 +56,18 @@ PROBED = (*INSTALLERS, "npx", "poetry", "composer", "dotnet", "mvn", "gradle", "
     "dart",
 )
 SANDBOX_PATH = ("/usr/local/bin", "/usr/bin", "/bin")
+#: Where a local database server listens: (folder, name of the socket). As in the profile
+#: for macOS.
+DATABASE_SOCKETS = (
+    ("/tmp", r"\.s\.PGSQL\.[0-9]+|mysql\.sock"),
+    ("/run/postgresql", r"\.s\.PGSQL\.[0-9]+"),
+    ("/var/run/postgresql", r"\.s\.PGSQL\.[0-9]+"),
+)
+_NO_SOCKET = re.compile(
+    r"(?:\.s\.PGSQL\.|mysqld?\.sock)[^\n]{0,300}"
+    r"(?:operation not permitted|no such file|\([12]\))",
+    re.IGNORECASE,
+)
 _BUILTINS = frozenset({"cd", "echo", "true", "false", "test", "[", "export", "set", "pwd"})
 _OUTPUT = 6000
 #: What the bubblewrap sandbox has of the system.
@@ -66,6 +80,7 @@ class SetupConfig:
     sandbox: bool = True
     tool_dirs: list[str] = field(default_factory=list)  # toolchains outside /usr, read-only
     writable_dirs: list[str] = field(default_factory=list)  # outside the project
+    database_sockets: bool = False  # connect to a local PostgreSQL or MySQL by its socket
 
     @classmethod
     def from_config(cls, cfg: Mapping[str, Any] | None) -> SetupConfig:
@@ -75,10 +90,32 @@ class SetupConfig:
             sandbox=bool(c.get("sandbox", cls.sandbox)),
             tool_dirs=[str(x) for x in c.get("tool_dirs") or []],
             writable_dirs=setup_writable.parse(c.get("writable_dirs")),
+            database_sockets=c.get("database_sockets") is True,
         )
 
     def dirs(self) -> list[Path]:
+        """The folders a command may read besides the system: ``tool_dirs``, and what cargo
+        installed (:meth:`_cargo_bin`)."""
+        return [*self._tool_dirs(), *self._cargo_bin()]
+
+    def _tool_dirs(self) -> list[Path]:
         return [p for d in self.tool_dirs if (p := Path(os.path.expanduser(d))).is_dir()]
+
+    def _own_path(self) -> list[str]:
+        own = [str(d / "bin" if (d / "bin").is_dir() else d) for d in self._tool_dirs()]
+        homebrew = setup_macos.HOMEBREW_PATH if sandbox_backend() == "sandbox-exec" else ()
+        return [*own, *homebrew, *SANDBOX_PATH]
+
+    def _cargo_bin(self) -> list[Path]:
+        """``~/.cargo/bin`` (wasm-pack, cargo-nextest, …) when cargo is a toolchain that the
+        commands have anyway: rustup's folder is in ``tool_dirs``, or cargo is in one of the
+        system's. The folder alone: ``~/.cargo`` also holds the token of the registry."""
+        home = Path.home() / ".cargo"
+        found = home / "bin"
+        if not self.sandbox or not found.is_dir() or found.resolve() != home.resolve() / "bin":
+            return []
+        rust = any((d / "toolchains").is_dir() for d in self._tool_dirs())
+        return [found] if rust or shutil.which("cargo", path=":".join(self._own_path())) else []
 
     def writable(self) -> list[Path]:
         """The folders of ``writable_dirs`` that are there, links followed."""
@@ -104,9 +141,8 @@ class SetupConfig:
         """``PATH`` as a setup command sees it."""
         if not self.sandbox:
             return os.environ.get("PATH", os.defpath)
-        own = [str(d / "bin" if (d / "bin").is_dir() else d) for d in self.dirs()]
-        homebrew = setup_macos.HOMEBREW_PATH if sandbox_backend() == "sandbox-exec" else ()
-        return ":".join([*own, *homebrew, *SANDBOX_PATH])
+        # What cargo installed comes last: it takes the place of no other program.
+        return ":".join(dict.fromkeys([*self._own_path(), *map(str, self._cargo_bin())]))
 
 
 @dataclass
@@ -130,19 +166,25 @@ def _shipped_denies() -> set[str]:
     return set(RuleSet.of(data.get("permissions"), "defaults").patterns("deny", "bash"))
 
 
-def refusal(command: str, root: Path, base: Mapping[str, Any], user_file: Path) -> str:
-    """Why an approved command may still not run; ``""`` when it may."""
+def refusal(
+    command: str, root: Path, base: Mapping[str, Any], user_file: Path, cwd: str = "."
+) -> str:
+    """Why an approved command may still not run; ``""`` when it may. ``cwd``: the folder of
+    the project it runs in (:attr:`.SetupStep.cwd`), from which its paths are read."""
+    at = (root / cwd).resolve()
+    if not at.is_relative_to(root.resolve()):
+        return "cwd is outside the project"
     rules = RuleSet.of(base, "agent.yaml permissions")
     liftable = {p for p in _shipped_denies() if p.split()[0] in INSTALLERS}
     held = [p for p in rules.patterns("deny", "bash") if p not in liftable]
     rules.rules.setdefault("deny", {})["bash"] = held
     policy = Policy(root, base=rules, user=RuleSet.from_file(user_file))
-    d = policy.check_bash(command, root)
+    d = policy.check_bash(command, at)
     if d.verdict == "deny":
         return d.reason
     for part in d.parts:
         policy.grant("bash", part)
-    d = policy.check_bash(command, root)
+    d = policy.check_bash(command, at)
     if d.verdict != "allow":  # the person's word does not make it readable for the deny rules
         return f"{d.reason}; write it as a plain command that stays inside the project"
     return ""
@@ -229,6 +271,25 @@ def _sandbox_env(cache: Path, cfg: SetupConfig) -> dict[str, str]:
     return env
 
 
+def database_sockets() -> list[Path]:
+    """The sockets of local database servers that are there now. No link counts: it could
+    lead to another service's."""
+    out = []
+    for folder, names in DATABASE_SOCKETS:
+        try:
+            found = sorted(os.listdir(folder))
+        except OSError:
+            continue
+        for name in found:
+            p = Path(folder, name)
+            try:
+                if re.fullmatch(names, name) and stat.S_ISSOCK(p.lstat().st_mode):
+                    out.append(p)
+            except OSError:
+                continue
+    return out
+
+
 def sandbox_argv(
     root: Path,
     cwd: Path,
@@ -239,7 +300,8 @@ def sandbox_argv(
     ro: Iterable[Path] = (),
     after_agents: bool = False,
 ) -> list[str]:
-    """The bwrap command line: the harness's sandbox with the network, plus the
+    """The bwrap command line: the harness's sandbox with the network (and, when
+    the setting says so, the sockets of local database servers), plus the
     package cache and ``writable_dirs`` (writable) and the project's own rules and git
     (read-only). ``ro``: more folders it may read. ``after_agents``: see :func:`run_step`."""
     root = root.resolve()
@@ -270,6 +332,9 @@ def sandbox_argv(
     resolv = os.path.realpath("/etc/resolv.conf")
     if resolv.startswith("/run/") and os.path.exists(resolv):  # systemd-resolved
         more += ["--ro-bind", resolv, resolv]
+    databases = network and cfg.database_sockets and not after_agents
+    for sock in database_sockets() if databases else ():
+        more += ["--ro-bind-try", str(sock), str(sock)]  # to connect to, nothing else
     at = argv.index("--")
     return [*argv[:at], *more, *argv[at:]]
 
@@ -287,7 +352,7 @@ def run_step(
     """``network`` and ``ro`` (more folders it may read) are the sandbox's: without one the
     command has all rights of the user. ``after_agents``: it may run code that agents wrote,
     so it only reads the package cache and ``writable_dirs``; what it left there would run in
-    other projects and with the network later."""
+    other projects and with the network later. It gets no socket of a database either."""
     cwd = root / step.cwd
     if not cwd.resolve().is_relative_to(root.resolve()):
         return SetupResult(step.command, step.cwd, "refused", output="cwd is outside the project")
@@ -296,6 +361,14 @@ def run_step(
     cwd.mkdir(parents=True, exist_ok=True)
 
     def hint(output: str) -> str:
+        if network and _NO_SOCKET.search(output):
+            tcp = (
+                "the sandbox has no Unix socket of a local database: use TCP on localhost "
+                "(PGHOST=localhost, or the host 127.0.0.1)"
+            )
+            if after_agents or cfg.database_sockets:
+                return tcp
+            return f"{tcp}, or set new.setup.database_sockets (docs/CONFIGURATION.md)"
         if after_agents:  # the setting does not open them for this one
             return ""
         return setup_writable.hint(output, root.resolve(), [_cache(), *cfg.writable()])
@@ -319,6 +392,7 @@ def run_step(
                 env=env,
                 network=network,
                 cache_writable=not after_agents,
+                databases=cfg.database_sockets and not after_agents,
             )
             return _execute(step, cwd, argv, None, cfg, deadline, hint)
     if cfg.sandbox:
@@ -477,7 +551,7 @@ def run_setup(
     out: list[SetupResult] = []
     for step in steps:
         why = "" if step.command in approved else "nobody approved this command"
-        why = why or sandbox_problem(cfg) or refusal(step.command, root, base, user_file)
+        why = why or sandbox_problem(cfg) or refusal(step.command, root, base, user_file, step.cwd)
         if why:
             out.append(SetupResult(step.command, step.cwd, "refused", output=why))
             return out

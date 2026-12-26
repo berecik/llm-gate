@@ -315,6 +315,13 @@ and `.llm-gate` are read-only. Toolchains outside `/usr` go into
 brought, for example) cannot start in the sandbox. `llm-gate add` says so before any
 stage, and names the folder to put in `new.setup.tool_dirs`.
 
+**A database on this computer.** The sandbox does not open the Unix socket of a database
+server (`new.setup.database_sockets: false`): give the command the address over TCP, for
+PostgreSQL `PGHOST=localhost`. The setting and its risk: docs/CONFIGURATION.md.
+
+**Programs that cargo installed.** `~/.cargo/bin` can be read and is last on the PATH when
+cargo is there; the rest of `~/.cargo` stays closed.
+
 **Tools that write into their own installation.** The Flutter tool writes into
 `<sdk>/bin/cache` whenever it starts, so `flutter create` fails in the sandbox
 when the SDK is read-only there. llm-gate says so beside the setup commands,

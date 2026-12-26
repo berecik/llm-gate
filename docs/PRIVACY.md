@@ -35,6 +35,30 @@ storage ([KNOWLEDGE.md](KNOWLEDGE.md) §1), and again when a passage is read, so
 a newer pattern also covers what was stored before it. Notices are redacted
 before they are stored or spoken.
 
+**What counts as `name = value` with a secret.** The name contains `TOKEN`, `SECRET`, `PASSWORD`,
+`PASSWD`, `API_KEY`, `PRIVATE_KEY`, `ACCESS_KEY`, `AUTH`, `HASH` or `CREDENTIAL`, in any case and also
+inside a word (`PGPASSWORD`, `authpw`). Only a few words that contain one by chance do not count:
+`author`, `authority`, `authorized`, `hashlib`, `hashmap`, `tokenizer`, `secretary` and their like;
+`authorization` does. The value, of six characters or more, is taken out, also when it could be
+a name in a program (`password = my_dog`, `token = default_token`). It stays only when it is
+
+* `None`, `null`, `true`, `string`, `str`, `SecretStr` and a few more, or a type like `Option<String>`
+  after a `:`;
+* a call or an index that is empty, has a plain name in it or goes on with a quote (`get_token()`,
+  `f(user)`, `os.environ["X"]`);
+* an attribute of `self`, `this`, `request`, `settings`, `config`, `os`, `process`, `env`, `props`, `user`,
+  `session` and a few more (`request.user`);
+* a bare name as an argument of a call on the same line (`f(token=caller)`), or alone on an indented
+  line when it repeats the name (`password=password,`);
+* the rest of a comparison (`==`).
+
+**What is not taken out**, unless it has the known shape of a token: a password that has one of
+these forms (`connect(password=Sunshine)`); a value between single quotes (`password = 'correcthorse'`)
+or with a prefix (`b"…"`); an assignment with a type or another sign (`secret: &str = "…"`,
+`password := "…"`); a value shorter than six characters; what follows a space, comma or semicolon
+in a value; and a secret whose name does not say so. Redaction lowers the risk; it is no
+permission to read a file that holds secrets.
+
 What else holds:
 
 * **The configuration of today counts**, not that of the day a file was

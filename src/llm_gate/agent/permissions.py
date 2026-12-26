@@ -262,6 +262,13 @@ RETURNS_DIFF = (
     "this run returns a diff: do not commit, switch, tag or stash here. Leave the changes "
     "in the files; llm-gate takes them from there"
 )
+#: Of a refusal in a worker's run, which sees only the history of its own worktree.
+OWN_HISTORY = (
+    "it may show work that did not lead to the files here: another branch, a stash, an earlier "
+    "attempt, or a branch that has moved on since this run began. This run sees only its own "
+    "history: use git log, git diff or git diff HEAD~N without it"
+)
+_OTHER_HISTORY = "git history of another branch or an earlier attempt"
 #: Folders in which no tool moves, copies or deletes anything, whatever the rules say.
 #: Below the project's root none writes there either.
 KEPT = frozenset({".git", ".llm-gate"})
@@ -272,7 +279,7 @@ _UNIGNORES = "a change to .gitignore that may uncover a secret file"
 #: Said when the rules' own files, or files that no one may write, are not what they were.
 BROKEN_RULES = "git changed files that the rules protect"
 #: What a refused search in the shell names first: a tool that needs no question.
-GREP_TOOL = "use the grep tool: it skips secret-looking files"
+GREP_TOOL = "use the grep tool: it searches all the others and skips secret-looking files by name"
 #: … by whatever ran during the run, a program that a check started as well.
 RULES_CHANGED = "files that the rules protect changed during the run"
 _MAX_TREE = 5000  # entries of a folder that a git command names
@@ -624,12 +631,16 @@ class Policy:
         project: RuleSet | None = None,
         links: Mapping[str, Path] | None = None,
         returns_diff: bool = False,
+        own_history: bool = False,
     ) -> None:
         """``links``: folders linked into ``root`` (name → the real folder), as
         the worktree was made; never read from ``root``, where a task can write.
         ``returns_diff``: ``root`` is a worktree made for one run, whose result is the
-        change of its files. It shares branches, tags and stashes with the owner's."""
+        change of its files. It shares branches, tags and stashes with the owner's.
+        ``own_history``: … and a program asked for it, which may have tried before: git may
+        not show what is not in the history of ``HEAD``."""
         self.returns_diff = returns_diff
+        self.own_history = own_history
         self.root = Path(os.path.realpath(root))
         self.base = base or RuleSet({}, "base")
         self.user = user or RuleSet({}, "user")
@@ -663,6 +674,7 @@ class Policy:
         *,
         links: Mapping[str, Path] | None = None,
         returns_diff: bool = False,
+        own_history: bool = False,
         project_web: bool = False,
     ) -> Policy:
         """``project_web``: hosts that the project's own file allows count too. Else a
@@ -682,6 +694,7 @@ class Policy:
             project=project,
             links=links,
             returns_diff=returns_diff,
+            own_history=own_history,
         )
         policy._project_hosts = hosts
         policy._open_web(project_web)
@@ -708,6 +721,7 @@ class Policy:
         *,
         links: Mapping[str, Path] | None = None,
         returns_diff: bool = False,
+        own_history: bool = False,
         project_web: bool = False,
     ) -> Policy:
         """The same rules for a run in ``root``, a working tree made from this project
@@ -720,6 +734,7 @@ class Policy:
             project=self.project,
             links=links,
             returns_diff=returns_diff,
+            own_history=own_history,
         )
         out._project_hosts = self._project_hosts
         out._open_web(project_web)
@@ -1302,6 +1317,9 @@ class Policy:
                 changes = self._git_changes(argv, words, at, sets, known)
                 extra.extend(changes.extra)
                 diff_only = diff_only or (self.returns_diff and changes.refs)
+                if self.own_history and (other := _other_history(argv, words, at, known)):
+                    say = f"{other}: {OWN_HISTORY}"
+                    extra.append(self._unseen(say, "deny", _OTHER_HISTORY))
         if re.fullmatch(r"python[0-9.]*", prog):
             argv[0] = prog = "python"
         builtin_deny = ""
@@ -1316,8 +1334,11 @@ class Policy:
         # Arguments that are paths outside the project.
         writer = prog in WRITERS
         lines = prog == "sed" and _prints_lines(words)
+        scripts = _sed_scripts(words) if prog == "sed" else frozenset[int]()
         may_write = not lines and (prog not in LINK_READERS or _guarded(argv))
-        for w in words[1:]:
+        for n, w in enumerate(words[1:], 1):
+            if n in scripts:
+                continue  # `s/a/b/` is no path
             if prog in searches.GREPS and w.value.startswith(("--exclude=", "--exclude-dir=")):
                 continue  # what is left out is not read
             if w.glob and not w.dynamic and not writer and not w.value.startswith("-"):
@@ -2071,6 +2092,115 @@ def _prints_lines(words: list[Word]) -> bool:
     )
 
 
+# A command of a sed script that touches no file but the one it edits, and runs nothing:
+# so not e, r, R, w, W, nor these as a flag of s.
+_SED_PLAIN = re.compile(r"[dDpPgGhHnNxz=]|[qQ]\s*\d*|[aic](?![^\n]*\\\n)[^\n]*")
+_SED_ADDRESS = re.compile(
+    r"(?:\d+(?:~\d+)?|\$|/(?:[^/\\\n]|\\.)+/[IM]*)"
+    r"(?:\s*,\s*(?:[+~]?\d+|\$|/(?:[^/\\\n]|\\.)+/[IM]*))?\s*!?"
+)
+
+
+def _sed_harmless(script: str) -> bool:
+    """Is it a script of such commands only? In doubt no. A ``[`` is always a doubt: seds
+    differ in whether a ``/`` between brackets ends the pattern."""
+    if "[" in script:
+        return False
+    i, some = 0, False
+    while True:
+        i += len(script[i:]) - len(script[i:].lstrip(" \t\n;{}"))
+        if i >= len(script):
+            return some
+        if m := _SED_ADDRESS.match(script, i):
+            i = m.end()
+            i += len(script[i:]) - len(script[i:].lstrip(" \t{"))
+        if script[i : i + 1] in ("s", "y"):
+            d = re.escape(script[i + 1 : i + 2])
+            if not d or d in ("\\\\", "\\\n") or d.isalnum() or d.isspace():
+                return False
+            part = rf"(?:(?!{d})[^\\]|\\.)*"
+            m = re.compile(rf"[sy]{d}{part}{d}{part}{d}[gpiIM\d]*", re.DOTALL).match(script, i)
+        else:
+            m = _SED_PLAIN.match(script, i)
+        if m is None:
+            return False
+        i, some = m.end(), True
+        if script[i:].lstrip(" \t")[:1] not in ("", ";", "}", "\n"):
+            return False
+
+
+def _sed_scripts(words: list[Word]) -> frozenset[int]:
+    """Which words of a sed command are its script, and no path: the first plain one, or
+    what follows each ``-e``. None when an option is not known here, or for a script that
+    may read or write files or run a command: those are looked at like any word."""
+    found: list[int] = []
+    named, odd, first, i = False, False, 0, 1
+    while i < len(words):
+        a = words[i].value
+        if a == "--":
+            first = first or (i + 1 if i + 1 < len(words) else 0)
+            break
+        if a in ("--expression", "--file"):
+            named, i = True, i + 1
+            found += [i] if a == "--expression" else []
+            odd = odd or a == "--file"
+        elif a.startswith("--"):
+            name = a.partition("=")[0]
+            if name == "--expression":
+                named, odd = True, odd or not _sed_harmless(a.partition("=")[2])
+            elif name not in ("--quiet", "--silent", "--regexp-extended", "--in-place"):
+                return frozenset()
+        elif a.startswith("-") and a != "-":
+            m = re.fullmatch(r"-([nrEszu]*)(?:(i.*)|([ef])(.*))?", a, re.DOTALL)
+            if m is None:
+                return frozenset()
+            if m[3]:
+                named = True
+                odd = odd or m[3] == "f" or (m[4] != "" and not _sed_harmless(m[4]))
+                if not m[4]:
+                    i += 1
+                    found += [i] if m[3] == "e" else []
+            elif m[2] == "i" and i + 2 < len(words) and words[i + 1].value == "":
+                # BSD's `-i ''`. For GNU the '' is the script and the next word a file,
+                # so that must not look like a path.
+                i += 1
+                if words[i + 1].value.startswith(("/", "~", ".")):
+                    return frozenset()
+        elif not first:
+            first = i
+        i += 1
+    if not named and first:
+        found = [first]
+    # Several scripts are one to sed, so one that is not plain leaves none.
+    given = [words[n] for n in found if n < len(words)]
+    plain = all(not w.dynamic and not w.glob and _sed_harmless(w.value) for w in given)
+    return frozenset(found) if plain and not odd else frozenset()
+
+
+def _other_history(
+    argv: list[str], words: list[Word], at: Path, known: Mapping[str, list[str]]
+) -> str:
+    """What a worker may not see in this git command; ``""`` = nothing."""
+    unknown, spread = set[str](), ""
+    for n, w in enumerate(words[len(words) - len(argv) + 1 :]):
+        if w.value == "--":
+            break
+        # The shell makes several words of it, none of which is looked at.
+        braces = w.brace and re.search(r"\{[^{}]*(?:,|\.\.)", w.value)
+        if braces or (w.glob and n):
+            spread = spread or w.value
+        # The values of the line's own variables are looked at by themselves.
+        if w.dynamic and re.search(r"[$`]", _VARIABLE.sub(partial(_known_out, known), w.value)):
+            unknown.add(w.value)
+    if spread and argv[1] not in gitwrites.NO_HISTORY:
+        return f"{spread} (write the names out, and files after --)"
+    return gitwrites.other_history(at, argv, unknown)
+
+
+def _known_out(known: Mapping[str, list[str]], m: re.Match[str]) -> str:
+    return "" if (m[1] or m[2]) in known else m[0]
+
+
 def _unwrap(words: list[Word]) -> tuple[list[Word], str]:
     """Strip wrappers that run the rest (``time``, ``env X=1``, ``nice -n 5``,
     ``timeout 10``…). Returns the rest and a reason to ask, if any."""
@@ -2165,8 +2295,8 @@ def _with_values(c: SimpleCommand, known: Mapping[str, list[str]]) -> list[Simpl
             text = _VARIABLE.sub(partial(_value_of, values), w.value)
             open_ = any(x in text for x in ("$", "`", "<(", ">(")) or w.value.startswith("~")
             glob_ = w.glob or any(x in text for x in "*?[")
-            whole.append(Word(text, open_, glob_))
-            split += [Word(t, open_, glob_) for t in text.split()]
+            whole.append(Word(text, open_, glob_, w.brace))
+            split += [Word(t, open_, glob_, w.brace) for t in text.split()]
         for words in (whole, split) if split != whole else (whole,):
             out.append(SimpleCommand(words, piped=c.piped, nested=c.nested, after=c.after))
     return out
@@ -2365,6 +2495,7 @@ __all__ = [
     "GREP_TOOL",
     "KEPT",
     "KINDS",
+    "OWN_HISTORY",
     "RETURNS_DIFF",
     "RULES_CHANGED",
     "Decision",

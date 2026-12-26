@@ -11,6 +11,10 @@ it: source code or a page that only speaks of placeholders is no placeholder.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
+from pathlib import PurePath
+
+from llm_gate.knowledge.secrets import REDACTED, value_of_secret
 
 _STUB = re.compile(
     r"\[compacted: (?:an earlier result of \d+ characters|\d+ characters of an earlier (?:call|reply))"
@@ -21,6 +25,11 @@ _LONG_PATH = 200  # characters; a longer one is not named
 REFUSED = (
     "holds a placeholder that stands for an earlier text ({stub}…]), not the text itself; "
     "nothing was done. "
+)
+
+REDACTION = (
+    f"holds {REDACTED}, which stands for something that was taken out of what you were shown, not "
+    "the text itself; nothing was done. "
 )
 
 
@@ -55,33 +64,79 @@ def new_stub(text: str, before: str = "") -> str:
     return next((s for s in _STUB.findall(text) if s not in known), "")
 
 
+# After these an unquoted mark stands where code has a value.
+_TAKES_VALUE = re.compile(r"(?:^|[=(\[{,:<>+&|!]|\breturn)\s*\Z")
+_IN_ADDRESS = re.compile(r"://[^\s/@]*:\Z")  # the password of one
+_PROSE = frozenset({".md", ".markdown", ".rst", ".adoc", ".txt", ""})
+
+
+def redaction_added(text: str, before: str, name: str = "") -> bool:
+    """Does ``text`` (of the file ``name``) have the mark of a redaction in the place of
+    something else, where ``before`` has no mark at all? In that place it is as the value of
+    a name that says secret, or without quotes in code. ``MASK = "[REDACTED]"`` and
+    a page that speaks of the mark are none of this."""
+    if REDACTED not in text or REDACTED in before:
+        return False
+    code = PurePath(name).suffix.lower() not in _PROSE
+    for line in text.splitlines():
+        at = line.find(REDACTED)
+        while at >= 0:
+            head, after = line[:at], line[at + len(REDACTED) :][:1]
+            if value_of_secret(head) or (after == "@" and _IN_ADDRESS.search(head[-200:])):
+                return True
+            quoted = any(head.count(q) % 2 for q in "'\"`")
+            if code and not quoted and _TAKES_VALUE.search(head):
+                return True
+            at = line.find(REDACTED, at + 1)
+    return False
+
+
 def is_stub(text: str) -> bool:
     """Is it a placeholder from its first character on?"""
     return _STUB.match(text.lstrip()) is not None
 
 
-def stub_added(diff: str) -> str:
-    """The file to which a unified diff adds a placeholder; ``""`` = none."""
-    name = ""
+def stub_added(diff: str, content: Callable[[str], str] = lambda _name: "") -> str:
+    """The file to which a unified diff adds a placeholder, or the mark of a redaction as
+    :func:`redaction_added` has it; ``""`` = none. ``content``: what is in a file now."""
+    name = old = ""
+    was: dict[str, str] = {}  # the name before a move
     added: dict[str, list[str]] = {}
     removed = []
+    shown: dict[str, list[str]] = {}
     for line in diff.split("\n"):
-        if line.startswith("+++ "):
-            name = line[4:].removeprefix("b/")
+        if line.startswith("--- "):
+            old = line[4:].removeprefix("a/").rstrip("\t")
+        elif line.startswith("+++ "):
+            name = line[4:].removeprefix("b/").rstrip("\t")
+            was[name] = old
         elif line.startswith("+"):
-            added.setdefault(name, []).append(line)
+            added.setdefault(name, []).append(line[1:])
         elif line.startswith("-"):
             removed.append(line)
+        else:
+            shown.setdefault(name, []).append(line)
     gone = "\n".join(removed)  # a file that was moved, or a line that was changed
-    return next((n for n, lines in added.items() if new_stub("\n".join(lines), gone)), "")
+
+    def wrong(n: str, new: str) -> bool:
+        if new_stub(new, gone):
+            return True
+        if REDACTED not in new:
+            return False
+        there = "\n".join([gone, *shown.get(n, []), content(n), content(was.get(n, n))])
+        return redaction_added(new, there, n)
+
+    return next((n for n, lines in added.items() if wrong(n, "\n".join(lines))), "")
 
 
 __all__ = [
+    "REDACTION",
     "REFUSED",
     "call_stub",
     "cut_mark",
     "is_stub",
     "new_stub",
+    "redaction_added",
     "reply_stub",
     "result_stub",
     "stub_added",

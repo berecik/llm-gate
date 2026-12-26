@@ -150,6 +150,16 @@ def test_refusals_exit_3(proj: Path) -> None:
     assert res["refused"][0]["target"] == "git push"
 
 
+def test_a_search_that_leaves_files_out_is_no_refusal(proj: Path) -> None:
+    (proj / "vendor").mkdir()
+    (proj / "vendor" / "secrets.rs").write_text("pub struct Secrets { token: String }\n")
+    (proj / "secrets.yaml").write_text("k: v\n")
+    script = [tools(("grep", {"pattern": "add|Secrets|k:"})), text("done")]
+    with FakeModel(script) as fake:
+        code, res = headless(fake, proj)
+    assert code == 0 and res["refused"] == []
+
+
 def test_allow_flag_lifts_a_refusal(proj: Path) -> None:
     script = [tools(("bash", {"command": "echo ok | xargs echo"})), text("done")]
     with FakeModel(script) as fake:

@@ -57,11 +57,12 @@ class ParseError(ValueError):
 class Word:
     """One shell word: ``value`` after quote removal; ``dynamic`` when it
     holds an expansion whose value is unknown before the shell runs; ``glob``
-    when it has unquoted ``*``, ``?`` or ``[``."""
+    when it has unquoted ``*``, ``?`` or ``[``, ``brace`` when it has an unquoted ``{``."""
 
     value: str
     dynamic: bool = False
     glob: bool = False
+    brace: bool = False
 
 
 @dataclass(slots=True)
@@ -135,6 +136,7 @@ class _Parser:
         self.in_word = False
         self.dynamic = False
         self.glob = False
+        self.brace = False
         self.pending_redirect: tuple[str, str] | None = None
         self.piped_next = False
         self.braced = False
@@ -147,7 +149,8 @@ class _Parser:
     def _end_word(self) -> None:
         if not self.in_word:
             return
-        w = Word("".join(self.word), self.dynamic, self.glob)
+        w = Word("".join(self.word), self.dynamic, self.glob, self.brace)
+        self.brace = False
         self.word, self.in_word, self.dynamic, self.glob = [], False, False, False
         if self.pending_redirect is not None:
             op, fd = self.pending_redirect
@@ -358,6 +361,7 @@ class _Parser:
                 self._start()
                 if c in "*?[":
                     self.glob = True
+                self.brace = self.brace or c == "{"
                 self.word.append(c)
                 self.i += 1
         if self.piped_next and not (self.cur.words or self.in_word or self.group):

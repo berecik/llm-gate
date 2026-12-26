@@ -15,7 +15,7 @@ from agent_fake import FakeModel
 from llm_gate.agent.client import ChatClient
 from llm_gate.agent.permissions import Policy, RuleSet
 from llm_gate.agent.settings import Settings, agent_config
-from llm_gate.agent.stubs import call_stub, cut_mark, reply_stub, result_stub
+from llm_gate.agent.stubs import call_stub, cut_mark, reply_stub, result_stub, stub_added
 from llm_gate.agent.tools import (
     ToolContext,
     ToolError,
@@ -26,6 +26,7 @@ from llm_gate.agent.tools import (
     render_hits,
     resolve_tool,
 )
+from llm_gate.knowledge.secrets import REDACTED
 
 TOOLS = all_tools()
 
@@ -252,6 +253,78 @@ def test_the_source_of_the_placeholders_can_be_edited(ctx: ToolContext, name: st
     r = run(ctx, "edit", path="x.txt", old_string=line, new_string=f"{line} ", replace_all=True)
     assert r.ok, r.text
     assert run(ctx, "write", path="y.py", content='f"[compacted: {n} characters of an"\n').ok
+
+
+def test_the_mark_of_a_redaction_is_never_written(ctx: ToolContext) -> None:
+    calc = ctx.root / "src" / "calc.py"
+    was = calc.read_text()
+    for r in (
+        run(ctx, "write", path="new.py", content=f"q = Q(author={REDACTED})\n"),
+        run(ctx, "write", path="src/calc.py", content=f"{was}T = {REDACTED}\n"),
+        run(ctx, "edit", path="src/calc.py", old_string="a + b", new_string=f"{REDACTED}"),
+        run(ctx, "edit", path="src/calc.py", old_string=f"{REDACTED}", new_string="a"),
+    ):
+        assert not r.ok and f"{REDACTED}" in r.text and "read tool" in r.text, r.text
+    assert calc.read_text() == was and not (ctx.root / "new.py").exists()
+    for name, line in (
+        ("s.env", f"PASSWORD={REDACTED}"),
+        ("s.py", f'PASSWORD = "{REDACTED}"'),
+        ("s.md", f"password: {REDACTED}"),
+        ("s.py", f'URL = "postgres://u:{REDACTED}@h/db"'),
+        ("s.js", f"return {REDACTED};"),
+    ):
+        assert not run(ctx, "write", path=name, content=f"{line}\n").ok, line
+    # A file that speaks of it already goes on doing so, and can be mended.
+    page = ctx.root / "page.md"
+    page.write_text(f"shown as {REDACTED}\n")
+    assert run(ctx, "write", path="page.md", content=f"# A\nshown as {REDACTED}\n").ok
+    assert run(ctx, "edit", path="page.md", old_string="# A", new_string=f"# {REDACTED}").ok
+    assert run(ctx, "edit", path="page.md", old_string=f"# {REDACTED}\n", new_string="").ok
+
+
+def test_a_program_may_have_the_mark_as_its_own_text(ctx: ToolContext) -> None:
+    for name, line in (
+        ("log.py", f'MASK = "{REDACTED}"'),
+        ("test_log.py", f"assert clean('x') == '{REDACTED}'"),
+        ("log.ts", f"return `{REDACTED}`;"),
+        ("log.py", f'print("shown as: {REDACTED} here")'),
+        ("page.md", f"What it takes out is shown as `{REDACTED}`."),
+        ("notes.md", f"It says {REDACTED} there."),
+    ):
+        assert run(ctx, "write", path=name, content=f"{line}\n").ok, line
+        assert stub_added(f"--- /dev/null\n+++ b/{name}\n@@ -0,0 +1 @@\n+{line}\n") == "", line
+    calc = "src/calc.py"
+    assert run(ctx, "edit", path=calc, old_string="a + b", new_string=f'"{REDACTED}"').ok
+
+
+def test_a_diff_that_adds_the_mark_of_a_redaction_is_known() -> None:
+    head = "--- a/x.py\n+++ b/x.py\n@@ -1,2 +1,2 @@\n"
+    assert stub_added(f"{head} a = 1\n-b = 2\n+b = {REDACTED}\n") == "x.py"
+    assert stub_added(f"{head} a = 1\n-b = {REDACTED}\n+c = {REDACTED}\n") == ""
+    assert stub_added(f"{head} a = '{REDACTED}'\n-b = 2\n+b = {REDACTED}\n") == ""
+    # What the file has elsewhere counts as it does for `write`.
+    bad = f"{head} a = 1\n-b = 2\n+b = {REDACTED}\n"
+    assert stub_added(bad, lambda n: f"# {REDACTED}" if n == "x.py" else "") == ""
+
+
+def test_write_ends_a_text_file_with_a_line_end(ctx: ToolContext) -> None:
+    r = run(ctx, "write", path="a.py", content="x = 1")
+    assert (ctx.root / "a.py").read_bytes() == b"x = 1\n"
+    assert "1 lines" in r.text and "line end; one was added" in r.text
+    r = run(ctx, "write", path="a.py", content="x = 2\n")
+    assert (ctx.root / "a.py").read_bytes() == b"x = 2\n" and "added" not in r.text
+    run(ctx, "write", path="w.txt", content="a\r\nb")
+    assert (ctx.root / "w.txt").read_bytes() == b"a\r\nb\r\n"
+    run(ctx, "write", path="empty", content="")
+    assert (ctx.root / "empty").read_bytes() == b""
+    # A file that has none keeps it so, and an edit changes only what it says.
+    (ctx.root / "raw").write_bytes(b"a\nb")
+    assert "added" not in run(ctx, "write", path="raw", content="a\nc").text
+    assert (ctx.root / "raw").read_bytes() == b"a\nc"
+    run(ctx, "edit", path="raw", old_string="a", new_string="b")
+    assert (ctx.root / "raw").read_bytes() == b"b\nc"
+    run(ctx, "edit", path="a.py", old_string="2\n", new_string="3")
+    assert (ctx.root / "a.py").read_bytes() == b"x = 3"
 
 
 def test_a_shortened_output_is_no_text_of_a_file(ctx: ToolContext) -> None:

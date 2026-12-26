@@ -480,6 +480,21 @@ def read_git(
     return _limit(out, plain, after, exists, unknown, plain_too=limits == 2, show=sub == "show")
 
 
+def grep_words(args: Sequence[str]) -> tuple[list[str], list[str]]:
+    """Of ``git grep``: the plain words that may be commits (so not the pattern), and the
+    options as they are typed."""
+    options, plain, after = _git_options(args, _GIT_GREP_VALUES, "efmABC", "O")
+    names = {n for n, _ in options}
+    if not {"e", "f"} & names:
+        if plain:
+            plain = plain[1:]
+        elif after:  # `git grep -- PATTERN [REV…] [-- PATH…]`
+            rest = after[1:]
+            plain = rest[: rest.index("--") if "--" in rest else len(rest)]
+    end = list(args).index("--") if "--" in args else len(args)
+    return plain, [a for a in args[:end] if a.startswith("-")]
+
+
 def _read_git_grep(
     args: Sequence[str], exists: Callable[[str], bool], unknown: frozenset[str]
 ) -> GitPrint | None:
@@ -635,6 +650,7 @@ __all__ = [
     "files_searched",
     "git_files",
     "git_without",
+    "grep_words",
     "read_git",
     "read_search",
 ]

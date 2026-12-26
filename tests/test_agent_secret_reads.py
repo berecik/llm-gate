@@ -16,7 +16,8 @@ import pytest
 
 from llm_gate.agent import gitindex, searches
 from llm_gate.agent.permissions import Policy, RuleSet
-from llm_gate.agent.settings import agent_config
+from llm_gate.agent.settings import Settings, agent_config
+from llm_gate.agent.tools import ToolContext, all_tools
 
 SECRET = "sekret-value"
 
@@ -195,7 +196,10 @@ def test_a_refused_search_names_the_tool_that_may_do_it(root: Path) -> None:
 
     for cmd in ("grep -rn x .", "rg --hidden x"):
         reason = policy(root).check_bash(cmd).reason
-        assert "; use the grep tool: it skips secret-looking files, or leave them out" in reason
+        assert (
+            "; use the grep tool: it searches all the others and skips secret-looking files by name, or leave them out"
+            in reason
+        )
 
     with FakeModel([tools(("bash", {"command": "grep -rn x ."})), text("ok")]) as fake:
         cfg = agent_config()
@@ -606,3 +610,37 @@ def test_a_bare_git_asks_whatever_is_granted(repo: Path) -> None:
 def test_the_index_named_by_the_environment(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GIT_INDEX_FILE", "elsewhere")
     assert policy(repo).check_bash("git diff").verdict == "ask"
+
+
+# -- a source file called secrets ----------------------------------------------------------
+
+
+@pytest.fixture
+def vendored(tmp_path: Path) -> Path:
+    r = tmp_path / "vendored"
+    (r / "vendor").mkdir(parents=True)
+    (r / "a.rs").write_text("fn a() {}\n")
+    (r / "vendor" / "secrets.rs").write_text("pub struct Secrets { token: Option<String> }\n")
+    return r
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        *("grep -rn a .", "rg a", "cd vendor && grep -r a ."),
+        *("cat vendor/secrets.rs", "grep -n a vendor/secrets.rs"),
+    ],
+)
+def test_a_source_file_called_secrets_is_a_secret_file(vendored: Path, cmd: str) -> None:
+    d = policy(vendored).check_bash(cmd)
+    assert d.verdict == "ask"
+    if cmd.startswith(("grep -r", "rg", "cd")):
+        assert "skips secret-looking files by name" in d.reason
+
+
+def test_the_grep_tool_prints_nothing_of_it(vendored: Path) -> None:
+    (vendored / "vendor" / "secrets.rs").write_text('pub const DB: &str = "correcthorse";\n')
+    (vendored / "b.rs").write_text("pub const B: u8 = 1;\n")
+    ctx = ToolContext(vendored, policy(vendored), Settings.from_config(agent_config()))
+    out = all_tools()["grep"].run({"pattern": "pub const"}, ctx).text
+    assert "b.rs" in out and "correcthorse" not in out and "vendor/secrets.rs" in out

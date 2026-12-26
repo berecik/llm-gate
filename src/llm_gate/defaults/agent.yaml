@@ -463,6 +463,8 @@ new:
     tool_dirs: []             # toolchains outside /usr (read-only in the sandbox, on PATH)
     writable_dirs: []         # folders outside the project that setup may WRITE (the Flutter SDK: its
                               # bin/cache). Code from the network can then change them (docs/NEW-PROJECT.md §4)
+    database_sockets: false   # true = setup may connect to the Unix socket of a local PostgreSQL or MySQL: often a
+                              # login without a password, as your user (docs/CONFIGURATION.md)
 
 # llm-gate-eval: the evaluation harness (docs/EVAL.md). It measures a served
 # coding model on tasks mined from your own held-out repositories.

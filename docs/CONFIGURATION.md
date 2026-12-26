@@ -274,7 +274,17 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   `setup` (`timeout_s` 900, `sandbox` true: bubblewrap, on
   macOS `sandbox-exec`; `tool_dirs` `[]`; `writable_dirs` `[]`: folders outside the project that setup
   may write (a generator of `llm-gate add` only reads them after the build), with a warning in
-  NEW-PROJECT.md §4). The classes chosen there are kept in
+  NEW-PROJECT.md §4; `database_sockets` false). With `database_sockets: true` a setup command that has
+  the network can also connect to the Unix socket of a local PostgreSQL (`.s.PGSQL.<port>` in `/tmp`,
+  `/run/postgresql`, `/var/run/postgresql`) or MySQL (`/tmp/mysql.sock`), and to no other. **The
+  risk:** many servers let you in there without a password, as your user. The command, and any
+  package it installs, can then read, change and delete all of your databases, and as a superuser
+  of the server run programs outside the sandbox. A command that may run code written by agents
+  (a generator's `check`) never gets it. Without it use TCP (`PGHOST=localhost`): the sandbox does
+  not close that, and the server usually asks for a password there; one that is set to trust
+  `localhost` does not. `~/.cargo/bin` is readable and last
+  on the `PATH` when cargo is there for the commands (rustup's folder in `tool_dirs`, or a cargo of
+  the system); the rest of `~/.cargo` is not. The classes chosen there are kept in
   `<state>/agent/privacy.jsonl`, the setup commands' downloads in
   `<state>/agent/package-cache`. See [NEW-PROJECT.md](NEW-PROJECT.md) §5–6.
   Your own recipes are in `~/.config/llm-gate/recipes/*.md` ([RECIPES.md](RECIPES.md)).
