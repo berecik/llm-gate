@@ -146,7 +146,7 @@ def test_cli_only_question_refuses_a_voice_answer(node: Path) -> None:
         ("Yes", "yes"),
         ("Assistant, yes.", "yes"),
         ("Nie", "no"),
-        ("no", "no"),
+        ("no", None),  # in Polish it is "well"
         ("Później", n.LATER),
         ("not now", n.LATER),
         ("włącz radio", None),

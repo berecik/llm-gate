@@ -99,7 +99,8 @@ The commented shipped file is the reference; the important parts:
   at the dearest list price; `prices` sets it (rates you
   leave out keep their list value). OpenAI calls are recorded without
   a price and do not count. `daily_caps` caps further purposes per day, inside
-  the allowance: `code` (default 1.0, the coding models' `cloud_fallback`) and
+  the allowance: `code` (default 1.0, the coding models' `cloud_fallback`,
+  and Claude levels of `notify.yaml` without a `purpose`) and
   `eval` (default 0, `gateway.cloud_models`); 0 allows none. A name of your own
   is a budget line for `llm-gate code --cascade`/`--ladder --purpose NAME`
   ([CASCADE.md](CASCADE.md) §3).
@@ -190,7 +191,13 @@ say it themselves; set it for another server or a gateway. 1 024 to 10 000 000; 
 
 ## 5. `notify.yaml`
 
-See [OWNER-NOTICES.md](OWNER-NOTICES.md). Off by default.
+See [OWNER-NOTICES.md](OWNER-NOTICES.md). Off by default, and so are its two parts that call a model:
+`interpreter` (`model`, `timeout_s` 8, `max_chars` 200, `min_chars` 60, `cloud` `[]`) words a notice
+for speaking; `answers` (`model`, `timeout_s` 10, `window_s` 30, `retries` 2, `cloud` `[]`) reads
+spoken answers. `question_max_chars` (400) is the longest question, with its options, and the longest sentence that
+says an answer back: neither is ever cut. `cloud_max_per_day` (50) bounds the cloud calls of both, and `questions_keep_days` (7)
+says when a closed question is deleted. `model` is a local backend and `cloud` an ordered list of levels for what is
+`shareable`, both named as in `llm.yaml routing`. Every key: [OWNER-NOTICES.md](OWNER-NOTICES.md) §7.
 
 ## 6. `phrases.yaml`
 

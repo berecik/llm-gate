@@ -75,9 +75,10 @@ _NOT_SENT = frozenset({"ConnectError", "ConnectTimeout"})
 DAY = "day"
 NIGHT = "night"
 IDE = "ide"
+CODE = "code"  # tools and coding models: always under a daily cap
 OPENAI = "openai"
 # Purposes that always have a daily cap; 0 = no such call. ``budget.daily_caps``.
-DEFAULT_DAILY_CAPS: dict[str, float] = {"code": 1.0, "eval": 0.0}
+DEFAULT_DAILY_CAPS: dict[str, float] = {CODE: 1.0, "eval": 0.0}
 
 
 def default_ledger_path() -> Path:
@@ -462,6 +463,7 @@ class CloudBudget:
 
 
 __all__ = [
+    "CODE",
     "DAY",
     "IDE",
     "NIGHT",

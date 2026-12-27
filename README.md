@@ -4,7 +4,7 @@ A small, self-hosted LLM gateway for one person and their machines. It puts
 local models (Ollama, llama.cpp, any OpenAI-compatible server) and, if you
 want, Claude and ChatGPT behind one OpenAI-compatible endpoint; it adds a
 private knowledge base (RAG) over your code and documents; and it lets coding
-agents send you short notices and yes/no questions.
+agents send you short notices and questions.
 
 It was written for a household with a GPU box, a laptop and a voice
 assistant, and split out of that project. It is a working tool, not a

@@ -9,6 +9,7 @@
 version: 1
 enabled: false            # nothing is queued or listed until you turn it on
 max_chars: 300            # one notice; longer text is cut at a word
+question_max_chars: 400   # a question with its options, or a value said back; never cut
 dedupe_s: 600             # the same sentence again within this time is dropped
 rate:
   max_per_hour: 12        # low / normal notices; questions and failures always go
@@ -22,6 +23,29 @@ questions:
   # Wake word(s) to ignore in a spoken answer (regular expressions matched
   # inside each word), e.g. ["assist"] for "Assistant, yes".
   wake_words: []
+questions_keep_days: 7    # a closed question is deleted after so many days
+# Calls of cloud levels a day, the interpreter and the answers together; 0 = none.
+cloud_max_per_day: 50
+# A model rewrites a notice into a short spoken sentence in the current language. Questions,
+# failures and notices of high priority are spoken as they came. Text that is not marked
+# `shareable` goes to the local model only, whatever is in `cloud`. When anything is wrong the
+# text is spoken as it came.
+# Models and levels are backend names, as in llm.yaml routing.
+interpreter:
+  enabled: false
+  model: ""               # a local backend, e.g. ollama-11b or an llm resource of mesh.yaml
+  timeout_s: 8            # for the whole step, cloud levels included
+  max_chars: 200          # a longer rewrite is not used
+  min_chars: 60           # shorter text is spoken as it is
+  cloud: []               # in this order, after the local model, for shareable text only
+# Spoken answers to questions with a form (a number, a date, …): interpret_answer().
+answers:
+  enabled: false
+  model: ""               # a local backend, for what the built-in rules do not understand
+  timeout_s: 10
+  window_s: 30            # an answer counts this long after the question was spoken
+  retries: 2              # then the question ends as no_answer
+  cloud: []               # as above, for questions marked shareable only
 speak:
   spool_dir: ""           # '' = <runtime>/announce
   language_file: ""       # '' = <runtime>/language (pl | en)

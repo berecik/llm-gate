@@ -32,13 +32,15 @@ class OpenAiError(RuntimeError):
     """Raised when a live OpenAI call fails."""
 
 
-def _http_transport(url: str, headers: dict[str, str], body: dict[str, Any]) -> dict[str, Any]:
+def _http_transport(
+    url: str, headers: dict[str, str], body: dict[str, Any], timeout: float | None = None
+) -> dict[str, Any]:
     data = json.dumps(body).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers=headers)
     # A web_search research call (reasoning model browsing live pages) routinely
     # needs 1-2 min; plain chat stays on the tight budget. Keyed off the URL so
     # the injectable Transport signature stays (url, headers, body).
-    timeout = 150 if url == _RESPONSES_ENDPOINT else 30
+    timeout = timeout or (150 if url == _RESPONSES_ENDPOINT else 30)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             result: dict[str, Any] = json.loads(resp.read().decode("utf-8"))
@@ -74,7 +76,24 @@ class OpenAiClient:
         )
         self.model = model or os.environ.get("OPENAI_MODEL") or DEFAULT_MODEL
         self.temperature = temperature
-        self._transport = transport or _http_transport
+        #: seconds for a call, instead of the transport's own
+        self.timeout: float | None = None
+        #: a call without an answer may have been billed: it is recorded, with an estimate
+        self.charge_failed = False
+        self._own_transport = transport
+
+    def _transport(self, url: str, headers: dict[str, str], body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            if self._own_transport is not None:
+                return self._own_transport(url, headers, body)
+            return _http_transport(url, headers, body, self.timeout)
+        except Exception as exc:
+            # An error status or an address that is not reached costs nothing.
+            timed_out = isinstance(exc.__cause__ or exc, TimeoutError) or "timed out" in str(exc)
+            if self.charge_failed and (timed_out or not isinstance(exc, OpenAiError)):
+                size = len(json.dumps(body, ensure_ascii=False).encode("utf-8", "replace"))
+                self._record({"usage": {"prompt_tokens": size // 3}})
+            raise
 
     @property
     def available(self) -> bool:

@@ -44,6 +44,84 @@ messages:
   proxy.answer_cli_only:
     pl: "Na to pytanie odpowiesz tylko przy komputerze."
     en: "That question can only be answered at the computer."
+  # What an answer must be: said with the question, and again when an answer was not
+  # understood. yes / no and options use how_yes_no and how_options above.
+  proxy.need_number:
+    pl: "Podaj liczbę."
+    en: "Give a number."
+  proxy.need_whole_number:
+    pl: "Podaj liczbę całkowitą."
+    en: "Give a whole number."
+  proxy.need_number_between:
+    pl: "Podaj liczbę od {min} do {max}."
+    en: "Give a number from {min} to {max}."
+  proxy.need_at_least:
+    pl: "To za mało. Najmniej: {min}."
+    en: "That is too low. At least: {min}."
+  proxy.need_at_most:
+    pl: "To za dużo. Najwięcej: {max}."
+    en: "That is too much. At most: {max}."
+  proxy.need_date:
+    pl: "Podaj dzień."
+    en: "Give a day."
+  proxy.need_time:
+    pl: "Podaj godzinę."
+    en: "Give a time."
+  proxy.need_datetime:
+    pl: "Podaj dzień i godzinę."
+    en: "Give a day and a time."
+  proxy.need_later:
+    pl: "To za wcześnie. Najwcześniej: {when}."
+    en: "That is too early. The earliest is: {when}."
+  proxy.need_earlier:
+    pl: "To za późno. Najpóźniej: {when}."
+    en: "That is too late. The latest is: {when}."
+  proxy.need_future:
+    pl: "Ten termin już minął. Podaj późniejszy."
+    en: "That time has passed. Give a later one."
+  proxy.need_real_time:
+    pl: "Tej godziny wtedy nie ma, bo zmienia się czas. Podaj inną."
+    en: "That hour does not exist on that day, the clocks change. Give another one."
+  proxy.need_one_of:
+    pl: "Wybierz jedno: {options}."
+    en: "Choose one: {options}."
+  proxy.need_named_yes_no:
+    pl: "Powiedz: {name} tak, albo: {name} nie."
+    en: "Say: {name} yes, or: {name} no."
+  # A value said back before it is stored; only a clear yes stores it. The sentence does not
+  # end in a word that would be a yes: the microphone may hear its end.
+  proxy.confirm_value:
+    pl: "{value}. Czy to się zgadza?"
+    en: "{value}. Is that right?"
+  proxy.confirm_yes_no:
+    pl: "Rozumiem: {value}. Czy to się zgadza?"
+    en: "I understood: {value}. Is that right?"
+  # After a yes that is a piece of what was said back: the machine may have heard itself.
+  # No piece of these two may be a yes.
+  proxy.confirm_again:
+    pl: "Czy to się zgadza? Odpowiedz proszę innymi słowami."
+    en: "Is that right? Please answer in other words."
+  proxy.need_text:
+    pl: "Odpowiedz własnymi słowami."
+    en: "Answer in your own words."
+  proxy.need_shorter:
+    pl: "To za długa odpowiedź. Powiedz to krócej."
+    en: "That answer is too long. Say it in fewer words."
+  proxy.need_no_secret:
+    pl: "Hasła ani klucza nie przyjmę głosem. Odpowiedz bez niego."
+    en: "I cannot take a password or a key by voice. Answer without it."
+  proxy.need_fields:
+    pl: "Podaj: {names}."
+    en: "Say: {names}."
+  proxy.need_in_field:
+    pl: "{name}: {why}"
+    en: "{name}: {why}"
+  proxy.answer_none:
+    pl: "Nie mam odpowiedzi. Zamykam pytanie."
+    en: "I have no answer. I am closing the question."
+  proxy.answer_cancelled:
+    pl: "Dobrze, pytanie odwołane."
+    en: "All right, the question is cancelled."
   proxy.held_summary:
     pl: "Wiadomości z nocy od asystenta kodowania: {count}."
     en: "Overnight messages from the coding assistant: {count}."

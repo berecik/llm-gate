@@ -84,7 +84,19 @@ measurements, the cascade's cost in the nightly report, voice notices when a
 chain is cut or a plan limit is reached, and the same policy for Claude Code
 sessions that come in through the gateway's Anthropic door.
 
-## 6. Operations
+## 6. Owner notices as a voice interface
+
+Built: a model words a notice for speaking; questions with a form (a number, a date, fields)
+and spoken answers that are read in a window after the question
+([OWNER-NOTICES.md](OWNER-NOTICES.md)). Unit-tested with fake models; not yet run live. Planned:
+
+* **Conversations of several turns**: a session that keeps what was said, so that an agent can ask
+  on. The field `session` is taken and passed on already; nothing uses it yet.
+* **A queue with a lease**: one speaker at a time, and a priority that may interrupt it. The fields
+  `interrupt` and `lead_in` of a spool file are there for it and always `false`.
+* **Networks without a token**: a list of addresses that may send notices without one.
+
+## 7. Operations
 
 Built: `llm-gate health`, a second token without private access, token rotation,
 reservations in the spend ledger, refusal of web pages on the tokenless port,

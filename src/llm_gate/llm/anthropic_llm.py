@@ -148,7 +148,8 @@ class AnthropicLlm:
             raise AnthropicError(f"claude call failed: {type(exc).__name__}: {exc}") from exc
         hold = self._reserve(kwargs)
         try:
-            resp = sdk.beta.messages.create(**kwargs)
+            # With each call: a client that is used again keeps the timeout it was made with.
+            resp = sdk.beta.messages.create(**kwargs, timeout=self.timeout)
             if not self._record(resp) and self.charge_failed:
                 hold = ""  # not written down: it stays reserved, and is booked later
             return resp

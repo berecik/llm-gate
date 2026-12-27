@@ -20,6 +20,23 @@ from llm_gate.i18n import Catalog, _plural_category
 CONFIGS = PACKAGE_DEFAULTS
 CATALOG_FILE = CONFIGS / "phrases.yaml"
 
+# What an answer has to be (owner/forms.py).
+NEEDS = (
+    "number",
+    "whole_number",
+    "number_between",
+    "at_least",
+    "at_most",
+    "date",
+    "time",
+    "datetime",
+    "later",
+    "earlier",
+    "text",
+    "shorter",
+    "fields",
+    "in_field",
+)
 REQUIRED_LANGS = ("pl", "en")  # Polish-first; EN is a retained asset
 _PLACEHOLDER = re.compile(r"\{(\w+)[^}]*\}")
 
@@ -68,6 +85,11 @@ def test_every_key_the_code_uses_is_in_the_catalog():
         "proxy.how_cli_only",
         "proxy.held_summary",
         "prompts.knowledge_context.header",
+        *(f"proxy.need_{k}" for k in NEEDS),
+        "proxy.answer_saved",
+        "proxy.answer_later",
+        "proxy.answer_none",
+        "proxy.answer_cancelled",
     ):
         assert cat.msg(key, "pl", n=1, text="x", count=1, client="c") != key
 

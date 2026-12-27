@@ -758,11 +758,13 @@ def test_a_notice_that_is_off_here_goes_through_the_gate(
         "text": msg("job.done_branch", "en", project="proj", task=task, branch="job/x-mend"),
         "kind": "done",
         "priority": "low",
+        "as_is": True,
     }
     assert bad == {
         "text": msg("job.failed", "en", project="proj", task=task, reason="adds is red"),
         "kind": "failed",
         "priority": "normal",
+        "as_is": True,
     }
     assert not spoken(tmp_path) and not gate.bodies
 
@@ -782,7 +784,7 @@ def test_what_a_gate_hears_of_a_project_that_is_not_shareable(
         msg("job.away_ok", "pl"),
         msg("job.away_failed", "pl"),
     ]
-    assert all(set(b) == {"text", "kind", "priority"} for b, _ in gate.notices)
+    assert all(set(b) == {"text", "kind", "priority", "as_is"} for b, _ in gate.notices)
 
 
 def test_a_gate_on_another_machine_and_a_shareable_project(

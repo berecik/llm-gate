@@ -87,11 +87,15 @@ not among its models.
 
 * what is said aloud begins with its name ("Client tablet: …");
 * the priority is `normal` at most, so quiet hours hold its notices, and a question asked in them
-  is not said aloud;
+  is not said aloud: the reply has `"status": "dropped"` and `"reason": "quiet"` at once. It is over
+  and no consent, and the client may ask again in the morning;
 * it has `notices_per_hour` of its own, for both together. They do not count against
   `rate.max_per_hour`, which is yours. One notice too many is `dropped`, a question gets 429;
 * it has one open question at a time, for at most 300 seconds. A voice assistant gets the
-  questions of your own agents first.
+  questions of your own agents first;
+* it may send `shareable` with its text and a `form` with its question, within the bounds of
+  [OWNER-NOTICES.md](OWNER-NOTICES.md) §3. `shareable` opens nothing for it: its text is worded and its
+  answers are read by your local model only. It cannot name a model, and `session` is refused.
 
 **What a client never gets**, whatever is listed:
 

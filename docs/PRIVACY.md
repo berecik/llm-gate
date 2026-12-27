@@ -37,7 +37,7 @@ Every knowledge source is either shareable or private (`private: true`).
 Secrets are excluded from indexing by path and redacted by pattern before
 storage ([KNOWLEDGE.md](KNOWLEDGE.md) §1), and again when a passage is read, so
 a newer pattern also covers what was stored before it. Notices are redacted
-before they are stored or spoken.
+before they are stored or spoken, also after a model has worded them.
 
 **What counts as `name = value` with a secret.** The name contains `TOKEN`, `SECRET`, `PASSWORD`,
 `PASSWD`, `API_KEY`, `PRIVATE_KEY`, `ACCESS_KEY`, `AUTH`, `HASH` or `CREDENTIAL`, in any case and also
@@ -341,6 +341,38 @@ facts about the machine (system, shell, installed tools; no names) and your
 `~/.config/llm-gate/ai.md`. Write nothing private into that file.
 
 No note holds a secret: what looks like one is refused, not redacted.
+
+### Notices, questions and spoken answers
+
+A model may word a notice or read a spoken answer ([OWNER-NOTICES.md](OWNER-NOTICES.md) §2, §3).
+Both are off by default.
+
+* **What is not marked `shareable` never reaches a cloud level**, whatever the configuration
+  lists. That is the default for every notice and question. It holds for the wording of a notice, and
+  for the answer to a question: the prompt would have to carry the question's text. A cloud backend
+  that is named as the local model is not asked, nor another gateway that is not marked
+  `private: true`. A model server on another machine of yours is local in this sense: the text goes
+  over your network to it.
+* **`shareable` is the word of the caller**, an agent or a script. For a `shareable` question, what
+  the person said in the answer window may go to the configured cloud levels too, when the local
+  model fails or is not sure.
+* **Nothing of a named client goes to a cloud level**, also when it is marked `shareable`.
+* Cloud calls are counted before they are made: `cloud_max_per_day` in all, and `answers.retries` + 1
+  for a question.
+* **No listening in.** Words are read only within `answers.window_s` after a question was said
+  aloud. Everything else is given back unread, and no model sees it.
+* **An approval comes from the person's own clear words.** No model turns an unclear answer into a
+  yes or an option, and a question without an answer has no value. A spoken number, date
+  or text is always said back and stored only after a yes, whoever read it. A question is said whole
+  or refused.
+* A transcript is in no log and no history. The stored question has the value; for a `text` form
+  these are the words themselves. It is deleted `questions_keep_days` (7) after it was closed. The
+  history (`notices.jsonl`) has notices, questions and answers, but of a `text` answer, also inside
+  `fields`, only its length. It is not deleted by itself.
+* The questions, the history and the notices held are for your user only: files 0600 in folders 0700,
+  older ones from the next time they are written. The spool has the text of what is to be said until
+  the watcher deletes it.
+* Secrets are taken out before a model is asked, and out of what it gives back.
 
 ### The notice of a background job
 

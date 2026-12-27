@@ -72,6 +72,9 @@ class MeshOpenAiLlm:
         # Bearer token for an authenticated peer (e.g. another llm-gate).
         self.token = token
         self.gate = gate
+        #: more fields for the request, e.g. ``max_tokens``
+        self.extra: dict[str, object] = {}
+        self.more_headers: dict[str, str] = {}
         #: the addresses of the one gateway, in the order they are tried
         self.urls = (self.url, *(u.rstrip("/") for u in fallback_urls))
         self._busy_until = 0.0
@@ -79,7 +82,7 @@ class MeshOpenAiLlm:
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def _headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
-        headers = dict(extra or {})
+        headers = {**self.more_headers, **(extra or {})}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         if self.gate:
@@ -143,6 +146,7 @@ class MeshOpenAiLlm:
     ) -> urllib.request.Request:
         body = json.dumps(
             {
+                **self.extra,
                 "model": self.model,
                 "messages": self._messages(user, system, history),
                 "stream": stream,

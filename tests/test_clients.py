@@ -1079,7 +1079,9 @@ def test_a_question_of_a_client_does_not_break_the_quiet(site, gate, ear):
     write(site, tablet=entry(doors=["ask"]))
     owner_notify.set_quiet(True)
     q = gate.ask("/v1/ask", {"text": "Buy it?"})[2]
-    assert q["status"] == "open" and ear() == []
+    # Nobody hears it, so it is over at once: no answer, and it blocks no other question.
+    assert (q["status"], q["reason"], q["answer"]) == ("dropped", "quiet", None) and ear() == []
+    assert gate.ask("/v1/ask", {"text": "And that?"})[0] == 200
     owner_notify.set_quiet(False)
     assert owner_notify.release_held() == 0  # over by the morning
 

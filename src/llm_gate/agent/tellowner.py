@@ -3,7 +3,7 @@
 
 Notices may be on only where the gate runs: its service has a configuration of its own, or
 it is another machine. A command that finds them off here hands the sentence to the gate it
-works with (``POST /v1/notify``, docs/OWNER-NOTICES.md §4).
+works with (``POST /v1/notify``, docs/OWNER-NOTICES.md §5).
 
 What is sent is the sentence that would have been spoken here. A gate on another machine
 gets ``away`` instead, when the caller names one: the words that may leave this machine.
@@ -119,6 +119,7 @@ def _through(
             "text": owner_notify.worded(p.key, dict(p.params), limit=SENT_MAX),
             "kind": kind,
             "priority": priority,
+            "as_is": True,  # a phrase: no model at the gate is to word it
         }
         try:
             said = ChatClient(url, s.token).post_json(NOTIFY_PATH, body, timeout=min(GATE_S, left))
