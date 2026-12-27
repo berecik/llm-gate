@@ -51,6 +51,8 @@ TOOL_PROBES = ("fails", "silent")
 #: loaded as a module (then it behaves as before).
 _RUN, _LOADED = ".llm-gate-probe-run", ".llm-gate-probe-loaded"
 _OUTPUT = 200_000
+# git's own background maintenance makes and removes this file while a tree is being copied.
+_PASSING = shutil.ignore_patterns("maintenance.lock")
 _TAIL = 2000
 
 
@@ -142,11 +144,11 @@ class Place:
 
     def __post_init__(self) -> None:
         self.copy = self.project.with_name("pristine")
-        shutil.copytree(self.project, self.copy, symlinks=True)
+        shutil.copytree(self.project, self.copy, symlinks=True, ignore=_PASSING)
 
     def restore(self) -> None:
         shutil.rmtree(self.project, ignore_errors=True)
-        shutil.copytree(self.copy, self.project, symlinks=True, dirs_exist_ok=True)
+        shutil.copytree(self.copy, self.project, symlinks=True, dirs_exist_ok=True, ignore=_PASSING)
 
     def env(self) -> dict[str, str]:
         path = self.o.setup.path().split(":")

@@ -21,8 +21,10 @@ class PlainYamlError(ValueError):
 
 class _Loader(yaml.SafeLoader):
     def compose_node(self, parent: Any, index: Any) -> Any:
-        if self.check_event(yaml.AliasEvent):
-            line = self.peek_event().start_mark.line + 1  # type: ignore[no-untyped-call]
+        # The stubs of some versions leave these two untyped; ``Any`` reads the same in all.
+        events: Any = self
+        if events.check_event(yaml.AliasEvent):
+            line = events.peek_event().start_mark.line + 1
             raise PlainYamlError(f"line {line} uses a YAML alias (*name), which is not read here")
         return super().compose_node(parent, index)
 
