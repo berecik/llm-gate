@@ -42,6 +42,7 @@ from llm_gate.agent.generate import (
     StageError,
     contract_problems,
     count_tests,
+    highest_level,
     read_state,
     unnamed_features,
     write_state,
@@ -57,7 +58,7 @@ from llm_gate.agent.judgekit import (
     slug,
 )
 from llm_gate.agent.kitjudge import _ONE_TEST_S, KitJudge, TestPart, in_short
-from llm_gate.agent.ladder import DONE, Task, in_order
+from llm_gate.agent.ladder import Task, in_order
 from llm_gate.agent.spec import Contract, Feature, ProjectSpec, Service, decided, needs_all
 from llm_gate.agent.specwords import for_a_test, make_names
 from llm_gate.agent.topics import kind_of
@@ -69,9 +70,12 @@ _JUDGE_TARGETS = ("check", "smoke", "unit", "acceptance")
 _LAYOUT_TARGETS = ("format", "format-check")
 #: Lines of a contract; a longer one goes back once.
 _CONTRACT_LINES = 200
-#: The commit of the features that were done when others were not.
+#: The commit of one piece of the build: the stage, the piece, and what came of its review.
 _PART_TRAILER = "llm-gate-part"
+_PIECE_TRAILER = "llm-gate-piece"
+_REVIEW_TRAILER = "llm-gate-review"
 _PART = "a part of the build"
+_REVIEWED, _NOT_WANTED, _MISSING = "done", "not wanted", "missing"
 #: A rule for the target ``{}``, for `grep -E` and for Python alike.
 _RULE = "^{}( [^=:]*)?:([^=]|$)"
 
@@ -917,68 +921,125 @@ says about them:
     def build_text(self) -> str:
         if self.old:
             return super().build_text()
-        if not self.by_feature():
-            return f"{super().build_text()}\n\n{self.ways()}"
-        features = "\n".join(f"- {f.id}: {one_line(f.text, 160)}" for f in self.spec.features)
-        return f"Build the features of the new project {self.spec.name}:\n{features}"
+        return f"{super().build_text()}\n\n{self.ways()}"
 
     def build_once(self, stage: Stage) -> dict[str, Any]:
-        """With a test for each feature the split is known, and no planner is asked. What is
-        done is kept when something else fails, so ``--resume`` goes on with the rest."""
+        """With a test for each feature the split is known, and no planner is asked. Each task
+        is a piece with a ladder and a commit of its own. One that stays red is left out with
+        those that need it, the others are built, and ``--resume`` goes on with the rest."""
         if not self.by_feature():
             return super().build_once(stage)
         tasks = self.tasks_left()
-        while True:
-            if not tasks:  # the rest was done with what is kept; :meth:`stage_build` knows it
-                stage.status, stage.detail = "unreviewed", ""
-                return {"status": "unreviewed", "diff": "", "compiled": []}
-            res = self.ladder(self.build_text(), stage, tasks=tasks)
-            if res["status"] in _USABLE or not self.keep_part(res, stage):
-                return res
-            tasks = self.tasks_left()
-            # Only the time of one ladder was up: the next one has its own.
-            if tasks and (
-                not any(t["status"] in ("skipped", "dropped") for t in res["tasks"])
-                or any(t["status"] == "failed" for t in res["tasks"])
-            ):
-                return res
+        if not tasks:
+            stage.detail = "every feature is built already"
+        built: list[Task] = []
+        red: dict[str, dict[str, Any]] = {}  # the failed pieces → their last ladder
+        rows: list[str] = []
+        skipped: dict[str, str] = {}
+        for t in tasks:
+            if gone := [d for d in t.depends_on if d in red or d in skipped]:
+                skipped[t.id] = f"needs {', '.join(gone)}"
+            elif self.remaining() <= 0:
+                skipped[t.id] = f"new.max_time_s {self.cfg.max_time_s:g} reached"
+            else:
+                res, why = self.build_piece(t, built, stage)
+                if why:
+                    red[t.id] = res
+                    rows.append(why)
+                else:
+                    self.commit_piece(t, res)
+                    built.append(t)
+                    self.say(f"      build: {t.id} is done and committed")
+        if not red and not skipped:
+            return {"status": "ok", "diff": "", "compiled": []}
+        rows += [f"the piece {x} was not started: {why}" for x, why in skipped.items()]
+        rows += [f"built and committed: {', '.join(t.id for t in built)}"] if built else []
+        error = "\n".join([*rows, f"--resume goes on with {next(iter({**red, **skipped}))}"])
+        if not red:
+            raise StageError(error)
+        return {**next(iter(red.values())), "error": error}
 
-    def keep_part(self, res: dict[str, Any], stage: Stage) -> bool:
-        """Take the finished tasks of a ladder that failed, when the checks pass with them.
-        When every task is done, it was the look at the whole change that failed it: what the
-        reviewer asked for is not made, so nothing is taken."""
-        done = [t["id"] for t in res["tasks"] if t["status"] == "ok"]
-        if all(t["status"] in DONE for t in res["tasks"]):
-            done = []
-        own = any(f["path"].startswith(".llm-gate/") for f in res["files_changed"])
-        good = done and res["checks"] and all(c["status"] == "pass" for c in res["checks"])
-        if not good or own or res["project_moved"] or not res["diff"].strip():
-            if res["diff"].strip():
+    def build_piece(self, t: Task, built: list[Task], stage: Stage) -> tuple[dict[str, Any], str]:
+        """The ladder of one piece, and why it is red; ``""`` = it is done. A red one is built
+        again from the state before it, by the next higher level that a task can start at."""
+        job = (
+            f"One piece of the build of the new project {self.spec.name}, and no other: "
+            f"{t.title}. The other pieces are built on their own."
+        )
+        # What it depends on is built. The tests of the pieces before it must stay green.
+        checks = [*t.checks, *(c for x in built for c in x.checks)]
+        piece = replace(t, depends_on=[], checks=checks)
+        levels: list[str] = []
+        kept: list[str] = []
+        while True:
+            res = self.ladder(job, stage, tasks=[piece])
+            # Who built it: a review of the whole change is no try at a higher level.
+            level = highest_level(x for o in res["tasks"] for x in o["by_level"])
+            levels.append(level or "none")
+            if res["status"] in (*_USABLE, "no_change"):
+                if len(levels) > 1:
+                    self.say(f"      build: {t.id} is green at level {level}")
+                return res, ""
+            if res["diff"].strip():  # the look at the whole change failed it, not its task
                 self.keep_diff(res, stage)
-            return False
+            files = [self.kept_file(stage, x, res) for x in ("", *(o["id"] for o in res["tasks"]))]
+            kept += [str(f) for f in files if f.is_file()]
+            higher = self.level_above(level, res)
+            if not higher or piece.start_level:
+                break
+            self.say(f"      build: {t.id} is red at level {level}, built again at level {higher}")
+            piece = replace(piece, start_level=higher)
+        still = "still red" if len(levels) > 1 else "red"
+        self.say(f"      build: {t.id} is {still} at level {levels[-1]}")
+        return res, "\n".join(
+            [
+                f"the piece {t.id} is not done (levels tried: {', '.join(levels)}): "
+                + str(res["error"] or res["stop_reason"]),
+                f"its test: {'; '.join(f'`{c.command}`' for c in t.checks)}",
+                f"its work, not applied: {', '.join(kept)}" if kept else "it left no change",
+            ]
+        )
+
+    def level_above(self, level: str, res: Mapping[str, Any]) -> str:
+        """Where a task that ended red at ``level`` can start again. A task can start on the
+        deep local model at most; from there its cascade climbs to Claude as it always does,
+        where it may. A gate that is away is no failure of a level."""
+        c, cut = self.cascade_cfg, (res["chain_end"] or {}).get("cut") or {}
+        deep = c.deep_model and c.deep_model != c.fast_model
+        ok = level == "1" and deep and cut.get("kind") != "gate" and self.remaining() > 0
+        return "1b" if ok else ""
+
+    def commit_piece(self, t: Task, res: dict[str, Any]) -> None:
+        """Also one that changed nothing: the commit says that it was looked at."""
         self.take(res)
+        review = _MISSING if res["status"] == "unreviewed" else _NOT_WANTED
+        review = _REVIEWED if res["review"]["done"] else review
+        message = (
+            f"llm-gate new: {_PART}: {t.id}\n\n{_PART_TRAILER}: build\n"
+            f"{_PIECE_TRAILER}: {t.id}\n{_REVIEW_TRAILER}: {review}"
+        )
         git(self.root, "add", "-A")
-        message = f"llm-gate new: {_PART}: {', '.join(done)}\n\n{_PART_TRAILER}: {stage.name}"
-        git(self.root, "commit", "--no-gpg-sign", "-q", "-m", message, env=_GIT_ID)
-        note = f"done and kept, although others are not: {', '.join(done)}"
-        self.notices.append(note)
-        self.say(f"      build: {note}")
-        return True
+        args = ("commit", "--no-gpg-sign", "--allow-empty", "-q", "-m", message)
+        git(self.root, *args, env=_GIT_ID)
 
     def stage_build(self, stage: Stage) -> None:
-        ready = self.by_feature() and self.parts_kept()
-        if ready and not self.tasks_left():
-            stage.detail = "every feature is built already"
-            self.relock()
-        else:
-            super().stage_build(stage)
-        if self.parts_kept():
+        super().stage_build(stage)
+        if names := self.not_reviewed():
             stage.status = "unreviewed"
-            stage.detail = stage.detail or "a part of the build was kept before any review"
+            stage.detail = stage.detail or f"built without a review: {', '.join(names)}"
 
-    def parts_kept(self) -> bool:
-        r = git(self.root, "log", "-1", "--format=%H", f"--grep=^{_PART_TRAILER}: build$")
-        return bool(r.stdout.strip())
+    def not_reviewed(self) -> list[str]:
+        """The pieces whose review was wanted and is missing, and the features that no commit
+        of a piece names: nobody knows who built those."""
+        keys = (_PIECE_TRAILER, _REVIEW_TRAILER)
+        fmt = "%x09".join(f"%(trailers:key={k},valueonly,separator=)" for k in keys)
+        r = git(self.root, "log", f"--format={fmt}", f"--grep=^{_PART_TRAILER}: build$")
+        rows = [x.partition("\t") for x in r.stdout.splitlines()]
+        known = {piece for piece, _, _ in rows}
+        out = [f.id for f in self.spec.features if self.by_feature() and f.id not in known]
+        # A commit of an older version has neither trailer, and was never reviewed.
+        out += [p or _PART for p, _, how in rows if how not in (_REVIEWED, _NOT_WANTED)]
+        return list(dict.fromkeys(out))
 
     # -- after the build -----------------------------------------------------------------
     def not_accepted(self) -> str:

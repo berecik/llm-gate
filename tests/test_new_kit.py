@@ -29,6 +29,8 @@ from llm_gate.agent.docsclaims import false_claims
 from llm_gate.agent.fixedtests import ports_said
 from llm_gate.agent.generate import (
     NewConfig,
+    Stage,
+    StageError,
     describe,
     docs_problems,
     judge_gate,
@@ -36,7 +38,7 @@ from llm_gate.agent.generate import (
     stages_done,
 )
 from llm_gate.agent.judgekit import HEADER, kit_for
-from llm_gate.agent.ladder import LadderConfig
+from llm_gate.agent.ladder import LadderConfig, _Run
 from llm_gate.agent.newjudge import (
     NewGenerator,
     _texts,
@@ -471,6 +473,14 @@ def test_two_services_from_start_to_end(tmp_path: Path) -> None:
     assert make(root, "acceptance")[0] == 0 and "echo run" in make(root, "-n", "run")[1]
 
 
+def pieces(root: Path) -> list[str]:
+    """The commits of the build, the first one first: the piece, and its review."""
+    keys = ("llm-gate-piece", "llm-gate-review")
+    fmt = " ".join(f"%(trailers:key={k},valueonly,separator=)" for k in keys)
+    rows = git(root, "log", "--reverse", f"--format={fmt}", "--grep=^llm-gate-part: build$")
+    return str(rows).splitlines()
+
+
 @needs_node
 def test_what_is_done_is_kept_when_another_feature_fails(tmp_path: Path) -> None:
     spec = parse_spec(SPEC)
@@ -478,17 +488,133 @@ def test_what_is_done_is_kept_when_another_feature_fails(tmp_path: Path) -> None
     with FakeModel(rules(*JUDGE, *broken, DOCS)) as fake:
         r = generator(fake, tmp_path, spec).run().data
         root = tmp_path / "work/p"
-        assert r["error"].startswith("build:") and "f1" in r["error"], r["error"]
-        assert git(root, "log", "-1", "--format=%s").strip() == (
-            "llm-gate new: a part of the build: f2, f3, project.mk"
-        )
+        assert r["error"].startswith("build: the piece f1 is not done (levels tried: 1)"), r[
+            "error"
+        ]
+        done = [p.split()[0] for p in pieces(root)]
+        assert done == ["f2", "f3", "kit.requests.api", "project.mk"]
         assert stages_done(root)[-1] == "judge" and git(root, "status", "--porcelain") == ""
         fake.bodies.clear()
         fake.script = rules(*JUDGE, *BUILD, DOCS)
         r = generator(fake, tmp_path, spec, approved=[]).run().data
         again = asked(fake)
-    assert r["error"] == "" and r["status"] == "unreviewed", r
+    assert r["error"] == "" and by_stage(r)["build"] == "unreviewed", r
     assert again[0].startswith(feature("f1")) and not [t for t in again if feature("f2") in t]
+
+
+def two_levels(g: NewGenerator) -> NewGenerator:
+    """The first try of a piece ends before its cascade climbs."""
+    g.cascade_cfg = replace(g.cascade_cfg, deep_model="gate-code", escalate_after=2, max_rounds=2)
+    return g
+
+
+def test_a_red_piece_is_built_again_at_the_next_level(tmp_path: Path) -> None:
+    script = rules(*JUDGE[2:], *BUILD, DOCS)
+    wrong = files(**{"api/api/__main__.py": server("GET", "PUT")})
+
+    def pick(body: dict[str, Any], n: int) -> Reply:
+        last, fast = body["messages"][-1], body["model"] != "gate-code"
+        mine = last["role"] == "user" and feature("f3") in str(last["content"])
+        reply: Reply = wrong if mine and fast else script(body, n)
+        return reply
+
+    said: list[str] = []
+    with FakeModel(pick) as fake:
+        r = two_levels(generator(fake, tmp_path, api_only(), say=said.append)).run().data
+        tries = [
+            (b["model"], fid)
+            for b in fake.bodies
+            for fid in ("f2", "f3")
+            if len(b["messages"]) == 2 and feature(fid) in str(b["messages"][1]["content"])
+        ]
+    assert r["error"] == "", r["error"]
+    assert [m == "gate-code" for m, _ in tries] == [False, False, True]
+    assert [fid for _, fid in tries] == ["f2", "f3", "f3"]
+    done = [p.split()[0] for p in pieces(tmp_path / "work/p")]
+    assert done == ["f2", "f3", "kit.requests.api", "project.mk"]
+    assert "      build: f3 is red at level 1, built again at level 1b" in said
+    assert "      build: f3 is green at level 1b" in said
+
+
+@pytest.mark.parametrize("local", [True, False])
+def test_what_needs_a_red_piece_is_skipped_and_the_rest_is_built(
+    tmp_path: Path, local: bool
+) -> None:
+    red = (feature("f2"), files(**{"api/api/__main__.py": server("PUT")}))
+    paid = {"2": [FakeSup([])], "3": [FakeSup([])]}
+    spec = api_only(privacy="shareable")
+    kw: dict[str, Any] = {"confirmed": True, "supervisors": paid, "local_only": local}
+    with FakeModel(rules(*JUDGE[2:], red, *BUILD, DOCS)) as fake:
+        r = two_levels(generator(fake, tmp_path, spec, **kw)).run().data
+        root = tmp_path / "work/p"
+        kept = sorted((root / ".git/llm-gate").glob("build_f2-*.diff"))
+        assert len(kept) == 2 and all(str(k) in r["error"] for k in kept), r["error"]
+        for said in (
+            f"the piece f2 is not done (levels tried: 1, {'1b' if local else '2'})",
+            f"ONLY={F2}`",
+            "the piece f3 was not started: needs f2",
+            "built and committed: project.mk",
+            "--resume goes on with f2",
+        ):
+            assert said in r["error"], r["error"]
+        assert [p.split()[0] for p in pieces(root)] == ["project.mk"]
+        assert git(root, "status", "--porcelain") == "" and by_stage(r)["build"] == "failed"
+        # Claude is reached as the cascade always did, and never with --local-only.
+        assert bool(paid["2"][0].calls) != local and not (local and paid["3"][0].calls)
+        fake.bodies.clear()
+        fake.script = rules(*JUDGE[2:], *BUILD, DOCS)
+        r = generator(fake, tmp_path, spec, **kw, approved=[]).run().data
+        again = asked(fake)
+    assert r["error"] == "" and again[0].startswith(feature("f2")), r
+    assert not [t for t in again if "project.mk" in t]
+
+
+def test_an_interrupt_keeps_the_pieces_before_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = _Run.integrate
+
+    def stop(self: _Run, task: Any, *args: Any) -> Any:
+        if task.id == "f3":
+            raise KeyboardInterrupt
+        return real(self, task, *args)
+
+    root = tmp_path / "work/p"
+    with FakeModel(rules(*JUDGE[2:], *BUILD, DOCS)) as fake:
+        with monkeypatch.context() as m:
+            m.setattr(_Run, "integrate", stop)
+            with pytest.raises(KeyboardInterrupt):
+                generator(fake, tmp_path, api_only()).run()
+        assert pieces(root) == ["f2 missing"] and git(root, "status", "--porcelain") == ""
+        g = generator(fake, tmp_path, api_only(), approved=[])
+        assert g.tasks_left()[0].id == "f3"
+        # The time of the run, too: the next piece is not started.
+        g.deadline = 0.0
+        with pytest.raises(StageError, match="f3 was not started: new.max_time_s"):
+            g.build_once(Stage("build"))
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_every_piece_has_its_own_review(tmp_path: Path, missing: bool) -> None:
+    def look(request: Any) -> Verdict:
+        if "The tasks:" in request.task:
+            assert request.task.count("\n## ") == 1  # one piece, and not the whole build
+        gone = missing and "## f2:" in request.task
+        return Verdict("error", detail="away") if gone else Verdict("approve")
+
+    top = FakeSup([look] * 20)
+    with FakeModel(rules(*JUDGE[2:], *BUILD, DOCS)) as fake:
+        g = generator(
+            *(fake, tmp_path, api_only(privacy="shareable")),
+            confirmed=True,
+            supervisors={"2": [FakeSup([])], "3": [top]},
+        )
+        g.cascade_cfg = replace(g.cascade_cfg, review_lines=1)
+        r = g.run().data
+    assert r["error"] == "", r["error"]
+    assert pieces(g.root)[:2] == [f"f2 {'missing' if missing else 'done'}", "f3 done"]
+    assert by_stage(r)["build"] == ("unreviewed" if missing else "ok"), r["stages"][3]
+    assert g.not_reviewed() == (["f2"] if missing else [])
 
 
 @needs_node
@@ -666,24 +792,20 @@ def test_a_change_that_the_reviewer_rejects_is_not_kept(tmp_path: Path) -> None:
 
 
 def test_a_build_with_nothing_left_to_do_is_at_its_end(tmp_path: Path) -> None:
-    """The time of the ladder ends before f3, whose test the work on f2 made green."""
+    """The work on f2 made the test of f3 green, and f2 alone was committed."""
     both = (feature("f2"), files(**{"api/api/__main__.py": server("GET", "POST")}))
     with FakeModel(rules(*JUDGE[2:], both, BUILD[3], DOCS)) as fake:
         g = generator(fake, tmp_path, api_only())
-        real = g.ladder
-
-        def ladder(job: str, stage: Any, **kw: Any) -> dict[str, Any]:
-            tasks = kw.get("tasks")
-            if not tasks:
-                return real(job, stage, **kw)
-            res = real(job, stage, **{**kw, "tasks": [t for t in tasks if t.id != "f3"]})
-            res["tasks"].append({**res["tasks"][0], "id": "f3", "status": "skipped"})
-            res["status"], res["error"] = "failed", "time"
-            return res
-
-        g.ladder = ladder  # type: ignore[method-assign]
+        g.tasks_left = lambda: g.tasks_for(g.red_parts()[:1], [], False)  # type: ignore[method-assign]
+        g.run()
+        first = git(g.root, "log", "--format=%h", "--grep=piece: f2").strip()
+        git(g.root, "reset", "-q", "--hard", first)
+        fake.bodies.clear()
+        g = generator(fake, tmp_path, api_only(), approved=[])
         r = g.run().data
+        assert not [t for t in asked(fake) if feature("f3") in t]
     assert r["error"] == "" and by_stage(r)["build"] == "unreviewed", r
+    assert g.not_reviewed()[0] == "f3"  # no commit says who built it
 
 
 def test_what_must_be_built_before_by_way_of_a_feature_that_is_there(tmp_path: Path) -> None:
@@ -841,7 +963,8 @@ def test_the_tests_of_llm_gate_are_a_task_of_their_own(tmp_path: Path) -> None:
     ids = [t["id"] for t in r["stages"][3]["tasks"]]
     assert ids == ["f2", "f3", "kit.requests.api", "project.mk"]
     assert (g.root / file).is_file() and file not in g.acceptance_files()  # no dispute mends it
-    assert file in git(g.root, "show", "--stat=200", "--format=", "HEAD~3")
+    judge = git(g.root, "log", "--format=%h", "--grep=^llm-gate new: judge$").strip()
+    assert file in git(g.root, "show", "--stat=200", "--format=", judge)
     assert make(g.root, "acceptance")[0] == 0
 
 

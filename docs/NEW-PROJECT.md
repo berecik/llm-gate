@@ -162,7 +162,7 @@ setup it goes on with the command that failed.
 | `init` | repository, `.gitignore`, the specification, the privacy class | |
 | `setup` | your approved commands | every command succeeded |
 | `judge` | llm-gate writes the makefiles and the smoke tests; small tasks write the contracts and one acceptance test file for each feature (below) | the gate below |
-| `build` | a ladder ([LADDER.md](LADDER.md)) builds the features, one task for each | its checks pass |
+| `build` | ladders ([LADDER.md](LADDER.md)) build the features one by one, each with a commit of its own (below) | the checks and the feature's own test pass |
 | `accept` | the acceptance tests become checks; red ones get `new.accept_repairs` more ladders, and with `new.repair_tests` one look at the tests themselves | all are green, the lock files fit |
 | `docs` | a cascade writes `README.md` and `AGENTS.md`; what is wrong goes back once | the make targets they name exist ("there is no `make test`" names none), all checks pass (see also "What a document names" below) |
 
@@ -417,10 +417,18 @@ another length is a question under `notices` (*is this number right?*). Nothing 
 
 **The build follows the features** when each has a test file of its own: one task for each, those of a service that others use first, and each
 behind the features it `needs`. No planner is asked. A task is done when the project's checks and *its own* test are green, and the tests of
-the features before it still are. Only features whose test is red become tasks. When one fails or the time is up, the others that are done are
-committed (*a part of the build*), and `--resume` goes on with the rest; the stage then ends `unreviewed`, because nobody reviewed that part. When every
-task is done and the review of the whole change asks for more than the builders could do, nothing is committed: the change is kept as a file beside the state of the
-run (a notice names it), `error` has what the reviewer asked for, and `--resume` builds again. With a service that no
+the features built before it in this run still are. Only features whose test is red become tasks.
+
+Each task is a *piece*: it has a ladder of its own, and when that ends well its work is committed at once (*a part of the build: f1*), before the
+next piece starts. A piece that ends red at the fast local model is built once more, from the state before it, at the deep one (when there is
+one); from there it climbs to Claude as every task does, within the same limits, and never with `--local-only`. When it stays red, the pieces
+that need it are skipped and all others are built. The stage then fails: `error` names each failed piece, the levels tried, its test and the
+files with its work, then the skipped ones. `--resume` goes on with the first piece whose test is red. Ctrl-C and the end of the time keep
+all pieces that are committed.
+A review is asked for each piece when its change calls for one, within `new.max_supervisor_calls`, and the commit says what came of it
+(`llm-gate-review: done`, `not wanted` or `missing`). The stage ends `unreviewed` when one is `missing`, or when a feature is built and no such
+commit names it. When the reviewer asks for more than the builders could do, the piece is not committed: the change is kept as a file beside
+the state of the run (a notice names it), `error` has what the reviewer asked for, and `--resume` builds that piece again. With a service that no
 template fits, or with a model's judge, a planner splits the job as before.
 
 **What the builders cannot change:** the root `Makefile`, the contracts,
@@ -641,7 +649,7 @@ and `error`. `stop_reason` is `usage` (exit 2, `status: "error"`: bad options, a
 command line that cannot be read), `failed` (the gate stayed away) or `interrupted`.
 
 The runs' traces are shown by `llm-gate code trace ID`. When a ladder fails, the
-work of its finished tasks is kept as a diff in the project's `.git/llm-gate/`, unless it was committed (§4, *The build follows the features*).
+work of its finished tasks is kept as a diff in the project's `.git/llm-gate/`; pieces of the build that were done before it are committed (§4, *The build follows the features*).
 
 **From Python**, `llm_gate.agent.new_cli.main(argv, out=…, settings=…)` is the same
 command. `settings` (a `Settings`, or a function that returns one and is asked
