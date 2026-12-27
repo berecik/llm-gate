@@ -1997,6 +1997,11 @@ def file_problems(
             out.append("a test catches an exception; let it fail the test")
         if kind in _JS_KINDS and (said := fetch_problem(text)):
             out.append(said)
+        if m := _DOM_LIST.search(code):
+            out.append(
+                f"`{one_line(m[0], 60)}`: a list of the DOM is no array and has no `{m['call'] or m['call2']}`; "
+                "write `Array.from(…)` around it first"
+            )
     if hosts := sorted({h for h in _URL.findall(text) if not _LOCAL.fullmatch(h)}):
         out.append(f"it names {', '.join(hosts[:3])}: tests use no network but 127.0.0.1")
     if feature and not tests:
@@ -2008,6 +2013,17 @@ def file_problems(
     return list(dict.fromkeys(out))
 
 
+#: A method of arrays called on a list of the DOM: the types of a test say so only where the
+#: element has its exact type, and the test throws as soon as the list is there.
+_DOM_CALL = (
+    r"\s*\??\.\s*(?P<call>map|filter|some|every|find|findIndex|reduce|flatMap|includes|join)\s*\("
+)
+_DOM_NAME = r"\.(?:labels|childNodes|classList)"
+_DOM_LIST = re.compile(
+    rf"(?:{_DOM_NAME}|\b(?:querySelectorAll|getElementsBy\w+)\([^()]*\)){_DOM_CALL}"
+    # `(x.labels ?? []).some(`, and not `Array.from(x.labels ?? []).some(`
+    rf"|(?<![\w$])\(\s*[\w$.?]*{_DOM_NAME}\s*\?\?\s*\[\s*\]\s*\){_DOM_CALL.replace('call', 'call2')}"
+)
 _TS_ERROR = re.compile(r"^(\S+?)\((\d+),\d+\): error TS(\d+): (.*)$", re.MULTILINE)
 #: What the types say about a module that is not built yet, about packages whose types are not
 #: installed, and about style: no mistake of the test.

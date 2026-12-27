@@ -92,3 +92,23 @@ def test_the_judge_looks_at_the_page_tests() -> None:
     assert len(_JS_SCREEN.splitlines()) <= len(old.splitlines()) + 1
     python = f'def test_f1():\n    assert run("""{stub("async () => 1")}""")\n'
     assert file_problems("test_f1.py", python, Limits(), feature="f1") == []
+
+
+@pytest.mark.parametrize(
+    ("line", "found"),
+    [
+        ("const names = el.labels?.map((l) => l.textContent);", True),
+        ("const ok = (c.labels ?? []).some((l) => /mine/i.test(l.textContent ?? ''));", True),
+        ("document.querySelectorAll('li').filter((x) => x.id);", True),
+        ("expect(box.classList.includes('done')).toBe(true);", True),
+        ("Array.from(el.labels ?? []).map((l) => l.textContent);", False),
+        ("[...document.querySelectorAll('li')].map((x) => x.id);", False),
+        ("el.labels?.forEach((l) => seen.push(l));", False),
+        ("const labels = rows.map((r) => r.label);", False),
+        ("screen.getAllByRole('listitem').map((x) => x.textContent);", False),
+    ],
+)
+def test_a_list_of_the_dom_is_no_array(line: str, found: bool) -> None:
+    text = f'import {{ test }} from "vitest";\ntest("f1 shows", () => {{\n  {line}\n}});\n'
+    said = file_problems("acceptance/web/accept_f1.tsx", text, Limits(), feature="f1")
+    assert any("list of the DOM" in x for x in said) is found, said
