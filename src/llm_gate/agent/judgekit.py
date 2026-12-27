@@ -28,6 +28,7 @@ from typing import Any
 
 from llm_gate.agent import plainfile
 from llm_gate.agent.checks import _MAKE_TARGET
+from llm_gate.agent.fetchstub import fetch_problem
 from llm_gate.agent.stubs import new_stub
 from llm_gate.agent.testguard import _LEX, _blank, read_tests, readable
 from llm_gate.agent.webtext import one_line
@@ -1318,6 +1319,8 @@ _JS_PAGE = """
     environment: mine.test?.environment ?? "@DOM@",
     unstubGlobals: true,"""
 _APPS = ("src/App.tsx", "src/App.jsx", "src/App.ts", "src/App.js")
+#: The stand-in knows one request. The rest gets a 404 and no exception: a page that loads more
+#: at its start, for features that come later, must neither crash nor show this answer twice.
 _JS_SCREEN = """\
 // feature hello: greets by the name that was typed
 import { fireEvent, render, screen } from "@testing-library/react";
@@ -1326,10 +1329,11 @@ import { expect, test, vi } from "vitest";
 test("hello greets the name that was typed", async () => {
   const asked: { method: string; path: string; body: unknown }[] = [];
   vi.stubGlobal("fetch", async (to: string | URL | Request, init?: RequestInit) => {
-    const url = new URL(to instanceof Request ? to.url : String(to), "http://localhost");
-    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-    asked.push({ method: init?.method ?? "GET", path: url.pathname, body });
-    return Response.json({ text: "hello Ada" }, { status: 201 });
+    const path = new URL(to instanceof Request ? to.url : String(to), "http://localhost").pathname;
+    const method = init?.method ?? "GET";
+    asked.push({ method, path, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+    if (method === "POST" && path === "/hello") return Response.json({ text: "hello Ada" }, { status: 201 });
+    return Response.json({ error: "not found" }, { status: 404 });
   });
   const { default: App } = await import("@APP@");
   render(<App />);
@@ -1552,8 +1556,8 @@ def _node(
         start = (
             "render it as the pattern below does and look at what a person sees. The service behind "
             "it is not there: put a `fetch` of the test in its place, which answers what the "
-            "interface says and remembers what it was asked. The page is not to know: no other "
-            "module of it is replaced"
+            "interface says, by method and path, and 404 for the rest, and remembers what it was "
+            "asked. The page is not to know: no other module of it is replaced"
         )
     elif role == "http" and settings is not None:
         files[f"{tests}/service.mjs"] = (
@@ -1863,6 +1867,7 @@ _LEFT_OUT = re.compile(
 _OWN_RUNNER = re.compile(
     r"\bprocess\.exit\s*\(|\bos\.Exit\s*\(|\bfunc TestMain\b|\bprocess::exit\b|\bfn main\s*\("
 )
+_JS_KINDS = (".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx")
 _SWALLOWED = re.compile(r"\bcatch\b|\brecover\s*\(")
 _RUST_TEST = re.compile(r"#\[test\]\s*(?:#\[[^\]]*\]\s*)*fn\s+(\w+)")
 _URL = re.compile(r"\b(?:https?|wss?|ftp)://(?:[^\s\"'`/@]*@)?(\[[^\]]*\]|[^\s\"'`/:?#\\)<>,;]+)")
@@ -1990,6 +1995,8 @@ def file_problems(
             out.append(f"`{m[0]}`: the test runner starts and ends the tests, not this file")
         if any(_SWALLOWED.search(b) for b in bodies):
             out.append("a test catches an exception; let it fail the test")
+        if kind in _JS_KINDS and (said := fetch_problem(text)):
+            out.append(said)
     if hosts := sorted({h for h in _URL.findall(text) if not _LOCAL.fullmatch(h)}):
         out.append(f"it names {', '.join(hosts[:3])}: tests use no network but 127.0.0.1")
     if feature and not tests:

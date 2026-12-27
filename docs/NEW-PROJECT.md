@@ -211,7 +211,8 @@ look, and `--resume` keeps the files that are good. How a test reaches the servi
   that the specification names by an ending that says what they hold (`…_PORT`, `…_HOST`, `…_DIR`, `…_DB`, `…_FILE`, `…_PATH`). The
   builders are told the same names, and the command: `python -m <package>`, or `npm start`.
 * *A page* with vitest, React, Testing Library and jsdom (or happy-dom): it is rendered in the test, and `fetch` is replaced by one that
-  answers what the contract says.
+  answers what the contract says, by method and path, and 404 for the rest. One that gives every address the same data goes back to its
+  writer (§9): the features that come later ask for other things in the same page. This is read from the text; a form that is not known is let through.
 * *Anything else*: as a module of that kind.
 
 **Which service shows a feature.** The one in its `service`. Without that, the one that most of its acceptance lines talk about: requests and
@@ -964,7 +965,8 @@ these rules, which llm-gate checks before it runs it:
 * no runner of its own (`main`, `exit`, `if __name__`);
 * in Python no import of what is not installed (the worker is told what is), no `sys.path`, and never the code of
   another service: an acceptance test talks to a service over its interface;
-* no address but this machine's and the reserved example names.
+* no address but this machine's and the reserved example names;
+* in JavaScript and TypeScript no stand-in for `fetch` that answers every address alike (§4).
 
 In TypeScript, when the module has a `tsconfig.json`, its own compiler reads the test too. A value of a wrong type sends the file back like an error
 of syntax, with the compiler's reason; what is only not built yet does not. The writer may run the same check, `make -f acceptance/<id>.mk types`, and exactly
