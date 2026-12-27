@@ -414,6 +414,8 @@ import os
 at = "web/node_modules"
 with open(f"{at}/.vite-temp/settings.mjs", "w") as f:
     f.write("x")
+for name in (".tmp", ".vitest-cache"):
+    open(f"{at}/{name}/made", "w").close()
 print("spare:", os.listdir(f"{at}/.vite-temp"), os.listdir(f"{at}/.cache"))
 try:
     open(f"{at}/pkg/index.js", "w")
@@ -441,7 +443,7 @@ def test_a_build_tool_has_its_spare_folders_in_linked_packages(make: Make) -> No
     assert "spare: ['settings.mjs'] []" in out and "packages: " in out, out
     assert (real / "pkg" / "index.js").read_text() == "old\n"
     assert not (real / ".vite-temp" / "settings.mjs").exists()  # nothing of it stays
-    assert (real / ".cache" / "kept").exists()
+    assert (real / ".cache" / "kept").exists() and not (real / ".tmp" / "made").exists()
     check = Check("spare", "python3 spare.py", 30)
     assert run_check(check, ctx.root, ctx.policy).status == "pass"
 

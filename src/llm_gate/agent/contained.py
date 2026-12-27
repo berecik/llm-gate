@@ -94,7 +94,7 @@ BY_OWNER = "the owner"
 _MAX_ENTRIES = 50_000  # files and folders of one named place that are looked at
 _MAX_BLOB, _MAX_BLOBS = 20_000_000, 200_000_000  # bytes: one file, all files of git's copy
 _MAX_MOUNTS = 2_000  # of one command: bubblewrap takes 9000 arguments
-_SPARE = (".vite-temp", ".vite", ".cache")
+_SPARE = (".vite-temp", ".vite", ".cache", ".tmp", ".vitest-cache")
 _INSTALLED = frozenset({"node_modules", "site-packages", ".venv", "venv", "__pycache__", ".tox"})
 #: No file in them is looked at where git ignores them (:meth:`Box._folders`).
 _NOT_WALKED = _INSTALLED | {".git", "target"}
