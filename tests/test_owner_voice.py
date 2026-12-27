@@ -897,6 +897,7 @@ def test_the_mcp_tools(node: Node) -> None:
     with pytest.raises(owner_doors.DoorError, match=r"form\.type"):
         owner_doors.mcp_tool("ask_owner", {"text": "x", "form": {"type": "x"}})
     node.local.reply = SHORT
+    node.write(quiet_hours={"start": "00:00", "end": "00:00"})  # whatever the hour is now
     owner_doors.mcp_tool("notify_owner", {"text": LONG, "shareable": True})
     assert node.spool()[-1]["text"] == SHORT
     ask = next(t for t in owner_doors.MCP_TOOLS if t["name"] == "ask_owner")
