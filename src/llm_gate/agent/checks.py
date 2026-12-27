@@ -40,15 +40,19 @@ import re
 import subprocess
 import time
 import tomllib
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from llm_gate.agent import plainyaml
+from llm_gate.agent import plainfile, plainyaml
 from llm_gate.agent.permissions import Decision, Policy, allow_options
 from llm_gate.agent.procgroup import start_group, stop_group
 from llm_gate.agent.tools import _cap, _kill, _shell, child_env
+from llm_gate.knowledge.secrets import redact
 from llm_gate.limits import amount
+
+if TYPE_CHECKING:
+    from llm_gate.agent.contained import Box
 
 CHECKS_FILE = ".llm-gate/checks.yaml"
 DEFAULT_TIMEOUT_S = 600.0
@@ -126,7 +130,7 @@ class ChecksError(ValueError):
 
 def _from_file(path: Path) -> list[Check]:
     try:
-        data = plainyaml.load(path.read_text(encoding="utf-8")) or {}
+        data = plainyaml.load(plainfile.read_text(path.parent, path.name)) or {}
     except (OSError, ValueError) as exc:
         raise ChecksError(f"{CHECKS_FILE}: {exc}") from exc
     items = data.get("checks", data) if isinstance(data, dict) else data
@@ -171,8 +175,8 @@ def _tool(root: Path, name: str) -> str:
 
 def _python_checks(root: Path) -> list[Check]:
     try:
-        data = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError):
+        data = tomllib.loads(plainfile.read_text(root, "pyproject.toml"))
+    except (OSError, ValueError):
         return []
     tool = data.get("tool") or {}
     out = []
@@ -190,7 +194,7 @@ def _node_checks(root: Path) -> list[Check]:
     import json
 
     try:
-        data = json.loads((root / "package.json").read_text(encoding="utf-8"))
+        data = json.loads(plainfile.read_text(root, "package.json"))
     except (OSError, ValueError):
         return []
     scripts = data.get("scripts") if isinstance(data, dict) else None
@@ -205,16 +209,23 @@ def _node_checks(root: Path) -> list[Check]:
     return out
 
 
-def discover(root: Path) -> tuple[list[Check], str]:
+def discover(root: Path, folder: str = "") -> tuple[list[Check], str]:
     """The project's checks and where they came from (``checks.yaml``, the
-    file they were detected from, or ``none``)."""
+    file they were detected from, or ``none``); or those of one ``folder`` of it."""
+    if not plainfile.is_folder(root, folder):
+        return [], "none"
+    root = root / folder
     f = root / CHECKS_FILE
-    if f.is_file():
+    if f.is_file() or f.is_symlink():
         return _from_file(f), CHECKS_FILE
     make = root / "Makefile"
     if make.is_file():
         try:
-            targets = set(_MAKE_TARGET.findall(make.read_text(encoding="utf-8", errors="replace")))
+            targets = set(
+                _MAKE_TARGET.findall(
+                    plainfile.read_text(root, plainfile.within(root, "Makefile"), errors="replace")
+                )
+            )
         except OSError:
             targets = set()
         if "check" in targets:
@@ -277,17 +288,54 @@ def run_check(
     if deadline is not None:
         timeout = max(1.0, min(timeout, deadline - time.monotonic()))
     started = time.monotonic()
+    argv, env = [*_shell(), check.command], child_env(root)
+    box = policy.box
     try:
-        proc = start_group(
-            [*_shell(), check.command],
-            cwd=at,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            env=child_env(root),
-        )
+        # A check runs what a worker wrote, and packages that nobody approved.
+        if box is not None:
+            plan = box.of_check(check.command, check.cwd)
+            with box.started(plan) as (argv, env):
+                res = _run(check, argv, at, env, started, timeout, output_chars)
+            return _contained(res, box, plan.outside)
+        return _run(check, argv, at, env, started, timeout, output_chars)
     except OSError as exc:
         return CheckResult(check.name, check.shown, "error", output=str(exc))
+
+
+#: What git says in the sandbox, in every language: the path of the file is in it.
+_NO_GIT = re.compile(r"\b(?:gitfile|not a git repository|safe\.directory)\b|/\.git\b")
+
+
+def _contained(res: CheckResult, box: Box, outside: bool) -> CheckResult:
+    """The result of a check that ran in the sandbox, with what is special there."""
+    text = redact(res.output) if outside else res.output
+    if res.status == "fail" and _NO_GIT.search(text):
+        text += "\n[this ran in a sandbox, where git has one commit and changes nothing]"
+    if said := box.said():
+        text += f"\n{said}"
+    if box.stuck:
+        why = f"it left what may not stay in the worktree: {box.stuck}"
+        return replace(res, status="error", output=f"{text}\n{why}".strip())
+    return replace(res, output=text.strip())
+
+
+def _run(
+    check: Check,
+    argv: list[str],
+    at: Path,
+    env: dict[str, str],
+    started: float,
+    timeout: float,
+    output_chars: int,
+) -> CheckResult:
+    proc = start_group(
+        argv,
+        cwd=at,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        env=env,
+    )
     try:
         out, _ = proc.communicate(timeout=timeout)
         stop_group(proc)  # what it left in the background

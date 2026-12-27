@@ -40,7 +40,7 @@ from urllib.parse import unquote
 import yaml
 
 from llm_gate import paths
-from llm_gate.agent import djangoapp, owned, privacy_registry
+from llm_gate.agent import djangoapp, owned, plainfile, privacy_registry
 from llm_gate.agent.branches import check_branch, identity
 from llm_gate.agent.cascade import LocalWorker, classify_project, cloud_allowed
 from llm_gate.agent.checks import (
@@ -274,12 +274,12 @@ def leaks(root: Path, spec: ModuleSpec, values: Mapping[str, str]) -> list[str]:
     names = git(root, "ls-files", "-coz", "--exclude-standard", "--", spec.path).stdout.split("\0")
     for n in sorted({x for x in names if x}):
         p = root / n
-        if p.is_symlink() or not p.is_file() or p.stat().st_size > 2_000_000:
+        if not plainfile.is_file(root, n) or p.stat().st_size > 2_000_000:
             continue
         name = PurePosixPath(n).name
         if (name == ".env" or name.startswith(".env.")) and not is_example_env(n):
             out.append(f"{n}: an environment file is part of a client; ship public values only")
-        text = p.read_text(encoding="utf-8", errors="replace")
+        text = plainfile.text(root, n)
         if name == "pubspec.yaml" and re.search(r"^\s*-\s*[\"']?\S*\.env\b", text, re.MULTILINE):
             out.append(f"{n} bundles an environment file into the app")
         out += [
@@ -478,6 +478,8 @@ class AddGenerator(KitJudge):
                 self._rules = Policy.load(self.project, base, user)
             except ValueError as exc:
                 raise SetupError(f"permissions: {exc}") from exc
+            self.settle_commands(self._rules, self.project)
+        self.start_of_packages(self._rules)
         return self._rules
 
     def classify(self, done: list[str]) -> None:
@@ -1203,7 +1205,7 @@ class AddGenerator(KitJudge):
             return []
         return [
             replace(c, cwd=str(PurePosixPath(host.path) / c.cwd))
-            for c in discover(self.root / host.path)[0]
+            for c in discover(self.root, host.path)[0]
         ]
 
     def gate(self) -> list[str]:
@@ -1235,9 +1237,9 @@ class AddGenerator(KitJudge):
         at = ("ls-files", "-coz", "--exclude-standard", "--", self.place.tests)
         for n in git(self.root, *at).stdout.split("\0"):
             p = self.root / n
-            if not n or p.suffix == ".pyc" or p.is_symlink() or not p.is_file():
+            if not n or p.suffix == ".pyc" or not plainfile.is_file(self.root, n):
                 continue
-            text = p.read_text(encoding="utf-8", errors="replace")
+            text = plainfile.text(self.root, n)
             if re.search(r"(?<![a-z])live(?![a-z])|Live(?![a-z])", text):
                 return True
         return False
@@ -1245,8 +1247,7 @@ class AddGenerator(KitJudge):
     def write_checks(self, checks: list[Check]) -> None:
         """The project's checks and the module's in one file. The owner's file keeps its text
         where a section behind it says the same as writing it anew."""
-        makefile = self.root / "Makefile"
-        text = makefile.read_text(encoding="utf-8", errors="replace") if makefile.is_file() else ""
+        text = plainfile.text(self.root, "Makefile")
         by = re.search(rf"^(\w+): check-{re.escape(self.module.id)}$", text, re.MULTILINE)
         wired = by is not None and any(c.command == f"make {by[1]}" for c in self.existing)
         more = [c for c in checks if not (wired and c == self.place.check)]
@@ -1275,18 +1276,19 @@ class AddGenerator(KitJudge):
         p.write_text(text, encoding="utf-8")
 
     def uv_lock(self, lock: Path, base: str) -> str:
-        old = (self.root / lock).read_bytes()
+        old = plainfile.read_bytes(self.root, lock)
         out = super().uv_lock(lock, base)
-        if (self.root / lock).read_bytes() != old:
+        if plainfile.read_bytes(self.root, lock) != old:
             self.own_writes.add(lock.as_posix())
         return out
 
     def share(self, name: str, body: str, *, comment: str = "#", make: bool = False) -> bool:
         """One marked section in a file that is there (``make``: or a new one)."""
         p = self.root / name
-        if p.is_symlink() or not (p.is_file() or make):
+        there = plainfile.is_file(self.root, name)
+        if not there and (not make or os.path.lexists(p)):
             return False
-        old = p.read_bytes().decode("utf-8") if p.is_file() else ""
+        old = plainfile.read_bytes(self.root, name).decode("utf-8") if there else ""
         p.write_bytes(with_section(old, self.module.id, body, comment=comment).encode("utf-8"))
         self.shared += [name] if name not in self.shared else []
         self.own_writes.add(name)
@@ -1402,8 +1404,7 @@ class AddGenerator(KitJudge):
             here = f"{self.module.path}/target/x"
             r = git(self.root, "check-ignore", "-q", "--no-index", "--", here, check=False)
             lines += ["target/"] if r.returncode else []
-        manifest = folder / "package.json"
-        text = manifest.read_text(encoding="utf-8", errors="replace") if manifest.is_file() else ""
+        text = plainfile.text(self.root, f"{self.module.path}/package.json")
         for package, made in _BUILDS.items():  # `npm run build` is part of the check
             if f'"{package}"' in text:
                 r = git(
@@ -1414,7 +1415,7 @@ class AddGenerator(KitJudge):
                 lines += [made] if r.returncode else []
         if lines:
             p = self.own_file(f"{self.module.path}/.gitignore")
-            text = p.read_text(encoding="utf-8") if p.is_file() else ""
+            text = plainfile.read_text(self.root, p) if p.exists() else ""
             text += "\n" if text and not text.endswith("\n") else ""
             p.write_text(text + "\n".join(lines) + "\n", encoding="utf-8")
 
@@ -1432,8 +1433,7 @@ class AddGenerator(KitJudge):
     # -- the judge that llm-gate writes for the most part --------------------------------
     def own_makefile(self) -> bool:
         """Is the module's makefile there, and llm-gate's own?"""
-        p = self.root / self.place.makefile
-        return p.is_file() and p.read_text(encoding="utf-8", errors="replace").startswith(HEADER)
+        return plainfile.text(self.root, self.place.makefile).startswith(HEADER)
 
     def django(self) -> str:
         """The folder of the Django project that the module is an app of; ``""`` = none."""
@@ -1514,9 +1514,9 @@ class AddGenerator(KitJudge):
         last commit, or as this wrote it, is changed."""
         p = self.own_file(name)
         r = run_git(self.root, ["show", f"HEAD:{name}"])
-        if r.returncode != 0 or not p.is_file():
+        if r.returncode != 0 or not plainfile.is_file(self.root, name):
             return False
-        old, now = r.stdout, p.read_bytes()
+        old, now = r.stdout, plainfile.read_bytes(self.root, name)
         new = djangoapp.with_app(old, app)
         if new is None or now not in (old, new):
             return False
@@ -1744,9 +1744,9 @@ class AddGenerator(KitJudge):
     def judge_left(self) -> list[tuple[str, str]]:
         """Of a judge that was begun: the features that no test names, and the live test."""
         texts = [
-            p.read_text(encoding="utf-8", errors="replace")
+            plainfile.text(self.root, p, limit=1_000_000)
             for p in (self.root / self.place.tests).rglob("*")
-            if p.is_file() and p.stat().st_size < 1_000_000 and "__pycache__" not in p.parts
+            if plainfile.is_file(self.root, p) and "__pycache__" not in p.parts
         ]
         jobs = self.judge_jobs()
         if not texts:
@@ -1771,9 +1771,8 @@ class AddGenerator(KitJudge):
         for n in git(
             self.root, "ls-files", "-coz", "--exclude-standard", "--", self.place.tests
         ).stdout.split("\0"):
-            p = self.root / n
-            if (readable(n) or n.endswith(_CODE)) and p.is_file() and not p.is_symlink():
-                text = p.read_text(encoding="utf-8", errors="replace")
+            if (readable(n) or n.endswith(_CODE)) and plainfile.is_file(self.root, n):
+                text = plainfile.text(self.root, n)
                 found = self.limits_broken(n, text)
                 if not found and (said := self.for_no_feature(n, text)):
                     found = [said]
@@ -1799,8 +1798,7 @@ class AddGenerator(KitJudge):
         test is dropped and a makefile stays, with a notice."""
 
         def long() -> list[str]:
-            p = self.root / self.place.makefile
-            text = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
+            text = plainfile.text(self.root, self.place.makefile)
             n = len(text.splitlines())
             return [f"it has {n} lines; at most {_MAKEFILE_LINES}"] if n > _MAKEFILE_LINES else []
 
@@ -1823,7 +1821,7 @@ class AddGenerator(KitJudge):
         """The project's own test command runs the module as well, when that is a target of
         its Makefile: one more prerequisite."""
         p = self.root / "Makefile"
-        text = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
+        text = plainfile.text(self.root, "Makefile")
         targets = _MAKE_TARGET.findall(text)
         target = next((t for t in ("check", "test") if t in targets), "")
         if _MAKE_TARGET.double(text, target):
@@ -1839,7 +1837,7 @@ class AddGenerator(KitJudge):
             if install and steps:
                 self.share("Makefile", section("", steps))
             return
-        old = p.read_bytes()
+        old = plainfile.read_bytes(self.root, "Makefile")
         self.share("Makefile", section(target, steps))
         if red := self.own_checks():
             p.write_bytes(old)
@@ -1857,8 +1855,7 @@ class AddGenerator(KitJudge):
     def after_merge(self) -> list[str]:
         """The packages of the module are in this worktree alone, so the merge does not bring
         them: what the person has to run. llm-gate installs nothing in their folder."""
-        m, p = self.module, self.root / "Makefile"
-        text = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
+        m, text = self.module, plainfile.text(self.root, "Makefile")
         steps = self.install_steps()
         if steps and f"install-{m.id}" in _MAKE_TARGET.findall(text):
             lines = "; ".join(s.line for s in steps)
@@ -1903,8 +1900,7 @@ class AddGenerator(KitJudge):
         alone = [x for x in self.map.services if x.id != self.module.id] == [s]
         places.append((".", (*names, "e2e", "smoke") if alone or s.path == "." else names))
         for folder, wanted in places:
-            p = self.root / folder / "Makefile"
-            text = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
+            text = plainfile.text(self.root, Path(folder, "Makefile"))
             have = _MAKE_TARGET.findall(text)
             if target := next((t for t in wanted if t in have), ""):
                 return Check(f"{s.id} runs", f"make {target}", cwd="" if folder == "." else folder)
@@ -1974,19 +1970,22 @@ class AddGenerator(KitJudge):
         what llm-gate would find in that folder. Not those that are the project's checks."""
         names = (f"test-{s.id}", f"{s.id}-test", f"check-{s.id}", f"{s.id}-check")
         for folder, wanted in ((s.path, ("test", "check")), (".", names)):
-            p = self.root / folder / "Makefile"
-            text = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
+            text = plainfile.text(self.root, Path(folder, "Makefile"))
             have = _MAKE_TARGET.findall(text)
             if target := next((t for t in wanted if t in have), ""):
                 cwd = "" if folder == "." else folder
                 return [Check(f"{s.id} {target}", f"make {target}", cwd=cwd)]
         try:
-            found = discover(self.root / s.path)[0]
+            found = discover(self.root, s.path)[0]
         except ChecksError:
             found = []
         here = self.root / s.path
-        if not found and (here / "pubspec.yaml").is_file() and (here / "test").is_dir():
-            text = (here / "pubspec.yaml").read_text(encoding="utf-8", errors="replace")
+        if (
+            not found
+            and plainfile.is_file(self.root, here / "pubspec.yaml")
+            and (here / "test").is_dir()
+        ):
+            text = plainfile.text(self.root, here / "pubspec.yaml")
             found = [Check("test", "flutter test --no-pub" if "flutter:" in text else "dart test")]
         return [
             replace(c, name=f"{s.id} {c.name}", cwd=str(PurePosixPath(s.path) / c.cwd))
@@ -2103,7 +2102,7 @@ class AddGenerator(KitJudge):
 
     def all_files(self) -> list[str]:
         names = git(self.root, "ls-files", "-coz", "--exclude-standard").stdout.split("\0")
-        return sorted(n for n in names if n and (self.root / n).is_file())
+        return sorted(n for n in names if n and plainfile.is_file(self.root, n))
 
     def mend(self, red: str, stage: Stage) -> None:
         """One ladder for what is red in features that are built."""
@@ -2174,8 +2173,7 @@ class AddGenerator(KitJudge):
                 continue
             self.take(res)
             self.true_headers()
-            there = self.root / readme
-            text = there.read_text(encoding="utf-8", errors="replace") if there.is_file() else ""
+            text = plainfile.text(self.root, readme)
             problem = (
                 ""
                 if self.place.check.command in text
@@ -2260,8 +2258,7 @@ class AddGenerator(KitJudge):
         only gets its section, as before."""
         if has_readme(self.root, self.project):
             return
-        p = self.root / "Makefile"
-        text = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
+        text = plainfile.text(self.root, "Makefile")
         services = [
             (s.id, s.path, " ".join(s.stack.split()))
             for s in self.map.services
@@ -2442,14 +2439,14 @@ these files and cannot change them, so they must say exactly what is expected.
     def docs_facts(self) -> str:
         """What is there now. The plan is left out: a document would repeat its promises."""
         m, p = self.module, self.place
-        text = (self.root / p.makefile).read_text(encoding="utf-8", errors="replace")
+        text = plainfile.text(self.root, p.makefile)
         targets = [t for t in dict.fromkeys(_MAKE_TARGET.findall(text)) if t != ".PHONY"]
         rows = [
             f"the module is {m.id} ({m.kind}, {m.services[0].stack}) in {m.path}/",
             f"targets of `{p.make}`, called from the root: {', '.join(targets)}",
             f"the acceptance tests, which pass: {p.tests}/",
         ]
-        if scripts := node_scripts(self.root / m.path):
+        if scripts := node_scripts(self.root, m.path):
             rows.append(f"scripts of {m.path}/package.json: {', '.join(scripts)}")
         if used := m.services[0].depends_on:
             rows.append(f"services that it uses: {', '.join(used)}")

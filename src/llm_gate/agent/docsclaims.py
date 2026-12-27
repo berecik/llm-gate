@@ -5,11 +5,13 @@ files and folders (docs/NEW-PROJECT.md §7). Only what can be looked up; no prog
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from llm_gate.agent import plainfile
 from llm_gate.agent.checks import _MAKE_TARGET
 from llm_gate.agent.workspace import git
 
@@ -40,7 +42,7 @@ def false_claims(root: Path, name: str) -> list[str]:
     """What the document ``name`` names and the project does not have. A command may be meant
     for the root or for the document's folder, so either place will do."""
     p = root / name
-    text = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
+    text = plainfile.text(root, name)
     home = p.parent
     files = [n for n in git(root, "ls-files", "-coz", "--exclude-standard").stdout.split("\0") if n]
     known = {n for n in files if (root / n).exists()}
@@ -58,16 +60,21 @@ def false_claims(root: Path, name: str) -> list[str]:
             if words[:1] == ["cd"] and len(words) == 2:
                 folders = [f / words[1] for f in folders]
             elif words[:1] == ["make"]:
-                out += _targets(words[1:], folders)
+                out += _targets(root, words[1:], folders)
             elif words[:1] in (["npm"], ["pnpm"], ["yarn"]):
-                out += _scripts(words, [*folders, *_packages(root, known)])
+                out += _scripts(root, words, [*folders, *_packages(root, known)])
     for path in [*spans, *_LINK.findall(prose)]:
         if said := _path(path, root, home, known):
             out.append(said)
     return list(dict.fromkeys(out))
 
 
-def _targets(words: list[str], folders: list[Path]) -> list[str]:
+def _at(folder: Path, name: str) -> Path:
+    """``cd ..`` taken as words; what then lies outside the project is not read."""
+    return Path(os.path.normpath(folder / name))
+
+
+def _targets(root: Path, words: list[str], folders: list[Path]) -> list[str]:
     file, named, rest = "", [], iter(words)
     for w in rest:
         if w in ("-f", "-C"):
@@ -79,7 +86,12 @@ def _targets(words: list[str], folders: list[Path]) -> list[str]:
         elif not w.startswith("-") and "=" not in w:
             break  # a placeholder, or prose
     names = (file,) if file else _MAKEFILES
-    texts = [_read(f / n) for f in folders for n in names if (f / n).is_file()]
+    texts = [
+        plainfile.text(root, _at(f, n))
+        for f in folders
+        for n in names
+        if plainfile.is_file(root, _at(f, n))
+    ]
     if not texts:
         return [f"`make {' '.join(words)}`: there is no {file or 'Makefile'}"] if words else []
     have = {t for x in texts for t in _MAKE_TARGET.findall(x)}
@@ -91,7 +103,7 @@ def _packages(root: Path, known: Iterable[str]) -> list[Path]:
     return [(root / n).parent for n in known if PurePosixPath(n).name == "package.json"]
 
 
-def _scripts(words: list[str], folders: list[Path]) -> list[str]:
+def _scripts(root: Path, words: list[str], folders: list[Path]) -> list[str]:
     rest = [w for w in words[1:] if not w.startswith("-")]
     if rest[:1] == ["run"] and len(rest) > 1:
         script = rest[1]
@@ -103,7 +115,7 @@ def _scripts(words: list[str], folders: list[Path]) -> list[str]:
         return []
     for f in folders:
         try:
-            data: Any = json.loads(_read(f / "package.json") or "{}")
+            data: Any = json.loads(plainfile.text(root, _at(f, "package.json")) or "{}")
             if script in (data.get("scripts") or {}):
                 return []
         except (ValueError, AttributeError, TypeError):
@@ -129,10 +141,6 @@ def _path(said: str, root: Path, home: Path, known: set[str]) -> str:
     if git(root, "check-ignore", "-q", "--no-index", "--", plain, check=False).returncode == 0:
         return ""
     return f"`{said}`: there is no such file or folder"
-
-
-def _read(p: Path) -> str:
-    return p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
 
 
 __all__ = ["false_claims"]

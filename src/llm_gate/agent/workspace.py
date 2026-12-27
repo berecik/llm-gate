@@ -25,6 +25,7 @@ from pathlib import Path, PurePath
 from typing import Self
 
 from llm_gate import paths
+from llm_gate.agent import plainfile
 from llm_gate.agent.childenv import ignore_in
 from llm_gate.agent.gitrun import TIMEOUT_S, run_git
 from llm_gate.agent.tools import content_of, unified
@@ -310,6 +311,7 @@ def shared_state(project: Path) -> dict[str, str]:
 #: (``status.showUntrackedFiles=no``, ``diff.ignoreSubmodules``) hide nothing here.
 STATUS = ("status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
 
+_ENCODING = re.compile(r"\bworking-tree-encoding\s*=")
 _INDEX = "the index (what is staged)"
 _STASHES = "the list of stashes"
 
@@ -443,8 +445,26 @@ class Worktree:
                 )
             return snapshot(self.path, exclude=self.linked, base=self.base_tree)
         except (WorkspaceError, OSError, subprocess.SubprocessError) as exc:
-            self.broken = str(exc)
-            raise WorkspaceError(f"the changes in {self.path} cannot be read: {exc}") from exc
+            self.broken = self._encoding() or str(exc)
+            what = f"the changes in {self.path} cannot be read: {self.broken}"
+            raise WorkspaceError(what) from exc
+
+    def _encoding(self) -> str:
+        """What the run did when it told git to read files in an encoding that they do not
+        have: git then takes none of them. ``""`` = it did not."""
+        try:
+            r = run_git(self.path, ["ls-files", "-coz", "--", ":(glob)**/.gitattributes"])
+            for name in sorted({n for n in os.fsdecode(r.stdout).split("\0") if n}):
+                now = plainfile.text(self.path, name)
+                old = run_git(self.path, ["show", f"{self.base_tree}:{name}"]).stdout
+                if _ENCODING.search(now) and now.encode() != old:
+                    return (
+                        f"the run wrote `working-tree-encoding` into {name}, and there are files "
+                        "that do not have that encoding"
+                    )
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return ""
 
     def diff(self) -> tuple[str, list[dict[str, str]]]:
         tree = self.tree()
@@ -498,6 +518,8 @@ class Worktree:
         if r.returncode != 0 and self.path.exists():
             shutil.rmtree(self.path, ignore_errors=True)
             git(self.project, "worktree", "prune", check=False)
+        for beside in ("cache", "box"):  # of :mod:`.contained`
+            shutil.rmtree(self.path.with_name(f"{self.path.name}.{beside}"), ignore_errors=True)
 
 
 __all__ = [

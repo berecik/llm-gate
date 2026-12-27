@@ -46,7 +46,7 @@ from typing import Any
 
 import yaml
 
-from llm_gate.agent import plainyaml, privacy_registry
+from llm_gate.agent import contained, plainfile, plainyaml, privacy_registry
 from llm_gate.agent import recipes as rec
 from llm_gate.agent.artifacts import (
     MANIFESTS,
@@ -351,11 +351,11 @@ def contract_problems(root: Path, spec: ProjectSpec) -> list[str]:
     out = []
     for c in spec.contracts:
         p = root / c.path
-        if not p.is_file() or not p.read_text(encoding="utf-8", errors="replace").strip():
+        if not plainfile.text(root, c.path).strip():
             out.append(f"the contract {c.path} is missing or empty")
         elif p.suffix in (".yaml", ".yml", ".json"):
             try:
-                text = p.read_text(encoding="utf-8")
+                text = plainfile.read_text(root, c.path)
                 json.loads(text) if p.suffix == ".json" else yaml.safe_load(text)
             except (yaml.YAMLError, ValueError) as exc:  # ValueError: JSON, UTF-8, a date
                 out.append(f"the contract {c.path} cannot be read: {str(exc)[:300]}")
@@ -386,8 +386,8 @@ def tests_naming(root: Path, spec: ProjectSpec, fid: str, but: str = "") -> list
         p = root / n
         if not n or (but and n.startswith(f"{but}/")) or not _TEST_FILE.search(n):
             continue
-        read = p.is_file() and not p.is_symlink() and p.stat().st_size < 1_000_000
-        text = p.read_text(encoding="utf-8", errors="replace") if read else ""
+        read = plainfile.is_file(root, n)
+        text = plainfile.text(root, n, limit=1_000_000)
         if read and not unnamed_features(one, f"{p.name}\n{text}"):
             out.append(n)
     return out[:3]
@@ -422,17 +422,16 @@ def judge_gate(
     place: Place = ROOT_PLACE,
 ) -> list[str]:
     """What is wrong with the judge, before anything is built; ``[]`` = good."""
-    makefile = root / place.makefile
-    text = makefile.read_text(encoding="utf-8", errors="replace") if makefile.is_file() else ""
+    text = plainfile.text(root, place.makefile)
     targets = set(_MAKE_TARGET.findall(text))
     if gone := [t for t in ("check", "smoke", "acceptance") if t not in targets]:
         which = "the root Makefile" if place is ROOT_PLACE else place.makefile
         return [f"{which} has no target {', '.join(gone)}"]
     out = contract_problems(root, spec)
     tests = "\n".join(
-        p.read_text(encoding="utf-8", errors="replace")
+        plainfile.text(root, p, limit=1_000_000)
         for p in sorted((root / place.tests).rglob("*"))
-        if p.is_file() and p.stat().st_size < 1_000_000 and "__pycache__" not in p.parts
+        if "__pycache__" not in p.parts
     )
     if not tests.strip() and place is not ROOT_PLACE:
         return [*out, f"the folder {place.tests}/ holds no acceptance test"]
@@ -759,11 +758,10 @@ The specification it was built from:
 
 def docs_problems(root: Path) -> list[str]:
     out = []
-    makefiles = [p for n in ("Makefile", PROJECT_MK) if (p := root / n).is_file()]
-    targets = {t for p in makefiles for t in _MAKE_TARGET.findall(p.read_text("utf-8", "replace"))}
+    texts = [plainfile.text(root, n) for n in ("Makefile", PROJECT_MK)]
+    targets = {t for x in texts for t in _MAKE_TARGET.findall(x)}
     for name in ("README.md", "AGENTS.md"):
-        p = root / name
-        text = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
+        text = plainfile.text(root, name)
         if "make check" not in text:
             out.append(f"{name} is missing or does not name `make check`")
         code = "\n".join(re.findall(r"```.*?```", text, re.DOTALL))
@@ -927,9 +925,9 @@ def only_layout(name: str, before: Path, after: Path) -> bool:
     if before.stat().st_mode != after.stat().st_mode:
         return False
     try:
-        old, new = (p.read_text(encoding="utf-8") for p in (before, after))
+        old, new = (plainfile.read_text(p.parent, p.name) for p in (before, after))
         return bool(_meaning(name, old) == _meaning(name, new))
-    except (ValueError, SyntaxError, tokenize.TokenError, yaml.YAMLError, RecursionError):
+    except (OSError, ValueError, SyntaxError, tokenize.TokenError, yaml.YAMLError, RecursionError):
         return False
 
 
@@ -1066,7 +1064,9 @@ def state_file(root: Path) -> Path:
 
 #: ``claims``: the tests that builders called wrong, for the stage after them. ``wrote``: the
 #: makefiles that are llm-gate's own (:mod:`.newjudge`); what stands in one proves nothing.
-_STATE_KEYS = ("approved", "ran", "claims", "wrote")
+#: ``read_outside``: not empty = no cloud model sees this work any more (:mod:`.contained`).
+#: ``fetched``: not empty = its files may hold what a command fetched.
+_STATE_KEYS = ("approved", "ran", "claims", "wrote", "read_outside", "fetched")
 
 
 def read_state(root: Path) -> dict[str, list[str]]:
@@ -1107,6 +1107,16 @@ def wants_install(command: str) -> bool:
         while words and "=" in words[0] and not words[0].startswith("-"):
             words = words[1:]  # VAR=value in front
         if words and Path(words[0]).name in INSTALLERS and _FETCHES.search(" ".join(words[1:])):
+            return True
+    return False
+
+
+def installs_new(command: str) -> bool:
+    """Does it name a package to install, not only fetch what the project declares?"""
+    for part in re.split(r"[;&|\n]+", command):
+        words = [w for w in part.split() if not w.startswith("-")]
+        at = next((i for i, w in enumerate(words) if w in ("install", "i", "add", "get")), 0)
+        if at and words[at + 1 :] and words[at - 1] != "pub" and wants_install(part):
             return True
     return False
 
@@ -1162,6 +1172,7 @@ class Generator:
         self.privacy = ("private", "not decided yet")
         self.links: list[str] = []
         self._rules: Policy | None = None
+        self._lock_commit = ""
         self.red = ""  # what `make acceptance` said last
         self.claims: list[str] = []  # the tests that the builders call wrong
         self.judged: set[tuple[str, str]] = set()  # tests that a dispute decided: file, name
@@ -1170,6 +1181,11 @@ class Generator:
     def run(self) -> GenerateResult:
         done = stages_done(self.root, self.base)
         self.classify(done)
+        if isinstance(self.worker, LocalWorker):
+            # What an earlier run read or fetched is in the files that this one goes on with.
+            state, web = read_state(self.root), self.worker.web
+            web.read_outside = web.read_outside or bool(state["read_outside"])
+            web.fetched = web.fetched or bool(state["fetched"])
         self.claims = read_state(self.root)["claims"] if done else []
         allow = tuple(f"bash:{c.command}" for c in self.place.all())
         # Code written after private passages could reach Claude in a diff.
@@ -1267,6 +1283,9 @@ class Generator:
         return []
 
     def cloud(self) -> bool:
+        """May Claude see this work? Not after a command that could read outside it."""
+        if getattr(getattr(self.worker, "web", None), "read_outside", False):
+            return False
         return not self.local_only and cloud_allowed(self.privacy[0], self.cascade_cfg)
 
     def remaining(self) -> float:
@@ -1276,6 +1295,11 @@ class Generator:
         unreviewed = any(s.status == "unreviewed" for s in self.stages)
         status = "failed" if error else "unreviewed" if unreviewed else "ok"
         cls, why = self.privacy
+        fetched = bool(getattr(getattr(self.worker, "web", None), "fetched", False))
+        if fetched and contained.FETCHED not in self.notices:
+            self.notices.append(contained.FETCHED)
+        if self._rules is not None and self._rules.box is not None:
+            self._rules.box.drop()
         return GenerateResult(
             {
                 "version": RESULT_VERSION,
@@ -1291,6 +1315,7 @@ class Generator:
                     "source": why,
                     "cloud_allowed": self.cloud(),
                 },
+                "fetched": fetched,
                 "stages": self.clean([vars(s) for s in self.stages]),
                 "supervisor_calls": self.cfg.max_supervisor_calls - self.calls_left,
                 "refused": self.refused,
@@ -1320,7 +1345,29 @@ class Generator:
                 )
             except ValueError as exc:
                 raise SetupError(f"permissions: {exc}") from exc
+            self.settle_commands(self._rules, self.root)
+        self.start_of_packages(self._rules)
         return self._rules
+
+    def start_of_packages(self, rules: Policy) -> None:
+        """The approved commands of the stage ``setup`` wrote the lock files, before any agent
+        ran: from its commit is told which packages a worker's command sees."""
+        if rules.box is not None and not self._lock_commit:
+            self._lock_commit = stage_commit(self.root, "setup", self.base)
+            rules.box.base = self._lock_commit or rules.box.base
+
+    def settle_commands(self, rules: Policy, project: Path) -> None:
+        """How far the workers' commands go (:mod:`.contained`), once for all stages."""
+        if not isinstance(self.worker, LocalWorker):
+            return
+        try:
+            said = contained.attach(
+                rules, self.settings, project, self.worker.commands, self.worker.web
+            )
+        except ValueError as exc:
+            raise SetupError(str(exc)) from exc
+        if said:
+            self.notices.append(said)
 
     def ruled(self) -> LocalWorker:
         if not isinstance(self.worker, LocalWorker):  # somebody's own
@@ -1505,6 +1552,10 @@ class Generator:
         if said:
             self.claims += said
             write_state(self.root, {**read_state(self.root), "claims": self.claims})
+        if res["privacy"].get("read_outside"):
+            write_state(self.root, {**read_state(self.root), "read_outside": ["yes"]})
+        if res.get("fetched"):
+            write_state(self.root, {**read_state(self.root), "fetched": ["yes"]})
         self.calls_left -= int(res["supervisor_calls"])
         self.notices += [n for n in res["notices"] if n not in self.notices]
         self.by_rule = merge_by_rule([*self.by_rule, *res["refused_by_rule"]])
@@ -1514,6 +1565,10 @@ class Generator:
             install = r.get("tool") == "bash" and wants_install(target)
             if install and target not in self.refused_installs:
                 self.refused_installs.append(target)
+        for ran in res["commands"]:  # in a sandbox: its worktree had them, the project has not
+            what = str(ran.get("command") or "")
+            if ran.get("ran") and installs_new(what) and what not in self.refused_installs:
+                self.refused_installs.append(self.clean(what))
         kind = str(res["kind"])
         stage.runs.append(
             {
@@ -1559,7 +1614,7 @@ class Generator:
         for lock in sorted({Path(n) for n in names if Path(n).name in MANIFESTS}):
             manifest = MANIFESTS[lock.name]
             touched = [p for p in changed if p.name == manifest and lock.parent in p.parents]
-            if not (self.root / lock).is_file() or not (touched or lock in changed):
+            if not plainfile.is_file(self.root, lock) or not (touched or lock in changed):
                 continue
             if lock.name == "uv.lock":
                 why = self.uv_lock(lock, base)
@@ -1579,11 +1634,10 @@ class Generator:
         return out
 
     def npm_lock(self, lock: Path) -> str:
-        here = self.root / lock
         try:
             new = npm_unlocked(
-                here.with_name("package.json").read_text(encoding="utf-8"),
-                here.read_text(encoding="utf-8"),
+                plainfile.read_text(self.root, lock.with_name("package.json")),
+                plainfile.read_text(self.root, lock),
             )
         except (OSError, ValueError, AttributeError) as exc:
             return f"it cannot be read: {exc}"
@@ -1603,14 +1657,13 @@ class Generator:
                 return ""
             if res.status == "failed":
                 return f"`uv lock --offline` fails\n{res.output[-1500:]}"
-            made = tree.path / lock
-            if made.is_symlink() or not made.is_file():
+            if not plainfile.is_file(tree.path, lock):
                 return "`uv lock` left no lock file"
-            text = made.read_text(encoding="utf-8")
+            text = plainfile.read_text(tree.path, lock)
             first = git(self.root, "show", f"{base}:{lock.as_posix()}", check=False).stdout
             if new := sorted(uv_packages(text) - uv_packages(first)):
                 return f"it would need packages that the setup did not install: {', '.join(new)}"
-            if text != (self.root / lock).read_text(encoding="utf-8"):
+            if text != plainfile.read_text(self.root, lock):
                 (self.root / lock).write_text(text, encoding="utf-8")
                 self.notices.append(f"{lock} renewed: its pyproject.toml changed after the setup")
             return ""
@@ -1629,6 +1682,7 @@ class Generator:
         own.mkdir(parents=True, exist_ok=True)
         if not (self.root / ".git").exists():
             git(self.root, "init", "-q", "-b", "main")
+            contained.remember(self.root, by="llm-gate new")
         write_state(self.root, {"approved": self.approved, "ran": []})
         (self.root / ".gitignore").write_text(GITIGNORE, encoding="utf-8")
         (self.root / SPEC_FILE).write_text(self.spec.to_yaml(), encoding="utf-8")
@@ -1685,7 +1739,7 @@ class Generator:
     def stage_judge(self, stage: Stage) -> None:
         self.stage_deadline = time.monotonic() + self.judge_time()
         try:
-            there = (self.root / self.place.makefile).is_file()
+            there = plainfile.is_file(self.root, self.place.makefile)
             problems = self.formatted(stage) if there else []
             if there and not problems:
                 stage.detail = "the judge was there already"
@@ -1755,8 +1809,7 @@ class Generator:
         return self.gate() if changed else problems
 
     def has_format(self, root: Path) -> bool:
-        makefile = root / self.place.makefile
-        text = makefile.read_text(encoding="utf-8", errors="replace") if makefile.is_file() else ""
+        text = plainfile.text(root, self.place.makefile)
         return "format" in _MAKE_TARGET.findall(text)
 
     def checked(self, checks: list[Check], stage: Stage) -> list[CheckResult]:
@@ -1958,7 +2011,7 @@ class Generator:
     def stage_build(self, stage: Stage) -> None:
         self.take(self.build_ladder(stage))
         names = git(self.root, "ls-files", "-coz", "--exclude-standard").stdout.split("\0")
-        self.notices += leftovers(sorted(n for n in names if (self.root / n).is_file()))[:10]
+        self.notices += leftovers(sorted(n for n in names if plainfile.is_file(self.root, n)))[:10]
         self.relock()  # what it cannot mend is the next stage's to repair
 
     def why(self, res: dict[str, Any]) -> str:
@@ -1974,7 +2027,7 @@ class Generator:
 
     def stage_accept(self, stage: Stage) -> None:
         checks_file = self.root / CHECKS_FILE
-        before = checks_file.read_text(encoding="utf-8")
+        before = plainfile.read_text(self.root, CHECKS_FILE)
         disputed = self.cfg.repair_tests == "off"
         try:
             self.write_checks(self.place.all())
@@ -2164,12 +2217,11 @@ class Generator:
         """What git knows below ``acceptance/``, as text; other files are left out."""
         out = {}
         for n in git(self.root, "ls-files", "-z", "--", self.place.tests).stdout.split("\0"):
-            p = self.root / n
-            if n and p.is_file() and not p.is_symlink() and p.stat().st_size < 1_000_000:
-                try:
-                    out[n] = p.read_bytes().decode("utf-8")
-                except UnicodeDecodeError:
-                    continue
+            try:
+                if n:
+                    out[n] = plainfile.read_bytes(self.root, n, 1_000_000).decode("utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
         return out
 
     def repair_problem(
@@ -2200,7 +2252,7 @@ class Generator:
                 was, now = self.root / name, tree.path / name
                 if now.is_symlink() or now.stat().st_mode != was.stat().st_mode:
                     return f"it changes the kind or the mode of {name}", []
-                new[name] = now.read_bytes().decode("utf-8")
+                new[name] = plainfile.read_bytes(tree.path, name).decode("utf-8")
                 failing = {t for f, t in bad if f == name}
                 changes[name] = weakened(name, files[name], new[name], failing)
             changed = [(n, t) for n, c in changes.items() for t in c.tests]

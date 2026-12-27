@@ -19,7 +19,16 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from llm_gate.agent.judgekit import _PLAIN, _json, _sources, _tops, python_packages, site_packages
+from llm_gate.agent import plainfile
+from llm_gate.agent.judgekit import (
+    _PLAIN,
+    _json,
+    _sources,
+    _tops,
+    is_package_name,
+    python_packages,
+    site_packages,
+)
 
 #: Stands for the Python of the tests themselves, for a service without packages.
 PYTHON = "{python}"
@@ -72,13 +81,6 @@ def _quoted(text: str) -> str:
     return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def _read(p: Path) -> str:
-    try:
-        return p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
-    except OSError:
-        return ""
-
-
 # -- is what it needs installed? -------------------------------------------------------------
 
 
@@ -86,19 +88,19 @@ def _wanted(folder: Path) -> list[str]:
     """The packages that the service's manifest names; those for some systems only are left out."""
     rows: list[str] = []
     try:
-        data = tomllib.loads(_read(folder / "pyproject.toml"))
+        data = tomllib.loads(plainfile.text(folder, "pyproject.toml"))
         found = (data.get("project") or {}).get("dependencies")
         rows += [str(x) for x in found] if isinstance(found, list) else []
     except (tomllib.TOMLDecodeError, AttributeError):
         pass
-    rows += _read(folder / "requirements.txt").splitlines()
+    rows += plainfile.text(folder, "requirements.txt").splitlines()
     names = [re.match(r"[A-Za-z0-9][\w.-]*", r.strip()) for r in rows if ";" not in r]
     return [re.sub(r"[-_.]+", "-", m[0].lower()) for m in names if m]
 
 
-def _imports(p: Path) -> set[str]:
+def _imports(root: Path, p: Path) -> set[str]:
     try:
-        nodes = list(ast.walk(ast.parse(_read(p))))
+        nodes = list(ast.walk(ast.parse(plainfile.text(root, p))))
     except (SyntaxError, ValueError, RecursionError):
         return set()
     out = {a.name.split(".")[0] for n in nodes if isinstance(n, ast.Import) for a in n.names}
@@ -120,12 +122,12 @@ def _python_env(root: Path, path: str, more: Iterable[str], entry: Path | None) 
         seen = set(sys.stdlib_module_names) | _tops(folder) | _tops(folder / "src")
         for site in site_packages(venv):
             seen |= _tops(site)
-        gone += sorted(_imports(entry) - seen) if entry and not gone else []
+        gone += sorted(_imports(root, entry) - seen) if entry and not gone else []
         if not gone:
             return os.path.relpath(venv / "bin" / "python", folder), ""
     if not own and not wanted:
         seen = set(sys.stdlib_module_names) | _tops(folder) | _tops(folder / "src")
-        gone = sorted(_imports(entry) - seen) if entry else []
+        gone = sorted(_imports(root, entry) - seen) if entry else []
         if not gone:
             return PYTHON, ""
     where = " or ".join(dict.fromkeys(f"{x}.venv" for x in (f"{path}/", "")))
@@ -140,7 +142,7 @@ def _make(root: Path, path: str, sid: str, alone: bool) -> tuple[tuple[str, ...]
     named = [f"{v}-{sid}" for v in _VERBS] + [f"{sid}-{v}" for v in _VERBS]
     places = [(path, [*_VERBS, *named]), (".", [*named, *(_VERBS if alone else ())])]
     for folder, names in places:
-        text = _read(root / folder / "Makefile")
+        text = plainfile.text(root, Path(folder, "Makefile"))
         for name in names:
             if m := re.search(_TARGET.format(name=re.escape(name)), text, re.MULTILINE):
                 return ("make", name, f"PORT={PORT}"), folder, m[1]
@@ -153,7 +155,7 @@ def _python(root: Path, path: str) -> tuple[list[str], list[str], Path, bool] | 
     files = [f for f in _sources(folder, (".py",)) if not re.search(r"(^|/)(tests?/|test_)", f)]
     apps, scripts = [], []
     for f in files[:400]:
-        text = _read(folder / f)
+        text = plainfile.text(folder, f)
         for m in re.finditer(
             r"^(\w+)(?:\s*:\s*\w+)?\s*=\s*(FastAPI|Starlette|Flask)\(", text, re.MULTILINE
         ):
@@ -183,7 +185,9 @@ def find_start(root: Path, path: str, sid: str, *, alone: bool) -> Start | str:
     if path != "." and not _PLAIN.fullmatch(path):
         return "its folder has a name that cannot stand in a command"
     folder = root / path
-    package = _json(folder / "package.json")
+    if folder.exists() and not plainfile.is_folder(root, path):
+        return "its folder is reached through a link"
+    package = _json(root, Path(path, "package.json"))
     is_python = any((folder / n).exists() for n in ("pyproject.toml", "requirements.txt")) or bool(
         _sources(folder, (".py",))
     )
@@ -192,7 +196,8 @@ def find_start(root: Path, path: str, sid: str, *, alone: bool) -> Start | str:
         gone = [
             n
             for n in package.get("dependencies") or {}
-            if not (folder / "node_modules" / n).is_dir()
+            if not is_package_name(n)
+            or not (folder / "node_modules" / n).is_dir()
             and not (root / "node_modules" / n).is_dir()
         ]
         if gone:
@@ -217,7 +222,7 @@ def find_start(root: Path, path: str, sid: str, *, alone: bool) -> Start | str:
         if _OPTION.match(scripts[name]):
             return Start(sid, path, ("npm", "run", name, "--", "--port", PORT))
         code = _sources(folder, (".js", ".mjs", ".cjs", ".ts"))[:400]
-        if not any("env.PORT" in _read(folder / f) for f in code):
+        if not any("env.PORT" in plainfile.text(folder, f) for f in code):
             return f"`npm run {name}` does not take the port from PORT"
         return Start(sid, path, ("npm", "run", name), env_port=True)
     if is_python:

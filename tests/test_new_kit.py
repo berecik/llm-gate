@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,7 @@ from llm_gate.agent.newjudge import (
     settings_of,
     wanted_targets,
 )
+from llm_gate.agent.settings import Settings
 from llm_gate.agent.spec import (
     Contract,
     Feature,
@@ -174,6 +176,16 @@ def setup(step: Any, root: Path, cfg: Any, deadline: float) -> sr.SetupResult:
     return sr.SetupResult(step.command, step.cwd, "ok", 0)
 
 
+def own_settings(url: str) -> Settings:
+    """The Python of :func:`setup` is the one that runs these tests. It lies outside the
+    project, where the sandbox of a new project shows only what ``tool_dirs`` names."""
+    s = settings_for(url)
+    new = s.raw.get("new") or {}
+    tools = {**(new.get("setup") or {}), "tool_dirs": [sys.prefix]}
+    s.raw = {**s.raw, "new": {**new, "setup": tools}}
+    return s
+
+
 def generator(fake: FakeModel, tmp_path: Path, spec: ProjectSpec, **kw: Any) -> NewGenerator:
     return NewGenerator(
         tmp_path / "work" / "p",
@@ -187,10 +199,10 @@ def generator(fake: FakeModel, tmp_path: Path, spec: ProjectSpec, **kw: Any) -> 
             review_sample_rate=0.0,
             privacy_manifest=str(tmp_path / "none.jsonl"),
         ),
-        settings_for(fake.url),
+        own_settings(fake.url),
         **{
             "worker": LocalWorker(
-                settings_factory=lambda: settings_for(fake.url), session_dir=tmp_path / "sessions"
+                settings_factory=lambda: own_settings(fake.url), session_dir=tmp_path / "sessions"
             ),
             "approved": [x.command for x in spec.setup],
             "supervisors": {"2": [FakeSup([])], "3": [FakeSup([])]},

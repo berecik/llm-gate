@@ -47,8 +47,12 @@ def argv(
     env: Mapping[str, str] | None = None,
     cwd: Path | None = None,
     network: bool = False,
+    under: Sequence[str] = (),
+    whole: bool = False,
 ) -> list[str]:
-    """The bwrap command line for ``cmd`` (exposed for tests)."""
+    """The bwrap command line for ``cmd`` (exposed for tests). ``under``: more mounts, before
+    ``ro`` and the work directory. ``whole``: the whole file system read-only, not only the
+    system's folders (``/tmp`` is still its own)."""
     out = [
         "bwrap",
         "--die-with-parent",
@@ -60,10 +64,10 @@ def argv(
     ]
     if not network:
         out.append("--unshare-net")
-    for sys_dir in SYSTEM_RO:
+    for sys_dir in ("/",) if whole else SYSTEM_RO:
         if Path(sys_dir).exists():
             out += ["--ro-bind", sys_dir, sys_dir]
-    for target, link in SYSTEM_LINKS:
+    for target, link in () if whole else SYSTEM_LINKS:
         out += ["--symlink", target, link]
     out += [
         "--proc",
@@ -72,11 +76,9 @@ def argv(
         "/dev",
         "--tmpfs",
         "/tmp",
-        "--dir",
-        "/run",
-        "--tmpfs",
-        "/home",
     ]
+    out += [] if whole else ["--dir", "/run", "--tmpfs", "/home"]
+    out += under
     for p in ro:
         rp = Path(p).resolve()
         out += ["--ro-bind", str(rp), str(rp)]

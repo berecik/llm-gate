@@ -288,11 +288,15 @@ can only make it more local; a file that cannot be read counts as `private`.
 `client`) ends at the local levels — no plan, no fix, no review is sent to
 Claude — unless the class is also in `privacy.allow_cloud`. The result says
 so: `chain_end.cut = {kind: privacy, why: …}` and `privacy = {class, source,
-cloud_allowed, private_weights}`.
+cloud_allowed, private_weights, read_outside}`.
 
 A local model that the gate marks `private_weights` (tuned on private material,
 [PRIVACY.md](PRIVACY.md) §2) keeps the run at the local levels in every project,
 `shareable` ones too, and `privacy.allow_cloud` does not change that.
+
+The same holds from the moment when a worker's sandboxed command could read files outside the
+project (`read_outside`, [CODING-AGENT.md](CODING-AGENT.md) §3): no plan, fix or review by
+Claude after it, and Claude is not shown the change. A notice says so once.
 
 The local workers search the knowledge base with private passages allowed (the
 models are local); nothing the supervisor sees comes from the knowledge base.
@@ -307,6 +311,7 @@ models are local); nothing the supervisor sees comes from the knowledge base.
 | `worker.max_steps`, `worker.max_time_s` | 40, 900 | per local round |
 | `worker.idle_steps` | 10 | §2, *Only reading is stopped* |
 | `worker.same_failure_runs` | 4 | §2, *The same failure again* |
+| `worker.commands`, `worker.database_sockets` | `auto`, false | commands that no rule allows: refused or in a sandbox, and whether tests and checks run in it, `--commands` ([CODING-AGENT.md](CODING-AGENT.md) §3) |
 | `checks.baseline`, `checks.output_chars` | true, 6000 | |
 | `plan.enabled`, `plan.task_chars` | true, 2000 | |
 | `review.enabled`, `review.lines`, `review.files`, `review.sample_rate`, `review.risk` | true, 300, 10, 0.0, built in | §2 |
@@ -376,7 +381,8 @@ as they were before any work; `null` when no worker gave a last reply),
 `levels` (every hop), `by_level` (hops, tokens and dollars per level),
 `worker_end` (why the last worker stopped: `done`, `max_steps`, `no_progress`, `time_limit`, …),
 `no_change_reason` (§2; empty unless `no_change`),
-`chain_end`, `privacy`, `checks`, `baseline`, `checks_before`, `checks_source`, `plan`,
+`chain_end`, `privacy`, `fetched` (a worker's command had the network: the change may contain
+fetched files), `checks`, `baseline`, `checks_before`, `checks_source`, `plan`,
 `review` (`wanted` triggers, `done`), `rounds`, `supervisor_calls`, `cost`
 (`usd`, `usd_notional`), `cost_by_route` (`subscription`: `calls`,
 `usd_notional`; `api`: `calls`, `usd` and `usd_unsettled`, the part of `usd`

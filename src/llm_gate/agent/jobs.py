@@ -284,6 +284,7 @@ OPTIONS: dict[str, Any] = {
     "model": "",
     "allow": [],
     "deny": [],
+    "commands": "",
     "max_time": 0.0,
     "no_memory": False,
     # in a repository
@@ -303,7 +304,7 @@ OPTIONS: dict[str, Any] = {
 }
 _IN_REPO = (
     *("deep_model", "ladder", "plan", "local_only", "fix_baseline", "purpose", "max_usd"),
-    *("slot", "apply_when_green"),
+    *("slot", "apply_when_green", "commands"),
 )
 _ELSEWHERE = ("max_steps", "here")
 
@@ -328,6 +329,7 @@ def _run_for(cwd: Path, o: Mapping[str, Any], wait_s: float) -> Any:
         "deep_model": o["deep_model"],
         "allow": tuple(o["allow"]),
         "deny": tuple(o["deny"]),
+        "commands": o.get("commands") or "",
         "local_only": o["local_only"],
         "purpose": o["purpose"],
         "max_usd": o["max_usd"],
@@ -696,6 +698,8 @@ class _Runner:
             "outcome": end.outcome,
             "reason": redact(end.reason)[:1000],
             "private_weights": bool(privacy.get("private_weights")),
+            "read_outside": bool(privacy.get("read_outside")),
+            "fetched": bool(r.get("fetched")),
         }
         if job.data["privacy"] == "shareable":  # it may have been marked otherwise since
             state["privacy"] = privacy.get("class", "shareable")
@@ -753,7 +757,7 @@ def announce(job: Job, cfg: JobsConfig) -> dict[str, Any]:
     words: dict[str, Any] = {"project": job.project.name or str(job.project)}
     open_ = d.get("privacy") == "shareable" and _class_now(job) == "shareable"
     away: Phrase | None = None  # for a gate on another machine; None = the same words
-    if not open_ or d.get("private_weights"):
+    if not open_ or d.get("private_weights") or d.get("read_outside"):
         away = Phrase("job.away_ok" if ok else "job.away_failed")
         key = "job.private_ok" if ok else "job.private_failed"
     else:

@@ -43,7 +43,7 @@ from typing import Any
 
 import yaml
 
-from llm_gate.agent import branches
+from llm_gate.agent import branches, contained
 from llm_gate.agent import trace as traces
 from llm_gate.agent.allowance import NOT_A_CALL, purpose_refusal, routes
 from llm_gate.agent.branches import check_branch
@@ -885,7 +885,7 @@ class _Run:
         self.outcomes: list[_Outcome] = []
         self.planned_by = {"level": "none", "model": "", "route": "", "why": ""}
         self.running: list[Task] = []
-        self.notices: list[str] = []
+        self.notices: list[str] = [*self.base.said]
         self.trail: list[str] = []
         self.refused: list[dict[str, Any]] = []  # by the local planner
         self.wanted: list[str] = []
@@ -897,8 +897,9 @@ class _Run:
 
     # -- shared pieces -------------------------------------------------------------------
     def may_ask(self) -> bool:
-        """May Claude see this job? Not once a model with private weights worked on it."""
-        return self.cloud and not self.tuned
+        """May Claude see this job? Not once a model with private weights worked on it, or a
+        command could read outside the project."""
+        return self.cloud and not self.tuned and not self.base.read_outside()
 
     def supervisors(self, level: str) -> list[Supervisor]:
         """The cascade's supervisors behind the shared meter; none at all when
@@ -923,7 +924,8 @@ class _Run:
         if self.ladder.local_only:
             return {"kind": "local_only", "why": "a local-only run (--local-only)"}
         if self.cloud:
-            return {"kind": "privacy", "why": PRIVATE_WEIGHTS_CUT}
+            why = PRIVATE_WEIGHTS_CUT if self.tuned else contained.LOCAL_FROM_NOW
+            return {"kind": "privacy", "why": why}
         cls, why = self.privacy
         return {
             "kind": "privacy",
@@ -1712,6 +1714,10 @@ class _Run:
             status = status if status == "interrupted" else "failed"
             error = "; ".join(x for x in (error, self.rules_changed) if x)
         self.notices += [*self.wt.unlinked, *self.wt.notices]
+        if self.cloud and self.base.read_outside() and contained.LOCAL_FROM_NOW not in self.notices:
+            self.notices.append(contained.LOCAL_FROM_NOW)
+        if self.base.fetched() and contained.FETCHED not in self.notices:
+            self.notices.append(contained.FETCHED)
         results = [r for o in self.outcomes for r in o.results]
         own = [r for r in read(self.trace.path) if r.get("type") == "hop"]
         by_level = _merge_levels([_by_level(own), *(r["by_level"] for r in results)])
@@ -1798,7 +1804,9 @@ class _Run:
                 "source": self.privacy[1],
                 "cloud_allowed": self.may_ask(),
                 "private_weights": self.tuned,
+                "read_outside": self.base.read_outside(),
             },
+            "fetched": self.base.fetched(),
             "checks": [r.as_dict() for r in self.last],
             "baseline": baseline_report(self.before),
             "checks_before": [r.as_dict() for r in self.before],

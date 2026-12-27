@@ -166,6 +166,11 @@ def _shipped_denies() -> set[str]:
     return set(RuleSet.of(data.get("permissions"), "defaults").patterns("deny", "bash"))
 
 
+def shipped_install_denies() -> set[str]:
+    """The shipped deny rules that are there to keep package installs away from agents."""
+    return {p for p in _shipped_denies() if p.split()[0] in INSTALLERS}
+
+
 def refusal(
     command: str, root: Path, base: Mapping[str, Any], user_file: Path, cwd: str = "."
 ) -> str:
@@ -175,7 +180,7 @@ def refusal(
     if not at.is_relative_to(root.resolve()):
         return "cwd is outside the project"
     rules = RuleSet.of(base, "agent.yaml permissions")
-    liftable = {p for p in _shipped_denies() if p.split()[0] in INSTALLERS}
+    liftable = shipped_install_denies()
     held = [p for p in rules.patterns("deny", "bash") if p not in liftable]
     rules.rules.setdefault("deny", {})["bash"] = held
     policy = Policy(root, base=rules, user=RuleSet.from_file(user_file))
@@ -670,6 +675,7 @@ __all__ = [
     "sandbox_argv",
     "sandbox_backend",
     "sandbox_problem",
+    "shipped_install_denies",
     "stale_sources",
     "worktree_links",
 ]

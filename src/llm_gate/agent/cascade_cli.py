@@ -75,6 +75,7 @@ def cascade_for(
     deep_model: str | None = None,
     allow: tuple[str, ...] = (),
     deny: tuple[str, ...] = (),
+    commands: str = "",
     keep_worktree: bool = False,
     purpose: str = "",
     max_usd: float | None = None,
@@ -94,7 +95,13 @@ def cascade_for(
     return Cascade(
         cwd,
         cfg,
-        worker=LocalWorker(allow=allow, deny=deny, batch=held is not None, stop_on_interrupt=True),
+        worker=LocalWorker(
+            allow=allow,
+            deny=deny,
+            commands=commands,
+            batch=held is not None,
+            stop_on_interrupt=True,
+        ),
         settings=s,
         local_only=local_only,
         plan=plan,

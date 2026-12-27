@@ -10,6 +10,7 @@ llm-gate code --cascade -p "task"  local models first, Claude only when needed (
 llm-gate code --ladder -p "job"    split a job into tasks, one cascade each (docs/LADDER.md)
 llm-gate code --ladder --tasks F   the same with your own list of tasks
 llm-gate code -p "task" --background   the same as a job (docs/JOBS.md)
+llm-gate code commands [LEVEL]     may workers run commands without a rule in this project?
 llm-gate code cost [--days N]      what cascades and ladders used, per level
 llm-gate code trace [ID]           one cascade's or ladder's hops (default: the last)
 llm-gate code --claude [ARGS…]     start Claude Code on the gate instead
@@ -24,7 +25,9 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+from llm_gate.agent import contained
 from llm_gate.agent.client import GateAway
+from llm_gate.agent.contained import LEVELS
 from llm_gate.agent.headless import (
     EXIT_CODES,
     Options,
@@ -32,6 +35,7 @@ from llm_gate.agent.headless import (
     SetupError,
     build,
     has_flag,
+    load_settings,
     run_headless,
     sessions_table,
     usage_error,
@@ -75,6 +79,14 @@ def parser() -> ResultParser:
         help="allow for this run, e.g. 'bash:make build'",
     )
     p.add_argument("--deny", action="append", default=[], metavar="KIND:PATTERN")
+    p.add_argument(
+        "--commands",
+        choices=LEVELS,
+        default="",
+        help="for a run in a worktree: worker commands that no rule allows are refused (rules), "
+        "run in a sandbox (contained), or in one with all files and the network (open); default "
+        "cascade.worker.commands",
+    )
     p.add_argument("-v", "--verbose", action="store_true", help="headless: progress on stderr")
     p.add_argument(
         "--background",
@@ -166,6 +178,8 @@ def main(argv: list[str] | None = None) -> int:
         return _launch_claude(rest)
     if args_in[:1] == ["sessions"]:
         return _sessions(args_in[1:])
+    if args_in[:1] == ["commands"]:
+        return _commands(args_in[1:])
     if args_in[:1] in (["cost"], ["trace"]):
         from llm_gate.agent.cascade_cli import cost_main, trace_main
 
@@ -222,6 +236,7 @@ def main(argv: list[str] | None = None) -> int:
             deep_model=a.deep_model,
             allow=tuple(a.allow),
             deny=tuple(a.deny),
+            commands=a.commands,
             keep_worktree=a.keep_worktree,
             tasks=Path(a.tasks) if a.tasks else None,
             branch=a.branch or "",
@@ -253,6 +268,7 @@ def main(argv: list[str] | None = None) -> int:
             deep_model=a.deep_model,
             allow=tuple(a.allow),
             deny=tuple(a.deny),
+            commands=a.commands,
             keep_worktree=a.keep_worktree,
             purpose=a.purpose,
             max_usd=a.max_usd,
@@ -260,6 +276,8 @@ def main(argv: list[str] | None = None) -> int:
             slot_wait=a.slot_wait,
             fix_baseline=a.fix_baseline,
         )
+    if a.commands and not a.worktree:
+        wrong = "--commands needs a run in a worktree: --cascade, --ladder or -p --worktree"
     if wrong:
         return _refuse(wrong, a.output)
     if a.purpose or a.fix_baseline or any(x is not None for x in (a.max_usd, a.slot, a.slot_wait)):
@@ -275,6 +293,7 @@ def main(argv: list[str] | None = None) -> int:
         max_time=a.max_time,
         allow=tuple(a.allow),
         deny=tuple(a.deny),
+        commands=a.commands,
         resume="" if a.cont else a.resume,
         worktree=a.worktree,
         keep_worktree=a.keep_worktree,
@@ -317,7 +336,7 @@ def _background(a: argparse.Namespace, task: str | None, wrong: str) -> int:
         return _refuse(wrong, a.output)
     same = (
         *("model", "deep_model", "allow", "deny", "max_time", "max_steps", "plan", "ladder"),
-        *("local_only", "fix_baseline", "purpose", "max_usd", "slot", "no_memory"),
+        *("local_only", "fix_baseline", "purpose", "max_usd", "slot", "no_memory", "commands"),
     )
     how = {k: getattr(a, k) for k in same}
     how |= {"wait": a.slot_wait, "apply_when_green": a.apply}
@@ -391,6 +410,29 @@ def _interactive(opts: Options, *, show_reasoning: bool) -> int:
 
 def _has_session(root: Path) -> bool:
     return any(i.get("root") == str(root) for i in list_sessions())
+
+
+def _commands(argv: list[str]) -> int:
+    """``llm-gate code commands``: the person's word on this project, kept on this machine."""
+    p = argparse.ArgumentParser(
+        prog="llm-gate code commands",
+        description="Show or set whether workers in this project run commands without a rule "
+        "in a sandbox (docs/CODING-AGENT.md, section 3).",
+    )
+    # Not `open`: that is for the person's own agent.yaml, or for one run.
+    p.add_argument("level", nargs="?", choices=("contained", "rules"))
+    p.add_argument("-C", "--cwd", default=".", metavar="DIR", help="the project (default: here)")
+    a = p.parse_args(argv)
+    root = find_root(Path(a.cwd).resolve())
+    try:
+        if a.level:
+            contained.remember(root, by=contained.BY_OWNER, contained=a.level == "contained")
+        given = contained.configured(load_settings().raw.get("cascade"))
+    except (OSError, ValueError, SetupError) as exc:
+        print(f"llm-gate code commands: {exc}", file=sys.stderr)
+        return EXIT_CODES["usage"]
+    print(f"{root}: {contained.level_of(root, given)} ({contained.SETTING}: {given})")
+    return 0
 
 
 def _sessions(argv: list[str]) -> int:

@@ -32,6 +32,7 @@ from llm_gate.agent.cascade import (
     served_models,
 )
 from llm_gate.agent.client import GateAway
+from llm_gate.agent.contained import LEVELS
 from llm_gate.agent.generate import (
     NEW_SCHEMA,
     REPAIRS,
@@ -165,6 +166,14 @@ def parser() -> ResultParser:
         help="who may correct an acceptance test that contradicts the specification: nobody "
         "(off), a local model (local), or one whose change Claude approves (supervised); "
         "default: new.repair_tests",
+    )
+    p.add_argument(
+        "--commands",
+        choices=LEVELS,
+        default="",
+        help="what happens to worker commands that no rule allows: refused (rules), run in a "
+        "sandbox (contained), or in one with all files and the network (open); default "
+        "cascade.worker.commands",
     )
     p.add_argument("-m", "--model", default="", metavar="NAME", help="the fast local model")
     p.add_argument(
@@ -568,7 +577,9 @@ def main(
         else:
             fresh = settings
         s = fresh()
-        worker = worker or LocalWorker(fresh, session_dir=session_dir, stop_on_interrupt=True)
+        worker = worker or LocalWorker(
+            fresh, session_dir=session_dir, stop_on_interrupt=True, commands=args.commands
+        )
         command = NewCommand(args, s, term, interactive, worker, session_dir, generator)
         with orderly_stop():
             got = command.run()

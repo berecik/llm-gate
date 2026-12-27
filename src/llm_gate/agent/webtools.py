@@ -379,6 +379,7 @@ def is_material(tool: str, args: Mapping[str, Any], policy: Policy) -> bool:
     if tool != "bash":
         return True
     plain = policy.without_rules()  # what would it ask about?
+    plain.asks_unknown = True
     command = str(args.get("command") or "")
     d = plain.check_bash(command, policy.root)
     return (
@@ -476,6 +477,12 @@ class WebJob:
     tree, a plan, a summary), so what one has read closes the web for those after it."""
 
     material: str = ""  # the tool that first read something private
+    #: A command that could read files outside the project (:mod:`.contained`). From then on
+    #: no cloud model sees anything of the job, its change included.
+    read_outside: bool = False
+    #: A command had the network (:mod:`.contained`): the change may hold files that nobody
+    #: approved.
+    fetched: bool = False
     mcp: bool = False  # the work of an MCP client, not of the owner's own command
     requests: int = 0
     received: int = 0
@@ -522,6 +529,11 @@ class Web:
                 f"this session has read something private{by}, so nothing is sent to the "
                 "internet from it any more. Go on without the web, or say in your reply what "
                 "to look up in a new session"
+            )
+        if self.job is not None and self.job.read_outside:
+            return "web tools after private material", (
+                "a command of this job could read files outside the project, so nothing is sent "
+                "to the internet any more. Go on without the web"
             )
         if self.job is not None and self.job.material:
             return "web tools after private material", (

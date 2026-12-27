@@ -266,6 +266,56 @@ A query or URL with something secret-shaped is refused.
 Only public addresses are reached. The rules, their limits and what stays open:
 [CODING-AGENT.md](CODING-AGENT.md) §11.
 
+### Commands of the workers
+
+A worker's command that no rule allows is refused, or runs in a sandbox, and there the
+project's tests and checks run too (`cascade.worker.commands`, [CODING-AGENT.md](CODING-AGENT.md) §3):
+
+* `rules`: no sandbox. A test runs code that a worker wrote with your rights: it can read what
+  you can and send it.
+  For programs that only read (`cat`, `grep`), and for linters and compilers, which print the
+  lines that they find fault with (`shellcheck`, `ruff`), a path that cannot be told from the
+  line is refused.
+* `contained`: a command that can read files outside the project has no network, and one that
+  has the network sees only the project. Credential stores are closed to both. A file with a
+  key under a harmless name is not recognised. Programs that only read (`cat`, `diff`) and git
+  run there as well: a link or a variable leads them to nothing that the line does not name.
+  Outside runs only git where it changes the index or files, and it starts no program that the
+  repository names. In a project of a class that closes the web
+  tools (`private`, `client`, each that stays local) **no command of a worker has the network**, package installers
+  neither, for an installer runs scripts that could send the source. One command that is not a
+  worker's may have it there: the check of a code generator that `llm-gate add` runs after the
+  agents, when you approved the network for that generator. In the others a line has it
+  only when it does nothing but fetch; it can then send the files of the project.
+  A command with the network does not see the names of who committed either.
+
+  **Packages.** The caches of cargo, go and pub in your home folder, and those of `llm-gate new`,
+  hold the packages of all your projects, private ones too. A command without the network sees
+  of them only what a lock file of the project names (`Cargo.lock`, `go.sum`,
+  `pubspec.lock`), and that alone does not mark the job:
+  a crate, a go module or a package whose checksum is the one in the lock, and a dependency
+  from git whose address and whole commit are in the lock, with that commit and no other of its
+  repository, submodules included (at most 1000 crates and 1000 packages of pub). The lock files count as they are in the commit that was checked out in your
+  project when the job started, or in the one of the setup stage of `llm-gate new` and `add`;
+  what a worker, or you without a commit, changed in one counts for nothing. Look at a lock file
+  that a job changed after it had read outside the project before you commit it: from then on it
+  names what the commands of the next job see. A `node_modules` or `.venv` folder that is linked
+  into the worktree is shown whole, so a line that fetches can send what you keep in it.
+* `open`: a command reads everything, keys too, and has the network. **Nothing keeps it from
+  sending what it read.** It is on only when you say so in your own `agent.yaml` or on the
+  command line. It also reaches unix sockets with an abstract name, which belong to the network
+  and not to the file system; a line that fetches at `contained` does not.
+
+A command with the network reaches this machine too: a local model server that asks for no
+token, on a loopback port, answers it, and so does every other service there.
+
+At both levels a job in which a command could read outside the project stays with the local
+models from there on: Claude does not plan, fix or review, and is not shown the diff; the web
+tools close. With `open` that is every job that ran one such command. This holds for the job,
+and for a `llm-gate new` or `add` that is resumed. It does not hold for what you do with the
+result: what a command read may stand in the answer or in the change, and once you have applied
+it, it is part of the project and goes where the project goes.
+
 ### The memory of the coding agent
 
 The notes that `llm-gate do` and `llm-gate code` keep from run to run

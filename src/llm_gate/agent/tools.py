@@ -25,6 +25,7 @@ import stat
 import subprocess
 import time
 from collections.abc import Callable, Collection
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any
@@ -33,7 +34,7 @@ from urllib.parse import urlsplit
 from llm_gate.agent.childenv import SECRET_ENV, child_env, is_secret_var
 from llm_gate.agent.client import ChatClient, GateError
 from llm_gate.agent.gitplaces import main_checkout
-from llm_gate.agent.gitrun import run_git
+from llm_gate.agent.gitrun import run_git, worker_env
 from llm_gate.agent.idle import Repeats
 from llm_gate.agent.newfile import new_file
 from llm_gate.agent.permissions import KEPT, Decision, Policy, path_matches, tree, worst
@@ -49,7 +50,8 @@ from llm_gate.agent.stubs import (
     redaction_added,
 )
 from llm_gate.agent.webtext import one_line, visible
-from llm_gate.knowledge.secrets import REDACTED, is_forbidden
+from llm_gate.agent.workgit import Refused, clean_path, outside_line, stores_repository
+from llm_gate.knowledge.secrets import REDACTED, is_forbidden, redact
 from llm_gate.mesh import own_address
 
 if TYPE_CHECKING:
@@ -985,54 +987,117 @@ def _bash(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     cap = int(ctx.settings.tool("bash", "output_chars", 30000))
     # Not all that git changes can be told from the words of a command.
     guard = _GIT_CHANGES.search(re.sub(r"[\\'\"]", "", command)) is not None
-    before = ctx.policy.protected_state() if guard else {}
+    box, plan = ctx.policy.box, None
+    how: AbstractContextManager[tuple[list[str], dict[str, str]]]
+    if box is not None:  # looked at again: what is not allowed never runs outside of it
+        d, plan = box.look(command, private=_private(ctx))
+        if not d.allowed:
+            raise ToolError(f"not permitted: {d.reason}")
+        if plan is not None and plan.outside:
+            ctx.private_seen = True
+        if plan is not None and plan.network:
+            ctx.outside = ctx.outside or "bash"
+    if box is not None and plan is not None:
+        before, how = box.marks(), box.started(plan)
+    else:
+        line, env = _git_line(command, ctx)
+        guard = guard or line != command
+        before = ctx.policy.protected_state() if guard else {}
+        how = nullcontext(([*_shell(), line], env))
     started = time.monotonic()
-    proc = start_group(
-        [*_shell(), command],
-        cwd=ctx.root,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        env=child_env(ctx.root),
-    )
     timed_out = False
-    try:
-        out, _ = proc.communicate(timeout=timeout)
-        stop_group(proc)  # what it left in the background
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        out = _kill(proc)
-    except KeyboardInterrupt:
-        _kill(proc)
-        ctx.commands.append(
-            {"command": command, "exit_code": None, "seconds": time.monotonic() - started}
+    with how as (argv, env):
+        proc = start_group(
+            argv,
+            cwd=ctx.root,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=env,
         )
-        raise
+        try:
+            out, _ = proc.communicate(timeout=timeout)
+            stop_group(proc)  # what it left in the background
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            out = _kill(proc)
+        except KeyboardInterrupt:
+            _kill(proc)
+            ctx.commands.append(
+                {"command": command, "exit_code": None, "seconds": time.monotonic() - started}
+            )
+            raise
     seconds = time.monotonic() - started
-    text = _cap(out.decode("utf-8", errors="replace"), cap)
+    text = out.decode("utf-8", errors="replace")
+    if plan is not None and plan.outside:  # a command may use a key, the conversation not
+        text = redact(text)
+    text = _cap(text, cap)
     ctx.commands.append(
         {
             "command": command,
             "exit_code": None if timed_out else proc.returncode,
             "seconds": round(seconds, 2),
+            **({"ran": box.level} if box is not None and plan is not None else {}),
         }
     )
     if ctx.policy.inits and proc.returncode == 0:
         ctx.policy.repository_made()
-    if guard and (why := ctx.policy.broken_rules(before, ctx.policy.protected_state())):
+    if box is not None and plan is not None:
+        if said := box.take_back(plan, before):
+            text = f"{text.rstrip()}\n{said}"
+        if said := box.said():
+            text = f"{text.rstrip()}\n{said}"
+        why = box.ended(before)
+    else:
+        why = ctx.policy.broken_rules(before, ctx.policy.protected_state()) if guard else ""
+    if why:
         ctx.broken_rules = why
         return ToolResult(f"{text.rstrip()}\nError: {why}.".lstrip(), ok=False)
     if timed_out:
         return ToolResult(
             f"{text}\nError: timed out after {timeout:.0f} s and was stopped "
-            "(pass a larger timeout, or run something quicker).",
+            "(pass a larger timeout, or run something quicker)."
+            + (f"\n{plan.note}" if plan else ""),
             ok=False,
         )
     again = ctx.repeats.ran(command, text, proc.returncode) if ctx.repeats else ""
     if proc.returncode and _NO_IDENTITY.search(text):
         text = f"{text.rstrip()}\n{NO_IDENTITY}"
     end = f"[exit code {proc.returncode}]" + (f"\n{again}" if again else "")
+    end += f"\n{plan.note}" if plan else ""
     return ToolResult(f"{text.rstrip()}\n{end}".lstrip(), ok=proc.returncode == 0)
+
+
+def _git_line(command: str, ctx: ToolContext) -> tuple[str, dict[str, str]]:
+    """The line that runs outside a sandbox, and its environment. Where a worker's line has
+    git in it, git starts none of the programs that a repository names: a program that a worker
+    ran may have left one whose configuration does, and the project's hooks are not for a
+    worker."""
+    policy = ctx.policy
+    env = child_env(ctx.root)
+    if not policy.returns_diff and policy.box is None:
+        return command, env
+    words = policy.check_bash(command, ctx.root).commands
+    if policy.box is None and not any(w[:1] in (["git"], ["<unparsed>"]) for w in words):
+        return command, env
+    try:
+        if policy.box is not None:
+            command = outside_line(policy, command)
+            env["PATH"] = clean_path(policy.root)
+        elif any(w[1:2] in (["add"], ["stage"]) for w in words):
+            try:
+                why = stores_repository(policy, command)
+            except Refused:
+                raise ToolError("not permitted: name what git add takes in plain words") from None
+            if why:
+                raise ToolError(f"not permitted: {why}")
+        settings = {k: v for k, v in worker_env(ctx.root).items() if k.startswith("GIT_")}
+    except Refused as exc:
+        raise ToolError(f"not permitted: {exc}") from exc
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ToolError(f"git's settings here cannot be read: {exc}") from exc
+    env.pop("GIT_EXTERNAL_DIFF", None)
+    return command, env | settings
 
 
 def _kill(proc: subprocess.Popen[bytes]) -> bytes:
@@ -1046,7 +1111,13 @@ def _check_bash(args: dict[str, Any], ctx: ToolContext) -> Decision:
     if not isinstance(command, str):
         return Decision("allow", "")  # the tool itself reports the bad argument
     _no_stub("command", command, then=_WHOLE_COMMAND)  # else the rules refuse it as a command
+    if ctx.policy.box is not None:
+        return ctx.policy.box.look(command, private=_private(ctx))[0]
     return ctx.policy.check_bash(command, ctx.root)
+
+
+def _private(ctx: ToolContext) -> bool:
+    return bool(ctx.private_seen or ctx.private_material)
 
 
 # -- knowledge -------------------------------------------------------------------------

@@ -18,6 +18,7 @@ from test_cascade import _env  # noqa: F401 — autouse fixture
 from test_ladder import rules
 from test_new_project import files, git, reply
 
+from llm_gate.agent import judgekit, livestart
 from llm_gate.agent import setup_run as sr
 from llm_gate.agent.judgekit import (
     Kit,
@@ -394,3 +395,27 @@ def test_the_writer_may_run_the_types_and_nothing_more(tmp_path: Path) -> None:
     assert types in task
     assert any("the types were read" in s for s in seen), seen
     assert sum("not permitted" in s for s in seen) == 2, seen
+
+
+def test_what_is_read_of_a_package_json_stays_in_the_project(tmp_path: Path) -> None:
+    root, outside = tmp_path / "project", tmp_path / "outside"
+    package(outside, "vitest", version="9.9.9")
+    (outside / "package.json").write_text(
+        json.dumps({"version": "SYNTHETIC", "scripts": {"s": ""}})
+    )
+    (root / "web").mkdir(parents=True)
+    (root / "linked").symlink_to(outside)
+    assert judgekit.node_scripts(root, "linked") == []
+    assert livestart._imports(root, root / "linked" / "s.py") == set()
+    names = ["vitest", "../../../outside", str(outside), "a/../../x", "", "@team/lib"]
+    (root / "web" / "package.json").write_text(
+        json.dumps({"dependencies": dict.fromkeys(names, "1")})
+    )
+    have = judgekit._node_packages(root, "web")
+    assert have == {"vitest": "not installed", "@team/lib": "not installed"}
+    # A folder of packages that is linked into the worktree is read.
+    (root / "web" / "node_modules").symlink_to(outside / "node_modules")
+    assert judgekit._node_packages(root, "web")["vitest"] == "9.9.9"
+    (outside / "node_modules" / "@team").mkdir()
+    (outside / "node_modules" / "@team" / "lib").symlink_to(outside)
+    assert judgekit._node_packages(root, "web")["@team/lib"] == "not installed"

@@ -23,6 +23,7 @@ from llm_gate.agent import recipes as rec
 from llm_gate.agent.addmodule import AddGenerator, apply_branch, branch_worktree, kept_runs
 from llm_gate.agent.cascade import CASCADE_EXIT, LocalWorker, classify_project, cloud_allowed
 from llm_gate.agent.client import GateAway
+from llm_gate.agent.contained import LEVELS
 from llm_gate.agent.generate import (
     NEW_SCHEMA,
     REPAIRS,
@@ -212,6 +213,14 @@ def parser() -> ResultParser:
     )
     p.add_argument("--local-only", action="store_true", help="never ask Claude in this run")
     p.add_argument("--repair-tests", choices=REPAIRS, help="see llm-gate new")
+    p.add_argument(
+        "--commands",
+        choices=LEVELS,
+        default="",
+        help="what happens to worker commands that no rule allows: refused (rules), run in a "
+        "sandbox (contained), or in one with all files and the network (open); default "
+        "cascade.worker.commands",
+    )
     p.add_argument("-m", "--model", default="", metavar="NAME", help="the fast local model")
     p.add_argument(
         "--deep-model", default=None, metavar="NAME", help="the deep local model ('' = none)"
@@ -233,7 +242,8 @@ def _again(args: argparse.Namespace, branch: str) -> str:
     said = [f" --allow {shlex.quote(r)}" for r in args.allow if redact(r) == r]
     lost = "" if len(said) == len(args.allow) else "  # and the --allow with a secret in it"
     head = f"llm-gate add {shlex.quote(str(args.dir))} --resume --branch {shlex.quote(branch)}"
-    return head + "".join(said) + lost
+    level = f" --commands {args.commands}" if args.commands else ""
+    return head + level + "".join(said) + lost
 
 
 def _indented(text: str) -> str:
@@ -941,7 +951,9 @@ def main(
         else:
             fresh = settings
         s = fresh()
-        worker = worker or LocalWorker(fresh, session_dir=session_dir, stop_on_interrupt=True)
+        worker = worker or LocalWorker(
+            fresh, session_dir=session_dir, stop_on_interrupt=True, commands=args.commands
+        )
         command = AddCommand(args, s, term, interactive, worker, session_dir, generator)
         with orderly_stop():
             got = command.run_add()

@@ -22,6 +22,7 @@ from urllib.parse import quote, urlencode, urlsplit
 
 import yaml
 
+from llm_gate.agent import plainfile
 from llm_gate.agent.judgekit import Kit, slug
 from llm_gate.agent.spec import ProjectSpec, Service
 
@@ -268,10 +269,10 @@ def _bare(word: str) -> str:
     return word
 
 
-def _read(p: Path) -> dict[str, Any]:
+def _read(root: Path, name: str | Path) -> dict[str, Any]:
     try:
-        text = p.read_text(encoding="utf-8")
-        data = json.loads(text) if p.suffix == ".json" else yaml.safe_load(text)
+        text = plainfile.read_text(root, name)
+        data = json.loads(text) if Path(name).suffix == ".json" else yaml.safe_load(text)
     except (OSError, ValueError, yaml.YAMLError, RecursionError):
         return {}
     return data if isinstance(data, dict) else {}
@@ -310,7 +311,7 @@ def operations(
 ) -> tuple[list[Operation], str]:
     """The requests that ``s`` answers, and where that is written."""
     for c in spec.contracts:
-        if c.provider == s.id and (ops := list(_Contract(_read(root / c.path)).operations())):
+        if c.provider == s.id and (ops := list(_Contract(_read(root, c.path)).operations())):
             return ops, c.path
     return from_lines(lines), "the acceptance lines of the specification"
 
@@ -855,7 +856,7 @@ def together_test(
         return f"{none}: `GET /` is a request to {s.id} itself, so where the page is is not known"
     asked = [o for o in asked if o.json or not any(map(_NO_END.fullmatch, o.path.split("/")))]
     routes = [{"path": o.url(), "json": o.json} for o in asked][:5]
-    scripts = _read(folder / "package.json").get("scripts")
+    scripts = _read(root, folder / "package.json").get("scripts")
     builds = isinstance(scripts, dict) and "build" in scripts
     vite = (folder / "node_modules/.bin/vite").exists()
     if ports == "one" and not builds:

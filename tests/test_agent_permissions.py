@@ -456,6 +456,10 @@ def test_writing_the_user_permissions_file_never_runs_unasked(pol: Policy) -> No
         "GIT_EXEC_PATH=./x",
         "GIT_TEMPLATE_DIR=./x",
         "GCONV_PATH=./x",
+        "MAKEFLAGS=--eval=x",
+        "GNUMAKEFLAGS=--eval=x",
+        "MFLAGS=--eval=x",
+        "MAKEFILES=./x",
         "HOME=./x",
         "XDG_CONFIG_HOME=./x",
         "GIT_DIR=./x",
@@ -784,3 +788,62 @@ def test_uniq_with_a_second_file_writes_it(tmp_path: Path, cmd: str, allowed: bo
     (tmp_path / "a.txt").write_text("x\n")
     pol = Policy(tmp_path, base=RuleSet.of(agent_config()["permissions"]))
     assert pol.check_bash(cmd).allowed is allowed, pol.check_bash(cmd).reason
+
+
+KIT = "make -f acceptance/api.mk acceptance"
+
+
+@pytest.mark.parametrize(
+    ("rule", "command", "allowed"),
+    [
+        ("make check", "make check", True),
+        ("make check", "make check -j4 -k -s --no-print-directory", True),
+        ("make check", "make check -n", True),
+        ("make check", "make check deploy", False),
+        ("make check", "make check SHELL=./x", False),
+        ("make check", "make check .SHELLFLAGS=x", False),
+        ("make check", "make check -f o.mk", False),
+        ("make check", "make check --eval=x", False),
+        ("make check", "make check -C .", False),
+        ("make check", "make check -I .", False),
+        ("make check", "make check PATH=./x:/bin", False),
+        ("make check", "make check MAKEFILES=o.mk", False),
+        ("make check", "make check MAKEFLAGS=--eval=x", False),
+        ("make check", "/usr/bin/make check SHELL=./x", False),
+        ("make check", "make check ONLY=acceptance/a.py", False),
+        ("make *", "make build", True),
+        ("make *", "make SHELL=./x", False),
+        ("make *", "make --eval=x", False),
+        ("make run PORT=1", "make run PORT=1", True),
+        ("make acceptance", "make acceptance ONLY=acceptance/api/test_f2.py", True),
+        ("make acceptance", "make acceptance ONLY=./acceptance/api/test_f2.py", True),
+        ("make acceptance", "make acceptance ONLY=acceptance/../x.py", False),
+        ("make acceptance", "make acceptance 'ONLY=acceptance/$(shell x)'", False),
+        ("make acceptance", "make acceptance ONLY=/tmp/x.py", False),
+        ("make acceptance", "make acceptance ONLY=acceptance/-pevil", False),
+        ("make acceptance", "make acceptance ONLY=acceptance/.hidden/test_a.py", True),
+        (KIT, KIT, True),
+        (KIT, f"{KIT} ONLY=acceptance/api/test_f2.py", True),
+        (KIT, f"{KIT} -k", False),
+        (KIT, f"{KIT} SHELL=./x", False),
+        ("*", "make check -f o.mk", True),
+    ],
+)
+def test_a_rule_for_make_covers_no_other_target_and_no_setting(
+    tmp_path: Path, rule: str, command: str, allowed: bool
+) -> None:
+    pol = Policy(tmp_path)
+    pol.grant("bash", rule)
+    assert pol.check_bash(command).allowed is allowed
+    denied = Policy(tmp_path)  # a deny rule is a prefix as ever
+    denied.forbid("bash", rule)
+    assert denied.check_bash(command).verdict == "deny"
+
+
+def test_an_approved_make_command_is_that_command_alone(pol: Policy) -> None:
+    """The rule for one exact command and the one for the words of ``make`` agree."""
+    pol.grant_command("make deploy")
+    pol.grant_command("make 'build[a]'")
+    assert v(pol, "make deploy") == "allow" and v(pol, "make 'build[a]'") == "allow"
+    for more in ("make deploy -j4", "make deploy SHELL=./x", "make deploy other", "make builda"):
+        assert v(pol, more) == "ask", more

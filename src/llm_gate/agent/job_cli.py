@@ -31,6 +31,7 @@ from typing import Any, TextIO
 import yaml
 
 from llm_gate.agent import jobs
+from llm_gate.agent.contained import LEVELS
 from llm_gate.agent.headless import SetupError, load_settings
 from llm_gate.agent.jobs import Job, JobError
 from llm_gate.agent.webtext import printable
@@ -65,6 +66,13 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("-m", "--model", default="", metavar="NAME", help="served model")
     s.add_argument("--allow", action="append", default=[], metavar="KIND:PATTERN")
     s.add_argument("--deny", action="append", default=[], metavar="KIND:PATTERN")
+    s.add_argument(
+        "--commands",
+        choices=LEVELS,
+        default="",
+        help="in a repository: worker commands without a rule are refused (rules) or run in a "
+        "sandbox (contained, open); docs/CODING-AGENT.md",
+    )
     s.add_argument("--max-time", type=float, default=0.0, metavar="S", help="seconds of work")
     s.add_argument(
         "--no-memory",

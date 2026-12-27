@@ -294,6 +294,19 @@ class Agent:
             self.ctx.private_material = MEMORY
             self._log({"type": "private", "why": MEMORY})
 
+    def _inside(self, name: str, args: dict[str, Any]) -> bool:
+        """Does this call read the project only? A sandboxed command cannot do otherwise
+        when nothing else is there for it."""
+        box = self.ctx.policy.box
+        if name == "bash" and box is not None and box.last is not None:
+            return not box.last.outside
+        return stays_inside(name, args, self.ctx.policy)
+
+    def holds_outside(self, why: str) -> None:
+        """This session gets the work of one whose commands could read the whole machine."""
+        self.ctx.private_seen = True
+        self._note_private(why, {})
+
     def _note_private(self, why: str, args: dict[str, Any]) -> None:
         """From now on this session is for local models only; and without the web
         tools when what was read is private as far as can be told."""
@@ -692,7 +705,7 @@ class Agent:
                         )
                     else:
                         # Before and after: a command may remove the link it read.
-                        if not stays_inside(name, args, self.ctx.policy):
+                        if not self._inside(name, args):
                             self._note_private(name, args)
                         self._acted = self._acted or acts(name, args)
                         asked = len(self.ctx.web.requests) if self.ctx.web else 0
@@ -713,7 +726,7 @@ class Agent:
                         for rec in self.ctx.web.requests[asked:] if self.ctx.web else []:
                             self._log({"type": "web", **rec})
                             self.ctx.outside = self.ctx.outside or name
-                        if self.ctx.private_seen or not stays_inside(name, args, self.ctx.policy):
+                        if self.ctx.private_seen or not self._inside(name, args):
                             self._note_private(name, args)
         self.totals.tool_calls[name] += 1
         if not result.ok:

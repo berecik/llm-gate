@@ -251,7 +251,12 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   [MEMORY.md](MEMORY.md) §8.
 * **The cascade** (`cascade:`): models per level, rounds and escalation,
   when a worker that only reads is stopped (`worker.idle_steps`, 10), when one that repeats
-  a failing command is told so (`worker.same_failure_runs`, 4),
+  a failing command is told so (`worker.same_failure_runs`, 4), what happens to a worker's
+  command that no rule allows (`worker.commands`: `auto`, `rules`, `contained` or `open`;
+  `auto` = `contained` in projects that `llm-gate new` made here (not on macOS) or that you
+  trusted, else `rules`; at the last two the tests and checks run in the sandbox too; `open` gives a command all files and the network at once,
+  [CODING-AGENT.md](CODING-AGENT.md) §3) and whether such commands reach the sockets of local
+  databases (`worker.database_sockets`, false),
   review triggers, the supervisors (`claude -p` on the subscription; the API
   backup off by default, with its ledger purpose `cascade` and daily cap),
   budget lines of a caller's own (`purpose`, `purposes`, `api.max_usd_per_run`),

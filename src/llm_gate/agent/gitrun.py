@@ -48,7 +48,7 @@ _PLAIN = frozenset(
     ]
 )
 _FILTER_KEYS = ("clean", "smudge", "process", "required")
-_SETTINGS = {
+SETTINGS = {
     "safe.bareRepository": "explicit",
     "core.hooksPath": os.devnull,
     "core.fsmonitor": "false",
@@ -60,6 +60,24 @@ _SETTINGS = {
     "gc.auto": "0",  # it would run gc.recentObjectsHook
     "maintenance.auto": "false",
 }
+
+
+#: More of them where the command is a worker's. A submodule is another repository.
+_WORKER = {
+    **SETTINGS,
+    "submodule.recurse": "false",
+    "diff.ignoreSubmodules": "all",
+    "protocol.file.allow": "never",
+    "core.pager": "cat",
+    **{f"gpg.{kind}program": "false" for kind in ("", "openpgp.", "x509.", "ssh.")},  # `%G?`
+}
+#: What stands in for a program that the configuration names, where no option of the command
+#: can be relied on: the plain patch of the two files, and git's own merge.
+_PLAIN_PATCH = (
+    """f() { printf 'diff --git a/%s b/%s\\n' "$1" "$1"; """
+    """diff -u --label "a/$1" --label "b/$1" -- "$2" "$5"; exit 0; }; f"""
+)
+_PLAIN_MERGE = "git merge-file %A %O %B"
 
 
 def _run(
@@ -105,6 +123,12 @@ def _names(at: Path, env: dict[str, str], *sections: str) -> list[tuple[str, str
     return list(dict.fromkeys(out))
 
 
+def _is_set(at: Path, env: dict[str, str], key: str) -> bool:
+    return (
+        _run(["git", "config", "--includes", "--get", key], at, env, b"", 20, False).stdout != b""
+    )
+
+
 def _submodules(at: Path, env: dict[str, str]) -> list[Path]:
     """The folders of the submodules that are checked out, as the index names them."""
     env = {k: v for k, v in env.items() if not k.endswith("_PATHSPECS")}
@@ -118,18 +142,32 @@ def _submodules(at: Path, env: dict[str, str]) -> list[Path]:
     return [root / n for n in sorted(names) if os.path.lexists(root / n / ".git")]
 
 
-def _switched_off(at: Path, env: dict[str, str]) -> dict[str, str]:
+def _switched_off(at: Path, env: dict[str, str], *, drivers: bool = False) -> dict[str, str]:
     """Settings that switch off each filter and hook which the configuration names, there
-    and in the submodules."""
+    and in the submodules. ``drivers``: also what it names for patches, merges and trailers,
+    and for a patch of any file."""
     out: dict[str, str] = {}
     alone = {k: v for k, v in env.items() if not k.startswith("GIT_")}
-    alone = with_git_settings(alone, _SETTINGS)
+    alone = with_git_settings(alone, SETTINGS)
     todo, seen = [(at, env)], set()
     while todo:
         here, its = todo.pop()
-        for section, name in _names(here, its, "filter", "hook"):
+        more = ("diff", "merge", "trailer") if drivers else ()
+        if drivers and _is_set(here, its, "diff.external"):
+            out["diff.external"] = _PLAIN_PATCH
+        for section, name in _names(here, its, "filter", "hook", *more):
             if section == "hook":
                 out[f"hook.{name}.enabled"] = "false"
+            elif section == "diff":
+                out[f"diff.{name}.textconv"] = "cat"
+                out[f"diff.{name}.cachetextconv"] = "false"
+                if _is_set(here, its, f"diff.{name}.command"):
+                    out[f"diff.{name}.command"] = _PLAIN_PATCH
+            elif section == "merge":
+                out[f"merge.{name}.driver"] = _PLAIN_MERGE
+            elif section == "trailer":
+                out[f"trailer.{name}.command"] = out[f"trailer.{name}.cmd"] = "true"
+            if section != "filter":
                 continue
             for key in _FILTER_KEYS:
                 out[f"filter.{name}.{key}"] = "false" if key == "required" else ""
@@ -158,7 +196,7 @@ def hardened(
     base |= {"GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1"}
     if bare:
         base["GIT_DIR"] = os.path.realpath(at)
-    base = with_git_settings(base | dict(env or {}), {**_SETTINGS, **(settings or {})})
+    base = with_git_settings(base | dict(env or {}), {**SETTINGS, **(settings or {})})
     if not _is_plain(args):
         base = with_git_settings(base, _switched_off(at, base))
     if args[0] in ("diff", "log", "show"):
@@ -166,6 +204,15 @@ def hardened(
     elif args[0] == "blame":
         args = [args[0], "--no-textconv", *args[1:]]
     return ["git", *args], base
+
+
+def worker_env(at: Path) -> dict[str, str]:
+    """The environment for a line of a worker with git commands in it, started in ``at``: they
+    run no program of the repository, whatever options they are given."""
+    env = child_env(at)
+    env.pop("GIT_EXTERNAL_DIFF", None)
+    env = with_git_settings(env | {"GIT_NO_LAZY_FETCH": "1"}, _WORKER)
+    return with_git_settings(env, _switched_off(at, env, drivers=True))
 
 
 def is_bare(at: Path) -> bool:
@@ -199,7 +246,7 @@ def run_git(
 def filtered(at: Path) -> list[str]:
     """The tracked files below ``at`` that a configured filter rewrites on their way into
     the repository (git-lfs, git-crypt)."""
-    env = with_git_settings(child_env(), _SETTINGS)
+    env = with_git_settings(child_env(), SETTINGS)
     names = {name for _, name in _names(at, env, "filter")}
     if not names:
         return []
@@ -209,4 +256,4 @@ def filtered(at: Path) -> list[str]:
     return [f for f, value in zip(rows[::3], rows[2::3], strict=False) if value in names]
 
 
-__all__ = ["TIMEOUT_S", "filtered", "hardened", "is_bare", "run_git"]
+__all__ = ["SETTINGS", "TIMEOUT_S", "filtered", "hardened", "is_bare", "run_git", "worker_env"]

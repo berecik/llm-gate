@@ -21,6 +21,7 @@ from typing import Any
 
 import yaml
 
+from llm_gate.agent import plainfile
 from llm_gate.agent.cascade import LocalWorker
 from llm_gate.agent.checks import _MAKE_TARGET, Check
 from llm_gate.agent.fixedtests import (
@@ -293,7 +294,7 @@ class NewGenerator(KitJudge):
         """Does :class:`.Generator` do everything? It does where the root Makefile is not
         llm-gate's (a model wrote it, in an older run too, or the setup left it), and where no
         template fits any service."""
-        if (self.root / "Makefile").is_file():
+        if (self.root / "Makefile").is_symlink() or (self.root / "Makefile").exists():
             return not self.is_own("Makefile")
         return not any(self.kits.values())
 
@@ -404,8 +405,7 @@ class NewGenerator(KitJudge):
         """The root Makefile, for what the makefiles of the services have now."""
         has = {}
         for s in self.spec.services:
-            p = self.root / self.place_for(s.id).makefile
-            text = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
+            text = plainfile.text(self.root, self.place_for(s.id).makefile)
             has[s.id] = _MAKE_TARGET.findall(text)
         shown = {*self.shown_by.values(), *(s.id for s in self.without_kit())}
         shown |= {t.service for t in self.fixed_tests()}
@@ -492,7 +492,7 @@ class NewGenerator(KitJudge):
         names = (f"acceptance/*/{n}.json" for n in (REQUESTS, TOGETHER))
         if self.old or not any(any(self.root.glob(n)) for n in names):
             return []  # what they ask is not looked for yet: the contracts may not be there
-        return [t for t in self.fixed[0] if (self.root / t.file).is_file()]
+        return [t for t in self.fixed[0] if plainfile.is_file(self.root, t.file)]
 
     def write_fixed(self) -> None:
         """One that does not fail as it should now would prove nothing, or stay red for
@@ -570,8 +570,7 @@ class NewGenerator(KitJudge):
     def too_long(self) -> list[str]:
         out = []
         for c in self.spec.contracts:
-            p = self.root / c.path
-            n = len(p.read_bytes().splitlines()) if p.is_file() else 0
+            n = len(plainfile.text(self.root, c.path).splitlines())
             if n > _CONTRACT_LINES:
                 out.append(f"the contract {c.path} has {n} lines; at most {_CONTRACT_LINES}")
         return out
@@ -640,9 +639,9 @@ test_{slug(f.id)}_….{self.rules_text()}""",
         """Without what an earlier run wrote."""
         folder = self.root / self.place_for(s.id).tests
         text = "\n".join(
-            p.read_text(encoding="utf-8", errors="replace")
+            plainfile.text(self.root, p)
             for p in sorted(folder.rglob("*"))
-            if p.is_file() and "__pycache__" not in p.parts
+            if "__pycache__" not in p.parts
         )
         there = {
             f"feature {f.id}"
@@ -734,10 +733,10 @@ cannot change them.
         ]
 
     def targets_missing(self) -> str:
-        wanted, p = wanted_targets(self.spec), self.root / PROJECT_MK
+        wanted = wanted_targets(self.spec)
         if self.old or not wanted:
             return ""
-        text = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
+        text = plainfile.text(self.root, PROJECT_MK)
         phony = {
             x for row in re.findall(r"^\.PHONY\s*:(.*)$", text, re.MULTILINE) for x in row.split()
         }
@@ -998,10 +997,9 @@ says about them:
 
     def facts(self) -> str:
         found = super().facts()
-        p = self.root / PROJECT_MK
-        if not p.is_file():
+        if not plainfile.is_file(self.root, PROJECT_MK):
             return found
-        text = p.read_text(encoding="utf-8", errors="replace")
+        text = plainfile.text(self.root, PROJECT_MK)
         targets = [t for t in dict.fromkeys(_MAKE_TARGET.findall(text)) if t != ".PHONY"]
         return f"{found}\n- more targets of `make`, in {PROJECT_MK}: {', '.join(targets)}"
 

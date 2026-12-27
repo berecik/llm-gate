@@ -34,6 +34,7 @@ from llm_gate.agent.permissions import (
     SYSTEM_BIN,
     Policy,
     _unwrap,
+    by_proc,
 )
 from llm_gate.knowledge.secrets import is_forbidden
 
@@ -296,6 +297,8 @@ def _listed_projects(cc: Any) -> list[Path]:
 
 def _clean_path(policy: Policy, path: str | Path, cwd: Path) -> bool:
     """Inside the project, links followed, and not a secrets file."""
+    if by_proc(str(path), cwd):
+        return False
     try:
         p = policy.resolve(path, cwd)
     except ValueError:  # not a path: the tool says so

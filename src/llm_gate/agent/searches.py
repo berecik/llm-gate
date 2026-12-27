@@ -93,6 +93,13 @@ _RG_VALUES = frozenset(
 )
 
 
+_DIFF_VALUES = frozenset(
+    ["exclude", "exclude-from", "from-file", "to-file", "label", "starting-file", "unified"]
+    + ["context", "width", "ifdef", "ignore-matching-lines", "show-function-line", "tabsize"]
+    + ["horizon-lines", "color", "palette"]
+)
+
+
 class TooMany(Exception):
     """More files than are worth looking at."""
 
@@ -104,6 +111,7 @@ class Search:
     rg: bool
     paths: list[str] = field(default_factory=list)
     follow: bool = False
+    only_folders: bool = False  # of those named; with none it searches nothing
     hidden: bool = True
     #: (may it be searched?, pattern) in the order given; the last match wins.
     files: list[tuple[bool, str]] = field(default_factory=list)
@@ -127,6 +135,8 @@ class Search:
         folder = next((d for d in path.parts[:-1] if is_forbidden(PurePath(d, "x"))), "")
         folder = folder or (path.name if is_dir else "")
         name = re.sub(r"([*?\[\]])", r"[\1]", folder or path.name)
+        if self.only_folders:
+            return shlex.quote(f"--exclude={name}")
         if self.rg:
             return f"--glob {shlex.quote('!' + name)}"
         return shlex.quote(f"--exclude{'-dir' if folder else ''}={name}")
@@ -168,6 +178,8 @@ def read_search(argv: Sequence[str], *, piped: bool = False) -> Search | None:
     prog = os.path.basename(argv[0])
     if prog in GREPS:
         return _read_grep(argv[1:])
+    if prog == "diff":
+        return _read_diff(argv[1:])
     return _read_rg(argv[1:], piped) if prog == "rg" else None
 
 
@@ -190,6 +202,36 @@ def _read_grep(args: Sequence[str]) -> Search | None:
     if not given:
         s.paths = s.paths[1:]
     return s if recursive else None
+
+
+def only_patterns(argv: Sequence[str]) -> set[str]:
+    """The words of a ``grep`` or ``rg`` that are what it looks for, and no file."""
+    prog = os.path.basename(argv[0])
+    if prog in GREPS:
+        found = [*_options(argv[1:], _GREP_VALUES, _GREP_LONGS, "efmABCdD")]
+    elif prog == "rg":
+        found = [*_options(argv[1:], _RG_VALUES, (), "eEfgjmMrtTABCd")]
+    else:
+        return set()
+    patterns = {v for n, v in found if n in ("e", "regexp")}
+    plain = [v for n, v in found if not n]
+    if not any(n in ("e", "f", "regexp", "file", "files") for n, _ in found):
+        patterns |= {*plain[:1]}
+        plain = plain[1:]
+    return patterns - {*plain, *(v for n, v in found if n and n not in ("e", "regexp"))}
+
+
+def _read_diff(args: Sequence[str]) -> Search:
+    """``diff`` of folders: it opens what lies in them, links too. Without ``-r`` only the
+    files at the top, which is not told apart."""
+    s = Search(rg=False, follow=True, only_folders=True)
+    for name, value in _options(args, _DIFF_VALUES, (), "xXIFUCWSLD"):
+        if name in ("x", "exclude"):
+            s.files.append((False, value))
+            s.no_dirs.append(value)
+        elif name in ("from-file", "to-file") or not name:
+            s.paths.append(value)
+    return s
 
 
 def _read_rg(args: Sequence[str], piped: bool) -> Search | None:

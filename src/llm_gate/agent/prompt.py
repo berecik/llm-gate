@@ -10,6 +10,7 @@ import subprocess
 from datetime import date
 from pathlib import Path
 
+from llm_gate.agent import plainfile
 from llm_gate.agent.gitrun import run_git
 
 BASE = """\
@@ -59,9 +60,12 @@ def git_summary(root: Path) -> str:
     return f"\nGit branch: {branch.stdout.decode('utf-8', 'replace').strip()}.{state}"
 
 
-def project_instructions(root: Path, files: list[str], max_chars: int) -> str:
+def project_instructions(
+    root: Path, files: list[str], max_chars: int, *, links: bool = True
+) -> str:
     """The instruction files that exist, each under its own heading, cut to
-    ``max_chars`` together."""
+    ``max_chars`` together. ``links=False``: a link that leads out of ``root`` is not
+    followed, for a worker may have made it."""
     out: list[str] = []
     left = max_chars
     for name in files:
@@ -69,7 +73,11 @@ def project_instructions(root: Path, files: list[str], max_chars: int) -> str:
         if not p.is_file() or left <= 0:
             continue
         try:
-            text = p.read_text(encoding="utf-8", errors="replace").strip()
+            text = (
+                p.read_text(encoding="utf-8", errors="replace")
+                if links
+                else plainfile.read_text(root, plainfile.within(root, name), errors="replace")
+            ).strip()
         except OSError:
             continue
         if not text:
@@ -91,10 +99,11 @@ def system_prompt(
     job: str = "",
     owner: Path | None = None,
     notes: str = "",
+    links: bool = True,
 ) -> str:
     """``web``: the lines about the internet tools, when there are any. ``job``: what is
     special about this run (``llm-gate do``). ``owner``: the owner's own instruction file.
-    ``notes``: what the memory has (``memory_run.py``)."""
+    ``notes``: what the memory has (``memory_run.py``). ``links``: :func:`project_instructions`."""
     text = BASE.format(
         root=root,
         knowledge=KNOWLEDGE_LINE if knowledge else "",
@@ -106,7 +115,7 @@ def system_prompt(
     text += job
     if owner and (own := project_instructions(owner.parent, [owner.name], max_chars)):
         text += "\n\n# The owner's instructions, for every project\n\n" + own
-    if ins := project_instructions(root, instruction_files, max_chars):
+    if ins := project_instructions(root, instruction_files, max_chars, links=links):
         text += (
             "\n\n# Project instructions\n\nThe project's own instructions follow. "
             "Follow them where they apply to you.\n\n" + ins

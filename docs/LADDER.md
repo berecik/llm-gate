@@ -145,6 +145,8 @@ The privacy class is decided **once, on the real project**, and handed to every
 task. A project that stays local makes no supervisor call at any level: no
 split, no fix, no review. A local planner is given no private passages from
 the knowledge base, because the text of a task may later reach a supervisor.
+When a command of one task could read outside the project (`--commands`,
+[CODING-AGENT.md](CODING-AGENT.md) §3), the whole ladder stays local from there on.
 
 | `status` | exit code | |
 |---|---|---|

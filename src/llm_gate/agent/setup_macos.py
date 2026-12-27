@@ -80,6 +80,11 @@ def profile(
     network: bool = True,
     cache_writable: bool = True,
     databases: bool = False,
+    n_kept: int = 0,
+    n_closed: int = 0,
+    n_hidden: int = 0,
+    n_fixed: int = 0,
+    whole: bool = False,
 ) -> str:
     """The profile's text. Paths come in as parameters (``-D``), never as text.
     The last rule that matches wins, so the order counts."""
@@ -91,6 +96,15 @@ def profile(
     services = " ".join(f'(global-name "{s}")' for s in _SERVICES)
     online = _NETWORK + (_DATABASES if databases else "") if network else ""
     own = "CACHE" if cache_writable else "TMP"  # the second lies in the first
+    hide = "" if whole else f'(deny file-read* {hidden} (subpath (param "HOME_DIR")))'
+    hide += "".join(f'\n(deny file-read* (subpath (param "HIDDEN_{i}")))' for i in range(n_hidden))
+    last = "".join(f'(deny file-write* (subpath (param "KEPT_{i}")))\n' for i in range(n_kept))
+    last += "".join(
+        f'(deny file-read* file-write* (subpath (param "CLOSED_{i}")))\n' for i in range(n_closed)
+    )
+    last += "".join(
+        f'(deny file-write-unlink (literal (param "FIXED_{i}")))\n' for i in range(n_fixed)
+    )
     return f"""\
 (version 1)
 (deny default)
@@ -103,7 +117,7 @@ def profile(
 (allow ipc-posix-sem)
 (allow mach-lookup {services})
 (allow file-read* file-map-executable)
-(deny file-read* {hidden} (subpath (param "HOME_DIR")))
+{hide}
 (allow file-read-metadata{parents})
 (allow file-read* (subpath (param "PROJECT")) (subpath (param "CACHE")){readonly}{writable})
 (allow file-write* (subpath (param "PROJECT")) (subpath (param "{own}")){writable})
@@ -111,7 +125,7 @@ def profile(
 (deny file-write-unlink (literal (param "PROJECT")) (literal (param "CACHE")){kept})
 (allow file-write-data file-ioctl (literal "/dev/null") (literal "/dev/zero"))
 (allow system-socket (require-all (socket-domain AF_SYSTEM) (socket-protocol 2)))
-{online}"""
+{online}{last}"""
 
 
 def argv(
@@ -127,13 +141,20 @@ def argv(
     network: bool = True,
     cache_writable: bool = True,
     databases: bool = False,
+    kept: Sequence[Path] = (),
+    closed: Sequence[Path] = (),
+    hidden: Sequence[Path] = (),
+    fixed: Sequence[Path] = (),
+    whole: bool = False,
 ) -> list[str]:
     """The ``sandbox-exec`` command line. ``root``, ``cache`` and ``tmp`` (an
     empty folder in the cache, the command's home and temporary folder) are
     real paths: the sandbox compares paths after links are followed. ``ro`` and ``rw`` are
     more folders it may read, and read and write. ``cache_writable=False``: of the cache
     only ``tmp`` is writable. ``databases``: it may connect to a local database server's
-    socket, if it has the network."""
+    socket, if it has the network. ``kept``: not writable, ``closed``: not readable either,
+    wherever they are. ``hidden``: not readable, but for what of them ``ro``, ``rw``, ``root``
+    and ``cache`` name. ``fixed``: folders that cannot be renamed or removed. ``whole``: it reads all files but those."""
     readonly = [p.resolve() for p in ro]
     writable = [p.resolve() for p in rw]
     # Programs look at each folder above the one they work in.
@@ -148,9 +169,23 @@ def argv(
         **{f"RO_{i}": p for i, p in enumerate(readonly)},
         **{f"RW_{i}": p for i, p in enumerate(writable)},
         **{f"PARENT_{i}": p for i, p in enumerate(parents)},
+        **{f"KEPT_{i}": p for i, p in enumerate(kept)},
+        **{f"CLOSED_{i}": p for i, p in enumerate(closed)},
+        **{f"HIDDEN_{i}": p.resolve() for i, p in enumerate(hidden)},
+        **{f"FIXED_{i}": p for i, p in enumerate(fixed)},
     }
     counts = (len(readonly), len(parents), len(writable))
-    text = profile(*counts, network=network, cache_writable=cache_writable, databases=databases)
+    text = profile(
+        *counts,
+        network=network,
+        cache_writable=cache_writable,
+        databases=databases,
+        n_kept=len(kept),
+        n_closed=len(closed),
+        n_hidden=len(hidden),
+        n_fixed=len(fixed),
+        whole=whole,
+    )
     out = [SANDBOX_EXEC, "-p", text]
     for k, v in params.items():
         out += ["-D", f"{k}={v}"]

@@ -25,6 +25,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, NoReturn, TextIO
 
+from llm_gate.agent import contained
 from llm_gate.agent.client import ChatClient, Completion, GateAway
 from llm_gate.agent.cloud import fallback_allowed
 from llm_gate.agent.idle import Repeats, repeat_limit
@@ -130,6 +131,7 @@ class Options:
     #: False: the text of this run may go to a cloud model, so it gets no private notes.
     private_notes: bool = True
     idle_steps: int = 0  # Agent.idle_steps; only for a run that has to change something
+    commands: str = ""  # --commands: the level of :mod:`.contained`, "" = by the configuration
 
 
 @dataclass
@@ -141,6 +143,7 @@ class Built:
     session: Session
     resumed: bool
     memory: RunMemory | None = None
+    said: tuple[str, ...] = ()  # about the sandbox of its commands
 
 
 def build(
@@ -209,6 +212,17 @@ def build(
             except ValueError as exc:
                 raise SetupError(str(exc)) from exc
             (policy.grant if verdict == "allow" else policy.forbid)(kind, pattern)
+    said = ""
+    if opts.returns_diff and not policy.box_settled:
+        try:
+            said = contained.attach(
+                policy, s, project or root, opts.commands, web_job if web_job else WebJob()
+            )
+        except ValueError as exc:
+            raise SetupError(str(exc)) from exc
+        if said and events is not None:
+            events.notice(said)
+    job = "\n\n".join(x for x in (job, contained.guidance(policy.box)) if x)
     # In a project that holds llm-gate's state (a home folder under git) the notes are still
     # no project files: written there by hand they would pass every question.
     if root.resolve() in (notes := memory_dir().resolve()).parents:
@@ -255,6 +269,7 @@ def build(
             job=job,
             owner=user_instructions_file() if uses else None,
             notes=memory.prompt if memory is not None else "",
+            links=not opts.returns_diff,
         ),
         session=session,
         events=events,
@@ -268,7 +283,7 @@ def build(
         agent.tools.update(memory.tools())
         if memory.recalled.private:
             agent.holds_private_notes()
-    return Built(agent, s, policy, ctx, session, resumed, memory)
+    return Built(agent, s, policy, ctx, session, resumed, memory, (said,) if said else ())
 
 
 def _uses_memory(opts: Options, s: Settings) -> bool:
@@ -476,7 +491,11 @@ def result_json(
         # only where the memory is on (docs/MEMORY.md)
         **({"memory": built.memory.report()} if built.memory is not None else {}),
         # only where there are any: what happened to the project meanwhile
-        **({"notices": said} if wt is not None and (said := [*wt.unlinked, *wt.notices]) else {}),
+        **(
+            {"notices": said}
+            if wt is not None and (said := [*built.said, *wt.unlinked, *wt.notices])
+            else {}
+        ),
     }
 
 

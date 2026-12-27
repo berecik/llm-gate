@@ -378,6 +378,13 @@ cascade:
     same_failure_runs: 4      # after so many runs of one command with the same failure, whatever was
                               # edited in between, the worker is told once to stop repeating it. 0 = off
     max_time_s: 900
+    # Commands of workers that no rule allows (docs/CODING-AGENT.md, section 3).
+    # rules: refused. contained: run in a sandbox that reads or sends, never both, without
+    # credential stores. open: in one that reads every file and has the network. auto:
+    # contained in projects that `llm-gate new` made on this machine or that you named with
+    # `llm-gate code commands contained`, else rules.
+    commands: auto
+    database_sockets: false   # true: contained commands reach the sockets of local databases
   checks:
     baseline: true            # run the checks once before the work (reported)
     output_chars: 6000        # of each check's output kept (head and tail)

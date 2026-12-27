@@ -14,6 +14,7 @@ from __future__ import annotations
 import ast
 import json
 import keyword
+import os
 import posixpath
 import re
 import shutil
@@ -25,6 +26,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from llm_gate.agent import plainfile
 from llm_gate.agent.checks import _MAKE_TARGET
 from llm_gate.agent.stubs import new_stub
 from llm_gate.agent.testguard import _LEX, _blank, read_tests, readable
@@ -120,9 +122,10 @@ def _outside(sources: list[str], path: str) -> list[str]:
     return [x for x in sources if path != "." or not x.startswith("acceptance/")]
 
 
-def _json(p: Path) -> dict[str, Any]:
+def _json(root: Path, name: str | Path) -> dict[str, Any]:
+    """``name`` is a path from ``root``, and none of its folders may be a link."""
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
+        data = json.loads(plainfile.read_text(root, name))
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
@@ -177,20 +180,34 @@ def venv_with(places: Iterable[Path], package: str) -> Path | None:
 
 def _python_version(venv: Path) -> str:
     try:
-        text = (venv / "pyvenv.cfg").read_text(encoding="utf-8")
+        text = plainfile.read_text(venv, "pyvenv.cfg")
     except (OSError, ValueError):
         return ""
     m = re.search(r"^version(?:_info)?\s*=\s*(\d[\w.]*)", text, re.MULTILINE)
     return m[1] if m else ""
 
 
-def _node_packages(folder: Path) -> dict[str, str]:
-    data, out = _json(folder / "package.json"), {}
+def is_package_name(name: str) -> bool:
+    """May ``name`` stand in a path below ``node_modules``?"""
+    return bool(name) and not name.startswith("/") and not {"", ".", ".."} & {*name.split("/")}
+
+
+def _node_packages(root: Path, path: str) -> dict[str, str]:
+    data, out = _json(root, Path(path, "package.json")), dict[str, str]()
     for kind in ("dependencies", "devDependencies"):
-        for name in data.get(kind) or {}:
-            version = _json(folder / "node_modules" / name / "package.json").get("version")
-            out[str(name)] = str(version or "not installed")
+        named = data.get(kind)
+        for name in named if isinstance(named, dict) else ():
+            if is_package_name(name):
+                out[name] = _installed_version(root, path, name) or "not installed"
     return out
+
+
+def _installed_version(root: Path, path: str, name: str) -> str:
+    # `node_modules` may be linked into a worktree, and pnpm links each package.
+    at = Path(os.path.realpath(root / path / "node_modules" / name))
+    if "node_modules" not in at.parts and not at.is_relative_to(os.path.realpath(root)):
+        return ""
+    return one_line(str(_json(at, "package.json").get("version") or ""), 60)
 
 
 def _tops(folder: Path) -> set[str]:
@@ -595,7 +612,7 @@ def _source(settings: Mapping[str, str], known: Mapping[str, str], file: str) ->
 
 def _project_name(folder: Path) -> str:
     try:
-        data = tomllib.loads((folder / "pyproject.toml").read_text(encoding="utf-8"))
+        data = tomllib.loads(plainfile.read_text(folder, "pyproject.toml"))
         name = str((data.get("project") or {}).get("name") or "")
     except (OSError, ValueError, AttributeError):
         return ""
@@ -1170,7 +1187,7 @@ def _ts_paths(folder: Path, name: str, up: str) -> dict[str, list[str]]:
     """The module's own aliases (``@/*``) as seen from the tests. Those of a file that its
     settings extend are not followed."""
     try:
-        text = (folder / name).read_text(encoding="utf-8")
+        text = plainfile.read_text(folder, name)
         plain = _LEX.sub(lambda m: "" if m[0].startswith(("//", "/*")) else m[0], text)
         options = json.loads(re.sub(r",(\s*[}\]])", r"\1", plain)).get("compilerOptions") or {}
         base = f"{up}/{options.get('baseUrl') or '.'}"
@@ -1216,16 +1233,16 @@ _NODE_SCRIPTS = {
 }
 
 
-def node_scripts(folder: Path) -> list[str]:
-    """The names of the scripts in a package.json."""
-    said = _json(folder / "package.json").get("scripts")
+def node_scripts(root: Path, path: str) -> list[str]:
+    """The names of the scripts in the package.json of ``path``."""
+    said = _json(root, Path(path, "package.json")).get("scripts")
     return [one_line(str(k), 60) for k in said][:40] if isinstance(said, dict) else []
 
 
-def _node_scripts(folder: Path) -> dict[str, str]:
+def _node_scripts(root: Path, path: str) -> dict[str, str]:
     """Target → the script to run. Only one whose first program is installed: `npx` could
     fetch it; and none that rewrites files."""
-    said = _json(folder / "package.json").get("scripts")
+    folder, said = root / path, _json(root, Path(path, "package.json")).get("scripts")
     said = said if isinstance(said, dict) else {}
     out = {}
     for target, names in _NODE_SCRIPTS.items():
@@ -1376,13 +1393,14 @@ _JS_ASKED = (
 )
 
 
-def _keeps_out(folder: Path, target: str, script: str) -> bool:
+def _keeps_out(root: Path, path: str, target: str, script: str) -> bool:
     """Does a script of a service at the root of the project leave the judge's folder out?"""
-    command = str((_json(folder / "package.json").get("scripts") or {}).get(script))
+    folder, package = root / path, _json(root, Path(path, "package.json"))
+    command = str((package.get("scripts") or {}).get(script))
     if target == "lint":
         return bool(re.match(r"(?:eslint|oxlint)\b", command))
     named = [p for p in folder.glob("tsconfig*.json") if p.is_file()]
-    texts = [p.read_text(encoding="utf-8", errors="replace") for p in named]
+    texts = [plainfile.text(root, p) for p in named]
     return all(re.search(r'"(?:include|files|references)"\s*:', t) for t in texts)
 
 
@@ -1397,7 +1415,7 @@ def _node(
     folder, top = root / path, path == "."
     if not (folder / "package.json").is_file() or shutil.which("node") is None:
         return None
-    have, tests = _node_packages(folder), f"acceptance/{module}"
+    have, tests = _node_packages(root, path), f"acceptance/{module}"
     here = {n for n, v in have.items() if v != "not installed"}
     if any((folder / "node_modules" / n).is_dir() for n in ("jest", "mocha", "@playwright/test")):
         return None  # its tests belong into the runner that is there, and we do not know that one
@@ -1419,9 +1437,9 @@ def _node(
         more["format"] = f"\t{at}/prettier --write {what}"
     if "eslint" in here and any(folder.glob("eslint.config.*")):
         more["lint"] = f"\t{at}/eslint{_JS_APART if top else ''} ."
-    scripts = _node_scripts(folder)
+    scripts = _node_scripts(root, path)
     if top:  # one that reads the tests of the judge as well would be red for ever
-        scripts = {t: x for t, x in scripts.items() if _keeps_out(folder, t, x)}
+        scripts = {t: x for t, x in scripts.items() if _keeps_out(root, path, t, x)}
     for target, script in scripts.items():
         apart = f" --{_JS_APART}" if top and target == "lint" else ""
         more[target] = f"\tcd {path} && npm run --silent {script}{apart}"
@@ -1589,7 +1607,7 @@ _COMPILED_S = 300
 
 def _go(root: Path, path: str, module: str) -> Kit | None:
     try:
-        manifest = (root / path / "go.mod").read_text(encoding="utf-8")
+        manifest = plainfile.read_text(root, Path(path, "go.mod"))
     except (OSError, ValueError):
         return None
     if shutil.which("go") is None:
@@ -1725,6 +1743,8 @@ def kit_for(
     service gets in a test → a key of :data:`SETTINGS`."""
     if not _PLAIN.fullmatch(path) and not (path == "." and role):
         return None
+    if (root / path).exists() and not plainfile.is_folder(root, path):
+        return None  # reached through a link
     if django:
         return _django(root, path, module, django)
     asked = settings if role == "http" else None
@@ -2033,8 +2053,7 @@ class Facts:
 
     def text(self) -> str:
         """Read from files alone; nothing is started."""
-        make = self.root / "Makefile"
-        text = make.read_text(encoding="utf-8", errors="replace") if make.is_file() else ""
+        text = plainfile.text(self.root, "Makefile")
         targets = [t for t in dict.fromkeys(_MAKE_TARGET.findall(text)) if t != ".PHONY"]
         rows = [
             f"targets of the root Makefile: {', '.join(targets[:40]) or 'none'}"
@@ -2075,7 +2094,7 @@ class Facts:
             listed = ", ".join(f"{n} {v}" for n, v in list(have.items())[:40]) or "no package"
             version = _python_version(here / ".venv")
             out.append(f"installed in {where}.venv (Python {version}): {listed}")
-        if have := _node_packages(here):
+        if have := _node_packages(self.root, folder):
             listed = ", ".join(f"{n} {v}" for n, v in list(have.items())[:40])
             out.append(f"packages of {where}package.json: {listed}")
         return out
@@ -2095,6 +2114,7 @@ __all__ = [
     "file_problems",
     "how_it_fails",
     "importable",
+    "is_package_name",
     "kit_for",
     "live_example",
     "node_scripts",

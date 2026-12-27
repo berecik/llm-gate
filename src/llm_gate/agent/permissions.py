@@ -50,7 +50,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import lru_cache, partial
 from pathlib import Path, PurePath
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import yaml
 
@@ -58,6 +58,9 @@ from llm_gate.agent import gitindex, gitplaces, gitwrites, searches, shellparse
 from llm_gate.agent.shellparse import SimpleCommand, Word
 from llm_gate.agent.webclient import WebError, clean_host, inner_address
 from llm_gate.knowledge.secrets import is_forbidden
+
+if TYPE_CHECKING:
+    from llm_gate.agent.contained import Box
 
 Verdict = Literal["allow", "ask", "deny"]
 KINDS = ("bash", "read", "write", "web")
@@ -162,6 +165,11 @@ _PROGRAM_VARS = frozenset(
         "SSH_ASKPASS",
         "GIT_PROXY_COMMAND",
         "GCONV_PATH",
+        # make takes options (--eval, SHELL=) and more makefiles from these
+        "MAKEFLAGS",
+        "GNUMAKEFLAGS",
+        "MFLAGS",
+        "MAKEFILES",
     }
 )
 # Assignments that do so for git: another configuration (which names programs),
@@ -193,8 +201,11 @@ GUARDS: dict[str, tuple[str, ...]] = {
         "-fprint0",
         "-fprintf",
         "-fls",
+        "-files0-from",
     ),
     "sort": ("-o", "--output", "--compress-program", "--files0-from"),
+    "wc": ("--files0-from",),
+    "du": ("--files0-from",),
     "tree": ("-o",),
     "rg": ("--pre", "--hostname-bin", "--search-zip", "-z"),
     "git diff": ("--output", "--ext-diff", "--textconv"),
@@ -357,6 +368,8 @@ class Decision:
     #: For each thing it asks about: the rule that made it ask (a short name to
     #: count by) and the ``--allow`` rule that would let it run, "" = none does.
     needs: list[tuple[str, str]] = field(default_factory=list)
+    #: Of a command line: the words of each command in it, without the paths of ``parts``.
+    commands: list[list[str]] = field(default_factory=list, repr=False, compare=False)
 
     @property
     def allowed(self) -> bool:
@@ -382,9 +395,22 @@ def worst(decisions: Iterable[Decision], *, kind: str = "", target: str = "") ->
 
 #: Rules that no ``--allow`` changes, by the name they are counted under.
 UNREADABLE = "a command that cannot be checked"
+UNKNOWN_PATH = "a reader given a path that is not known before the shell runs"
+BY_PROC = "a path that leads through /proc"
+#: Programs that print files, or what lies in folders; also git's that take any path.
+_OPENS = (LINK_READERS - {"basename", "dirname", "realpath", "cd"}) | {"file", "sort", "uniq"}
+#: The same of what prints the lines that it finds fault with, also behind ``uv run`` and
+#: ``python -m``.
+_QUOTES = frozenset(
+    {"shellcheck", "ruff", "mypy", "pyright", "flake8", "black", "eslint", "tsc", "cargo", "go"}
+)
+#: The same of git: with one of these options (``diff`` without) it takes any path.
+_GIT_OPENS = {"diff": "", "grep": "--no-index", "blame": "--contents"}
 #: What a command is asked about when it reads, or may read, something private.
 MATERIAL_RULES = frozenset(
     {
+        BY_PROC,
+        UNKNOWN_PATH,
         "a read outside the project",
         "a read of a secret file",
         _KEPT_RULE,
@@ -565,6 +591,38 @@ def command_matches(pattern: str, words: list[str]) -> bool:
     return all(fnmatch.fnmatchcase(w, p) for w, p in zip(words, pw, strict=False))
 
 
+_MAKE_PLAIN = re.compile(r"-j\d*|-[ksn]|--no-print-directory")
+_MAKE_ONE = re.compile(r"ONLY=(?:\./)?acceptance(?:/(?!\.\.(?:/|\Z))[\w.][\w.-]*)+")
+
+
+def allow_matches(pattern: str, words: list[str]) -> bool:
+    """:func:`command_matches` for an allow rule. To ``make`` each further word is another
+    target, or changes what the target runs: ``SHELL=./x``, ``--eval=…``, ``-f``. So a rule
+    for it covers only its own words and a few options that change nothing. ``ONLY=FILE``
+    of the acceptance tests is one more (:mod:`.judgekit`); the rules for its makefiles
+    take nothing else."""
+    if not command_matches(pattern, words) or words[0].rpartition("/")[2] not in _MAKES:
+        return command_matches(pattern, words)
+    try:
+        own = shlex.split(pattern)
+    except ValueError:
+        own = pattern.split()
+    if own == ["*"]:
+        return True
+    given, more = words[: len(own)], words[len(own) :]
+    wild = [w for w, p in zip(given, own, strict=True) if p not in (w, glob.escape(w))]
+    if any(w.startswith("-") or "=" in w for w in wild):
+        return False  # what `*` stands for is a target
+    kit = any(re.fullmatch(r"acceptance/[\w.-]+\.mk", w) for w in given)
+    return all(
+        ("acceptance" in given and _MAKE_ONE.fullmatch(w)) or (not kit and _MAKE_PLAIN.fullmatch(w))
+        for w in more
+    )
+
+
+_MAKES = frozenset({"make", "gmake"})
+
+
 def _glob_re(pattern: str) -> re.Pattern[str]:
     out, i = [], 0
     while i < len(pattern):
@@ -648,6 +706,8 @@ class Policy:
         not show what is not in the history of ``HEAD``."""
         self.returns_diff = returns_diff
         self.own_history = own_history
+        #: Is a reader asked about where a word of it is not known before the shell runs?
+        self.asks_unknown = returns_diff
         self.root = Path(os.path.realpath(root))
         self.base = base or RuleSet({}, "base")
         self.user = user or RuleSet({}, "user")
@@ -671,6 +731,10 @@ class Policy:
         self._repository = gitplaces.repository(self.root)
         self._registered = gitplaces.registered(self._repository, self.root)
         self.links = {n: Path(os.path.realpath(p)) for n, p in (links or {}).items()}
+        #: The sandbox for commands that no rule allows (:mod:`.contained`); only the tool
+        #: that runs a worker's commands asks it, ``None`` = they are refused.
+        self.box: Box | None = None
+        self.box_settled = False  # decided for the whole job, before any worker ran
 
     @classmethod
     def load(
@@ -745,6 +809,9 @@ class Policy:
         )
         out._project_hosts = self._project_hosts
         out._open_web(project_web)
+        out.box_settled = self.box_settled
+        if self.box is not None:
+            out.box = self.box.at(out)
         return self._with_state(out) if out.root == self.root else out
 
     def repository_made(self) -> None:
@@ -824,12 +891,16 @@ class Policy:
         base_allow_ok: bool = True,
         shown: str = "",
         needs: tuple[str, str] = ("", ""),
+        allows: Any = None,
     ) -> Decision:
+        """``allows``: ``match`` for the allow rules, where they are read more narrowly."""
+
         def hit(verdict: str, layers: Iterable[str]) -> str:
             lay = self._layers(verdict, kind)
+            fits = allows if allows and verdict == "allow" else match
             for name in layers:
                 for pat in lay[name]:
-                    if match(pat):
+                    if fits(pat):
                         return f"{name} {verdict} rule {pat!r}"
             return ""
 
@@ -1131,6 +1202,9 @@ class Policy:
             self._decide(
                 "bash",
                 lambda pat, p=part: any(command_matches(pat, w) for w in (p.words, *p.spellings)),
+                allows=lambda pat, p=part: any(
+                    allow_matches(pat, w) for w in (p.words, *p.spellings)
+                ),
                 builtin="allow" if part.free else "ask",
                 reason=part.free or part.why or "commands ask unless a rule allows them",
                 builtin_deny=part.builtin_deny,
@@ -1141,7 +1215,8 @@ class Policy:
             )
             for part in parts
         ]
-        return worst([*decisions, *extra], kind="bash", target=command)
+        out = worst([*decisions, *extra], kind="bash", target=command)
+        return replace(out, commands=[p.words for p in parts])
 
     def _parts(
         self, line: str, cwd: Path, depth: int, known: dict[str, list[str]]
@@ -1240,6 +1315,8 @@ class Policy:
                 continue
             if self._tree_moved:
                 extra.append(self._unseen(f"{t.value!r} {_MAY_BE_LINK}", rule=_AFTER_MOVE))
+            if by_proc(t.value, cwd):
+                extra.append(self._unseen(f"{t.value} {_LEADS_BY_PROC}", rule=BY_PROC))
             if r.writes:
                 self._files_moved = True
                 to = self.resolve(t.value, cwd)
@@ -1357,6 +1434,11 @@ class Policy:
                 continue  # `s/a/b/` is no path
             if prog in searches.GREPS and w.value.startswith(("--exclude=", "--exclude-dir=")):
                 continue  # what is left out is not read
+            if w.dynamic and self._reads_unknown(argv, w, known):
+                say = f"{w.value!r} is not known before the shell runs, and {prog} may open it: write it out"
+                extra.append(self._unseen(say, rule=UNKNOWN_PATH))
+            if any(by_proc(v.value, cwd) for v in (w, *_path_candidates(w)) if not v.dynamic):
+                extra.append(self._unseen(f"{w.value} {_LEADS_BY_PROC}", rule=BY_PROC))
             if w.glob and not w.dynamic and not writer and not w.value.startswith("-"):
                 extra.extend(self._globbed(w.value, cwd, may_write))
                 continue
@@ -1364,7 +1446,9 @@ class Policy:
                 extra.extend(self._glued(w, argv, cwd, may_write))
             for cand in _path_candidates(w):
                 if cand.dynamic:
-                    if writer or cand.value.startswith(("~", "$HOME", "${HOME}")):
+                    if writer or cand.value.startswith(
+                        ("~", "$HOME", "${HOME}", "/proc/", "/dev/fd/")
+                    ):
                         ask(f"path {cand.value!r} is not known before the shell runs")
                     continue
                 if cand.value in DEVICES:
@@ -1380,7 +1464,12 @@ class Policy:
                 if writer:
                     self._made.append(p)
                     extra.append(self.check_write(cand.value, cwd))
-                elif linked or (rel := self._view(p)) is None or is_forbidden(rel):
+                elif (
+                    linked
+                    or (rel := self._view(p)) is None
+                    or is_forbidden(rel)
+                    or self._read_denied(p)
+                ):
                     extra.append(self.check_read(p, may_write=may_write))
         self._files_moved = self._files_moved or writer
         self._ignores_moved = self._ignores_moved or writer
@@ -1420,6 +1509,27 @@ class Policy:
         if prog == "git" and not why and gitwrites.uses_network(argv):
             why = f"git {argv[1]} is about another machine"
         return _Part(argv, shown, hard, builtin_deny, guarded, spellings, free, why), cwd
+
+    def _reads_unknown(self, argv: list[str], w: Word, known: Mapping[str, list[str]]) -> bool:
+        """May this word make a reader open a file that nobody looked at? The values that the
+        line itself gives to a variable are looked at (:func:`_with_values`)."""
+        if not self.asks_unknown:
+            return False
+        if argv[0] == "git" and len(argv) > 1 and argv[1] in _GIT_OPENS:
+            option = _GIT_OPENS[argv[1]]
+            given = (a.partition("=")[0] for a in argv[2:])
+            if option and not any(len(a) > 2 and option.startswith(a) for a in given):
+                return False
+        elif argv[0] not in _OPENS and not _quotes(argv):
+            return False
+        elif _PLAIN_VARIABLES.fullmatch(w.value) and w.value in searches.only_patterns(argv):
+            return False  # it opens nothing, and the shell makes no path of it
+        tried = _with_values(SimpleCommand([w]), known)
+        return not tried or any(x.dynamic for one in tried for x in one.words)
+
+    def _read_denied(self, p: Path) -> bool:
+        """Does a rule forbid to read this file of the project?"""
+        return any(self._layers("deny", "read").values()) and (self.check_read(p).verdict == "deny")
 
     def _other_repository(self, at: Path, argv: list[str]) -> bool:
         """Would git in ``at`` use another repository than the project's at the start?
@@ -1741,6 +1851,8 @@ class Policy:
                 else [name]
             )
             folders += [p for n in names if (p := self.resolve(n, cwd)).exists()]
+        if search.only_folders and not any(f.is_dir() for f in folders):
+            return out
         if not folders:  # none named, or none understood
             folders = [cwd]
         try:
@@ -1758,7 +1870,8 @@ class Policy:
         more = f" and {len(seen) - 3} more" if len(seen) > 3 else ""
         why = (
             f"the search would read {', '.join(str(p) for p in seen[:3])}{more} (secret-looking, "
-            f"or outside the project); {GREP_TOOL}, or leave them out with {' '.join(options)}"
+            f"or outside the project); {'' if search.only_folders else f'{GREP_TOOL}, or '}"
+            f"leave them out with {' '.join(options)}"
         )
         denied = any(d.verdict == "deny" for _, d in held)
         return [*out, self._unseen(why, "deny" if denied else "ask")]
@@ -1910,6 +2023,7 @@ class _Changes:
     extra: list[Decision] = field(default_factory=list)
 
 
+_LEADS_BY_PROC = "leads through /proc, where it is another place for the command"
 _WILD_PART = re.compile(r"[*?\[]|[^/]*[*?\[]")
 _MAY_BE_LINK = (
     "comes after git changed the files, so it may be a link to another place by then; "
@@ -2014,6 +2128,10 @@ def _below(folder: Path) -> list[Path]:
     return out
 
 
+#: Nothing but variables by name: their values are the person's, or known from the line.
+_PLAIN_VARIABLES = re.compile(r"(?:\$[A-Za-z_]\w*|\$\{[A-Za-z_]\w*\})+")
+
+
 def _content_mark(p: Path) -> str:
     """What tells whether a file or link changed; ``""`` = there is none."""
     try:
@@ -2068,6 +2186,38 @@ def tree(folder: Path, limit: int) -> list[Path]:
             if e.is_dir(follow_symlinks=False):
                 todo.append(here / e.name)
     return sorted(out)
+
+
+def by_proc(value: str, cwd: Path) -> bool:
+    """Does the path lead through ``/proc``, by itself or by a link on the way? There
+    ``self`` is the program that reads it, so ``/proc/self/root`` and ``/proc/self/cwd`` are
+    other places for the command than for who looks at its words."""
+    if value in DEVICES:
+        return False
+    text = os.path.expanduser(value)
+    start = text if text.startswith("/") else f"{cwd}/{text}"
+    if start.startswith(("/proc/", "/dev/fd/")):
+        return True
+    try:
+        if os.path.realpath(start) == os.path.normpath(start):
+            return False
+    except (OSError, ValueError):
+        return False
+    todo, here = [*reversed(start.split("/"))], "/"
+    for _ in range(4096):
+        if not todo:
+            break
+        part = todo.pop()
+        if part in ("", "."):
+            continue
+        here = os.path.dirname(here) if part == ".." else os.path.join(here, part)
+        if here == "/proc":
+            return True
+        if part != ".." and os.path.islink(here):
+            to = os.readlink(here)
+            todo += reversed(to.split("/"))
+            here = "/" if to.startswith("/") else os.path.dirname(here)
+    return False
 
 
 def _git_words(words: list[Word], at: Path) -> list[str] | None:
@@ -2413,6 +2563,11 @@ def _guarded(argv: list[str]) -> bool:
                         return True
         return False
     return False
+
+
+def _quotes(argv: list[str]) -> bool:
+    at = 2 if argv[:2] in (["uv", "run"], ["python", "-m"]) else 0
+    return argv[at : at + 1] != [] and PurePath(argv[at]).name in _QUOTES
 
 
 def _follows_links(argv: list[str]) -> bool:

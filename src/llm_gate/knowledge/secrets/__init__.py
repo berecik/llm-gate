@@ -58,6 +58,9 @@ _FORBIDDEN_NAMES = frozenset(
         ".env",
         ".envrc",
         ".netrc",
+        ".git-credentials",
+        ".my.cnf",
+        ".vault-token",
         ".pgpass",
         ".npmrc",
         ".pypirc",
@@ -121,6 +124,11 @@ _FORBIDDEN_ROOT_DIRS = frozenset(
 def root_forbidden(root: str | PurePath) -> bool:
     """A configured source root that lies inside a key/credential store."""
     return any(part in _FORBIDDEN_ROOT_DIRS for part in PurePath(root).parts)
+
+
+def forbidden_dir(name: str) -> bool:
+    """A folder of this name holds keys or the settings of programs: nothing in it is read."""
+    return name in _FORBIDDEN_DIRS
 
 
 def is_forbidden(path: str | PurePath) -> bool:
@@ -317,6 +325,7 @@ def redact(text: str) -> str:
 __all__ = [
     "REDACTED",
     "TOKEN_PATTERNS",
+    "forbidden_dir",
     "is_forbidden",
     "redact",
     "root_forbidden",

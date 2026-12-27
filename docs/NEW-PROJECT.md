@@ -580,6 +580,13 @@ for a class that may reach Claude also list the project in
 The builders of a `private` project may see private passages of your knowledge
 base. For a class that may reach Claude they see shareable passages only.
 
+**Commands of the builders.** A project that `llm-gate new` creates is trusted on this
+machine: a worker's command that no rule allows runs in a sandbox instead of being refused,
+now and in later runs of `add`, `--cascade` and `--ladder`. A copy or clone of it elsewhere is
+not trusted. `--commands rules` turns it off for one run, `llm-gate code commands rules` for
+good. When such a command reads outside the project, the rest of the build stays with the local
+models, also after `--resume` ([CODING-AGENT.md](CODING-AGENT.md) §3).
+
 ## 6. Result and configuration
 
 Exit codes: 0 `ok`, 1 `failed` (also when the gate stays away for `gate_wait_s`,
@@ -618,6 +625,8 @@ SIGHUP; the JSON then has only `version`, `schema`, `kind`, `status`, `stop_reas
 * `refused_by_rule`: the refused calls counted by rule
   ([CODING-AGENT.md](CODING-AGENT.md) §7);
 * `refused_installs`: the packages among them, each once.
+* `fetched`: a worker's command had the network in this run or in one that it resumes, so the
+  project may contain files that nobody approved. A notice says so too.
 
 **Stable for a program that reads it**, until `schema` changes: `schema`, `kind`,
 `status`, `exit_code`, `error`, `project`, `privacy.class`,
@@ -693,9 +702,14 @@ bounds the `ladder:` keys.
 * Installs run third-party code. The sandbox keeps your files from them, not
   the network: they can reach the internet and services on this machine and
   its network. **Afterwards the installed code runs without that sandbox**,
-  with your rights, whenever checks run or you start the project.
-* Agents cannot install a package that turns out to be missing. The run says
-  which ones they wanted; install them yourself and resume.
+  with your rights, when you run the checks or start the project, and where the commands of
+  the workers are at `rules`. At `contained`, the default for a new project on Linux, the
+  workers' commands and llm-gate's own checks run in the sandbox of
+  [CODING-AGENT.md](CODING-AGENT.md) §3. There a check that needs git tags or history, a database over TCP or
+  a graphics card fails; `--commands rules` runs it without a sandbox.
+* A package that turns out to be missing: a worker may install it in its worktree to try
+  something (`contained`, but not in a `private` project, where no command has the network), and installed folders are not part of its change. The run says
+  which ones were refused; install what is missing yourself and resume.
 * Counting tests relies on the runners' summaries and can be fooled.
 * Not there yet: deployment files,
   development containers, several tasks at once, approving new

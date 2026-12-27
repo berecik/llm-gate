@@ -20,7 +20,7 @@ from agent_fake import FakeModel, Reply, text, tools
 from test_cascade import FakeSup, _env, make_repo, settings_for  # noqa: F401 — autouse fixture
 from test_ladder import ladder, rules, split, task
 
-from llm_gate.agent import generate
+from llm_gate.agent import contained, generate
 from llm_gate.agent import privacy_registry as reg
 from llm_gate.agent import setup_run as sr
 from llm_gate.agent.cascade import CascadeConfig, LocalWorker
@@ -31,6 +31,7 @@ from llm_gate.agent.generate import (
     GenerateResult,
     Generator,
     NewConfig,
+    Stage,
     contract_problems,
     count_tests,
     docs_problems,
@@ -42,6 +43,7 @@ from llm_gate.agent.generate import (
     protected_paths,
     read_state,
     stages_done,
+    write_state,
 )
 from llm_gate.agent.interview import Interview, InterviewError, find_object
 from llm_gate.agent.ladder import LadderConfig
@@ -267,6 +269,15 @@ def go(fake: FakeModel, tmp_path: Path, spec: ProjectSpec, **kw: Any) -> dict[st
     return result.data
 
 
+def by_rules(fake: FakeModel, tmp_path: Path) -> LocalWorker:
+    """Without the sandbox that a new project has by default: for what is about refusals."""
+    return LocalWorker(
+        settings_factory=lambda: settings_for(fake.url),
+        session_dir=tmp_path / "sessions",
+        commands="rules",
+    )
+
+
 def git(root: Path, *args: str) -> str:
     return subprocess.run(
         ["git", *args], cwd=root, check=True, capture_output=True, text=True
@@ -317,7 +328,7 @@ def test_the_result_tells_every_stage_and_every_refusal(tmp_path: Path) -> None:
         ),
     }
     with FakeModel(script(turns[JUDGE], turns[BUILD])) as fake:
-        r = go(fake, tmp_path, spec_of("cli-tool"))
+        r = go(fake, tmp_path, spec_of("cli-tool"), worker=by_rules(fake, tmp_path))
     assert r["schema"] == 1 and r["error"] == "", r
     keys = {"tool", "target", "reason", "stage", "task"}
     assert all(set(c) == keys and c["reason"] for c in r["refused"]), r["refused"]
@@ -673,8 +684,7 @@ def _policy(root: Path, **user: Any) -> Policy:
             "python3 --version && python3 -m ruff --version; python3 -m black --diff . | tail",
             "allow",
         ),
-        # A prefix rule, like `make check SHELL=…`: make runs what the agent wrote anyway.
-        ("make format SHELL=/tmp/x", "allow"),
+        ("make format SHELL=/tmp/x", "ask"),  # another shell is no part of the rule
         ("make format; sudo ls", "deny"),
         ("make format && git push", "deny"),
         ("make format && pip install black", "deny"),
@@ -706,7 +716,7 @@ def test_the_owners_rules_win_over_the_projects(tmp_path: Path) -> None:
 def test_the_rules_are_written_and_a_refusal_names_them(tmp_path: Path) -> None:
     asks = tools(("bash", {"command": "awk 1 x"}), ("bash", {"command": "sudo ls"}), *judge_calls())
     with FakeModel(script(asks, files(**{"wordtool.py": CLI_BUILT}))) as fake:
-        r = go(fake, tmp_path, spec_of("cli-tool"))
+        r = go(fake, tmp_path, spec_of("cli-tool"), worker=by_rules(fake, tmp_path))
         said = [
             str(m["content"]) for b in fake.bodies for m in b["messages"] if m["role"] == "tool"
         ]
@@ -1793,3 +1803,59 @@ def test_only_a_wish_for_packages_counts_as_a_refused_install(command: str, want
     from llm_gate.agent.generate import wants_install
 
     assert wants_install(command) is wanted
+
+
+@needs_bwrap
+def test_the_builders_of_a_new_project_work_contained(tmp_path: Path) -> None:
+    asks = tools(("bash", {"command": "for i in 1 2; do echo n$i; done"}), *judge_calls())
+    with FakeModel(script(asks, files(**{"wordtool.py": CLI_BUILT}))) as fake:
+        g = generator(fake, tmp_path, spec_of("cli-tool"))
+        r = g.run().data
+        said = [str(m["content"]) for b in fake.bodies for m in b["messages"]]
+    assert r["error"] == "", r
+    assert any("n2" in s and "[ran contained: no network" in s for s in said)
+    assert contained.trusted(g.root)
+    assert "trusted" not in (g.root / ".llm-gate" / "permissions.yaml").read_text()
+
+
+def test_a_build_that_read_outside_stays_local_when_resumed(tmp_path: Path) -> None:
+    with FakeModel(script(tools(*judge_calls()), files(**{"wordtool.py": CLI_BUILT}))) as fake:
+        g = generator(fake, tmp_path, spec_of("cli-tool"))
+        g.root.mkdir(parents=True)
+        g.stage_init(Stage("init"))
+        write_state(g.root, {**read_state(g.root), "read_outside": ["yes"]})
+        g.commit("init")
+        again = generator(fake, tmp_path, spec_of("cli-tool"), confirmed=True)
+        again.spec = replace(again.spec, privacy="shareable")
+        r = again.run().data
+    assert r["privacy"]["cloud_allowed"] is False and not again.cloud()
+
+
+@pytest.mark.skipif(not sandbox.available(), reason="bubblewrap is not installed")
+def test_a_build_that_fetched_says_so_and_checks_in_the_sandbox(tmp_path: Path) -> None:
+    """Also the run that resumes it, and also its checks in the project itself."""
+    with FakeModel(script(tools(*judge_calls()), files(**{"wordtool.py": CLI_BUILT}))) as fake:
+        g = generator(fake, tmp_path, spec_of("cli-tool"))
+        g.root.mkdir(parents=True)
+        g.stage_init(Stage("init"))
+        write_state(g.root, {**read_state(g.root), "fetched": ["yes"]})
+        g.commit("init")
+        again = generator(fake, tmp_path, spec_of("cli-tool"), confirmed=True)
+        r = again.run().data
+        (g.root / "t.py").write_text("import os\nprint(os.path.exists(os.environ['OUTSIDE']))\n")
+        (g.root / "t.sh").write_text(f"OUTSIDE='{tmp_path}/secret' python3 t.py\n")
+        (tmp_path / "secret").write_text("x")
+        (said,) = again.checks([Check("t", "sh t.sh")])
+    assert r["error"] == "" and r["fetched"] and contained.FETCHED in r["notices"]
+    assert said.output == "False", said
+
+
+@pytest.mark.parametrize(
+    ("command", "new"),
+    [
+        *((c, True) for c in ("npm install b", "pip install -q b", "uv add b", "go get x/y")),
+        *((c, False) for c in ("npm ci", "npm install", "uv sync", "flutter pub get", "ls add x")),
+    ],
+)
+def test_a_new_package_is_told_apart_from_what_is_declared(command: str, new: bool) -> None:
+    assert generate.installs_new(command) is new

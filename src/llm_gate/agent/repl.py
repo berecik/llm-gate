@@ -445,7 +445,11 @@ class Repl:
             .run(task)
             .data
         )
-        if job.requests or job.material:  # its changes may come from outside the project
+        if job.read_outside:  # its answer and its change may hold what a command read
+            self.b.agent.holds_outside("the cascade")
+        if (
+            job.requests or job.material or job.read_outside
+        ):  # its changes may come from outside the project
             self.b.ctx.outside = self.b.ctx.outside or "the cascade"
         if r["final"]:
             self._w(r["final"].rstrip())

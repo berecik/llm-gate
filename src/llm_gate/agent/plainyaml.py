@@ -29,10 +29,10 @@ class _Loader(yaml.SafeLoader):
         return super().compose_node(parent, index)
 
 
-def load(text: str) -> Any:
+def load(text: str, *, limit: int = MAX_CHARS) -> Any:
     """The data of one YAML document; :class:`PlainYamlError` for anything else."""
-    if len(text) > MAX_CHARS:
-        raise PlainYamlError(f"it has more than {MAX_CHARS} characters")
+    if len(text) > limit:
+        raise PlainYamlError(f"it has more than {limit} characters")
     try:
         return yaml.load(text, Loader=_Loader)
     except PlainYamlError:

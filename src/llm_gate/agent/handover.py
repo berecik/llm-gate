@@ -13,6 +13,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
+from llm_gate.agent import plainfile
 from llm_gate.agent.gitrun import run_git
 from llm_gate.agent.spec import SetupStep
 from llm_gate.agent.workspace import git
@@ -137,7 +138,7 @@ def root_readme(
         if path == ".":
             continue
         row = f"- {sid} ({stack}) in `{path}/`" if stack else f"- {sid} in `{path}/`"
-        if (root / path / "README.md").is_file():
+        if plainfile.is_file(root, Path(path, "README.md")):
             row += f": [{path}/README.md]({path}/README.md)"
         parts.append(row)
     if parts:
@@ -178,12 +179,11 @@ def without_headers(root: Path, base: str, name: str, before: str = "") -> tuple
     lines.
     ``before``: the file as it was; what it said already may be true."""
     pattern = _COMMENTS.get(PurePosixPath(name).suffix)
-    p = root / name
-    if pattern is None or p.is_symlink() or not p.is_file():
+    if pattern is None:
         return "", []
     try:
-        text = p.read_bytes().decode("utf-8")
-    except UnicodeDecodeError:
+        text = plainfile.read_bytes(root, name).decode("utf-8")
+    except (OSError, UnicodeDecodeError):
         return "", []
     lines, gone = text.splitlines(keepends=True), list[str]()
     for i, line in reversed(list(enumerate(lines[:_TOP]))):

@@ -276,3 +276,17 @@ def test_a_sed_script_is_no_path(tmp_path: Path, command: str) -> None:
 def test_the_files_of_sed_are_still_checked(tmp_path: Path, command: str) -> None:
     (tmp_path / "x.txt").write_text("a\n")
     assert "outside the project" in _refusal(command, tmp_path)
+
+
+def test_the_macos_profile_closes_what_a_worker_may_not_see_or_change() -> None:
+    text = mac.profile(1, 0, network=False, n_kept=2, n_closed=1)
+    lines = [ln for ln in text.splitlines() if ln]
+    # The last rule that fits decides, so these stand after all that opens something.
+    assert lines[-3:] == [
+        '(deny file-write* (subpath (param "KEPT_0")))',
+        '(deny file-write* (subpath (param "KEPT_1")))',
+        '(deny file-read* file-write* (subpath (param "CLOSED_0")))',
+    ]
+    assert "HOME_DIR" in text and "network-outbound" not in text
+    assert "HOME_DIR" not in mac.profile(0, 0, whole=True)
+    assert mac.profile(0, 0).rstrip() == mac.profile(0, 0, n_kept=0).rstrip()

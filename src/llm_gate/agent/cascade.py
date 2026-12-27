@@ -55,7 +55,7 @@ from typing import Any
 
 import yaml
 
-from llm_gate.agent import branches
+from llm_gate.agent import branches, contained, plainfile
 from llm_gate.agent.allowance import (
     RunSpend,
     check_max_usd,
@@ -435,7 +435,7 @@ def file_class(project: Path, cfg: CascadeConfig) -> tuple[str, str] | None:
         p = folder / SPEC_FILE
         cls, why = "private", f"{p} cannot be read, so it stays local"
         try:
-            data = yaml.safe_load(p.read_text(encoding="utf-8"))
+            data = yaml.safe_load(plainfile.read_text(folder, SPEC_FILE))
             if isinstance(data, dict) and data.get("privacy") in PRIVACY:
                 cls, why = data["privacy"], str(p)
         except (FileNotFoundError, NotADirectoryError):
@@ -610,6 +610,7 @@ class LocalWorker:
     #: something; a planner or ``local_prepare`` only reads.
     idle_steps: int = 0
     events: Events | None = None  # who watches the rounds (nobody can be asked)
+    commands: str = ""  # --commands: the level of :mod:`.contained`, "" = by the configuration
 
     @property
     def only_answers(self) -> bool:
@@ -973,6 +974,7 @@ class Cascade:
     say: Callable[[str], None] | None = None  # gets each hop as one line
     #: Told the id of the run and its worktree, before any work.
     on_start: Callable[[str, Worktree], None] | None = None
+    said: list[str] = field(default_factory=list, init=False)  # about the workers' sandbox
 
     def __post_init__(self) -> None:
         self.spend = RunSpend(self.cfg.api_max_usd)  # one Cascade = one run
@@ -1048,7 +1050,23 @@ class Cascade:
             for text in given:
                 kind, pattern = parse_rule(text)
                 (policy.grant if verdict == "allow" else policy.forbid)(kind, pattern)
+        job = getattr(self.worker, "web", None)
+        if isinstance(job, WebJob) and not policy.box_settled:
+            whose = self.parent.project if self.parent else find_root(self.project)
+            try:
+                said = contained.attach(policy, s, whose, getattr(self.worker, "commands", ""), job)
+            except ValueError as exc:
+                raise SetupError(str(exc)) from exc
+            self.said = [said] if said else []
         return policy
+
+    def read_outside(self) -> bool:
+        """Could a worker's command of this job read what is not the project's?"""
+        return bool(getattr(getattr(self.worker, "web", None), "read_outside", False))
+
+    def fetched(self) -> bool:
+        """Did a worker's command of this job have the network?"""
+        return bool(getattr(getattr(self.worker, "web", None), "fetched", False))
 
     def _run(
         self, task: str, project: Path, s: Settings, trace: Trace, wt: Worktree, started: float
@@ -1073,8 +1091,9 @@ class Cascade:
         tuned = parent.private_weights if parent else False
 
         def may_ask() -> bool:
-            """May Claude see this work? Not what a model with private weights wrote."""
-            return cloud and not tuned
+            """May Claude see this work? Not what a model with private weights wrote, nor
+            what a worker did that could read outside the project."""
+            return cloud and not tuned and not self.read_outside()
 
         trace.write(
             {
@@ -1090,6 +1109,7 @@ class Cascade:
             }
         )
         st = _State(task=task)
+        st.notices += self.said
         deadline = time.monotonic() + cfg.max_time_s
         worker = self.worker
         if isinstance(worker, LocalWorker):
@@ -1146,7 +1166,8 @@ class Cascade:
             if self.local_only:
                 return {"kind": "local_only", "why": why_local}
             if cloud:
-                return {"kind": "privacy", "why": PRIVATE_WEIGHTS_CUT}
+                why = PRIVATE_WEIGHTS_CUT if tuned else contained.LOCAL_FROM_NOW
+                return {"kind": "privacy", "why": why}
             return {
                 "kind": "privacy",
                 "why": f"project class {privacy!r} ({privacy_why}) stays on the local levels "
@@ -1650,7 +1671,9 @@ class Cascade:
                 "source": privacy_why,
                 "cloud_allowed": may_ask(),
                 "private_weights": tuned,
+                "read_outside": self.read_outside(),
             },
+            "fetched": self.fetched(),  # the change may hold files that a command fetched
             "checks": [r.as_dict() for r in final_checks],
             "baseline": baseline_report(st.before),
             "checks_before": [r.as_dict() for r in st.before],
@@ -1670,7 +1693,12 @@ class Cascade:
             },
             "cost_by_route": routes(hops),
             "purpose": cfg.ledger_purpose,
-            "notices": [*st.notices, *([] if parent else [*wt.unlinked, *wt.notices])],
+            "notices": [
+                *st.notices,
+                *([contained.LOCAL_FROM_NOW] if cloud and self.read_outside() else []),
+                *([contained.FETCHED] if self.fetched() else []),
+                *([] if parent else [*wt.unlinked, *wt.notices]),
+            ],
             "trail": st.trail,
         }
         return CascadeResult(data)

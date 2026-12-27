@@ -306,7 +306,7 @@ other assignments that give it another configuration (`HOME=…`, `XDG_CONFIG_HO
 (`LC_ALL=C git log`, `TZ=UTC …`, `NO_COLOR=1 …`) change nothing. Allow rules of the
 shipped list do not hold when an option, shortened or not, turns a read-only command
 into one that writes or runs another program (`find -delete/-exec`, `sort -o`,
-`sort --compress-program`, `git branch -D`, `git diff --output`, `git blame --output`,
+`sort --compress-program`, `wc --files0-from`, `git branch -D`, `git diff --output`, `git blame --output`,
 `rg --pre`, …).
 
 ### git
@@ -434,6 +434,198 @@ one differs the run **fails** and names it; the changes are in `diff` and nothin
 back. This also happens when *you* commit, stage or make a branch during the run.
 Remote-tracking branches do not count: an editor may fetch. A new tag and the refs of other
 tools (`refs/jj/`, …) are only told in `notices`.
+
+### Commands without a rule: `rules`, `contained`, `open`
+
+The workers of a cascade, a ladder, `llm-gate new` and `add`, and `llm-gate code -p
+--worktree`, run in a worktree of their own and nobody is there to be asked. What happens to
+a command that would ask, or that the command reader cannot read (a loop, a here-document), is
+set by `cascade.worker.commands`:
+
+| | `rules` | `contained` | `open` |
+|---|---|---|---|
+| a command that no rule allows | refused | runs in a sandbox | runs in a sandbox |
+| one that a rule allows, and the checks | run with your rights | run in the sandbox too, programs that only read as well; outside runs only git where it changes something | the same |
+| a command in the sandbox reads | – | the project, the tools, and the places outside that its command line names | every file |
+| keys and credential stores | – | closed | **readable** |
+| network | – | only for a line that does nothing but fetch, which then sees only the project; in a project whose class closes the internet tools (§11) for none | **yes** |
+| it writes | – | the worktree and a package cache of its own | the same |
+| protected files, `.git`, `.llm-gate` | – | read-only | read-only |
+| after a read outside the project | – | the job stays with the local models | every such command counts as one |
+| switched on by | the default elsewhere | the default in projects that `llm-gate new` made on this machine; you | you only |
+
+**Rules at `contained` and `open`.** An allow rule says that a command may run, not that it runs
+with your rights: `pytest`, `make check`, `npm test` and every other program may run what a
+worker wrote, and a program that only reads (`cat`, `grep`, `diff` …) reaches by a link, a
+variable or `/proc` what its words do not name. So all of them run in the sandbox. What this
+costs is below.
+
+**git at these levels.** Commands that only read (`status`, `diff`, `log`, `show`, `blame`,
+`ls-files`, `grep` …) run in the sandbox, on a small repository made for it: the commit that is
+checked out, what is staged now, and the files of the worktree as they are. Nothing in there can be
+changed. What changes the index or files under git needs the real repository and is the only
+thing that runs outside: `git add`, `restore`, `checkout -- FILE`, `mv`, `rm`, `reset` (in these runs
+all that moves a branch is refused anyway). Such a line may hold only these commands, `cd` and a
+plain `git status`, with plain words: no pipe, no redirection, no variable. It is written anew
+from the words that the rules looked at. git then starts none of the programs that a
+repository can name: hooks, `core.fsmonitor`, filters, programs for patches and merges, `gpg`. Files
+under a filter (git-lfs) are therefore staged as they are on the disk. `git add` of a
+folder that is a repository of its own, or has one in it that is not ignored, is refused.
+So are `git restore --source=REV`, `git checkout REV -- FILE` and `git reset REV -- FILE` with
+another revision than `HEAD`: they would bring content that git in the sandbox does not show.
+
+At **`rules` there is no sandbox**: tests and checks run code that a worker wrote with your
+rights. Such code can read your keys, use the network, and write anywhere you can, also
+llm-gate's own state and configuration, the list of trusted projects among it. The rules look
+at the command, not at what the program does. git is started there as described above, without the
+programs that a repository names. A reader is refused where a word of it is not
+known before the shell runs (`cat $X`, unless the line itself says what `X` is; what `grep` looks
+for is no path), where a path leads through
+`/proc` (`/proc/self/root`, also by a link), and `diff` of folders where a link in them leads out
+of the project or a secret-looking file lies in them.
+
+A deny rule refuses at every level. In a loop or another text that cannot be read as commands
+it is looked for word by word. **That search is best effort**: a pattern (`./terr*rm`), a
+variable, a here-document or a text that is decoded first gets past it. Inside the sandbox only
+the sandbox's own limits are certain. A plain `llm-gate code`, `-p` without
+`--worktree` and `llm-gate do` are not changed by this setting.
+
+**Switching it on.** The default `auto` means `contained` in a project that is trusted on this
+machine and `rules` everywhere else.
+
+```sh
+llm-gate code commands                      # what holds in this project
+llm-gate code commands contained            # trust it: remembered on this machine
+llm-gate code commands rules                # never here, whatever agent.yaml says
+llm-gate code --cascade --commands contained -p "…"   # this run only
+```
+
+`--commands` is also an option of `--ladder`, `--worktree`, `--background`, `llm-gate job
+start`, `new` and `add`. For all projects: `cascade.worker.commands` in your `agent.yaml`.
+The trust is kept in `<state>/agent/trusted-projects.json`, by the path of the project and a
+random mark in its `.git/llm-gate/`. A clone has no such mark, and another repository at the
+same path has another one. **Nothing inside a repository switches a level on**, its
+`.llm-gate/permissions.yaml` neither. A project from before this setting counts as any other:
+trust it with the command above.
+
+**`contained`: a command reads or sends, never both.**
+
+* *It reads.* No network at all. It sees the system's folders, the languages in your home
+  folder, of the caches of cargo, go and pub the packages that the project's committed lock files
+  name ([PRIVACY.md](PRIVACY.md)), the worktree, and each file or folder outside that the command line
+  names (`~/notes`, `/srv/data`, `../other`); the rest of the home folder looks empty, and what
+  is written there is gone afterwards. Naming a place makes it visible in the log what was
+  read; it does not restrict a worker, which can name `~`. A path that only a script knows is not there: name it in
+  the command. From a very large folder only the files directly in it are shown.
+* *It fetches.* These get the network, and see nothing of yours but the project: `npm`, `pnpm`
+  and `yarn` with `install`, `i`, `ci` or `add` (`yarn` alone too); `pip install`; `uv sync`,
+  `uv add`, `uv pip install` and `uv pip sync`; `cargo fetch`, `build` and `install` without
+  `--offline`; `go get`, `go mod download` and `go mod tidy`; `flutter pub get` and `dart pub
+  get`; `git clone https://…`; `curl` and `wget`. The shipped rules that deny installs are
+  lifted for those among them; a rule of yours, of the project or of the session is not.
+  A deny rule in your own `agent.yaml` holds too, also with the same words as a shipped one.
+  Such a line may hold `cd` and `mkdir` beside the fetches and nothing else: with a pipe, a loop,
+  a `$(…)` or another command it runs without the network, and the result says so. An installer
+  runs scripts of the project and of packages, so it can send the project's files. Where the
+  internet tools are closed (§11, a private project) **no command gets the network**,
+  installers neither: install the packages yourself, or let the setup of `llm-gate new` do it.
+  It does not see the package caches of your home folder, which hold the sources of other projects,
+  so it fetches again what they have.
+* Once a job has read outside the project, or something private, nothing in it gets the
+  network any more.
+* Once a command had the network, the result has `fetched: true` and a notice: the change may
+  contain files that nobody approved. `llm-gate new` and `add` remember it for a run that is
+  resumed.
+* *Closed at this level*, by one list for the whole of llm-gate (`knowledge/secrets`): folders
+  such as `.ssh`, `.gnupg`, `.password-store`, `.aws`, `.azure`, `.gcloud`, `.kube`, `.docker`,
+  `.config`, `.local`, `.cache`, `.mozilla`, `.thunderbird`, `.claude`, `.codex`, the settings
+  of cargo, npm and browsers; files such as `.env`, `*.env`, `*.pem`, `*.key`, `id_rsa`, `id_ed25519`, `.netrc`,
+  `.npmrc`, `.pypirc`, `.git-credentials`; every `.git`; llm-gate's own state and configuration;
+  and sockets. In the worktree the secret-looking files are closed as well, in every folder but
+  those of installed packages and builds (`node_modules`, `.venv`, `target`, …) that git ignores and
+  has no file in.
+
+**`open` gives up that separation.** A command that a local model wrote, perhaps because of a
+text that it read on the web or in a repository, can read a key and send it anywhere. llm-gate
+does not look at what a command sends. It is for a machine that holds nothing you would mind
+losing, or for a person who accepts this for one run. Everybody else should use `contained`.
+What still holds: writes outside the worktree fail, protected files are read-only, all shipped
+rules against package installs are lifted but no other rule, the text of a result is cleaned of
+what looks like a secret, and git's folder of the project, earlier runs and the sockets of
+services that have a name in the file system (docker, agents for keys) are not there. **Sockets
+with an abstract name are reachable**, for they belong to the network: a desktop program or a
+service that listens on one, and does not ask who is there, takes orders from such a command. Each run says that it is `open`. It is no
+default anywhere, `llm-gate code commands` does not remember it, and the workers of an MCP
+client get `contained` instead.
+
+**What keeps protected files.** The files that deny rules for writing name are mounted
+read-only, and so are the folders above them kept in their place. Before and after each command
+they are compared, which finds a *new* file where none may be: the run then fails. Only the
+lock file that an installer writes where there was none is taken back instead. The comparisons at the end of a cascade or ladder hold as well.
+
+**git repositories.** git starts programs that the configuration of a repository names, also
+when it only looks into a folder below yours. So after every command and check in the sandbox each
+new `.git` and bare repository in the worktree is removed, wherever it lies; the files beside it
+stay and the result says so. A repository that was there before is read-only. Pipes and sockets
+that a command left are removed too. A folder that a command closed (`chmod 311`) is opened again
+for this look; one that still cannot be looked into, for its path is too long, ends the run as failed.
+
+**Keys of the kernel** (`keyctl`) are out of reach at both levels. A line that fetches at
+`contained` cannot open a unix socket at all.
+
+**What it costs.** Checks and tests run in the sandbox at both levels, therefore:
+
+* a test that needs a database on this machine fails at `contained`, unless the database has a
+  socket and `cascade.worker.database_sockets` is `true`; one over TCP is not reachable;
+* git shows the commit that is checked out and nothing before or beside it: `git diff`, `git
+  status` and `git rev-parse HEAD` work; `git log` shows one commit, `git blame` gives it
+  all lines, and tags, other branches, remotes and stashes are not there. Of a secret-looking
+  file the content is missing: `git status` and `git diff` leave it out, and a command that
+  would print it (`git show HEAD` of a first commit, a patch of all files) stops there. Changes in
+  submodules are not shown;
+* for that git, each worktree gets a copy of the files of `HEAD`: as much room as the compressed
+  commit takes, and the time to write it, once. Files of more than 20 MB are left out, and the largest ones
+  where all are more than 200 MB: git tells no change of them, and the result says so. Where the
+  copy cannot be made, the commands of the job go on without git;
+* a package that a worker added to a lock file is there only when a command of the same run fetched it. A lock
+  file that you did not commit names nothing, of a registry of cargo whose index is a git
+  repository nothing can be built, and on macOS dependencies from git are not there. Of a
+  project that locks more than 1000 crates or 1000 packages of pub the rest is left out, and the
+  result says how many;
+* at `contained` files such as `.env` in the worktree cannot be read. The project's own
+  `.cargo/config.toml` and `.npmrc` can, for cargo and npm fail without them, but only when they
+  are committed and nothing in them looks like a credential (a token, a password, `_auth`, a
+  `credential-provider`, a user in an address); else they stay closed and the result says so.
+  Those in your home folder are always closed;
+* at `contained` the variables of your shell are not
+  passed on, and there is no graphics card;
+* compiled packages of Go and other caches in `~/.cache` are not used: the first build in each
+  worktree takes longer. Each command takes about a tenth of a second more, `cat` and `git status` too, and longer in a
+  worktree with many files (0.4 s with 3000).
+
+Where a project cannot live with that, use `llm-gate code commands rules` there, and mind what
+is said about `rules` above.
+
+**What it is not.** The names of files decide what is closed, not what is in them: a password
+in `~/notes/todo.txt` is readable when a command names that file. What a command read can end
+up in the answer and in the files of the worktree, so in the diff: look at it before you publish
+it. A command with the network also reaches services on this machine and its network, over TCP and
+UDP: a model server or a database on `localhost` that asks for no token answers it. Without
+it, a database on `localhost` cannot be reached; `cascade.worker.database_sockets: true` opens
+the sockets of local database servers. No graphics card at `contained`; at `open` those of
+`/dev/dri`, `/dev/kfd` and `/dev/nvidia*`.
+
+Where no sandbox can start (no `bwrap`, a kernel that refuses it) the run goes by `rules`, with
+one notice. Nothing runs uncontained instead. On macOS `sandbox-exec` is used. That part has
+**not been tried on a Mac**, so `auto` means `rules` there, in projects of `llm-gate new` too;
+`llm-gate code commands contained`, `--commands` or your `agent.yaml` switch it on, with a
+notice. The filter for keys and sockets is one of Linux.
+
+**`make`.** An allow rule for `make` covers its own words and `-j[N]`, `-k`, `-s`, `-n` and
+`--no-print-directory`, at every level and in interactive sessions too. Another target, another
+option or a `NAME=value` needs a rule of its own, for `SHELL=./x` or `-f other.mk` make it run
+something else. For the acceptance tests `ONLY=acceptance/…` is allowed as well, and the rules for
+`make -f acceptance/<id>.mk` allow nothing but that.
 
 ### Rules and files
 
@@ -891,7 +1083,7 @@ the MCP tools `local_generate`, `local_fix` and `local_prepare` (off until
   review a change to the rules.
 * The command reader is conservative by design: perfectly good shell that it
   cannot read (loops, here-documents) asks. Put such work into a script and
-  allow the script.
+  allow the script, or let workers run it contained (§3).
 * The check of what a command would print (§3) reads names, not contents. For
   git these are the names in its index and in the command. It does not see a secret file
   that is in `HEAD`, in an older commit or in a stash but no longer in the index (deleted
@@ -929,7 +1121,8 @@ the MCP tools `local_generate`, `local_fix` and `local_prepare` (off until
   other systems the process itself is not closed. llm-gate leaves no core dump, and a
   debugger needs root to attach to it.
 * Only the variables listed in the code count as changing what runs. Those that other
-  programs read for options (`PYTEST_ADDOPTS`, `MAKEFLAGS`, …) do not.
+  programs read for options (`PYTEST_ADDOPTS`, …) do not, except those of make
+  (`MAKEFLAGS`, `GNUMAKEFLAGS`, `MFLAGS`, `MAKEFILES`).
 * Permission rules hold for what the agent asks to run; an allowed test runner
   or build tool runs the project's own code with your rights.
 

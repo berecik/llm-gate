@@ -13,6 +13,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from llm_gate.agent import plainfile
 from llm_gate.agent.gitrun import run_git
 from llm_gate.agent.workspace import Diff, git, snapshot, tree_diff
 
@@ -84,7 +85,9 @@ def ignore_files(root: Path, names: Iterable[str]) -> None:
             lines += f"/{path}\n!/{path}/\n"
     if lines:
         p = root / ".gitignore"
-        text = p.read_text(encoding="utf-8") if p.is_file() else ""
+        if p.is_symlink():
+            raise OSError(f"{p} is a link: llm-gate does not write through it")
+        text = plainfile.read_text(root, p.name) if p.exists() else ""
         p.write_text(text + ("\n" if text and text[-1] != "\n" else "") + lines, encoding="utf-8")
 
 

@@ -19,6 +19,7 @@ from test_new_project import (
     FIXTURES,
     README,
     REPAIR,
+    by_rules,
     by_stage,
     cli,
     files,
@@ -85,7 +86,10 @@ def run(
     spec = replace(spec_of("cli-tool"), privacy=kw.pop("privacy", "private"))
     limits = {k: kw.pop(k) for k in ("repair_max_tests", "accept_repairs") if k in kw}
     cfg = NewConfig(repair_tests=mode, setup=SetupConfig(sandbox=False), **limits)
+    rules = kw.pop("commands", "") == "rules"
     with FakeModel(pick) as fake:
+        if rules:  # without the sandbox that a new project has by default
+            kw["worker"] = by_rules(fake, tmp_path)
         r = generator(fake, tmp_path, spec, cfg=cfg, **kw).run().data
         asked = [str(b["messages"][-1]["content"]) for b in fake.bodies]
     return r, tmp_path / "work" / "p", asked
@@ -255,7 +259,8 @@ def test_the_judge_may_write_nothing_but_the_failing_tests(tmp_path: Path) -> No
 
 
 def test_a_file_no_failing_test_uses_cannot_change(tmp_path: Path) -> None:
-    """Written by a command, which the refusal of a write does not see."""
+    """Written by a command, which the refusal of a write does not see. In a sandbox the file
+    is read-only, so this is about `rules`."""
     other = "acceptance/other.py"
     # Only once the judge has corrected the test, so no earlier stage sees it.
     late = f"\tgrep -q 'No Such' {TEST} || echo '# more' >> {other}\n"
@@ -264,7 +269,7 @@ def test_a_file_no_failing_test_uses_cannot_change(tmp_path: Path) -> None:
         ("write", {"path": TEST, "content": CLI_ACCEPTANCE}), ("bash", {"command": "make smoke"})
     )
     more = {other: "X = 1\n", "Makefile": make}
-    r, root, _ = run(tmp_path, "local", (first, WHY), more=more)
+    r, root, _ = run(tmp_path, "local", (first, WHY), more=more, commands="rules")
     assert f"files that no failing test uses: {other}" in r["error"], r["error"]
     assert (root / other).read_text() == "X = 1\n"
 

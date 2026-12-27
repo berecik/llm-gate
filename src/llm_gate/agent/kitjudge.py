@@ -15,6 +15,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from llm_gate.agent import plainfile
 from llm_gate.agent.cascade import served_models
 from llm_gate.agent.checks import _MAKE_TARGET, Check
 from llm_gate.agent.generate import (
@@ -174,7 +175,7 @@ class KitJudge(Generator):
         for n, part in enumerate(parts):
             left = ", ".join(p.name for p in parts[n:])
             problem = ""
-            if (self.root / part.file).is_file():
+            if plainfile.is_file(self.root, part.file):
                 problem = self.test_problem(part)
                 if not problem:
                     self.say(f"      judge: {part.name} … test is there, {self.fails(part)}")
@@ -186,7 +187,7 @@ class KitJudge(Generator):
         condition."""
         out = []
         for part in self.all_parts():
-            if part.live or (self.root / part.file).is_file():
+            if part.live or plainfile.is_file(self.root, part.file):
                 continue
             why = self.dropped.get(part.file) or f"{part.file} is not there"
             if found := tests_naming(self.root, self.spec, part.feature.id):
@@ -218,7 +219,7 @@ class KitJudge(Generator):
         specification of the feature and the file, has no tools, and works in an empty
         folder. ``None`` = there is no usable answer, which is a notice and stops nothing."""
         c = self.cascade_cfg
-        test = (self.root / part.file).read_text(encoding="utf-8", errors="replace")
+        test = plainfile.text(self.root, part.file)
         spec = self.review_spec(part)
         row: dict[str, Any] = {"file": part.file, "model": "", "found": [], "error": ""}
         stage.reviews.append(row)
@@ -280,9 +281,8 @@ class KitJudge(Generator):
         out = [chr(10).join(self.rows_of(part)), self.asked_of(part.feature)]
         out.append(f"A test reaches the module so: {kit.start}. {kit.notes}")
         for c in self.spec.contracts:
-            p = self.root / c.path
-            if p.is_file() and not p.is_symlink():
-                text = p.read_text(encoding="utf-8", errors="replace")[:_CONTRACT_CHARS]
+            if plainfile.is_file(self.root, c.path):
+                text = plainfile.text(self.root, c.path)[:_CONTRACT_CHARS]
                 out.append(f"The interface of {c.provider}, {c.path}:\n{text}")
         return "\n\n".join(out)
 
@@ -297,14 +297,16 @@ class KitJudge(Generator):
             return
         self.say(f"      judge: {part.name} … goes back: {in_short(found.lines()[0])}")
         p = self.root / part.file
-        before, red_by = p.read_bytes(), self.red_by[part.file]
+        before, red_by = plainfile.read_bytes(self.root, part.file), self.red_by[part.file]
         spent = time.monotonic()
         why = self.mended(part, stage, found)
         deadline += time.monotonic() - spent  # the writer's time is not the reviewer's
         if why:
+            if p.is_symlink():  # nothing is written through a link
+                p.unlink()
             p.write_bytes(before)
             self.red_by[part.file] = red_by
-        elif p.read_bytes() != before:
+        elif plainfile.read_bytes(self.root, part.file) != before:
             found = self.review(part, stage, deadline)
             if not found:
                 return
@@ -326,8 +328,7 @@ class KitJudge(Generator):
             "contradicts itself, and keep every other assertion as it is. Where the reviewer is "
             "wrong, change nothing."
         )
-        p = self.root / part.file
-        had = assertions(p.read_text(encoding="utf-8", errors="replace"))
+        had = assertions(plainfile.text(self.root, part.file))
         try:
             res = self.cascade(
                 self.test_job(part, problem),
@@ -343,7 +344,7 @@ class KitJudge(Generator):
             return str(exc)
         if why := self.test_problem(part):
             return why
-        lost = had - assertions(p.read_text(encoding="utf-8", errors="replace"))
+        lost = had - assertions(plainfile.text(self.root, part.file))
         if lost > found.may_go:
             return f"it lost {lost} assertions, and {found.may_go} were in question"
         return ""
@@ -432,10 +433,9 @@ class KitJudge(Generator):
     def test_problem(self, part: TestPart) -> str:
         """Why the file of ``part`` is no good; ``""`` = it keeps the limits, runs and
         fails now."""
-        p = self.root / part.file
-        if p.is_symlink() or not p.is_file():
+        if not plainfile.is_file(self.root, part.file):
             return f"{part.file} was not written"
-        text = p.read_text(encoding="utf-8", errors="replace")
+        text = plainfile.text(self.root, part.file)
         found = self.limits_broken(part.file, text, part.feature.id)
         if not found and unnamed_features(replace(self.spec, features=[part.feature]), text):
             found = [
@@ -467,7 +467,7 @@ class KitJudge(Generator):
         """By the module's own type checker, where the makefile has a target for that."""
         kit, place = self.kit_of(part.file), self.place_of(part.file)
         target = kit.types if kit else ""
-        text = (self.root / place.makefile).read_text(encoding="utf-8", errors="replace")
+        text = plainfile.text(self.root, place.makefile)
         if not target or target not in _MAKE_TARGET.findall(text):
             return []
         (r,) = self.checks([Check(target, f"{place.make} {target}", _ONE_TEST_S)])
@@ -497,10 +497,10 @@ class KitJudge(Generator):
         self.dropped[name] = problem = self.clean(problem)
         p = self.root / name
         where = ""
-        if p.is_file() and not p.is_symlink():
+        if plainfile.is_file(self.root, name):
             kept = state_file(self.root).with_name("dropped") / p.name
             kept.parent.mkdir(parents=True, exist_ok=True)
-            kept.write_bytes(p.read_bytes())
+            kept.write_bytes(plainfile.read_bytes(self.root, name))
             where = f" (kept as {kept})"
         p.unlink(missing_ok=True)
         self.notices.append(f"dropped{where}: {_end_of(problem[:1000])}")
@@ -513,7 +513,7 @@ class KitJudge(Generator):
         assert kit is not None
         rows = self.rows_of(part)
         others = [p.file for p in self.all_parts() if p != part and self.kit_of(p.file) is kit]
-        there = [n for n in others if (self.root / n).is_file()]
+        there = [n for n in others if plainfile.is_file(self.root, n)]
         if there:
             rows.append(
                 f"- tests of other features are there ({', '.join(there)}): name commands, options "
