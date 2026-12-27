@@ -799,17 +799,17 @@ def leftovers(names: list[str]) -> list[str]:
 
 # -- did a formatter only format? ------------------------------------------------------------
 
-_ONE_LINE = r""""(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'"""
+_QUOTED = r""""(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'"""
 _JS_STRINGS = (
     # A regular expression, where one can begin, then the strings.
     r"(?:^|(?<=[(,=:\[!&|?{;>])|(?<=\breturn))[ \t]*/(?![/*])"
     r"(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\[\n])+/\w*"
-    rf"|{_ONE_LINE}|`(?:\\.|[^`\\])*`"
+    rf"|{_QUOTED}|`(?:\\.|[^`\\])*`"
 )
 #: Languages whose tokens are compared, with their strings. In any other (shell, CSS,
 #: Markdown, …) a space between two words may mean something: see :func:`_meaning`.
 _STRINGS = {
-    ".go": rf"{_ONE_LINE}|`[^`]*`",
+    ".go": rf"{_QUOTED}|`[^`]*`",
     ".rs": r"""b?r(#*)".*?"\1|"(?:\\.|[^"\\])*"|'(?:\\[^'\n]+|\\'|[^'\\\n])'""",
     **dict.fromkeys((".js", ".mjs", ".cjs", ".ts", ".mts", ".cts"), _JS_STRINGS),
 }

@@ -289,3 +289,12 @@ def test_kept_work_of_two_tasks_has_two_names(tmp_path: Path) -> None:
             assert f"+<{i}>" in told and told.count("+<") == 1
         for i in ("finished", "_finished"):
             assert gen.with_kept(Task(i, "t", "J"), stage).instruction == "J"
+
+
+def test_the_sentence_about_commands_ends_what_agents_are_told() -> None:
+    """A second constant of the same name once put a pattern where this sentence belongs."""
+    from llm_gate.agent.generate import installed
+
+    told = installed(["make check"])
+    assert told.endswith("`| head` and `| tail` are.")
+    assert "(?:" not in told
