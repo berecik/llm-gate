@@ -117,6 +117,9 @@ yes means what the asker thinks it means.
   read there is no call (delete `cloud-calls.json` to begin again). A Claude level without a
   `purpose` of its own is booked under `code`, which always has a daily cap (`llm.yaml
   budget.daily_caps`), and not under the money for conversation.
+* **The sender's process words the notice.** A program that calls `notify` itself (the command
+  line too) needs the same configuration and mesh as the gateway: where it cannot build
+  `interpreter.model`, the notice goes out as written, with `unknown backend` in the log.
 * Priority, repeats, the hourly limit and quiet hours are decided on the text as it came, before a
   model is asked. A notice that is held is rewritten when it is taken, not in the morning.
 * The history has the text as it came, what was `said` when that is different, and `interpreted`:
