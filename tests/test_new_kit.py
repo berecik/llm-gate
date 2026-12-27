@@ -23,6 +23,7 @@ from test_new_project import script as old_script
 from test_node_kit import package, tool
 
 from llm_gate.agent import setup_run as sr
+from llm_gate.agent import startcheck
 from llm_gate.agent.cascade import CascadeConfig, LocalWorker
 from llm_gate.agent.checks import CheckResult
 from llm_gate.agent.docsclaims import false_claims
@@ -152,9 +153,15 @@ def test_{fid}_answers(service):
 
 
 T2, T3 = http_test("f2", "GET", 200), http_test("f3", "POST", 201)
-RUN = files(**{"project.mk": ".PHONY: run\nrun:\n\techo run\n"})
+RUN = files(**{"project.mk": ".PHONY: run\nrun:\n\techo run; sleep 60\n"})
 CONTRACT = "openapi: 3.1.0\npaths: {/notes: {}}\n"
 README = files(**{n: "# x\n\nRun `make check`, `make run`.\n" for n in ("README.md", "AGENTS.md")})
+
+
+@pytest.fixture(autouse=True)
+def _short(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A good start is watched to the end each time that the checks run."""
+    monkeypatch.setattr(startcheck, "WAIT_S", 0.5)
 
 
 def server(*known: str) -> str:
@@ -492,7 +499,8 @@ def test_what_is_done_is_kept_when_another_feature_fails(tmp_path: Path) -> None
             "error"
         ]
         done = [p.split()[0] for p in pieces(root)]
-        assert done == ["f2", "f3", "kit.requests.api", "project.mk"]
+        assert done == ["f2", "f3", "kit.requests.api"]
+        assert "the piece project.mk was not started: needs f1" in r["error"]
         assert stages_done(root)[-1] == "judge" and git(root, "status", "--porcelain") == ""
         fake.bodies.clear()
         fake.script = rules(*JUDGE, *BUILD, DOCS)
@@ -553,11 +561,11 @@ def test_what_needs_a_red_piece_is_skipped_and_the_rest_is_built(
             f"the piece f2 is not done (levels tried: 1, {'1b' if local else '2'})",
             f"ONLY={F2}`",
             "the piece f3 was not started: needs f2",
-            "built and committed: project.mk",
+            "the piece project.mk was not started: needs f2, f3",
             "--resume goes on with f2",
         ):
             assert said in r["error"], r["error"]
-        assert [p.split()[0] for p in pieces(root)] == ["project.mk"]
+        assert [p.split()[0] for p in pieces(root)] == []
         assert git(root, "status", "--porcelain") == "" and by_stage(r)["build"] == "failed"
         # Claude is reached as the cascade always did, and never with --local-only.
         assert bool(paid["2"][0].calls) != local and not (local and paid["3"][0].calls)
@@ -566,7 +574,7 @@ def test_what_needs_a_red_piece_is_skipped_and_the_rest_is_built(
         r = generator(fake, tmp_path, spec, **kw, approved=[]).run().data
         again = asked(fake)
     assert r["error"] == "" and again[0].startswith(feature("f2")), r
-    assert not [t for t in again if "project.mk" in t]
+    assert len([t for t in again if "project.mk" in t]) == 1
 
 
 def test_an_interrupt_keeps_the_pieces_before_it(

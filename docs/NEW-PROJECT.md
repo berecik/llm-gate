@@ -198,9 +198,18 @@ notice says so. If you want the templates, stop the run before the judge is done
 Every other target (`make run`, `make stop`) is the builders' work: they write `project.mk`, and the root `Makefile` hands on to it
 every target that it does not have. It is started as a `make` of its own, so nothing in it can change what `check` means. For
 each target that the specification names llm-gate looks for a line in `project.mk` that begins with its name
-(`run:`), in the build and in `accept`. It reads the file and runs nothing: `make -n` would run some of it. A target in an included
+(`run:`), in the build and in `accept`. For that it reads the file and runs nothing: `make -n` would run some of it. A target in an included
 file is not seen. A name counts in code marks (`` `make run` ``) and in quotes; without marks only the usual ones do (run, test, stop, build,
-dev, start, install, lint, format, clean, check). Best use code marks. That a target *works* nobody has tried: start the project yourself.
+dev, start, install, lint, format, clean, check). Best use code marks.
+
+**The start is tried once.** When the specification names `make run`, `start`, `serve` or `dev`, the task that writes `project.mk` has
+one more check, `python3 acceptance/_start.py run`. llm-gate writes that script with the judge, and no agent can change it. It runs the target from
+the root, with `PORT` set to a free port and without input, for five seconds, and then stops it with all it started. The check is red when the target ends with an error (a path that
+is wrong after a `cd`), and when it ends well and leaves nothing running. In a project without a service over HTTP or a page
+the target may end well. When the output says that a port is in use, other than the one it was given, the check passes with a notice in
+its output: another program on the machine has it. `--resume` tries the start again. The check shows that the start does not fail at once, in a copy where the packages are
+installed already. It does not show that the project answers, nor that each of several programs behind one target runs, and
+`accept` does not repeat it. That the other targets *work* nobody has tried.
 
 **One task for each feature**, as in §9: the same limits, the same proof that the test fails as it should, the same second
 look, and `--resume` keeps the files that are good. How a test reaches the service depends on what it is:

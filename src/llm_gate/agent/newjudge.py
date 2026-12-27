@@ -62,6 +62,7 @@ from llm_gate.agent.kitjudge import _ONE_TEST_S, KitJudge, TestPart, in_short
 from llm_gate.agent.ladder import Task, in_order
 from llm_gate.agent.spec import Contract, Feature, ProjectSpec, Service, decided, needs_all
 from llm_gate.agent.specwords import for_a_test, make_names
+from llm_gate.agent.startcheck import START_FILE, STARTS, script, start_check
 from llm_gate.agent.testguard import wrong_tests
 from llm_gate.agent.topics import kind_of
 from llm_gate.agent.webtext import one_line
@@ -439,6 +440,8 @@ class NewGenerator(KitJudge):
             if new:
                 self.try_scripts(kit, place)
         self.write_root()
+        if self.by_feature() and any(t in STARTS for t in wanted_targets(self.spec)):
+            self.write_missing({START_FILE: script()})
         self.tell_services()
         self.provide_contracts(stage)
         self.write_fixed()
@@ -728,16 +731,26 @@ cannot change them.
         if self.by_model:
             p = self.place_for(self.by_model.id)
             more = [f"bash:{x}" for x in (*(c.command for c in p.all()), p.format)]
-            return replace(worker, allow=(*worker.allow, *more))
-        return worker
+        else:
+            more = [f"bash:{c.command}" for c in self.start_checks()]
+        return replace(worker, allow=(*worker.allow, *more))
 
     def targets_checks(self) -> list[Check]:
-        """Are the targets there that the specification names? The file is read. `make`, also
-        with ``-n``, would run what is in it."""
-        return [
+        """Are the targets there that the specification names? For that the file is read: `make`,
+        also with ``-n``, would run what is in it. The one that starts the project is started."""
+        rows = [
             Check(f"target {t}", f"grep -nE '{_RULE.format(t)}' {PROJECT_MK}", 60)
             for t in wanted_targets(self.spec)
         ]
+        return [*rows, *self.start_checks()]
+
+    def start_checks(self) -> list[Check]:
+        """None where a model wrote a part of the judge, or where it is from before the script."""
+        if not plainfile.is_file(self.root, START_FILE) or not self.by_feature():
+            return []
+        stays = any(role_of(s) in ("http", "page") for s in self.spec.services)
+        wanted = [t for t in wanted_targets(self.spec) if t in STARTS]
+        return [start_check(t, may_end=not stays) for t in wanted]
 
     def targets_missing(self) -> str:
         wanted = wanted_targets(self.spec)
@@ -796,7 +809,9 @@ cannot change them.
     def tasks_left(self) -> list[Task]:
         """What is not built yet: nothing is, when all tests are green and no target is
         missing."""
-        return self.tasks_for(self.red_parts(), self.red_fixed(), bool(self.targets_missing()))
+        # A builder of a feature may have written the targets, and nobody has started them.
+        targets = self.targets_missing() or not all(r.ok for r in self.checks(self.start_checks()))
+        return self.tasks_for(self.red_parts(), self.red_fixed(), bool(targets))
 
     def by_feature(self) -> bool:
         """Has every feature a test file of its own that can be run alone?"""
@@ -841,6 +856,8 @@ cannot change them.
                     id=PROJECT_MK,
                     title="how the project is run",
                     instruction=self.targets_job(),
+                    # What is not built does not start, and that is no fault of the target.
+                    depends_on=[p.feature.id for p in red] if self.start_checks() else [],
                     checks=self.targets_checks(),
                 )
             )
@@ -905,13 +922,23 @@ when it is green already, change nothing and say so.
     def targets_job(self) -> str:
         names = ", ".join(f"`make {t}`" for t in wanted_targets(self.spec))
         said = [x for x in _texts(self.spec).splitlines() if make_names(x)]
+        tried = "Only the names are looked up in the file. Nobody runs the targets, so read what they start."
+        if starts := self.start_checks():
+            tried = f"""\
+The names are looked up in the file, and what starts the project is really started: \
+{", ".join(f"`{c.command}`" for c in starts)} runs `make` from the root of a fresh copy of the project for a few \
+seconds, with PORT set to a free port. It must not end with an error{"" if "--may-end" in starts[0].command else ", nor end at once"}. Run that yourself.
+- Each line of a recipe starts at the root of the project, and after a `cd` every path counts from \
+the new folder: `cd api && .venv/bin/python …`, not `cd api && api/.venv/bin/python …`.
+- The packages are installed there and there may be no network: install only what is missing.
+- You cannot try the other targets, so read what they start."""
         return f"""\
 Write the file {PROJECT_MK} at the root of this new project with the targets behind {names}, all \
 .PHONY, each in a line of its own that begins with its name (`run:`), and what they need. The features are built. What the specification \
 says about them:
 {chr(10).join(f"- {x}" for x in said)}
 
-- Only the names are looked up in the file. You cannot run the targets, so read what they start.
+- {tried}
 - A target that runs tests calls `$(MAKE) check acceptance`.
 - The root Makefile and everything in acceptance/ are given: do not change them.
 
