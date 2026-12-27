@@ -30,6 +30,38 @@ os.environ["XDG_DATA_HOME"] = str(_SCRATCH / "data")
 os.environ["XDG_RUNTIME_DIR"] = str(_SCRATCH / "xdg-run")
 
 
+# What `pytest -m quick` runs: the doors, privacy, the spend ledger, permissions and owner
+# notices with the seam for a voice program. The whole suite stays this project's own gate.
+QUICK = frozenset(
+    {
+        "test_agent_permissions.py",
+        "test_agent_secret_reads.py",
+        "test_allowance.py",
+        "test_clients.py",
+        "test_cloud_budget.py",
+        "test_config.py",
+        "test_dataset_privacy.py",
+        "test_gateway_anthropic.py",
+        "test_gateway_code.py",
+        "test_i18n_catalog.py",
+        "test_knowledge_scope.py",
+        "test_misuse.py",
+        "test_model_router.py",
+        "test_owner_forms.py",
+        "test_owner_notify.py",
+        "test_owner_voice.py",
+        "test_peers.py",
+        "test_private_weights.py",
+    }
+)
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    for item in items:
+        if item.path.name in QUICK:
+            item.add_marker(pytest.mark.quick)
+
+
 @pytest.fixture(autouse=True)
 def _reset_i18n_cache() -> Iterator[None]:
     from llm_gate import i18n

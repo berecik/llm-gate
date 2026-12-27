@@ -49,6 +49,9 @@ llm_gate = ["defaults/*.yaml", "defaults/recipes/*.md", "defaults/systemd/*", "e
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+markers = [
+  "quick: the doors, privacy, the spend ledger, permissions and owner notices (tests/conftest.py); a few minutes, for a caller's own gate (`pytest -m quick`)",
+]
 
 [tool.ruff]
 line-length = 100
