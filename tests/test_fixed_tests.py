@@ -468,3 +468,21 @@ def test_a_service_that_uses_another_may_say_that_it_cannot_reach_it() -> None:
     ops = from_lines(["GET /weather answers 200"])
     (group,) = request_groups(ops, (502, 503))
     assert group["rows"][0]["may"] == [502, 503]
+
+
+@pytest.mark.parametrize(
+    ("schema", "want"),
+    [
+        ({"type": "string", "pattern": "^#[0-9a-fA-F]{6}$"}, "#336699"),
+        ({"type": "string", "pattern": "^[a-z]+$"}, "text"),  # the plain sample fits
+        ({"type": "string", "pattern": "^[A-Z]{3}$", "maxLength": 3}, "ABC"),
+        ({"type": "string", "pattern": "^\\d+$", "minLength": 2}, "336699"),
+        ({"type": "string", "pattern": "^zzz[", "maxLength": 9}, "text"),  # no pattern at all
+        ({"type": "string", "pattern": "^qqqq$"}, "text"),  # none fits: the service decides
+        ({"type": "string", "pattern": 7}, "text"),
+    ],
+)
+def test_a_sample_text_fits_the_pattern_of_its_field(schema: dict[str, Any], want: str) -> None:
+    from llm_gate.agent.fixedtests import _Contract
+
+    assert _Contract({}).sample(schema) == want

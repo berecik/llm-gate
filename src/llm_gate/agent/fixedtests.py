@@ -79,6 +79,32 @@ class Operation:
 # -- what a contract says --------------------------------------------------------------------
 
 
+# Texts of the usual shapes, for a field whose ``pattern`` the plain sample does not fit.
+_SHAPES = (
+    "#336699", "336699", "abc", "ABC", "a", "A", "1", "12345", "ab12", "A1", "abc-def",
+    "abc_def", "Abc Def", "2030-01", "12:30", "en", "EUR", "00-001", "+48123456789",
+    "a@example.org", "example.org", "/a", "1.0.0",
+)  # fmt: skip
+
+
+def _fitting(s: Mapping[str, Any], text: str) -> str:
+    """``text``, or a text of a usual shape when the field's pattern refuses it. A pattern
+    that none of them fits keeps ``text``: the service then says what it thinks of it."""
+    pattern = s.get("pattern")
+    if not isinstance(pattern, str) or not 0 < len(pattern) <= 200:
+        return text
+    least, most = s.get("minLength"), s.get("maxLength")
+    try:
+        for t in (text, *_SHAPES):
+            if isinstance(least, int) and len(t) < least or isinstance(most, int) and len(t) > most:
+                continue
+            if re.search(pattern, t):
+                return t
+    except (re.error, RecursionError):
+        pass
+    return text
+
+
 class _Contract:
     """An OpenAPI document that a model wrote: anything may be missing or of another type."""
 
@@ -166,7 +192,7 @@ class _Contract:
         text = "text" * (1 + (least // 4 if isinstance(least, int) and least < 1000 else 0))
         most = s.get("maxLength")
         text = text[:most] if isinstance(most, int) and most > 0 else text
-        return forms.get(str(s.get("format")), text)
+        return _fitting(s, forms.get(str(s.get("format")), text))
 
     def fields(self, s: Mapping[str, Any]) -> dict[str, Any]:
         found = s.get("properties")
