@@ -984,6 +984,12 @@ def findings(res: Mapping[str, Any], hint: str = "") -> str:
 # -- the generator ---------------------------------------------------------------------------
 
 
+def named_test(line: str) -> tuple[str, str]:
+    """The file and the test of a line of :func:`.testguard.wrong_tests`."""
+    file, _, name = line.partition(" — ")[0].partition("::")
+    return file, name.rpartition("::")[2].rpartition(" > ")[2]
+
+
 def highest_level(used: Iterable[str]) -> str:
     return max((x for x in used if x in LEVELS), key=LEVELS.index, default="")
 
@@ -1489,9 +1495,10 @@ class Generator:
         red: bool = False,
         tasks: list[Task] | None = None,
         limit_s: float = math.inf,
+        gives_up: Callable[[str], str] | None = None,
     ) -> dict[str, Any]:
         """``red``: the checks fail now, and making them pass is the job. ``tasks``: the split,
-        so that no planner is asked. ``limit_s``: its time."""
+        so that no planner is asked. ``limit_s``: its time. ``gives_up``: as in Cascade."""
         if not discover(self.root)[0]:
             raise StageError("the project has no checks, so nothing could judge the work")
         c = self.ladder_cfg
@@ -1520,7 +1527,7 @@ class Generator:
                 fix_baseline=red,
                 climb_unchanged=red,
                 tidy=tidy,
-                gives_up=self.gives_up if red else None,
+                gives_up=self.gives_up if red else gives_up,
                 must=[] if red or tasks is not None else self.must_change(),
             )
             .run(job)
@@ -2125,8 +2132,7 @@ class Generator:
             return set()
         out = set()
         for line in self.claims:
-            file, _, name = line.partition(" — ")[0].partition("::")
-            name = name.rpartition("::")[2].rpartition(" > ")[2]
+            file, name = named_test(line)
             out.add((Path(file).name, name))
         return out - {(Path(f).name, t) for f, t in self.judged}
 
@@ -2146,7 +2152,8 @@ class Generator:
                 self.notices.append(note + _end_of(why))
         return why
 
-    def settled(self, stage: Stage, said: set[tuple[str, str]] | None, built: bool) -> str:
+    def no_judge(self) -> str:
+        """Why nobody may judge a test now; ``""`` = somebody may."""
         mode = self.cfg.repair_tests
         if mode == "supervised" and not self.cloud():
             kept = "--local-only" if self.local_only else f"the class {self.privacy[0]}"
@@ -2155,8 +2162,13 @@ class Generator:
             return "new.repair_tests is `supervised`, and new.max_supervisor_calls is reached"
         if self.remaining() <= 0:
             return "no time is left"
+        return ""
+
+    def settled(self, stage: Stage, said: set[tuple[str, str]] | None, built: bool) -> str:
+        if why := self.no_judge():
+            return why
         try:
-            return self.disputed(stage, mode, said, built)
+            return self.disputed(stage, self.cfg.repair_tests, said, built)
         except (
             *(SetupError, WorkspaceError, ChecksError),
             *(OSError, ValueError, subprocess.SubprocessError),

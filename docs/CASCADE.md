@@ -121,8 +121,8 @@ The result says how the chain ended: `chain_end = {level, reason, cut}`, with
 `rounds`, `time`, `local` (no local model answered), `gate` (the gate itself was
 away and did not come back), `slot` (the GPU slot was
 given back to a person and not free again in time; Claude is not asked instead),
-`interrupted`, `local_only` or `not_open` (`llm-gate add` only: a worker says that the cause is in a
-file that is closed, [NEW-PROJECT.md](NEW-PROJECT.md) §9). A cascade without checks whose worker never finished says so
+`interrupted`, `local_only` or `not_open` (a worker says that the cause is in a file that is closed to it:
+in `llm-gate add`, [NEW-PROJECT.md](NEW-PROJECT.md) §9, and in `llm-gate new` the acceptance test of a piece, §4). A cascade without checks whose worker never finished says so
 in `chain_end.reason` and `error` (*the worker did not finish in 2 round(s): steps ran
 out*, or *time ran out*); its `stop_reason` is the same as with checks.
 

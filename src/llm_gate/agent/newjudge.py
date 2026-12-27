@@ -43,6 +43,7 @@ from llm_gate.agent.generate import (
     contract_problems,
     count_tests,
     highest_level,
+    named_test,
     read_state,
     unnamed_features,
     write_state,
@@ -61,6 +62,7 @@ from llm_gate.agent.kitjudge import _ONE_TEST_S, KitJudge, TestPart, in_short
 from llm_gate.agent.ladder import Task, in_order
 from llm_gate.agent.spec import Contract, Feature, ProjectSpec, Service, decided, needs_all
 from llm_gate.agent.specwords import for_a_test, make_names
+from llm_gate.agent.testguard import wrong_tests
 from llm_gate.agent.topics import kind_of
 from llm_gate.agent.webtext import one_line
 from llm_gate.agent.workspace import _GIT_ID, git
@@ -262,6 +264,7 @@ class NewGenerator(KitJudge):
     def __post_init__(self) -> None:
         super().__post_init__()
         self.by_model: Service | None = None  # the service whose judge a model writes just now
+        self.repaired: set[str] = set()  # the pieces whose test was held against the specification
 
     # -- what is there, once the setup has run -------------------------------------------
     @cached_property
@@ -961,7 +964,9 @@ says about them:
 
     def build_piece(self, t: Task, built: list[Task], stage: Stage) -> tuple[dict[str, Any], str]:
         """The ladder of one piece, and why it is red; ``""`` = it is done. A red one is built
-        again from the state before it, by the next higher level that a task can start at."""
+        again from the state before it, by the next higher level that a task can start at.
+        When its builder calls its own test wrong and that may be judged, the try ends there and
+        the test is judged first, once: a corrected one gets the same try again."""
         job = (
             f"One piece of the build of the new project {self.spec.name}, and no other: "
             f"{t.title}. The other pieces are built on their own."
@@ -971,8 +976,15 @@ says about them:
         piece = replace(t, depends_on=[], checks=checks)
         levels: list[str] = []
         kept: list[str] = []
+
+        def gives_up(final: str) -> str:
+            wrong = self.own_claims(t, wrong_tests(final))
+            return f"the worker calls the test of {t.id} wrong" if wrong else ""
+
         while True:
-            res = self.ladder(job, stage, tasks=[piece])
+            judge = self.cfg.repair_tests != "off" and t.id not in self.repaired
+            ends = gives_up if judge and not self.no_judge() else None
+            res = self.ladder(job, stage, tasks=[piece], gives_up=ends)
             # Who built it: a review of the whole change is no try at a higher level.
             level = highest_level(x for o in res["tasks"] for x in o["by_level"])
             levels.append(level or "none")
@@ -984,8 +996,24 @@ says about them:
                 self.keep_diff(res, stage)
             files = [self.kept_file(stage, x, res) for x in ("", *(o["id"] for o in res["tasks"]))]
             kept += [str(f) for f in files if f.is_file()]
-            higher = self.level_above(level, res)
-            if not higher or piece.start_level:
+            lines = self.clean([x for o in res["tasks"] for x in o["wrong_tests"]])
+            wrong = self.own_claims(t, lines)
+            if wrong and judge:
+                self.repaired.add(t.id)
+                if self.test_corrected(t, wrong, stage):
+                    self.say(
+                        f"      build: the test of {t.id} was corrected, {t.id} is built again"
+                    )
+                    levels.pop()  # the test was red, not the level
+                    continue
+            higher = "" if piece.start_level else self.level_above(level, res)
+            cut = (res["chain_end"] or {}).get("cut") or {}
+            if not higher and wrong and cut.get("kind") == "not_open" and self.remaining() > 0:
+                # Only the claim ended this try, and it was not upheld. The level has rounds left.
+                self.say(f"      build: the test of {t.id} stays, {t.id} goes on at level {level}")
+                levels.pop()
+                continue
+            if not higher:
                 break
             self.say(f"      build: {t.id} is red at level {level}, built again at level {higher}")
             piece = replace(piece, start_level=higher)
@@ -996,9 +1024,35 @@ says about them:
                 f"the piece {t.id} is not done (levels tried: {', '.join(levels)}): "
                 + str(res["error"] or res["stop_reason"]),
                 f"its test: {'; '.join(f'`{c.command}`' for c in t.checks)}",
+                *(
+                    f"its builder calls this test wrong ({x}). new.repair_tests is `off`; with "
+                    "--repair-tests local (or supervised) a judge looks at the test"
+                    for x in lines
+                    if self.cfg.repair_tests == "off" and self.own_claims(t, [x])
+                ),
                 f"its work, not applied: {', '.join(kept)}" if kept else "it left no change",
             ]
         )
+
+    def own_claims(self, t: Task, lines: Iterable[str]) -> set[tuple[str, str]]:
+        """The tests in the file of this piece that ``WRONG TEST`` lines name and nobody judged
+        yet, as :meth:`called_wrong` has them. Not those of another piece."""
+        own = [f"/{c.command.partition(' ONLY=')[2]}" for c in t.checks if " ONLY=" in c.command]
+        out = {
+            (PurePosixPath(file).name, name)
+            for file, name in map(named_test, lines)
+            if any(x.endswith(f"/{file.lstrip('./')}") for x in own)
+        }
+        return out - {(PurePosixPath(f).name, name) for f, name in self.judged}
+
+    def test_corrected(self, t: Task, wrong: set[tuple[str, str]], stage: Stage) -> bool:
+        """The existing dispute, about the test of this piece alone."""
+        (r,) = self.checks(t.checks[:1])
+        self.red = r.output
+        before = stage.status, stage.detail
+        why = self.dispute(stage, wrong, built=False)
+        stage.status, stage.detail = before  # `accept` says who corrected a test
+        return not why
 
     def level_above(self, level: str, res: Mapping[str, Any]) -> str:
         """Where a task that ended red at ``level`` can start again. A task can start on the

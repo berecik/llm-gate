@@ -617,6 +617,107 @@ def test_every_piece_has_its_own_review(tmp_path: Path, missing: bool) -> None:
     assert g.not_reviewed() == (["f2"] if missing else [])
 
 
+# -- a piece whose builder calls a test wrong ---------------------------------------------------
+
+F4 = "acceptance/api/test_f4.py"
+DELETE = "    def do_DELETE(self):\n        self.answer(204)\n\n    def do_GET"
+CLAIM = f"WRONG TEST: {F3}::test_f3_answers — the specification says 201"
+
+
+def claimed(
+    tmp_path: Path, mode: str, judge: Reply, by: str = "f3", claim: str = CLAIM, deep: bool = True
+) -> tuple[dict[str, Any], list[str], list[str]]:
+    """f2, f3 and f4, each behind the one before it. The test of f3 is wrong, and the builder
+    of ``by`` says ``claim``. The result, what was said and the first line of every task."""
+    f4 = {"id": "f4", "text": "x", "acceptance": ["DELETE /notes answers 204"], "needs": ["f3"]}
+    all_three = server("GET", "POST").replace("    def do_GET", DELETE)
+    script = rules(
+        (one(F3), files(**{F3: http_test("f3", "POST", 299)})),
+        *JUDGE[2:],
+        (one(F4), files(**{F4: http_test("f4", "DELETE", 204)})),
+        ("You are the judge, not the builder", judge),
+        *BUILD,
+        (feature("f4"), files(**{"api/api/__main__.py": all_three})),
+        DOCS,
+    )
+
+    def pick(body: dict[str, Any], n: int) -> Reply:
+        reply: Reply = script(body, n)
+        mine = feature(by) in str(body["messages"][1]["content"])
+        return text(claim) if mine and reply.text == "Done." else reply
+
+    said: list[str] = []
+    cfg = NewConfig(judge_review=False, repair_tests=mode, setup=sr.SetupConfig(sandbox=False))
+    spec = api_only(features=[*SPEC["features"][1:], f4])
+    with FakeModel(pick) as fake:
+        g = generator(fake, tmp_path, spec, cfg=cfg, say=said.append)
+        if deep:
+            two_levels(g)
+        g.cascade_cfg = replace(g.cascade_cfg, escalate_after=2)
+        return g.run().data, said, asked(fake)
+
+
+def tries(r: dict[str, Any], fid: str) -> list[tuple[str, int]]:
+    """The highest level and the rounds of every try at a piece."""
+    return [(t["highest_level"], t["rounds"]) for t in r["stages"][3]["tasks"] if t["id"] == fid]
+
+
+def judged(first: list[str]) -> int:
+    return sum(x.startswith("The features of this new project are not built yet") for x in first)
+
+
+def test_a_test_called_wrong_is_corrected_before_the_next_piece(tmp_path: Path) -> None:
+    r, said, first = claimed(tmp_path, "local", files(**{F3: T3}))
+    root = tmp_path / "work/p"
+    assert r["error"] == "" and judged(first) == 1, r["error"]
+    # The claim ends the first try after its first round, and the second is no higher one.
+    assert tries(r, "f3") == [("1", 1), ("1", 1)]
+    assert "      build: the test of f3 was corrected, f3 is built again" in said
+    assert not [x for x in said if "built again at level" in x or "not started" in x]
+    done = [p.split()[0] for p in pieces(root)]
+    assert done == ["f2", "f3", "f4", "kit.requests.api", "project.mk"]
+    subjects = git(root, "log", "--reverse", "--format=%s").splitlines()
+    at = subjects.index("llm-gate new: acceptance tests corrected")
+    assert [x.rpartition(" ")[2] for x in subjects[at - 1 : at + 2 : 2]] == ["f2", "f3"]
+    assert [x["verdict"] for x in r["stages"][3]["repairs"]] == ["corrected"]
+
+
+@pytest.mark.parametrize("deep", [True, False])
+def test_a_test_that_the_judge_keeps_leaves_the_piece_its_tries(tmp_path: Path, deep: bool) -> None:
+    kept = text(f"TEST {F3}::test_f3_answers — kept — it says 299")
+    r, _, first = claimed(tmp_path, "local", kept, deep=deep)
+    assert judged(first) == 1 and by_stage(r)["build"] == "failed"
+    # Without a higher level the one that the claim cut short gets its rounds.
+    assert tries(r, "f3") == [("1", 1), ("1b" if deep else "1", 2)]
+    assert f"f3 is not done (levels tried: {'1, 1b' if deep else '1'})" in r["error"], r["error"]
+    assert "the piece f4 was not started: needs f3" in r["error"]
+    assert any("Not corrected: the judge keeps them all" in n for n in r["notices"])
+
+
+def test_a_claim_without_a_judge_names_the_setting(tmp_path: Path) -> None:
+    r, _, first = claimed(tmp_path, "off", text("never"))
+    assert judged(first) == 0 and tries(r, "f3") == [("1", 2), ("1b", 2)]
+    assert "its builder calls this test wrong (acceptance/api/test_f3.py::test_f3" in r["error"]
+    assert "new.repair_tests is `off`; with --repair-tests local" in r["error"]
+    assert "the piece f4 was not started: needs f3" in r["error"]
+
+
+def test_a_claim_that_no_judge_may_look_at_ends_no_try(tmp_path: Path) -> None:
+    r, _, first = claimed(tmp_path, "supervised", text("never"))  # and Claude may not be asked
+    assert judged(first) == 0 and tries(r, "f3") == [("1", 2), ("1b", 2)]
+    assert any("Claude may not be asked" in n for n in r["notices"])
+
+
+def test_a_claim_about_the_test_of_another_piece_starts_no_judge_here(tmp_path: Path) -> None:
+    about_f2 = f"WRONG TEST: {F2}::test_f2_answers — it is wrong"
+    r, said, _ = claimed(tmp_path, "local", text("never"), claim=about_f2)
+    assert tries(r, "f3")[:2] == [("1", 2), ("1b", 2)]
+    skipped = next(i for i, x in enumerate(said) if "f3 is still red" in x)
+    asks = [i for i, x in enumerate(said) if "held against the specification" in x]
+    assert all(i > skipped for i in asks)  # only after the build, as before
+    assert not [x for x in said if "the test of f3" in x]
+
+
 @needs_node
 def test_a_service_without_a_template_gets_its_judge_from_a_model(tmp_path: Path) -> None:
     spec = parse_spec(SPEC)

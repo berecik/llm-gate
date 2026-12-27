@@ -323,9 +323,14 @@ whether it contradicts the specification or itself. It may write the files of th
 tests and the helpers these import, nothing else.
 
 A `WRONG TEST` line does not wait for that. When repairs are on, it starts the same judge at once for the
-tests it names, with the builder's reason and the test's output: after a build ladder that failed (then one more
-ladder runs), and in `accept` before the next ladder. Each named test is judged once. What came of it is in
-`notices` and in the stage's `repairs`. With `off`, the lines are only reported.
+tests it names, with the builder's reason and the test's output. When the build goes piece by piece (*The build follows
+the features*, below) and the builder of a piece says it of the piece's own test, the try ends after that round, and the
+test is judged before anything else is built, once for each piece in a run. After a correction the piece is tried again
+at the same level. When the test is kept, the piece gets its try at the higher level, or, where there is none, the rest
+of the try that was cut short. Any other named test is judged after a build that failed (then what is left is built
+once more), and in `accept` before the next ladder. Each named test is judged once. What came of it is in
+`notices` and in the stage's `repairs`. With `off`, the lines are only reported: the error of the piece has the line
+and names the option.
 
 * `local`: a local model alone. The stage then ends `unreviewed` at best.
 * `supervised`: Claude must also approve the change. When Claude may not be asked (the
