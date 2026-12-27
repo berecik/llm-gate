@@ -566,3 +566,14 @@ def test_the_text_summary_names_the_branch_and_the_cut(tmp_path: Path, capsys: A
         assert run_ladder(repo, "", out=io.StringIO(), ladder=lad, tasks=f, branch="m") == 1
     err = capsys.readouterr().err
     assert "not started: a" in err and "no task was integrated" in err
+
+
+def test_the_last_tasks_wait_for_one_that_failed(tmp_path: Path) -> None:
+    """Nothing is left to start then; what the others did is in the result."""
+    repo = make_repo(tmp_path / "proj", GOOD)
+    spoil = tools(("edit", {"path": "calc.py", "old_string": "a + b", "new_string": "a * b"}))
+    with FakeModel(rules(("DO-a", write("a.txt", "a\n")), ("DO-b", spoil))) as fake:
+        lad = ladder(fake, repo, tmp_path, cascade={"max_rounds": 1})
+        res = go(lad, tmp_path, [task("a"), task("b"), task("c", depends_on=["b"])])
+    assert statuses(res) == {"a": "ok", "b": "failed", "c": "skipped"}
+    assert [f["path"] for f in res["files_changed"]] == ["a.txt"]

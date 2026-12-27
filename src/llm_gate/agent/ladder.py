@@ -1157,6 +1157,8 @@ class _Run:
                     status[t.id] = "skipped"
                     self.settle(_Outcome(t, "skipped", f"needs {', '.join(bad)}"))
                     pending.remove(t)
+            if not pending:
+                break  # the last ones waited for a task that failed
             wave = self.next_wave(pending)
             if self.meter.remaining() <= 0:
                 for t in pending:
