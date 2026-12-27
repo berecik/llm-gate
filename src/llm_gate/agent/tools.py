@@ -34,6 +34,7 @@ from llm_gate.agent.childenv import SECRET_ENV, child_env, is_secret_var
 from llm_gate.agent.client import ChatClient, GateError
 from llm_gate.agent.gitplaces import main_checkout
 from llm_gate.agent.gitrun import run_git
+from llm_gate.agent.idle import Repeats
 from llm_gate.agent.newfile import new_file
 from llm_gate.agent.permissions import KEPT, Decision, Policy, path_matches, tree, worst
 from llm_gate.agent.procgroup import drain, start_group, stop_group
@@ -169,6 +170,8 @@ class ToolContext:
     web: Web | None = None  # the internet tools (webtools.py), None = off
     # what git changed although no tool may: the run then ends with a refusal
     broken_rules: str = ""
+    # counts the runs of a command that fail in the same way (idle.py), None = nobody does
+    repeats: Repeats | None = None
     # the real project, when ``root`` is a worktree made for a run
     project: Path | None = None
 
@@ -1025,11 +1028,11 @@ def _bash(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
             "(pass a larger timeout, or run something quicker).",
             ok=False,
         )
+    again = ctx.repeats.ran(command, text, proc.returncode) if ctx.repeats else ""
     if proc.returncode and _NO_IDENTITY.search(text):
         text = f"{text.rstrip()}\n{NO_IDENTITY}"
-    return ToolResult(
-        f"{text.rstrip()}\n[exit code {proc.returncode}]".lstrip(), ok=proc.returncode == 0
-    )
+    end = f"[exit code {proc.returncode}]" + (f"\n{again}" if again else "")
+    return ToolResult(f"{text.rstrip()}\n{end}".lstrip(), ok=proc.returncode == 0)
 
 
 def _kill(proc: subprocess.Popen[bytes]) -> bytes:

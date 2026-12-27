@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""The part of a module's judge that needs no model (``llm-gate add``,
-docs/NEW-PROJECT.md §9): the makefile, the settings of its test runner, a smoke test and the
+"""The part of a judge that needs no model (``llm-gate add`` for its module, ``llm-gate new``
+for each service; docs/NEW-PROJECT.md §4 and §9): the makefile, the settings of its test runner, a smoke test and the
 smallest program that can be asked something, from what is installed for the module.
 
 A :class:`Kit` is that for one test runner. :func:`kit_for` finds the one that fits by the
@@ -21,7 +21,7 @@ import sys
 import tomllib
 import warnings
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -37,6 +37,25 @@ HEADER = "# Written by llm-gate, not by a model. No agent changes this file."
 _PLAIN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]*")
 _SKIPPED = frozenset({".venv", "venv", "node_modules", "target", "dist", "build", ".git"})
 _MAX_LISTED = 60
+#: Seconds for one file of acceptance tests, before it is stopped.
+FILE_LIMIT_S = 120
+#: … and for all of them where the runner takes them in one go.
+_ALL_LIMIT_S = 600
+#: Python with ``-I`` looks neither in the current folder nor in PYTHONPATH, so a file of the
+#: project cannot stand in for the test runner. The project's folders are added once it is loaded.
+_PY_START = """\
+# The runner is loaded first, and only then the project's folders can be imported from: no
+# pytest.py or sitecustomize.py of the project takes its place.
+START := import os, sys; sys.dont_write_bytecode = True; import pytest; \\
+  sys.path[:0] = os.environ["PYTHONPATH"].split(os.pathsep); sys.path.append(os.getcwd()); \\
+  sys.exit(pytest.main())
+"""
+#: Before a runner that has no limit of its own; without coreutils there is none.
+_LIMIT = (
+    "# A test that hangs is stopped by `timeout` of the coreutils, where that is installed.\n"
+    "LIMIT := $(shell command -v timeout >/dev/null 2>&1 && echo timeout -k 5)"
+)
+_HANGS = "a test in it hangs"
 
 
 @dataclass(frozen=True)
@@ -85,12 +104,45 @@ def _sources(folder: Path, suffixes: Iterable[str]) -> list[str]:
     return out
 
 
+def _limited(command: str, seconds: int, *, cwd: str = "") -> str:
+    """One shell line: ``command`` with a time limit; sets ``rc`` when it fails, and says so
+    when the limit ended it. ``cwd``: from the root of the project."""
+    line = f"$(if $(LIMIT),$(LIMIT) {seconds}) {command}"
+    line = f"(cd {cwd} && {line})" if cwd else line
+    return (
+        f"{line}; c=$$?; [ $$c = 0 ] || rc=1; "
+        f'case $$c in 124|137) echo "$$t: stopped after {seconds} s: {_HANGS}";; esac'
+    )
+
+
+def _outside(sources: list[str], path: str) -> list[str]:
+    """The files of a service that is the whole project, without those of the judge."""
+    return [x for x in sources if path != "." or not x.startswith("acceptance/")]
+
+
 def _json(p: Path) -> dict[str, Any]:
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
+
+
+#: Files that would be loaded in place of a test runner, or before it.
+_RUNNER_NAMES = (
+    *("sitecustomize.py", "usercustomize.py"),
+    *(
+        f"{n}{end}"
+        for n in ("pytest", "_pytest", "unittest", "django")
+        for end in (".py", "/__init__.py")
+    ),
+)
+
+
+def runner_names(folders: Iterable[str]) -> tuple[str, ...]:
+    """Those names where Python looks when it runs the tests of these folders."""
+    at = dict.fromkeys(p for f in folders for p in (f, f"{f}/src"))
+    return tuple(posixpath.normpath(f"{p}/{n}") for p in at for n in _RUNNER_NAMES)
 
 
 def site_packages(venv: Path) -> list[Path]:
@@ -163,7 +215,9 @@ def python_home(root: Path, path: str) -> str:
         for p in sorted(here.iterdir())
         if (p / "pyproject.toml").is_file() and not p.is_symlink()
     ]
-    return f"{path}/{below[0]}" if len(below) == 1 and _PLAIN.fullmatch(below[0]) else path
+    if len(below) != 1 or not _PLAIN.fullmatch(below[0]):
+        return path
+    return below[0] if path == "." else f"{path}/{below[0]}"
 
 
 @dataclass(frozen=True)
@@ -212,6 +266,10 @@ _MAKE = """\
 # One file of the acceptance tests: make -f {makefile} acceptance ONLY={one}
 {head}
 ONLY ?= {only}
+ifneq ($(origin ONLY),file)
+$(if $(filter 1,$(words $(ONLY))),,$(error ONLY takes one file of {tests}/))
+$(if $(wildcard $(ONLY)),,$(error $(ONLY) is not there: ONLY takes one file of {tests}/))
+endif
 
 .PHONY: {targets}
 
@@ -224,7 +282,11 @@ unit:
 {unit}
 
 acceptance:
+ifeq ($(strip $(ONLY)),)
+	@echo "no acceptance tests in {tests}/"
+else
 {acceptance}
+endif
 """
 
 
@@ -232,6 +294,7 @@ def _makefile(tests: str, *, one: str, more: Mapping[str, str], **parts: str) ->
     """``more``: further targets; all but ``format`` belong to ``check``."""
     needs = ["smoke", "unit", *(t for t in more if t != "format")]
     text = _MAKE.format(
+        tests=tests,
         header=HEADER,
         makefile=f"{tests}.mk",
         one=one,
@@ -400,6 +463,133 @@ _PY_LIVE_LIBRARY = """\
 """
 
 
+#: Added to the conftest of a service that answers over HTTP (``llm-gate new``). The service is
+#: started inside the test, so one that is not built is a test that fails, not one that cannot run.
+_PY_SERVICE = '''
+
+import json  # noqa: E402
+import socket  # noqa: E402
+import subprocess  # noqa: E402
+import sys  # noqa: E402
+import time  # noqa: E402
+import urllib.error  # noqa: E402
+import urllib.request  # noqa: E402
+
+import pytest  # noqa: E402
+
+COMMAND = [sys.executable, "-m", "@PROGRAM@"]
+
+
+class Service:
+    """The real service, on a free port with an empty store of its own."""
+
+    def __init__(self, folder):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
+        self.url = f"http://127.0.0.1:{self.port}"
+        self.headers, self.process = {}, None
+        self.said = folder / "service-output.txt"
+        self.data = folder / "data"
+        self.data.mkdir()
+        port, data = str(self.port), str(self.data)
+        self.env = {**os.environ, @SETTINGS@}
+
+    def start(self):
+        if self.process is not None and self.process.poll() is None:
+            return
+        with self.said.open("ab") as out:
+            self.process = subprocess.Popen(COMMAND, env=self.env, stdout=out, stderr=out)
+        until = time.monotonic() + 15
+        while time.monotonic() < until and self.process.poll() is None:
+            with socket.socket() as s:
+                if s.connect_ex(("127.0.0.1", self.port)) == 0:
+                    return
+            time.sleep(0.05)
+        ended = self.process.poll()
+        state = "does not listen on its port" if ended is None else f"ended with {ended}"
+        said = self.said.read_text(encoding="utf-8", errors="replace")[-1500:]
+        self.stop()
+        pytest.fail(f"@ID@ is not up: `python -m @PROGRAM@` {state}: {said}", pytrace=False)
+
+    def stop(self):
+        if self.process is not None and self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(5)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+
+    def ask(self, method, path, body=None, headers=None):
+        """(status, body): the body as JSON when it is that, else as text."""
+        self.start()
+        data = None if body is None else json.dumps(body).encode()
+        asked = {**({} if data is None else {"Content-Type": "application/json"}), **(headers or {})}
+        request = urllib.request.Request(self.url + path, data, asked, method=method)
+        try:
+            answer = urllib.request.urlopen(request, timeout=10)
+        except urllib.error.HTTPError as e:
+            answer = e
+        with answer:
+            text = answer.read().decode("utf-8", "replace")
+            self.headers = {k.lower(): v for k, v in answer.headers.items()}
+        try:
+            return answer.status, json.loads(text) if text else None
+        except ValueError:
+            return answer.status, text
+
+
+@pytest.fixture
+def service(tmp_path):
+    s = Service(tmp_path)
+    yield s
+    s.stop()
+'''
+_PY_ASK = """\
+# feature hello: greets by name
+
+
+def test_hello_greets_by_name(service):
+    status, body = service.ask("GET", "/hello?name=Ada")
+    assert status == 200, body
+    assert body == {{"text": "hello Ada"}}
+
+
+def test_hello_needs_a_name(service):
+    status, body = service.ask("GET", "/hello")
+    assert status == 422, body
+"""
+_ASKED = (
+    "with the fixture `service`, which conftest.py has already: `status, body = service.ask(METHOD, "
+    "PATH, BODY)`, where BODY is what is sent as JSON or left out. The first call starts "
+    "`python -m {program}` on a free port with an empty store, once for each test, and the "
+    "fixture stops it. `service.headers` are those of the last answer, with lower-case names; "
+    "`service.url` is its address. Do not start it yourself. It gets these settings: {settings}"
+)
+
+
+def _told(settings: Mapping[str, str]) -> str:
+    return ", ".join(f"{k} ({SETTINGS[v]})" for k, v in settings.items())
+
+
+_PY_VALUES = {"port": "port", "host": '"127.0.0.1"', "dir": "data"}
+_JS_VALUES = {"port": "String(port)", "host": '"127.0.0.1"', "dir": "data"}
+#: What a setting of a service holds in a test.
+SETTINGS = {
+    "port": "the port it listens on",
+    "host": "127.0.0.1",
+    "dir": "a folder for its data, empty at first",
+    "file": "a file for its data, which is not there at first",
+}
+
+
+def _source(settings: Mapping[str, str], known: Mapping[str, str], file: str) -> str:
+    """Name → value in the source of a language. ``file``: one in the folder of the data."""
+    rows = (f'"{k}": {known.get(v) or file.replace("@", k.lower())}' for k, v in settings.items())
+    return ", ".join(rows)
+
+
 def _project_name(folder: Path) -> str:
     try:
         data = tomllib.loads((folder / "pyproject.toml").read_text(encoding="utf-8"))
@@ -436,26 +626,45 @@ def _other_language(folder: Path) -> bool:
     return any((folder / n).is_file() for n in _OTHER_MANIFESTS)
 
 
+#: What keeps a tool that runs at the root of the project out of the judge's folder: nobody may
+#: mend what it would find there.
+_PY_APART = {
+    "ruff": " --config 'extend-exclude=[\"acceptance\"]'",
+    "black": " --extend-exclude '^/acceptance/'",
+    "mypy": " --exclude '^acceptance/'",
+}
+
+
 def _python_tools(have: Mapping[str, str], path: str, *, types: bool = True) -> dict[str, str]:
     """The targets for the formatter and the linters that are installed."""
-    at, more = f"cd {path} && $(PY) -m", {}
+    at, more = f"cd {path} && $(PY) -I -m", {}
     tool = next((t for t in ("ruff", "black") if t in have), "")
     if tool:
         command = "ruff format" if tool == "ruff" else "black"
-        more["format-check"] = f"\t{at} {command} --check ."
-        more["format"] = f"\t{at} {command} ."
-    lint = [f"\t{at} ruff check ."] if "ruff" in have else []
+        apart = _PY_APART[tool] if path == "." else ""
+        more["format-check"] = f"\t{at} {command}{apart} --check ."
+        more["format"] = f"\t{at} {command}{apart} ."
+    apart = _PY_APART["ruff"] if path == "." else ""
+    lint = [f"\t{at} ruff check{apart} ."] if "ruff" in have else []
     if types and "mypy" in have:
-        lint.append(f"\t{at} mypy .")
+        lint.append(f"\t{at} mypy{_PY_APART['mypy'] if path == '.' else ''} .")
     if lint:
         more["lint"] = "\n".join(lint)
     return more
 
 
-def _python(root: Path, path: str, module: str, kind: str, key: str, stack: str) -> Kit | None:
+def _python(
+    root: Path,
+    path: str,
+    module: str,
+    kind: str,
+    key: str,
+    stack: str,
+    settings: Mapping[str, str] | None = None,
+) -> Kit | None:
     path = python_home(root, path)
     folder = root / path
-    sources = _sources(folder, (".py",))
+    sources = _outside(_sources(folder, (".py",)), path)
     marks = (".venv", "pyproject.toml", "setup.py", "requirements.txt")
     # Of an empty folder the stack says what it is, and the environment is one above it.
     said = bool(_PYTHON_STACK.search(stack)) and not _other_language(folder)
@@ -487,29 +696,49 @@ def _python(root: Path, path: str, module: str, kind: str, key: str, stack: str)
     own = folder / "pyproject.toml"
     config = f" -c {path}/pyproject.toml" if own.is_file() else f" --rootdir {path}"
     venv_path = venv.relative_to(root).as_posix()
+    limits = "pytest-timeout" in have
+    run = f"$(PYTEST){' --timeout=60' if limits else ''} -c {tests}/pytest.ini"
+    each = _limited(f"{run} $$t", FILE_LIMIT_S)
+    accept = (
+        f"\tLLM_GATE_ACCEPTANCE=1 {run} $(ONLY)"
+        if limits
+        else f"\t@rc=0; for t in $(ONLY); do LLM_GATE_ACCEPTANCE=1 {each}; done; exit $$rc"
+    )
+    conftest, notes = _PY_CONFTEST, ""
+    program = package or script
+    if settings is not None and program and kind != "library":
+        conftest += _PY_SERVICE.replace("@PROGRAM@", program).replace("@ID@", module)
+        conftest = conftest.replace("@SETTINGS@", _source(settings, _PY_VALUES, 'f"{data}/@"'))
+        shown, start = _PY_ASK, _ASKED.format(program=program, settings=_told(settings))
+        notes = " To see that data survive: `service.stop()`, then `service.start()`."
     return Kit(
         name="pytest",
         makefile=_makefile(
             tests,
             one=f"{tests}/test_ID.py",
-            only=tests,
+            only=f"$(sort $(wildcard {tests}/test_*.py))",
             head=(
                 f'PY := "$(CURDIR)/{venv_path}/bin/python"\n'
                 f"export PYTHONPATH := $(CURDIR)/{path}/src:$(CURDIR)/{path}\n"
                 "export PYTHONDONTWRITEBYTECODE := 1\n"
-                "PYTEST := $(PY) -m pytest -q --tb=short -p no:cacheprovider"
+                f"{_PY_START}PYTEST := $(PY) -I -c '$(START)' -q --tb=short -p no:cacheprovider\n"
+                + (
+                    "# A test that hangs is stopped by pytest-timeout, which is installed."
+                    if limits
+                    else _LIMIT
+                )
             ),
             smoke=f"\t$(PYTEST) -c {tests}/pytest.ini {tests}/smoke.py",
             unit=(
                 f"\t@if [ -d {path}/tests ]; then $(PYTEST){config} {path}/tests; "
                 f'else echo "no unit tests in {path}/tests yet"; fi'
             ),
-            acceptance=f"\tLLM_GATE_ACCEPTANCE=1 $(PYTEST) -c {tests}/pytest.ini $(ONLY)",
+            acceptance=accept,
             more=_python_tools(have, path),
         ),
         files={
             f"{tests}/pytest.ini": "[pytest]\n",
-            f"{tests}/conftest.py": _PY_CONFTEST,
+            f"{tests}/conftest.py": conftest,
             f"{tests}/smoke.py": _PY_SMOKE.format(path=path)
             + (_PY_LOADS.format(package=package) if package else ""),
         },
@@ -526,7 +755,7 @@ def _python(root: Path, path: str, module: str, kind: str, key: str, stack: str)
         unit=f"{path}/tests/test_*.py",
         package=package or script,
         notes="Take names that are not there yet inside a test (`table.show()`), not in an import at "
-        "the top: a file that cannot be loaded now does not count.",
+        "the top: a file that cannot be loaded now does not count." + notes,
     )
 
 
@@ -709,20 +938,23 @@ def _django(root: Path, path: str, module: str, home: str) -> Kit | None:
         _makefile(
             tests,
             one=f"{tests}/test_ID.py",
-            only="test_*.py",
+            only=f"$(wildcard {tests}/test_*.py)",
             head=(
                 f'PY := "$(CURDIR)/{venv.relative_to(root).as_posix()}/bin/python"\n'
                 "export PYTHONDONTWRITEBYTECODE := 1\n"
                 "# --noinput: a test database that a stopped run left is made anew, unasked.\n"
-                f"DJANGO := $(PY) {manage} test --noinput\n"
+                f"DJANGO := $(PY) {manage} test --noinput\n{_LIMIT}\n"
                 "# The test database may be none of the project's own: see the file named here.\n"
                 f'NAMES := PYTHONPATH="$(CURDIR)/{tests}$${{PYTHONPATH:+:$$PYTHONPATH}}" '
-                "$(DJANGO) --testrunner llm_gate_databases.Look"
+                "$(DJANGO) --testrunner llm_gate_databases.Look\n"
+                "PATTERN = $(if $(filter 1,$(words $(ONLY))),$(notdir $(ONLY)),test_*.py)"
             ),
             smoke=f"\t$(DJANGO) --pattern smoke.py {tests}",
             unit=f"\t$(DJANGO) {package or path}",
             # Django takes a folder and a pattern, not the path of a file.
-            acceptance=f'\t$(DJANGO) --pattern "$(notdir $(ONLY))" {tests}',
+            acceptance="\t@rc=0; t='$(PATTERN)'; "
+            + _limited(f'$(DJANGO) --pattern "$(PATTERN)" {tests}', _ALL_LIMIT_S)
+            + "; exit $$rc",
             more=_python_tools(python_packages(venv), path, types=False),
         )
         + "\n.PHONY: databases\nsmoke unit acceptance: databases\ndatabases:\n\t@$(NAMES)\n"
@@ -800,10 +1032,11 @@ _JS_VITEST = """\
 // Written by llm-gate: the module's own vitest and its own settings, for the tests in this folder.
 import {{ existsSync, realpathSync }} from "node:fs";
 import {{ createRequire }} from "node:module";
+import {{ resolve }} from "node:path";
 import {{ fileURLToPath, pathToFileURL }} from "node:url";
 
 const project = fileURLToPath(new URL("../../", import.meta.url));
-const root = `${{project}}{path}`;
+const root = resolve(project, "{path}");
 const tests = `${{project}}{tests}`;
 
 // The settings of the module as they are now: its environment, setup files, plugins, aliases.
@@ -837,7 +1070,9 @@ export default {{
   plugins: [...(mine.plugins ?? []), packages],
   server: {{ ...mine.server, fs: {{ ...mine.server?.fs, allow: [project] }} }},
   test: {{
-    ...mine.test,
+    ...mine.test,{page}
+    testTimeout: 30000, // a test that waits for ever fails, and the others still run
+    hookTimeout: 30000,
     dir: tests,
     include: ["**/accept_*.{{ts,tsx}}"],
     exclude: ["**/node_modules/**"],
@@ -1003,8 +1238,160 @@ def _node_scripts(folder: Path) -> dict[str, str]:
     return out if shutil.which("npm") else {}
 
 
-def _node(root: Path, path: str, module: str, key: str) -> Kit | None:
-    folder = root / path
+_JS_APART = " --ignore-pattern 'acceptance/**'"
+#: A page (``llm-gate new``): its tests need a browser's names, and nothing a test put in the
+#: place of `fetch` is there in the next one.
+_JS_PAGE = """
+    environment: mine.test?.environment ?? "@DOM@",
+    unstubGlobals: true,"""
+_APPS = ("src/App.tsx", "src/App.jsx", "src/App.ts", "src/App.js")
+_JS_SCREEN = """\
+// feature hello: greets by the name that was typed
+import { fireEvent, render, screen } from "@testing-library/react";
+import { expect, test, vi } from "vitest";
+
+test("hello greets the name that was typed", async () => {
+  const asked: { method: string; path: string; body: unknown }[] = [];
+  vi.stubGlobal("fetch", async (to: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(to instanceof Request ? to.url : String(to), "http://localhost");
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    asked.push({ method: init?.method ?? "GET", path: url.pathname, body });
+    return Response.json({ text: "hello Ada" }, { status: 201 });
+  });
+  const { default: App } = await import("@APP@");
+  render(<App />);
+  fireEvent.change(await screen.findByLabelText(/name/i), { target: { value: "Ada" } });
+  fireEvent.click(screen.getByRole("button", { name: /greet/i }));
+  expect(await screen.findByText("hello Ada")).toBeTruthy();
+  expect(asked).toContainEqual({ method: "POST", path: "/hello", body: { name: "Ada" } });
+});
+"""
+_JS_SERVICE = """\
+// Written by llm-gate: starts the real service for one test, on a free port with an empty store.
+import { spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { connect, createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const cwd = fileURLToPath(new URL("../../@PATH@/", import.meta.url));
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+const freePort = () =>
+  new Promise((done) => {
+    const s = createServer();
+    s.listen(0, "127.0.0.1", () => {
+      const { port } = s.address();
+      s.close(() => done(port));
+    });
+  });
+const listens = (port) =>
+  new Promise((done) => {
+    const c = connect(port, "127.0.0.1");
+    c.on("connect", () => {
+      c.destroy();
+      done(true);
+    });
+    c.on("error", () => done(false));
+  });
+
+/** Runs `use(service)` against the service and stops it, also when the test fails. */
+export async function withService(use) {
+  const port = await freePort();
+  const data = mkdtempSync(join(tmpdir(), "service-"));
+  const env = { ...process.env, @SETTINGS@ };
+  const own = JSON.parse(readFileSync(join(cwd, "package.json"), "utf8")).scripts?.start;
+  const [program, args] =
+    own || !existsSync(join(cwd, "main.mjs"))
+      ? ["npm", ["start", "--silent"]]
+      : [process.execPath, ["main.mjs"]];
+  let child;
+  let said = "";
+  const service = {
+    url: `http://127.0.0.1:${port}`,
+    async start() {
+      if (child && child.exitCode === null && child.signalCode === null) return;
+      child = spawn(program, args, { cwd, env, detached: true });
+      child.on("error", (e) => (said += e.message));
+      child.stdout.on("data", (d) => (said += d));
+      child.stderr.on("data", (d) => (said += d));
+      for (let i = 0; i < 300 && child.exitCode === null && child.pid; i++) {
+        if (await listens(port)) return;
+        await sleep(50);
+      }
+      throw new Error(`@ID@ is not up: "${program} ${args.join(" ")}": ${said.slice(-1500)}`);
+    },
+    async stop() {
+      if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
+      const gone = new Promise((done) => child.on("exit", done));
+      process.kill(-child.pid, "SIGTERM");
+      const late = setTimeout(() => process.kill(-child.pid, "SIGKILL"), 5000);
+      await gone;
+      clearTimeout(late);
+    },
+    async ask(method, path, body) {
+      await service.start();
+      const r = await fetch(service.url + path, {
+        method,
+        headers: body === undefined ? {} : { "Content-Type": "application/json" },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: AbortSignal.timeout(10000),
+      });
+      const text = await r.text();
+      let read = text || null;
+      if (/json/.test(r.headers.get("content-type") ?? "") && text) read = JSON.parse(text);
+      return { status: r.status, body: read, headers: Object.fromEntries(r.headers) };
+    },
+  };
+  try {
+    return await use(service);
+  } finally {
+    await service.stop();
+    rmSync(data, { recursive: true, force: true });
+  }
+}
+"""
+_JS_ASK = """\
+// feature hello: greets by name
+{head}
+import {{ withService }} from "./service.mjs";
+
+test("hello greets by name", () =>
+  withService(async (service) => {{
+    const {{ status, body }} = await service.ask("GET", "/hello?name=Ada");
+    {status}
+    {body}
+  }}));
+"""
+_JS_ASKED = (
+    "with `withService` of ./service.mjs, which is there already: `service.ask(METHOD, PATH, BODY)` "
+    "gives {{ status, body, headers }}; BODY is what is sent as JSON, or left out. It starts "
+    "`npm start` in {path}/ (`node main.mjs` while package.json has no such script) on a free "
+    "port with an empty store, and stops it. `await service.stop()`, then `await "
+    "service.start()`, shows whether data survive. Do not start it yourself. It gets these "
+    "settings: {settings}"
+)
+
+
+def _keeps_out(folder: Path, target: str, script: str) -> bool:
+    """Does a script of a service at the root of the project leave the judge's folder out?"""
+    command = str((_json(folder / "package.json").get("scripts") or {}).get(script))
+    if target == "lint":
+        return bool(re.match(r"(?:eslint|oxlint)\b", command))
+    named = [p for p in folder.glob("tsconfig*.json") if p.is_file()]
+    texts = [p.read_text(encoding="utf-8", errors="replace") for p in named]
+    return all(re.search(r'"(?:include|files|references)"\s*:', t) for t in texts)
+
+
+def _node(
+    root: Path,
+    path: str,
+    module: str,
+    key: str,
+    role: str = "",
+    settings: Mapping[str, str] | None = None,
+) -> Kit | None:
+    folder, top = root / path, path == "."
     if not (folder / "package.json").is_file() or shutil.which("node") is None:
         return None
     have, tests = _node_packages(folder), f"acceptance/{module}"
@@ -1012,7 +1399,8 @@ def _node(root: Path, path: str, module: str, key: str) -> Kit | None:
     if any((folder / "node_modules" / n).is_dir() for n in ("jest", "mocha", "@playwright/test")):
         return None  # its tests belong into the runner that is there, and we do not know that one
     vitest = "vitest" in here
-    sources = _sources(folder, (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".vue", ".svelte"))
+    kinds = (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".vue", ".svelte")
+    sources = _outside(_sources(folder, kinds), path)
     main = f"{path}/main.mjs"
     skeleton = {} if sources else {main: _JS_MAIN}
     starts = bool(skeleton) or "main.mjs" in sources
@@ -1023,13 +1411,17 @@ def _node(root: Path, path: str, module: str, key: str) -> Kit | None:
     more: dict[str, str] = {}
     at = f"cd {path} && node_modules/.bin"
     if "prettier" in here:
-        more["format-check"] = f"\t{at}/prettier --check ."
-        more["format"] = f"\t{at}/prettier --write ."
+        what = ". '!acceptance' '!contracts' '!.llm-gate' '!**/*.md'" if top else "."
+        more["format-check"] = f"\t{at}/prettier --check {what}"
+        more["format"] = f"\t{at}/prettier --write {what}"
     if "eslint" in here and any(folder.glob("eslint.config.*")):
-        more["lint"] = f"\t{at}/eslint ."
+        more["lint"] = f"\t{at}/eslint{_JS_APART if top else ''} ."
     scripts = _node_scripts(folder)
+    if top:  # one that reads the tests of the judge as well would be red for ever
+        scripts = {t: x for t, x in scripts.items() if _keeps_out(folder, t, x)}
     for target, script in scripts.items():
-        more[target] = f"\tcd {path} && npm run --silent {script}"
+        apart = f" --{_JS_APART}" if top and target == "lint" else ""
+        more[target] = f"\tcd {path} && npm run --silent {script}{apart}"
     if vitest:
         head, status, stdout = (
             'import { expect, test } from "vitest";',
@@ -1044,7 +1436,8 @@ def _node(root: Path, path: str, module: str, key: str) -> Kit | None:
             "assert.equal(r.status, 0, r.stderr);",
             'assert.equal(r.stdout, "hello Ada\\n");',
         )
-        unit, accept = f"\tcd {path} && node --test", "\tnode --test $(ONLY)"
+        unit = f"\tcd {path} && node --test"
+        accept = f"\tnode --test --test-timeout={FILE_LIMIT_S * 1000} $(ONLY)"
     suffix = "ts" if vitest else "mjs"
     if starts:
         use = (
@@ -1061,11 +1454,36 @@ def _node(root: Path, path: str, module: str, key: str) -> Kit | None:
         use += "    " + equal.replace('hello("Ada")', "await hello(url)")
         example = _JS_IMPORT.format(head=head, path=path, suffix=ending, equal=equal)
     files = {f"{tests}/smoke.mjs": _JS_SMOKE.format(path=path)}
+    dom = next((d for d in ("jsdom", "happy-dom") if d in here), "") if role == "page" else ""
     if vitest:
-        files[f"{tests}/vitest.config.mjs"] = _JS_VITEST.format(path=path, tests=tests)
+        page = _JS_PAGE.replace("@DOM@", dom) if dom else ""
+        files[f"{tests}/vitest.config.mjs"] = _JS_VITEST.format(path=path, tests=tests, page=page)
+    if dom and {"react", "@testing-library/react"} <= here and vitest:
+        suffix, app = "tsx", next((a for a in _APPS if (folder / a).is_file()), _APPS[0])
+        example = _JS_SCREEN.replace("@APP@", f"../../{path}/{app}")
+        start = (
+            "render it as the pattern below does and look at what a person sees. The service behind "
+            "it is not there: put a `fetch` of the test in its place, which answers what the "
+            "interface says and remembers what it was asked. The page is not to know: no other "
+            "module of it is replaced"
+        )
+    elif role == "http" and settings is not None:
+        files[f"{tests}/service.mjs"] = (
+            _JS_SERVICE.replace("@PATH@", path)
+            .replace("@ID@", module)
+            .replace("@SETTINGS@", _source(settings, _JS_VALUES, 'join(data, "@")'))
+        )
+        example = _JS_ASK.format(
+            head=head,
+            status="expect(status).toBe(200);" if vitest else "assert.equal(status, 200);",
+            body='expect(body).toEqual({ text: "hello Ada" });'
+            if vitest
+            else 'assert.deepEqual(body, { text: "hello Ada" });',
+        )
+        start = _JS_ASKED.format(path=path, settings=_told(settings))
     types = ""
-    if vitest and "typescript" in here and (settings := _ts_config(folder, path)):
-        files[f"{tests}/tsconfig.json"] = settings
+    if vitest and "typescript" in here and (config := _ts_config(folder, path)):
+        files[f"{tests}/tsconfig.json"] = config
         types = (
             f"\n# Not part of `check`: it says what is wrong with the tests, not with the module.\n"
             f".PHONY: types\ntypes:\n\t{path}/node_modules/.bin/tsc --noEmit --pretty false "
@@ -1088,7 +1506,7 @@ def _node(root: Path, path: str, module: str, key: str) -> Kit | None:
         makefile=_makefile(
             tests,
             one=f"{tests}/accept_ID.{suffix}",
-            only=tests if vitest else f"$(wildcard {tests}/accept_*.mjs)",
+            only=f"$(sort $(wildcard {tests}/accept_*.*))",
             head="export CI := 1",
             smoke=f"\tnode --test {tests}/smoke.mjs",
             unit=unit,
@@ -1162,6 +1580,8 @@ func Test_hello_greets_by_name(t *testing.T) {{
 """
 #: Each file alone: one that does not compile stops no other.
 _EACH = "\t@rc=0; for t in $(ONLY); do (cd {tests} && {command}) || rc=1; done; exit $$rc"
+#: Go and Rust: the program is compiled in the same time.
+_COMPILED_S = 300
 
 
 def _go(root: Path, path: str, module: str) -> Kit | None:
@@ -1174,11 +1594,14 @@ def _go(root: Path, path: str, module: str) -> Kit | None:
     m, tests = re.search(r"^go (\d[\w.]*)", manifest, re.MULTILINE), f"acceptance/{module}"
     more = {"lint": f"\tcd {path} && go vet ./..."}
     if shutil.which("gofmt"):
+        what = path
+        if path == ".":
+            what = "$$(find . -name '*.go' -not -path './acceptance/*')"
         more["format-check"] = (
-            f'\t@out=$$(gofmt -l {path}); if [ -n "$$out" ]; then '
+            f'\t@out=$$(gofmt -l {what}); if [ -n "$$out" ]; then '
             'echo "not formatted: $$out"; exit 1; fi'
         )
-        more["format"] = f"\tgofmt -w {path}"
+        more["format"] = f"\tgofmt -w {what}"
     return Kit(
         name="go test",
         makefile=_makefile(
@@ -1189,7 +1612,8 @@ def _go(root: Path, path: str, module: str) -> Kit | None:
             smoke=f"\tcd {tests}/smoke && go test -count=1 -v .",
             unit=f"\tcd {path} && go test ./...",
             acceptance=_EACH.format(
-                tests=tests, command='go test -count=1 -v "$$(basename "$$t")"'
+                tests=tests,
+                command=f'go test -count=1 -timeout {_COMPILED_S}s -v "$$(basename "$$t")"',
             ),
             more=more,
         ),
@@ -1197,7 +1621,9 @@ def _go(root: Path, path: str, module: str) -> Kit | None:
             f"{tests}/go.mod": f"module acceptance\n\ngo {m[1] if m else '1.22'}\n",
             f"{tests}/smoke/smoke_test.go": _GO_SMOKE.format(path=path),
         },
-        skeleton={} if _sources(root / path, (".go",)) else {f"{path}/main.go": _GO_MAIN},
+        skeleton={}
+        if _outside(_sources(root / path, (".go",)), path)
+        else {f"{path}/main.go": _GO_MAIN},
         pattern=f"{tests}/{{id}}_test.go",
         start=f"`go run . …` in ../../{path}, as in the example",
         example=_GO_RUN.format(path=path),
@@ -1247,10 +1673,12 @@ def _rust(root: Path, path: str, module: str) -> Kit | None:
             tests,
             one=f"{tests}/tests/test_ID.rs",
             only=f"$(wildcard {tests}/tests/test_*.rs)",
-            head="export CARGO_TERM_COLOR := never",
+            head=f"export CARGO_TERM_COLOR := never\n{_LIMIT}",
             smoke=f"\tcd {tests} && {test} smoke",
             unit=f"\tcd {path} && cargo test",
-            acceptance=_EACH.format(tests=tests, command=f'{test} "$$(basename "$$t" .rs)"'),
+            acceptance="\t@rc=0; for t in $(ONLY); do "
+            + _limited(f'{test} "$$(basename "$$t" .rs)"', _COMPILED_S, cwd=tests)
+            + "; done; exit $$rc",
             more={},
         ),
         files={
@@ -1262,7 +1690,7 @@ def _rust(root: Path, path: str, module: str) -> Kit | None:
             f"{tests}/.gitignore": "target/\nCargo.lock\n",
             f"{tests}/tests/smoke.rs": _RS_SMOKE.format(path=path),
         },
-        skeleton={} if _sources(root / path, (".rs",)) else {main: text},
+        skeleton={} if _outside(_sources(root / path, (".rs",)), path) else {main: text},
         pattern=f"{tests}/tests/test_{{id}}.rs",
         start="`cargo run`, as in the example",
         example=_RS_RUN.format(path=path),
@@ -1280,20 +1708,44 @@ def kit_for(
     *,
     stack: str = "",
     django: str = "",
+    role: str = "",
+    settings: Mapping[str, str] | None = None,
 ) -> Kit | None:
     """The kit for the module in ``path``, by its manifest and what is installed for it;
     ``None`` when no known runner is there. ``key``: the setting that gives the module the
     address of a service it uses. ``stack``: the words of the specification, which count
-    where the folder is still empty. ``django``: see :func:`django_home`."""
-    if not _PLAIN.fullmatch(path) or path == ".":
+    where the folder is still empty. ``django``: see :func:`django_home`.
+
+    A service of a new project has a ``role``, and only one with a role may be the whole
+    project (``.``): ``http`` is asked over its address, a ``page`` is rendered with the service
+    behind it replaced, ``other`` is what a module is. ``settings``: those that an ``http``
+    service gets in a test → a key of :data:`SETTINGS`."""
+    if not _PLAIN.fullmatch(path) and not (path == "." and role):
         return None
     if django:
         return _django(root, path, module, django)
-    kits = [_python(root, path, module, kind, key, stack), _node(root, path, module, key)]
+    asked = settings if role == "http" else None
+    kits = [
+        _python(root, path, module, kind, key, stack, asked),
+        _node(root, path, module, key, role, asked),
+    ]
     if kind != "library":  # a package of another module could not be imported by the tests
         kits += [_go(root, path, module), _rust(root, path, module)]
     found = [k for k in kits if k is not None]
-    return found[0] if len(found) == 1 else None  # two manifests: which one is it?
+    if len(found) != 1:  # two manifests: which one is it?
+        return None
+    (kit,) = found
+    if path == ".":
+        kit = replace(
+            kit,
+            makefile=kit.makefile.replace("/./", "/"),
+            skeleton={posixpath.normpath(k): v for k, v in kit.skeleton.items()},
+            files={k: v.replace("/./", "/") for k, v in kit.files.items()},
+            example=kit.example.replace("/./", "/"),
+            start=kit.start.replace("/./", "/"),
+            unit=kit.unit.removeprefix("./"),
+        )
+    return kit
 
 
 def live_example(kit: Kit, cwd: str, python: str, javascript: tuple[str, str]) -> str:
@@ -1465,19 +1917,45 @@ _TS_ERROR = re.compile(r"^(\S+?)\((\d+),\d+\): error TS(\d+): (.*)$", re.MULTILI
 _TS_NOT_YET = frozenset(
     {2305, 2306, 2307, 2339, 2503, 2551, 2580, 2582, 2591, 2614, 2688, 2724, 2875}
 )
+#: Of the lines that explain an error: so many of each, so long, and in all of one file.
+_TS_MORE = 6
+_TS_LINE = 300
+_TS_MORE_CHARS = 4000
 _TS_GLOBAL = re.compile(r"Cannot find name '(?:expect|test|it|vi|describe|(?:before|after)\w+)'")
 
 
 def type_problems(output: str, name: str) -> list[str]:
     """What the compiler of TypeScript says is wrong in the test ``name`` itself, while
     nothing is built: broken syntax, and values that the types it knows do not take."""
-    out = []
-    for file, line, code, said in _TS_ERROR.findall(output):
+    out, left = [], _TS_MORE_CHARS
+    for m in _TS_ERROR.finditer(output):
+        file, line, code, said = m.groups()
         n = int(code)
         counts = n < 1190 or (2000 <= n < 3000 and n not in _TS_NOT_YET)
-        if posixpath.normpath(file) == name and counts and not _TS_GLOBAL.match(said):
-            out.append(f"line {line}: {said} (TS{code})")
+        if posixpath.normpath(file) != name or not counts or _TS_GLOBAL.match(said):
+            continue
+        more = _ts_more(output[m.end() :])
+        size = sum(map(len, more))
+        if size > left:
+            more = []
+        else:
+            left -= size
+        out.append("\n".join([f"line {line}: {said} (TS{code})", *more]))
     return out
+
+
+def _ts_more(rest: str) -> list[str]:
+    """The indented lines behind an error: the reason. The first ones say which overload,
+    the last ones what is wrong with it, so the middle is what is left out."""
+    lines = []
+    for line in rest.removeprefix("\r").removeprefix("\n").splitlines():
+        if not line.strip() or not line[0].isspace():
+            break
+        lines.append(line.rstrip()[:_TS_LINE])
+    if len(lines) > _TS_MORE:
+        half = _TS_MORE // 2
+        lines = [*lines[:half], "  …", *lines[-half:]]
+    return lines
 
 
 #: A failure that is the test's own mistake: no program that is built later mends it.
@@ -1518,6 +1996,8 @@ def run_problem(output: str, passed: int, failed: int, package: str = "") -> str
     what is not built (:func:`not_built`) is a good failure inside a test. At the top of the
     file no test runs, so that is said, and it goes back."""
     mistake = _OWN_MISTAKE_BARE if _UNITTEST.search(output) else _OWN_MISTAKE
+    if m := re.search(rf"stopped after \d+ s: {_HANGS}", output):
+        return f"it was {m[0]}. Give every wait an end"
     if "Error: the service does not answer" in output:  # as the live examples say it
         return "the service does not start as the test starts it"
     if m := mistake.search(output):
@@ -1599,7 +2079,9 @@ class Facts:
 
 
 __all__ = [
+    "FILE_LIMIT_S",
     "HEADER",
+    "SETTINGS",
     "Facts",
     "Kit",
     "Limits",

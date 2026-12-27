@@ -284,6 +284,14 @@ as it was sent, so code models are served on a second path
   `error` event; it is never re-asked elsewhere. There is no separate probe: a
   socket-activated model server accepts the connection and answers once it has
   loaded (`first_byte_timeout_s` 600).
+- **Context size**: `GET /v1/models` gives a coding model a `context_length`, in tokens, when it is
+  known: that of the server that answered for it last. It is the resource's `context_tokens` in
+  `mesh.yaml`, else what the server says: `n_ctx` in `/props` of a llama-server (of one slot),
+  `max_model_len` in `/v1/models` of vLLM. The gateway asks a server only after it has answered a
+  request, beside it and at most every 10 minutes, so a list of the models wakes no machine and
+  loads no model. Without `context_tokens` the field is missing before the first answer after a start,
+  for another gateway, and for a server that says nothing (any more). With it, it is there from the start.
+  A size below 1 024 or above 10 000 000 counts as not said.
 - **RAG is opt-in**: the model name `<model>+rag`, the request field
   `x_rag: true`, or `rag: first` in the model's config. Passages are appended
   to the **first** user message and remembered for the session (12 h, sliding),

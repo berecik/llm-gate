@@ -801,7 +801,7 @@ def serve(
             asked=oai.get("messages"),
         )
     except NoUpstream as exc:
-        log.info("gateway %s anthropic %s → 503 (%s)", client, model.name, exc)
+        log.info("gateway %s anthropic %s → 503 (%s)", client, model.name, exc.logged)
         pt.count("anthropic", model, 503, time.monotonic() - started)
         send_error(h, 503, told_guest(exc) if guest else str(exc), rid)
         return

@@ -64,6 +64,10 @@ answers with at most `ladder.max_tasks` tasks:
   out with a notice, and what depended on it depends on what it depended on. The names are taken out of the other tasks.
 * `llm-gate new` and `add` know which features need others. A task whose id, title or instruction names such a
   feature gets the tasks for those as dependencies.
+* When every feature of a new project has an acceptance test file of its own, `llm-gate new` makes the split itself, one task
+  for each feature, and no planner is asked (`planned_by.level` is `caller`; [NEW-PROJECT.md](NEW-PROJECT.md) §4). Such a task must turn its own
+  test green beside the project's checks. From then on that test is one of the checks: for the tasks after it and for the
+  whole change. `ladder.max_tasks` is a bound for planners and does not hold here.
 * One task means the job is small: it runs as a plain cascade on your own words.
   What the planner wrote about it goes into the prompt below them, marked as a
   planner's view that may be wrong (`planner_note` in the result).

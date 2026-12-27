@@ -37,7 +37,6 @@ from llm_gate.agent.generate import (
     REPAIRS,
     RESULT_VERSION,
     GenerateResult,
-    Generator,
     NewConfig,
     read_state,
     stages_done,
@@ -45,6 +44,7 @@ from llm_gate.agent.generate import (
 from llm_gate.agent.headless import ResultParser, SetupError, load_settings, wants_json
 from llm_gate.agent.interview import NO_PREFERENCE, Interview, InterviewError
 from llm_gate.agent.ladder import LadderConfig
+from llm_gate.agent.newjudge import NewGenerator
 from llm_gate.agent.procgroup import orderly_stop
 from llm_gate.agent.repl import TermEvents
 from llm_gate.agent.settings import Settings, user_permissions_file
@@ -442,7 +442,7 @@ class NewCommand:
 
     # -- building ------------------------------------------------------------------------
     def generate(self, spec: ProjectSpec, approved: list[str]) -> GenerateResult:
-        return Generator(
+        return NewGenerator(
             self.root,
             spec,
             self.cfg,

@@ -19,7 +19,8 @@ and a stream must reach the client chunk by chunk.
   SSE ``error`` event — never re-asked elsewhere. A URL whose connection failed is
   skipped for ``down_ttl_s`` so a sleeping laptop costs one timeout, not one per
   turn. There is no separate probe: a socket-activated model server
-  accepts the connection and answers once its model is loaded.
+  accepts the connection and answers once its model is loaded. How large its context
+  is, it is asked after an answer (:mod:`.context_size`).
 * **RAG is opt-in** (model ``rag: first``, the ``<model>+rag`` name, or the
   request field ``x_rag``): passages for the *first* user message are appended
   to that message, and remembered, so every later turn of the session sends the
@@ -55,6 +56,7 @@ import json
 import logging
 import math
 import os
+import re
 import socket
 import threading
 import time
@@ -76,9 +78,11 @@ from llm_gate.gateway.cloud_code import (
     header_allows,
     max_usd,
 )
+from llm_gate.gateway.context_size import ContextSizes
 from llm_gate.gateway.logtext import MESSAGE_CHARS, shown
 from llm_gate.gateway.private_work import PrivateWork, answer_message, answer_text, strings
 from llm_gate.gateway.usage_log import ToolCalls, UsageLog
+from llm_gate.limits import CONTEXT_SIZES, count
 from llm_gate.mesh import (
     GATE,
     HOP_HEADER,
@@ -114,11 +118,12 @@ CHARS_PER_TOKEN = 3
 
 class NoUpstream(Exception):
     """No upstream of a code model answered (→ HTTP 503). ``not_on``: another gateway was
-    left out because the request came from one."""
+    left out because the request came from one. ``logged``: the same for the log, without a
+    word that a server said."""
 
-    def __init__(self, message: str, *, not_on: bool = False) -> None:
+    def __init__(self, message: str, *, not_on: bool = False, logged: str = "") -> None:
         super().__init__(message)
-        self.not_on = not_on
+        self.not_on, self.logged = not_on, logged or message
 
 
 @dataclass(frozen=True)
@@ -133,6 +138,7 @@ class Upstream:
     node: str = ""  # its machine in the mesh
     gate: bool = False  # another llm-gate
     private: bool = False  # a gate that may see private material (a model server may)
+    context_size: int = 0  # what one request may hold there; 0 = not said
 
 
 @dataclass(frozen=True)
@@ -222,6 +228,7 @@ def code_models_from_config(
                     node=str(getattr(res, "node", "") or ""),
                     gate=kind == GATE,
                     private=kind == GATE and attrs.get("private") is True,
+                    context_size=_context_size(attrs, str(uname)),
                 )
             )
         if not ups:
@@ -241,6 +248,17 @@ def code_models_from_config(
             private_weights=spec.get("private_weights") not in (None, False),
         )
     return _spread_private_weights(out)
+
+
+def _context_size(attrs: Mapping[str, Any], name: str) -> int:
+    try:
+        size = count(attrs.get("context_tokens") or 0, "context_tokens")
+        if size and size not in CONTEXT_SIZES:
+            raise ValueError(f"context_tokens: {size} is no context size")
+        return size
+    except ValueError as exc:
+        log.warning("gateway: %s: %s; not used", name, exc)
+        return 0
 
 
 def _spread_private_weights(models: dict[str, CodeModel]) -> dict[str, CodeModel]:
@@ -489,12 +507,20 @@ class TooLong(http.client.HTTPException):
 
 class _Failed(Exception):
     """``refused``: another gateway answered, and will not serve this request. ``shut_s``:
-    nor another one for the same model, for so many seconds."""
+    nor another one for the same model, for so many seconds. ``logged``: what the log says
+    instead of ``why``, where that has words of the server in it."""
 
     def __init__(
-        self, why: str, *, mark_down: bool, refused: bool = False, shut_s: float = 0.0
+        self,
+        why: str,
+        *,
+        mark_down: bool,
+        refused: bool = False,
+        shut_s: float = 0.0,
+        logged: str = "",
     ) -> None:
         super().__init__(why)
+        self.logged = logged or why
         self.mark_down, self.refused, self.shut_s = mark_down, refused, shut_s
 
 
@@ -544,6 +570,7 @@ class Passthrough:
         self.want: Callable[[str], None] = lambda slot: Slots().want(slot)
         self._wanted: dict[str, float] = {}
         self.blocks = BlockCache(clock=clock)
+        self.sizes = ContextSizes(clock)
         # By first user message: what the cloud fallback goes by. The marks of trusted
         # callers, then those of the others: one memory for each named client and one
         # ("") for the rest, so nobody's requests push out or answer for another's.
@@ -738,14 +765,14 @@ class Passthrough:
                 conn.sock.settimeout(t.first_byte_s)
             conn.request("POST", prefix + CHAT_PATH, body=payload, headers=headers)
             resp = conn.getresponse()
-            reply = Reply(up, url, conn, resp)
+            reply, status = Reply(up, url, conn, resp), f"HTTP {resp.status}"
             if up.gate and (why := _gate_refusal(resp, tuned)):
                 shut = resp.status in SHUT_STATUS
                 wait = shut_for(resp.getheader("Retry-After"), t.down_ttl_s) if shut else 0.0
-                raise _Failed(why, mark_down=False, refused=True, shut_s=wait)
+                logged = status if why.startswith(status) else ""
+                raise _Failed(why, mark_down=False, refused=True, shut_s=wait, logged=logged)
             if resp.status in FAILOVER_STATUS:
-                resp.read()
-                raise _Failed(f"HTTP {resp.status}", mark_down=False)
+                raise _Failed(_refusal(resp), mark_down=False, logged=status)
             if 200 <= resp.status < 300 and stream:
                 reply.first = reply.readline()
                 if not reply.first:
@@ -768,6 +795,7 @@ class Passthrough:
             raise _Failed(
                 f"{type(exc).__name__}: {exc}",
                 mark_down=not isinstance(exc, (TimeoutError, socket.timeout)),
+                logged=type(exc).__name__ if isinstance(exc, http.client.HTTPException) else "",
             ) from exc
 
     def open(
@@ -808,6 +836,7 @@ class Passthrough:
             direct = self.cloud.open(body, stream=stream, route=model.cloud, limit_usd=limit_usd)
             return direct.recorded(record)
         tried: list[str] = []
+        logged: dict[str, str] = {}  # those of ``tried`` that the log has in other words
         not_on = False
         for up in model.upstreams:
             if up.gate and forwarded:
@@ -843,11 +872,12 @@ class Passthrough:
                     if exc.mark_down:
                         self._mark_down(url)
                     tried.append(f"{up.name}@{_host(url)}: {exc}")
+                    logged[tried[-1]] = f"{up.name}@{_host(url)}: {exc.logged}"
                     log.info(
                         "gateway: %s via %s failed before the first byte (%s) — next",
                         model.name,
                         _host(url),
-                        exc,
+                        exc.logged,
                     )
                     if exc.refused:  # its other addresses are the same gateway
                         if exc.shut_s:
@@ -855,6 +885,7 @@ class Passthrough:
                         break
                     continue
                 reply.tried = tried
+                self.sizes.answered(model, up, url)
                 if model.private_weights:
                     reply.remember = self.work.weights.add  # every door looks there
                 elif private and (self.cloud is not None or self.open_gates):
@@ -874,9 +905,48 @@ class Passthrough:
             else:
                 answer.tried = tried
                 return answer.recorded(record)
+        said = f"no upstream answered for {model.name}"
         raise NoUpstream(
-            f"no upstream answered for {model.name} ({'; '.join(tried)})", not_on=not_on
+            f"{said} ({'; '.join(tried)})",
+            not_on=not_on,
+            logged=f"{said} ({'; '.join(logged.get(t, t) for t in tried)})",
         )
+
+
+#: What a model server says about a request, as far as it is quoted. Its message can hold a
+#: piece of the request or of an answer, so only these words themselves are taken out of it.
+_KNOWN_ERRORS = tuple(
+    re.compile(x, re.IGNORECASE)
+    for x in (
+        r"exceeds? the (?:available |maximum )?context (?:size|length|window)(?: \(\d+ tokens\))?",
+        r"maximum context length(?: is \d+(?: tokens)?)?",
+        r"context (?:size|length|window) (?:is |was |has been )?exceeded",
+        r"(?:prompt|input|request) is too long",
+        r"failed to parse tool call arguments as JSON",
+        r"failed to parse (?:input|JSON|messages|tools)\b",
+        r"out of memory",
+        r"loading model",
+    )
+)
+
+
+def _refusal(resp: http.client.HTTPResponse) -> str:
+    """The status, and which of the known errors the server named: ``HTTP 500`` alone does not
+    tell a server that is broken from a request that it cannot read."""
+    said = f"HTTP {resp.status}"
+    if resp.status == 429:  # a limit per minute speaks of tokens too
+        return said
+    raw = resp.read(_REFUSAL_BYTES)
+    data = parsed(raw)
+    err = data.get("error") if isinstance(data, dict) else None
+    text = err.get("message") if isinstance(err, dict) else err
+    if text is None and isinstance(data, dict):
+        text = data.get("message") or data.get("detail")
+    if text is None and data is None:
+        text = raw.decode("utf-8", "replace")
+    line = next((x for x in str(text or "").splitlines() if x.strip()), "")
+    known = next((m[0] for x in _KNOWN_ERRORS if (m := x.search(line))), "")
+    return f"{said}: {known}" if known else said
 
 
 def _gate_refusal(resp: http.client.HTTPResponse, tuned: bool) -> str:
@@ -1096,7 +1166,8 @@ def relay(
             asked=body.get("messages"),
         )
     except (NoUpstream, CloudRefused) as exc:
-        log.info("gateway %s %s → 503 (%s)", client, model.name, shown(exc, MESSAGE_CHARS))
+        said = exc.logged if isinstance(exc, NoUpstream) else exc
+        log.info("gateway %s %s → 503 (%s)", client, model.name, shown(said, MESSAGE_CHARS))
         pt.count("openai", model, 503, time.monotonic() - started)
         data = json.dumps(
             {"error": {"message": told_guest(exc) if guest else str(exc), "code": 503}}

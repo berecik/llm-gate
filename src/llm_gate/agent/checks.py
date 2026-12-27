@@ -53,7 +53,35 @@ from llm_gate.limits import amount
 CHECKS_FILE = ".llm-gate/checks.yaml"
 DEFAULT_TIMEOUT_S = 600.0
 DEFAULT_OUTPUT_CHARS = 6000
-_MAKE_TARGET = re.compile(r"^([A-Za-z0-9_.-]+)\s*:(?!=)", re.MULTILINE)
+
+
+class _MakeTargets:
+    """The targets of a makefile, those of a rule with several names (``a b: c``) one by one.
+    Names made of variables or patterns are left out."""
+
+    #: `a b:`, `a b::` and `a b &:`; no assignment (`:=`, `::=`), comment or recipe.
+    _RULE = re.compile(r"^(?![ \t#])([^:#=\n]+?)[ \t]*&?(::?)(?![:=])", re.MULTILINE)
+    _WORD = re.compile(r"[\w.%/-]|\$\([^()\s]*\)|\$\{[^{}\s]*\}")
+    _NAME = re.compile(r"[A-Za-z0-9_.-]+")
+
+    def _rules(self, text: str) -> list[tuple[list[str], str]]:
+        out = []
+        for m in self._RULE.finditer(re.sub(r"\\\n[ \t]*", " ", text)):
+            words = m[1].split()
+            # `$(foreach x,a b,…):` cannot be read word by word.
+            if all(not self._WORD.sub("", w) for w in words):
+                out.append(([w for w in words if self._NAME.fullmatch(w)], m[2]))
+        return out
+
+    def findall(self, text: str) -> list[str]:
+        return [name for names, _ in self._rules(text) for name in names]
+
+    def double(self, text: str, name: str) -> bool:
+        """Is ``name`` a rule with two colons, to which no plain one can be added?"""
+        return any(name in names for names, colon in self._rules(text) if colon == "::")
+
+
+_MAKE_TARGET = _MakeTargets()
 _VENV_BIN = ".venv/bin/"
 _NPM_NO_TEST = "no test specified"
 

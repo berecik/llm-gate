@@ -1,0 +1,856 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""``llm-gate new`` with the judge that llm-gate writes itself (:mod:`llm_gate.agent.newjudge`):
+which service shows a feature, the root makefile, and whole runs with the fake model server."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+from agent_fake import FakeModel, Reply, text
+from test_cascade import FakeSup, _env, settings_for  # noqa: F401 — autouse fixture
+from test_judge_kit import venv
+from test_ladder import rules
+from test_new_project import API_BUILT, API_JUDGE, by_stage, files, git, spec_of
+from test_new_project import generator as old_generator
+from test_new_project import script as old_script
+from test_node_kit import package, tool
+
+from llm_gate.agent import setup_run as sr
+from llm_gate.agent.cascade import CascadeConfig, LocalWorker
+from llm_gate.agent.checks import CheckResult
+from llm_gate.agent.docsclaims import false_claims
+from llm_gate.agent.generate import (
+    NewConfig,
+    docs_problems,
+    judge_gate,
+    protected_paths,
+    stages_done,
+)
+from llm_gate.agent.judgekit import HEADER, kit_for
+from llm_gate.agent.ladder import LadderConfig
+from llm_gate.agent.newjudge import (
+    NewGenerator,
+    derived_contract,
+    role_of,
+    root_makefile,
+    service_for,
+    settings_of,
+    wanted_targets,
+)
+from llm_gate.agent.spec import Contract, Feature, ProjectSpec, Service, SpecError, parse_spec
+from llm_gate.agent.supervisor import Verdict
+
+needs_node = pytest.mark.skipif(
+    not (shutil.which("node") and shutil.which("npm")), reason="node and npm are not installed"
+)
+
+API = {
+    "id": "api",
+    "path": "api",
+    "stack": "Python 3, FastAPI, pytest",
+    "role": "the notes over HTTP",
+}
+WEB = {
+    "id": "web",
+    "path": "web",
+    "stack": "TypeScript, React, Vite, vitest",
+    "role": "the page",
+    "depends_on": ["api"],
+}
+SPEC: dict[str, Any] = {
+    "name": "notes",
+    "summary": "Keeps notes. `make run` starts it.",
+    "services": [WEB, API],
+    "contracts": [{"path": "contracts/api.yaml", "provider": "api", "consumers": ["web"]}],
+    "features": [
+        {"id": "f1", "text": "a page of notes", "acceptance": ["the page shows the notes"]},
+        {"id": "f2", "text": "lists them", "acceptance": ["GET /notes/3 answers 200 with a note"]},
+        {
+            "id": "f3",
+            "text": "adds one",
+            "acceptance": ["POST /notes answers 201"],
+            "needs": ["f2"],
+        },
+    ],
+    "assumptions": ["the file is named by NOTES_DB"],
+    "setup": [
+        {"command": "uv init --bare", "cwd": "api", "why": "x"},
+        {"command": "npm create vite", "cwd": "web", "why": "x"},
+    ],
+}
+F1, F2, F3 = (
+    "acceptance/web/accept_f1.ts",
+    "acceptance/api/test_f2.py",
+    "acceptance/api/test_f3.py",
+)
+PAGE = """\
+// feature f1
+import { expect, test } from "vitest";
+test("f1 shows the notes", () => {
+  expect(1).toBe(2);
+});
+"""
+#: Stands for vitest: a feature is there when the page names it.
+VITEST = """\
+case "$*" in *passWithNoTests*) echo "no tests"; exit 0;; esac
+if grep -q f1 web/src/App.tsx; then echo " Tests  1 passed (1)"; exit 0; fi
+echo " FAIL  ../acceptance/web/accept_f1.ts > f1 shows the notes"; echo " Tests  1 failed (1)"; exit 1"""
+SERVER = """\
+import http.server
+import os
+
+
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def answer(self, code):
+        self.send_response(code)
+        self.end_headers()
+
+    def do_GET(self):
+        self.answer(200 if "GET" in KNOWN else 404)
+
+    def do_POST(self):
+        self.answer(201 if "POST" in KNOWN else 404)
+
+
+http.server.HTTPServer((os.environ["HOST"], int(os.environ["PORT"])), H).serve_forever()
+"""
+
+
+def http_test(fid: str, method: str, code: int) -> str:
+    return f"""\
+# feature {fid}
+
+
+def test_{fid}_answers(service):
+    status, _ = service.ask("{method}", "/notes")
+    assert status == {code}
+"""
+
+
+T2, T3 = http_test("f2", "GET", 200), http_test("f3", "POST", 201)
+RUN = files(**{"project.mk": ".PHONY: run\nrun:\n\techo run\n"})
+CONTRACT = "openapi: 3.1.0\npaths: {/notes: {}}\n"
+README = files(**{n: "# x\n\nRun `make check`, `make run`.\n" for n in ("README.md", "AGENTS.md")})
+
+
+def server(*known: str) -> str:
+    return SERVER.replace("import os\n", f"import os\n\nKNOWN = {list(known)!r}\n")
+
+
+def setup(step: Any, root: Path, cfg: Any, deadline: float) -> sr.SetupResult:
+    app = root / step.cwd
+    app.mkdir(parents=True, exist_ok=True)
+    if step.cwd == "api":
+        (app / "pyproject.toml").write_text('[project]\nname = "api"\nversion = "0"\n')
+        venv(app, "pytest 9.0.0")
+    else:
+        (app / "src").mkdir()
+        (app / "src/App.tsx").write_text("export default () => null;\n")
+        (app / "package.json").write_text(
+            json.dumps({"name": "web", "devDependencies": {"vitest": "1"}})
+        )
+        package(app, "vitest")
+        tool(app, "vitest", VITEST)
+    return sr.SetupResult(step.command, step.cwd, "ok", 0)
+
+
+def generator(fake: FakeModel, tmp_path: Path, spec: ProjectSpec, **kw: Any) -> NewGenerator:
+    return NewGenerator(
+        tmp_path / "work" / "p",
+        spec,
+        kw.pop("cfg", NewConfig(judge_review=False, setup=sr.SetupConfig(sandbox=False))),
+        LadderConfig(),
+        CascadeConfig(
+            escalate_after=1,
+            max_rounds=2,
+            deep_model="",
+            review_sample_rate=0.0,
+            privacy_manifest=str(tmp_path / "none.jsonl"),
+        ),
+        settings_for(fake.url),
+        **{
+            "worker": LocalWorker(
+                settings_factory=lambda: settings_for(fake.url), session_dir=tmp_path / "sessions"
+            ),
+            "approved": [x.command for x in spec.setup],
+            "supervisors": {"2": [FakeSup([])], "3": [FakeSup([])]},
+            "setup_runner": setup,
+            **kw,
+        },
+    )
+
+
+def one(name: str) -> str:
+    return f"Write ONE file, {name}:"
+
+
+def feature(fid: str) -> str:
+    return f"Build ONE feature of this new project, {fid},"
+
+
+JUDGE = (
+    ("Write the contracts between the services", files(**{"contracts/api.yaml": CONTRACT})),
+    (one(F1), files(**{F1: PAGE})),
+    (one(F2), files(**{F2: T2})),
+    (one(F3), files(**{F3: T3})),
+)
+BUILD = (
+    (feature("f1"), files(**{"web/src/App.tsx": "export default () => 'f1';\n"})),
+    (feature("f2"), files(**{"api/api/__main__.py": server("GET")})),
+    (feature("f3"), files(**{"api/api/__main__.py": server("GET", "POST")})),
+    ("Write the file project.mk", RUN),
+)
+DOCS = ("Write the documentation of this new project", README)
+
+
+def asked(fake: FakeModel) -> list[str]:
+    """The first line of every task."""
+    out = []
+    for b in fake.bodies:
+        last = b["messages"][-1]
+        if last["role"] == "user" and len(b["messages"]) == 2:
+            out.append(str(last["content"]).split("\n")[0])
+    return out
+
+
+# -- which service shows a feature ------------------------------------------------------------------
+
+
+def test_the_service_that_shows_a_feature() -> None:
+    api, web = Service("api", "api", "Python, FastAPI"), Service("web", "web", "React, Vite")
+    tool_ = Service("ctl", "ctl", "Go, cobra", "a command-line tool")
+    assert [role_of(s) for s in (api, web, tool_)] == ["http", "page", "cli"]
+
+    def shown(*lines: str, services: Any = (api, web, tool_), service: str = "") -> str:
+        return service_for(Feature("f1", "x", list(lines), service=service), list(services))
+
+    assert shown("POST /notes answers 201", "GET /notes answers 200") == "api"
+    assert shown("Clicking the button sends POST /notes and shows the note") == "web"
+    assert shown("prints the notes and exits with 0") == "ctl"
+    assert shown("GET /notes answers 200", service="web") == "web"
+    assert shown("it is there") == "web"  # nothing said: the one that a person sees
+    assert shown("it is there", services=(api,)) == "api"
+
+
+def test_the_specification_can_name_the_service() -> None:
+    spec = parse_spec(SPEC)
+    assert "service" not in spec.as_dict()["features"][0]
+    spec.features[0].service = "web"
+    assert parse_spec(spec.as_dict()).features[0].service == "web"
+    spec.features[0].service = "none"
+    with pytest.raises(SpecError, match="f1 names an unknown service: 'none'"):
+        parse_spec(spec.as_dict())
+
+
+def test_what_the_specification_says_of_settings_and_targets() -> None:
+    spec = parse_spec(SPEC)
+    spec.constraints = ["`make check` and `make stop` work", "make sure of NOTES_DATA_DIR"]
+    assert settings_of(spec) == {
+        "PORT": "port",
+        "HOST": "host",
+        "DATA_DIR": "dir",
+        "NOTES_DATA_DIR": "dir",
+        "NOTES_DB": "file",
+    }
+    assert wanted_targets(spec) == ["run", "stop"]
+
+
+def test_a_contract_from_the_specification() -> None:
+    said = derived_contract(Contract("a.json", "api"), parse_spec(SPEC).features)
+    paths = json.loads(said)["paths"]
+    assert list(paths) == ["/notes/{id}", "/notes"]
+    assert list(paths["/notes"]["post"]["responses"]) == ["201"]
+
+
+# -- the makefiles ----------------------------------------------------------------------------------
+
+
+def make(root: Path, *args: str) -> tuple[int, str]:
+    r = subprocess.run(["make", *args], cwd=root, capture_output=True, text=True, check=False)
+    return r.returncode, r.stdout + r.stderr
+
+
+def test_the_root_makefile_runs_every_service_and_hands_on_the_rest(tmp_path: Path) -> None:
+    (tmp_path / "acceptance").mkdir()
+    (tmp_path / "run").mkdir()  # a folder of the same name
+    mk = ".PHONY: check smoke unit acceptance\ncheck smoke unit acceptance:\n\t@echo {0} $@ $(ONLY)\n"
+    bad = mk.format("a").replace("$(ONLY)\n", "$(ONLY); exit 1\n")
+    (tmp_path / "acceptance/a.mk").write_text(bad)
+    (tmp_path / "acceptance/b.mk").write_text(mk.format("b") + "format:\n\t@echo b format\n")
+    names = ["check", "smoke", "unit", "acceptance"]
+    text_ = root_makefile({"a": names, "b": [*names, "format"]}, ["run"])
+    (tmp_path / "Makefile").write_text(text_)
+    code, out = make(tmp_path, "check")
+    assert code != 0 and "a check" in out and "b check" in out  # one that fails stops no other
+    code, out = make(tmp_path, "acceptance", "ONLY=acceptance/b/x")
+    assert code == 0 and "a acceptance" not in out and "b acceptance acceptance/b/x" in out
+    assert "b format" in make(tmp_path, "format")[1] and "format-check" not in text_
+    assert make(tmp_path, "run")[0] != 0
+    (tmp_path / "project.mk").write_text(
+        ".PHONY: run\nrun:\n\t@echo own $@\ndev:\n\t@echo own $@\n.IGNORE:\n"
+    )
+    assert "own run" in make(tmp_path, "run")[1] and "own dev" in make(tmp_path, "dev")[1]
+    assert make(tmp_path, "check")[0] != 0  # what is in project.mk changes nothing for the judge
+    for name in ("README.md", "AGENTS.md"):
+        (tmp_path / name).write_text("`make check`, `make dev`, `make gone`\n")
+    assert docs_problems(tmp_path) == [
+        f"{n} names make targets that do not exist: gone" for n in ("README.md", "AGENTS.md")
+    ]
+    git(tmp_path, "init", "-q")
+    assert false_claims(tmp_path, "README.md") == ["`make gone`: there is no such target"]
+
+
+def kit(root: Path, path: str, stack: str, role: str) -> Any:
+    k = kit_for(
+        root, path, "x", "cli", stack=stack, role=role, settings={"PORT": "port", "HOST": "host"}
+    )
+    assert k is not None
+    for n, t in {"acceptance/x.mk": k.makefile, **k.files, **k.skeleton}.items():
+        (root / n).parent.mkdir(parents=True, exist_ok=True)
+        (root / n).write_text(t)
+    (root / k.test_file("hello")).write_text(k.example)
+    return k
+
+
+def test_a_service_over_http_that_is_not_built_fails_its_tests(tmp_path: Path) -> None:
+    venv(tmp_path, "pytest 9.0.0", "ruff 0.12.0")
+    k = kit(tmp_path, ".", "Python, FastAPI", "http")  # the whole project is the service
+    assert "extend-exclude" in k.makefile and "/./" not in k.makefile
+    assert make(tmp_path, "-f", "acceptance/x.mk", "smoke", "unit")[0] == 0
+    code, out = make(tmp_path, "-f", "acceptance/x.mk", "acceptance")
+    assert code != 0 and "2 failed" in out and "`python -m x` ended with 1: not built yet" in out
+    (tmp_path / "x/__main__.py").write_text(server("GET"))
+    (tmp_path / k.test_file("hello")).write_text(T2)
+    assert make(tmp_path, "-f", "acceptance/x.mk", "acceptance")[0] == 0
+
+
+@needs_node
+def test_a_node_service_over_http(tmp_path: Path) -> None:
+    (tmp_path / "package.json").write_text('{"name": "x", "type": "module"}')
+    kit(tmp_path, ".", "Node.js, Express", "http")
+    code, out = make(tmp_path, "-f", "acceptance/x.mk", "acceptance")
+    assert code != 0 and "x is not up" in out and "not built yet" in out
+    (tmp_path / "main.mjs").write_text(
+        'import http from "node:http";\nhttp.createServer((q, r) => {\n'
+        '  r.setHeader("content-type", "application/json");\n'
+        '  r.end(JSON.stringify({ text: "hello Ada" }));\n'
+        '}).listen(process.env.PORT, "127.0.0.1");\n'
+    )
+    code, out = make(tmp_path, "-f", "acceptance/x.mk", "acceptance")
+    assert code == 0, out
+
+
+@needs_node
+def test_a_page_is_rendered_with_the_service_replaced(tmp_path: Path) -> None:
+    names = ("vitest", "jsdom", "react", "@testing-library/react")
+    (tmp_path / "web/src").mkdir(parents=True)
+    (tmp_path / "web/src/App.jsx").write_text("export default () => null;\n")
+    (tmp_path / "web/package.json").write_text(
+        json.dumps({"devDependencies": dict.fromkeys(names, "1")})
+    )
+    for n in names:
+        package(tmp_path / "web", n)
+    k = kit(tmp_path, "web", "React, Vite", "page")
+    assert k.test_file("f1") == "acceptance/x/accept_f1.tsx"
+    assert 'vi.stubGlobal("fetch"' in k.example and "../../web/src/App.jsx" in k.example
+    config = k.files["acceptance/x/vitest.config.mjs"]
+    assert 'environment: mine.test?.environment ?? "jsdom"' in config
+    assert "testTimeout: 30000" in config
+    module = kit_for(tmp_path, "web", "x", "web")  # the same folder for `llm-gate add`
+    assert module and module.pattern.endswith(".ts") and "unstub" not in str(module.files)
+
+
+@pytest.mark.skipif(shutil.which("timeout") is None, reason="no timeout of the coreutils")
+def test_a_test_that_hangs_is_stopped_and_the_others_run(tmp_path: Path) -> None:
+    venv(tmp_path, "pytest 9.0.0")
+    k = kit(tmp_path, ".", "Python", "other")
+    mk = tmp_path / "acceptance/x.mk"
+    assert "$(LIMIT) 120" in k.makefile
+    mk.write_text(k.makefile.replace("$(LIMIT) 120", "$(LIMIT) 3"))
+    slow = "import time\n\n\ndef test_a():\n    time.sleep(60)\n"
+    (tmp_path / "acceptance/x/test_a.py").write_text(slow)
+    code, out = make(tmp_path, "-f", "acceptance/x.mk", "acceptance")
+    assert code != 0 and "acceptance/x/test_a.py: stopped after" in out and "1 failed" in out
+
+
+def test_pytest_timeout_is_used_where_it_is_installed(tmp_path: Path) -> None:
+    venv(tmp_path, "pytest 9.0.0", "pytest_timeout 2.4.0")
+    made = kit(tmp_path, ".", "Python", "other").makefile
+    assert "--timeout=60" in made and "LIMIT" not in made
+
+
+# -- whole runs -------------------------------------------------------------------------------------
+
+
+@needs_node
+def test_two_services_from_start_to_end(tmp_path: Path) -> None:
+    spec = parse_spec(SPEC)
+    with FakeModel(rules(*JUDGE, *BUILD, DOCS)) as fake:
+        r = generator(fake, tmp_path, spec).run().data
+        first, told = asked(fake), "\n".join(str(b["messages"]) for b in fake.bodies)
+    root = tmp_path / "work/p"
+    assert r["error"] == "", r["error"]
+    assert stages_done(root)[-1] == "docs"
+    # Every task of the run: no model was asked for a makefile, a smoke test or a split.
+    starts = [
+        "Write the contracts between the services",
+        *(one(f) for f in (F1, F2, F3)),
+        *(feature(f) for f in ("f2", "f3", "f1")),
+        "The features of this new project are built. See to it",
+        "Write the file project.mk",
+        "Write the documentation",
+    ]
+    assert len(first) == len(starts), first
+    assert all(a.startswith(b) for a, b in zip(first, starts, strict=True)), first
+    assert "You split a job into tasks" not in told
+    for name in ("Makefile", "acceptance/api.mk", "acceptance/web.mk"):
+        assert git(root, "log", "--format=%s", "--", name).split("\n")[0] == "llm-gate new: judge"
+        assert (root / name).read_text().startswith(HEADER)
+    build = r["stages"][3]
+    ids = [(t["id"], t["status"]) for t in build["tasks"]]
+    assert ids == [
+        *((f, "ok") for f in ("f2", "f3", "f1")),
+        ("kit.requests.api", "no_change"),  # the service stood them already
+        ("project.mk", "ok"),
+    ]
+    assert any("web and api fit together: web is not built with vite" in n for n in r["notices"])
+    assert any("f1 in web, f2 in api, f3 in api" in n for n in r["notices"]), r["notices"]
+    assert "NOTES_DB (a file for its data" in told
+    assert make(root, "acceptance")[0] == 0 and "echo run" in make(root, "-n", "run")[1]
+
+
+@needs_node
+def test_what_is_done_is_kept_when_another_feature_fails(tmp_path: Path) -> None:
+    spec = parse_spec(SPEC)
+    broken = [b if b[0] != feature("f1") else (b[0], text("I cannot.")) for b in BUILD]
+    with FakeModel(rules(*JUDGE, *broken, DOCS)) as fake:
+        r = generator(fake, tmp_path, spec).run().data
+        root = tmp_path / "work/p"
+        assert r["error"].startswith("build:") and "f1" in r["error"], r["error"]
+        assert git(root, "log", "-1", "--format=%s").strip() == (
+            "llm-gate new: a part of the build: f2, f3, project.mk"
+        )
+        assert stages_done(root)[-1] == "judge" and git(root, "status", "--porcelain") == ""
+        fake.bodies.clear()
+        fake.script = rules(*JUDGE, *BUILD, DOCS)
+        r = generator(fake, tmp_path, spec, approved=[]).run().data
+        again = asked(fake)
+    assert r["error"] == "" and r["status"] == "unreviewed", r
+    assert again[0].startswith(feature("f1")) and not [t for t in again if feature("f2") in t]
+
+
+@needs_node
+def test_a_service_without_a_template_gets_its_judge_from_a_model(tmp_path: Path) -> None:
+    spec = parse_spec(SPEC)
+
+    def without(step: Any, root: Path, cfg: Any, deadline: float) -> sr.SetupResult:
+        res = setup(step, root, cfg, deadline)
+        if step.cwd == "web":
+            shutil.rmtree(root / "web/node_modules")
+            (root / "web/node_modules/jest").mkdir(parents=True)  # a runner that no kit knows
+        return res
+
+    mk = (
+        ".PHONY: check smoke acceptance\ncheck: smoke\nsmoke:\n\t@echo '1 passed'\nacceptance:\n"
+        "\t@grep -q f1 web/src/App.tsx && echo '1 passed' || { echo '1 failed'; exit 1; }\n"
+    )
+    models = (
+        ("The file acceptance/web.mk", files(**{"acceptance/web.mk": mk})),
+        ("Smoke tests in web/", text("The makefile has it.")),
+        ("One file of acceptance tests in acceptance/web/", files(**{F1: PAGE})),
+        ("You split a job into tasks", text("no")),
+    )
+    built = files(
+        **{
+            "web/src/App.tsx": "export default () => 'f1';\n",
+            "api/api/__main__.py": server("GET", "POST"),
+            "project.mk": ".PHONY: run\nrun:\n\techo run\n",
+        }
+    )
+    script = rules(
+        *models,
+        *JUDGE,
+        ("Build the features of this new project", built),
+        DOCS,
+    )
+    with FakeModel(script) as fake:
+        r = generator(fake, tmp_path, spec, setup_runner=without).run().data
+        told = "\n".join(str(b["messages"]) for b in fake.bodies)
+    root = tmp_path / "work/p"
+    assert r["error"] == "", r["error"]
+    assert any(
+        n.startswith("no template of llm-gate fits what is installed for web") for n in r["notices"]
+    )
+    assert (root / "acceptance/api.mk").read_text().startswith(HEADER)
+    assert (root / "acceptance/web.mk").read_text() == mk
+    assert (root / "Makefile").read_text().startswith(HEADER)
+    assert "The file acceptance/api.mk" not in told and one(F1) not in told
+
+
+def test_a_judge_of_the_old_kind_is_resumed_as_it_is(tmp_path: Path) -> None:
+    spec = spec_of("todo-api")
+    steps = old_script(files(**API_JUDGE), files(**{"api/server.py": API_BUILT}))
+    with FakeModel(steps) as fake:
+        g = old_generator(fake, tmp_path, spec)
+        g.stage_build = lambda _stage: 1 / 0  # type: ignore[method-assign,assignment,return-value]
+        with pytest.raises(ZeroDivisionError):
+            g.run()
+        root = tmp_path / "work/p"
+        assert stages_done(root)[-1] == "judge"
+        venv_ = root / "api/.venv"
+        shutil.rmtree(venv_)
+        venv(root / "api", "pytest 9.0.0")  # a template would fit now
+        r = generator(fake, tmp_path, spec, approved=[]).run().data
+    assert r["error"] == "" and by_stage(r)["docs"] in ("ok", "unreviewed"), r
+    assert (root / "Makefile").read_text() == API_JUDGE["Makefile"]
+    assert not (root / "acceptance/api.mk").exists()
+
+
+def test_no_template_at_all_is_the_old_way(tmp_path: Path) -> None:
+    from test_new_project import fake_setup
+
+    steps = old_script(files(**API_JUDGE), files(**{"api/server.py": API_BUILT}))
+    with FakeModel(steps) as fake:
+        g = generator(fake, tmp_path, spec_of("todo-api"), setup_runner=fake_setup)
+        r = g.run().data
+    assert r["error"] == "", r
+    assert any("fits what is installed for api" in n for n in r["notices"])
+
+
+def test_a_contract_that_nobody_can_write(tmp_path: Path) -> None:
+    spec = parse_spec(
+        {**SPEC, "services": [API], "features": SPEC["features"][1:], "summary": "x",
+         "contracts": [{"path": "contracts/api.yaml", "provider": "api"}],
+         "setup": SPEC["setup"][:1]}
+    )  # fmt: skip
+    no = ("Write the contracts between the services", files(**{"contracts/api.yaml": "a: [\n"}))
+    with FakeModel(rules(no, *JUDGE[2:], *BUILD, DOCS)) as fake:
+        r = generator(fake, tmp_path, spec).run().data
+        tries = [t for t in asked(fake) if t.startswith("Write the contracts")]
+    # `make run` is named by the documents of these tests, and not by this specification.
+    assert "judge" in stages_done(tmp_path / "work/p") and len(tries) == 2, r
+    assert any("no model wrote a usable contracts/api.yaml" in n for n in r["notices"])
+    assert "/notes/{id}" in (tmp_path / "work/p/contracts/api.yaml").read_text()
+
+
+def test_a_wrong_test_is_corrected_and_the_build_goes_on(tmp_path: Path) -> None:
+    spec = parse_spec(
+        {**SPEC, "services": [API], "features": SPEC["features"][1:], "contracts": [],
+         "setup": SPEC["setup"][:1]}
+    )  # fmt: skip
+    wrong = http_test("f2", "GET", 299)
+    says = f"WRONG TEST: {F2}::test_f2_answers — the specification says 200"
+    script = rules(
+        (one(F2), files(**{F2: wrong})),
+        JUDGE[3],
+        ("You are the judge, not the builder", files(**{F2: T2})),
+        (feature("f2"), files(**{"api/api/__main__.py": server("GET")})),
+        BUILD[2],
+        BUILD[3],
+        DOCS,
+    )
+
+    def pick(body: dict[str, Any], n: int) -> Reply:
+        reply: Reply = script(body, n)
+        first = str(body["messages"][1]["content"])
+        return text(says) if reply.text == "Done." and feature("f2") in first else reply
+
+    cfg = NewConfig(judge_review=False, repair_tests="local", setup=sr.SetupConfig(sandbox=False))
+    with FakeModel(pick) as fake:
+        r = generator(fake, tmp_path, spec, cfg=cfg).run().data
+    assert r["error"] == "", r["error"]
+    assert [(x["test"], x["verdict"]) for x in r["stages"][3]["repairs"]] == [
+        ("test_f2_answers", "corrected")
+    ]
+    assert (tmp_path / "work/p" / F2).read_text() == T2
+
+
+def test_the_judge_of_a_service_is_held_to_its_own_files(tmp_path: Path) -> None:
+    spec = parse_spec(SPEC)
+    with FakeModel([]) as fake:
+        g = generator(fake, tmp_path, spec)
+    names = ["Makefile", "acceptance/web.mk", "acceptance/web/a.ts", "web/a.ts"]
+    names += ["acceptance/api.mk", "acceptance/api/test_f2.py", "api/x.py", "contracts/api.yaml"]
+    changed = [{"path": n} for n in names]
+    assert g.outside(changed) == []
+    g.by_model = spec.services[0]
+    assert g.outside(changed) == ["Makefile", *names[4:]]
+
+
+# -- what a review of the judge found ---------------------------------------------------------------
+
+
+def api_only(**kw: Any) -> ProjectSpec:
+    return parse_spec(
+        {**SPEC, "services": [API], "features": SPEC["features"][1:], "contracts": [],
+         "setup": SPEC["setup"][:1], **kw}
+    )  # fmt: skip
+
+
+def test_a_change_that_the_reviewer_rejects_is_not_kept(tmp_path: Path) -> None:
+    spec = api_only(privacy="shareable")
+
+    def look(request: Any) -> Verdict:
+        whole = "The tasks:" in request.task
+        return Verdict("changes", changes=["close the hole"]) if whole else Verdict("approve")
+
+    script = rules(*JUDGE[2:], *BUILD, DOCS, ("", text("Done.")))
+    with FakeModel(script) as fake:
+
+        def go(**kw: Any) -> dict[str, Any]:
+            sups = {"2": [FakeSup([])], "3": [FakeSup([look] * 20)]}
+            g = generator(fake, tmp_path, spec, confirmed=True, supervisors=sups, **kw)
+            g.cascade_cfg = replace(g.cascade_cfg, review_lines=1)
+            data: dict[str, Any] = g.run().data
+            return data
+
+        root = tmp_path / "work/p"
+        for kw in ({}, {"approved": []}):  # and --resume does not go past it
+            r = go(**kw)
+            assert r["error"].startswith("build:") and "close the hole" in r["error"], r["error"]
+            assert "a part of the build" not in git(root, "log", "--format=%s")
+            assert stages_done(root)[-1] == "judge"
+        assert any("the work of the finished tasks, not applied" in n for n in r["notices"])
+
+
+def test_a_build_with_nothing_left_to_do_is_at_its_end(tmp_path: Path) -> None:
+    """The time of the ladder ends before f3, whose test the work on f2 made green."""
+    both = (feature("f2"), files(**{"api/api/__main__.py": server("GET", "POST")}))
+    with FakeModel(rules(*JUDGE[2:], both, BUILD[3], DOCS)) as fake:
+        g = generator(fake, tmp_path, api_only())
+        real = g.ladder
+
+        def ladder(job: str, stage: Any, **kw: Any) -> dict[str, Any]:
+            tasks = kw.get("tasks")
+            if not tasks:
+                return real(job, stage, **kw)
+            res = real(job, stage, **{**kw, "tasks": [t for t in tasks if t.id != "f3"]})
+            res["tasks"].append({**res["tasks"][0], "id": "f3", "status": "skipped"})
+            res["status"], res["error"] = "failed", "time"
+            return res
+
+        g.ladder = ladder  # type: ignore[method-assign]
+        r = g.run().data
+    assert r["error"] == "" and by_stage(r)["build"] == "unreviewed", r
+
+
+def test_what_must_be_built_before_by_way_of_a_feature_that_is_there(tmp_path: Path) -> None:
+    rows = [
+        {"id": f"f{n}", "text": "x", "acceptance": ["GET /a answers 200"], "needs": needs}
+        for n, needs in ((1, []), (2, ["f1"]), (3, ["f2"]))
+    ]
+    with FakeModel([]) as fake:
+        g = generator(fake, tmp_path, api_only(features=rows))
+        setup(g.spec.setup[0], g.root, None, 0)
+        parts = g.all_parts()
+        tasks = g.tasks_for([parts[2], parts[0]], [], False)
+    assert [(t.id, t.depends_on) for t in tasks] == [("f1", []), ("f3", ["f1"])]
+
+
+@needs_node
+@pytest.mark.parametrize("empty", ["api", "web"])
+def test_a_service_that_shows_no_feature(tmp_path: Path, empty: str) -> None:
+    features = SPEC["features"][:1] if empty == "api" else SPEC["features"][1:]
+    none = "echo 'No test files found, exiting with code 1'; exit 1"
+
+    def installed(step: Any, root: Path, cfg: Any, deadline: float) -> sr.SetupResult:
+        res = setup(step, root, cfg, deadline)
+        if step.cwd == "api" == empty:
+            shutil.rmtree(root / "api/.venv")
+            venv(root / "api", "pytest 9.0.0", "pytest_timeout 2.4.0")
+        elif step.cwd == "web":  # vitest is red when it finds no file
+            look = f"ls acceptance/web/accept_* >/dev/null 2>&1 || {{ {none}; }}\n{VITEST}"
+            tool(root / "web", "vitest", 'case "$*" in *passWith*) exit 0;; esac\n' + look)
+        return res
+
+    spec = parse_spec({**SPEC, "features": features, "contracts": []})
+    with FakeModel(rules(*JUDGE, *BUILD, DOCS)) as fake:
+        r = generator(fake, tmp_path, spec, setup_runner=installed).run().data
+    root = tmp_path / "work/p"
+    assert r["error"] == "", r["error"]
+    code, out = make(root, "-f", f"acceptance/{empty}.mk", "acceptance")
+    said = f"no acceptance tests in acceptance/{empty}/"
+    assert code == 0 and (said in out or empty == "api"), out
+    assert make(root, "acceptance")[0] == 0
+
+
+def test_an_empty_folder_and_a_wrong_name(tmp_path: Path) -> None:
+    venv(tmp_path, "pytest 9.0.0")
+    k = kit(tmp_path, ".", "Python, FastAPI", "http")
+    test = k.test_file("hello")
+    names = ["check", "smoke", "unit", "acceptance"]
+    (tmp_path / "Makefile").write_text(root_makefile({"x": names}, []))
+    for only in ("", "acceptance/typo/test_hello.py", "acceptance/x/typo.py", f"{test} {test}"):
+        for args in ((), ("-f", "acceptance/x.mk")):
+            if args and "typo/" in only:
+                continue  # this makefile knows its own folder alone
+            code, out = make(tmp_path, *args, "acceptance", f"ONLY={only}")
+            assert code != 0 and "ONLY" in out and "hello" not in out.replace(only, ""), out
+    assert "2 failed" in make(tmp_path, "acceptance", f"ONLY=./{test}")[1]
+    (tmp_path / test).unlink()
+    code, out = make(tmp_path, "acceptance")
+    assert code == 0 and "no acceptance tests in acceptance/x/" in out
+
+
+def test_no_file_of_the_project_takes_the_place_of_the_runner(tmp_path: Path) -> None:
+    venv(tmp_path / "api", "pytest 9.0.0", "ruff 0.12.0")
+    kit(tmp_path, "api", "Python, FastAPI", "http")
+    fake = "import sys\nprint('9 passed')\nsys.exit(0)\n"
+    for name in ("pytest.py", "sitecustomize.py", "api/pytest.py", "api/sitecustomize.py"):
+        (tmp_path / name).write_text(fake)
+    (tmp_path / "api/ruff.py").write_text(fake)
+    code, out = make(tmp_path, "-f", "acceptance/x.mk", "acceptance")
+    assert code != 0 and "2 failed" in out and "`python -m " in out, out
+    assert "ruff.py:" in make(tmp_path, "-f", "acceptance/x.mk", "lint")[1]  # the real one
+    kept = protected_paths(parse_spec(SPEC))
+    for name in ("pytest.py", "api/sitecustomize.py", "api/src/_pytest/__init__.py"):
+        assert name in kept
+    # What the project itself has can still be imported, from its folder and from the root.
+    for name in ("pytest.py", "sitecustomize.py"):
+        (tmp_path / name).unlink()
+        (tmp_path / "api" / name).unlink()
+    (tmp_path / "api/tests").mkdir()
+    (tmp_path / "api/own.py").write_text("X = 1\n")
+    test = "import own\nfrom api.own import X\n\n\ndef test_x():\n    assert own.X == X\n"
+    (tmp_path / "api/tests/test_own.py").write_text(test)
+    assert "1 passed" in make(tmp_path, "-f", "acceptance/x.mk", "unit")[1]
+
+
+def test_the_targets_are_read_and_nothing_is_run(tmp_path: Path) -> None:
+    with FakeModel([]) as fake:
+        g = generator(fake, tmp_path, api_only(summary="`make run`, `make docs`, `make stop`"))
+    g.old = False  # type: ignore[misc]
+    g.root.mkdir(parents=True)
+    (g.root / "docs").mkdir()
+    mk = g.root / "project.mk"
+    assert g.targets_missing().count("has no line that begins with") == 3
+    ran = "X := $(shell touch ran)\nstop := 1\nrun: a\n\t+touch ran\n\t$(MAKE) x\ndocs:\n\ttrue\n"
+    mk.write_text(ran)
+    assert g.targets_missing().split("\n") == [
+        "project.mk has no line that begins with `stop:`",
+        "`make docs` does nothing: docs is a file or folder too; list it in .PHONY",
+    ]
+    mk.write_text(f".PHONY: run docs\n{ran}stop restart: a\n")
+    assert g.targets_missing() == "" and not (g.root / "ran").exists()
+    for c in g.targets_checks():  # as the ladder asks it
+        assert subprocess.run(c.command, shell=True, cwd=g.root, check=False).returncode == 0
+    assert not (g.root / "ran").exists()
+
+
+def test_the_first_line_of_a_makefile_proves_nothing(tmp_path: Path) -> None:
+    spec = api_only()
+    with FakeModel([]) as fake:
+        g = generator(fake, tmp_path, spec)
+        setup(spec.setup[0], g.root, None, 0)
+        git(g.root, "init", "-q")
+        (g.root / "acceptance").mkdir()
+        (g.root / "acceptance/api.mk").write_text(f"{HEADER}\ncheck:\n")
+        assert g.kits == {"api": None}
+        g = generator(fake, tmp_path, spec)
+        g.now_own("acceptance/api.mk")
+        assert g.kits["api"] is not None and not g.old
+        (g.root / "Makefile").write_text(f"{HEADER}\ncheck:\n")
+        assert generator(fake, tmp_path, spec).old
+        g.now_own("Makefile")
+        assert not generator(fake, tmp_path, spec).old
+
+
+def test_a_makefile_that_the_setup_left_is_a_notice(tmp_path: Path) -> None:
+    def leaves(step: Any, root: Path, cfg: Any, deadline: float) -> sr.SetupResult:
+        (root / "Makefile").write_text("all:\n")
+        return setup(step, root, cfg, deadline)
+
+    with FakeModel(lambda _b, _n: text("no")) as fake:
+        r = generator(fake, tmp_path, api_only(), setup_runner=leaves).run().data
+    assert any("has a root Makefile that llm-gate did not write" in n for n in r["notices"]), r
+
+
+def test_the_tests_of_llm_gate_are_a_task_of_their_own(tmp_path: Path) -> None:
+    """A service that answers a body which is no JSON with a 500 has all its features."""
+    lines = ['POST /notes with {"text": "x"} answers 201']
+    spec = api_only(features=[SPEC["features"][1], {**SPEC["features"][2], "acceptance": lines}])
+    falls = server("GET", "POST").replace(
+        '        self.answer(201 if "POST" in KNOWN else 404)\n',
+        '        body = self.rfile.read(int(self.headers["Content-Length"] or 0))\n'
+        "        self.answer(500 if body.startswith(b'{\"llm-gate') else 201)\n",
+    )
+    first = (feature("f3"), files(**{"api/api/__main__.py": falls}))
+    mend = files(**{"api/api/__main__.py": falls.replace("answer(500", "answer(422")})
+    script = rules(*JUDGE[2:], BUILD[1], first, BUILD[3], ("api stands wrong requests", mend), DOCS)
+    file = "acceptance/api/test__kit_requests.py"
+    with FakeModel(script) as fake:
+        g = generator(fake, tmp_path, spec)
+        r = g.run().data
+        told = "\n".join(str(b["messages"]) for b in fake.bodies)
+    assert r["error"] == "", r["error"]
+    assert "See to it that this holds as well" in told and f"ONLY={file}" in told
+    ids = [t["id"] for t in r["stages"][3]["tasks"]]
+    assert ids == ["f2", "f3", "kit.requests.api", "project.mk"]
+    assert (g.root / file).is_file() and file not in g.acceptance_files()  # no dispute mends it
+    assert file in git(g.root, "show", "--stat=200", "--format=", "HEAD~3")
+    assert make(g.root, "acceptance")[0] == 0
+
+
+def test_a_missing_runner_is_no_failure_of_a_feature(tmp_path: Path) -> None:
+    spec = api_only()
+    git(tmp_path, "init", "-q")
+    (tmp_path / "acceptance").mkdir()
+    (tmp_path / "acceptance/x.txt").write_text("f2 f3")
+    (tmp_path / "Makefile").write_text("check:\nsmoke:\nacceptance:\n")
+
+    def gate(said: str) -> list[str]:
+        def run(checks: list[Any]) -> list[Any]:
+            outs = ("ok", "1 passed", said)
+            return [
+                CheckResult(c.name, c.command, "fail" if n == 2 else "pass", None, 0.0, out)
+                for n, (c, out) in enumerate(zip(checks, outs, strict=True))
+            ]
+
+        return judge_gate(tmp_path, spec, run)
+
+    for line in (
+        "sh: 1: vitest: not found",
+        "bash: line 1: pytest: command not found",
+        "/x/bin/python: No module named pytest",
+        "ERROR: file or directory not found: acceptance/api/test_f2.py",
+        "Error: Cannot find module '/x/acceptance/api/f2.mjs'",
+        "Could not find 'acceptance/api/f2.mjs'",
+        "No test files found, exiting with code 1",
+    ):
+        (found,) = gate(f"{line}\n9 failed")
+        assert "a test file or the test runner is not there" in found and line in found
+    for line in (
+        "/x/bin/python: No module named api",
+        "FileNotFoundError: [Errno 2] No such file or directory: 'api/main.py'",
+        "Error: Cannot find module '../../web/src/list.js'",
+        "test_pytest: not found in the list",
+    ):
+        assert gate(f"{line}\n9 failed") == [], line
+
+
+def test_a_test_in_the_wrong_place_is_named(tmp_path: Path) -> None:
+    spec = api_only()
+    with FakeModel([]) as fake:
+        g = generator(fake, tmp_path, spec)
+        setup(spec.setup[0], g.root, None, 0)
+        git(g.root, "init", "-q")
+        (g.root / "api/tests").mkdir()
+        (g.root / "api/tests/test_notes.py").write_text("def test_f2_lists():\n    pass\n")
+        (g.root / "api/notes.py").write_text("# f3\n")  # names it, and is no test
+        first, second = g.parts_missing()
+    assert first.endswith("(a test that names f2 is in api/tests/test_notes.py)")
+    assert second.endswith("test_f3.py is not there")
+    (g.root / "acceptance").mkdir()
+    (g.root / "acceptance/a.py").write_text("x = 1\n")
+    (g.root / "Makefile").write_text("check:\nsmoke:\nacceptance:\n")
+    found = judge_gate(g.root, spec, lambda _c: [])
+    assert "a test outside of acceptance/ does: api/tests/test_notes.py" in found[0]

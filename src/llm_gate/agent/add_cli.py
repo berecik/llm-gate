@@ -32,6 +32,7 @@ from llm_gate.agent.generate import (
     stages_done,
     state_file,
 )
+from llm_gate.agent.handover import has_readme
 from llm_gate.agent.headless import ResultParser, SetupError, load_settings, wants_json
 from llm_gate.agent.interview import Interview, InterviewError, find_object, reader
 from llm_gate.agent.ladder import LadderConfig, check_branch
@@ -496,6 +497,7 @@ class AddCommand(NewCommand):
         have = set(self.names)
         new += [c.path for c in spec.contracts if c.path not in have]
         new += [spec_file(spec.id)]
+        new += [] if has_readme(self.root) else ["README.md"]
         return {
             "version": RESULT_VERSION,
             "schema": NEW_SCHEMA,

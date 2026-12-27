@@ -270,8 +270,12 @@ class Gateway:
             found = self.code.resolve(name)
             return found is not None and found[0].private_weights
 
-        def mark(name: str) -> dict[str, Any]:  # read by the cascade
-            return {"private_weights": True} if tuned(name) else {}
+        def mark(name: str) -> dict[str, Any]:  # read by the cascade and the agent
+            out: dict[str, Any] = {"private_weights": True} if tuned(name) else {}
+            found = self.code.resolve(name) if self.code and name not in self.served else None
+            if self.code and found and (size := self.code.sizes.of(found[0])):
+                out["context_length"] = size
+            return out
 
         return {
             "object": "list",

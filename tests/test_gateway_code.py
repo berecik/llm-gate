@@ -8,6 +8,7 @@ The upstream is a fake OpenAI-compatible server (streaming + tool calls)."""
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import socket
 import threading
@@ -21,12 +22,14 @@ import pytest
 import yaml
 
 from llm_gate.config import PACKAGE_DEFAULTS
+from llm_gate.gateway import passthrough
 from llm_gate.gateway.passthrough import (
     CodeModel,
     NoUpstream,
     Passthrough,
     Timeouts,
     Upstream,
+    _refusal,
     code_models_from_config,
     sse_usage,
 )
@@ -483,6 +486,65 @@ def test_no_upstream_is_a_503(ups):
         assert status == 503 and "no upstream answered for gate-code" in raw.decode()
     finally:
         srv.shutdown()
+
+
+def test_a_503_says_what_each_server_answered(ups):
+    bad = ups(mode="503")
+    srv, url = _serve(_gw(_pt({"gate-code": [Upstream("a", (bad.url,))]})))
+    try:
+        status, _h, raw = _post(url, _agent_body())
+        assert status == 503 and "HTTP 503)" in raw.decode()
+    finally:
+        srv.shutdown()
+
+
+class _Said(io.BytesIO):
+    """The error answer of a model server."""
+
+    def __init__(self, message: str, status: int = 500) -> None:
+        super().__init__(json.dumps({"error": {"message": message}}).encode())
+        self.status = status
+
+    def getheader(self, _name, default=None):
+        return default
+
+
+@pytest.mark.parametrize(
+    ("said", "want"),
+    [
+        ("Failed to parse JSON: missing quote; last read: '\"own text'", "Failed to parse JSON"),
+        ("Failed to parse input at pos 12: the patient has", "Failed to parse input"),
+        (
+            "request (9000 tokens) exceeds the available context size (8192 tokens), own text",
+            "exceeds the available context size (8192 tokens)",
+        ),
+        (
+            "Failed to parse tool call arguments as JSON: own",
+            "Failed to parse tool call arguments as JSON",
+        ),
+        ("connect http://user:secret@server/ failed", ""),
+    ],
+)
+def test_a_refusal_is_quoted_in_known_words_only(said, want):
+    assert _refusal(_Said(said)) == ("HTTP 500: " + want if want else "HTTP 500")
+
+
+def test_a_limit_per_minute_is_not_quoted_as_a_full_context():
+    assert _refusal(_Said("too many tokens per minute: request is too long", 429)) == "HTTP 429"
+
+
+def test_the_log_has_no_word_of_a_server(ups, caplog, monkeypatch):
+    caplog.set_level("DEBUG", logger="llm_gate.gateway")
+    said = "Failed to parse input at pos 3: own text"
+    monkeypatch.setattr(passthrough, "_refusal", lambda _resp: f"HTTP 503: {said}")
+    srv, url = _serve(_gw(_pt({"gate-code": [Upstream("a", (ups(mode="503").url,))]})))
+    try:
+        _status, _h, raw = _post(url, _agent_body())
+        assert said in raw.decode()  # the client's part is tested above
+    finally:
+        srv.shutdown()
+    lines = "\n".join(r.getMessage() for r in caplog.records)
+    assert "HTTP 503" in lines and "parse input" not in lines and "own text" not in lines
 
 
 def test_a_client_that_goes_away_stops_the_upstream(ups):

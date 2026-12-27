@@ -11,7 +11,8 @@
 #   embed  embedding workers of the compute pool (kind: ollama, model bge-m3).
 #
 # Attributes: url, fallback_urls (more addresses of the same machine, tried in order), model (the served alias),
-# token_env (the environment variable holding a bearer token), cloud: true
+# token_env (the environment variable holding a bearer token), context_tokens (what one
+# request may hold there, when the server does not say it itself: llama-server and vLLM do), cloud: true
 # (refused as a coding upstream), private: true (only for kind: gate: that machine is
 # yours and may see private material; without it nothing private goes there), when (embed: always | idle | night |
 # reachable; idle and night only for a worker on the machine that runs the index,

@@ -25,6 +25,7 @@ repository (never pushed); ``--resume`` goes on after the last one:
 from __future__ import annotations
 
 import ast
+import hashlib
 import io
 import itertools
 import json
@@ -35,6 +36,7 @@ import secrets
 import shlex
 import shutil
 import subprocess
+import threading
 import time
 import tokenize
 from collections.abc import Callable, Iterable, Mapping
@@ -77,9 +79,9 @@ from llm_gate.agent.checks import (
 )
 from llm_gate.agent.docsclaims import false_claims
 from llm_gate.agent.headless import SetupError
-from llm_gate.agent.judgekit import Facts
-from llm_gate.agent.ladder import Ladder, LadderConfig
-from llm_gate.agent.permissions import Policy, merge_by_rule, parse_rule
+from llm_gate.agent.judgekit import Facts, runner_names
+from llm_gate.agent.ladder import Ladder, LadderConfig, Rules, Task, _plain
+from llm_gate.agent.permissions import Policy, merge_by_rule, parse_rule, path_matches
 from llm_gate.agent.settings import Settings, user_permissions_file
 from llm_gate.agent.setup_run import (
     INSTALLERS,
@@ -134,6 +136,11 @@ _DISPUTE = "the disputed tests"
 _REPAIR_LINES = 60
 #: In the commit of a correction: who allowed it.
 _REPAIR_TRAILER = "llm-gate-repair"
+#: In a kept change (:meth:`Generator.keep_failed`) that no builder is shown. A local one
+#: could copy it into a change that no longer says so, and Claude may see that one.
+_TUNED = "A model with private_weights worked on it: it is for you, and no builder is shown it."
+_FORMAT_LOCK = threading.Lock()  # of ``Stage.format``: the tasks of a ladder run side by side
+_KEPT_CHARS = 12_000  # of such a change, for the next try
 
 LOCKFILES = (
     ("uv.lock", "poetry.lock", "Pipfile.lock", "pdm.lock", "requirements.lock")
@@ -315,6 +322,9 @@ class Place:
 
 
 ROOT_PLACE = Place()
+#: The targets of a new project that are not its judge's (`make run`), where llm-gate wrote the
+#: root Makefile, which hands them on. The builders write it (:mod:`.newjudge`).
+PROJECT_MK = "project.mk"
 SMOKE, CHECK, ACCEPTANCE = ROOT_PLACE.smoke, ROOT_PLACE.check, ROOT_PLACE.acceptance
 FORMAT = ROOT_PLACE.format
 _FORMAT_TIMEOUT_S = 300.0
@@ -360,6 +370,51 @@ def unnamed_features(spec: ProjectSpec, tests: str) -> list[str]:
     ]
 
 
+_TEST_FILE = re.compile(
+    r"(?:^|/)(?:test_[^/]*\.py|accept_[^/]*|[^/]*(?:_test|[.-](?:test|spec))\.\w+)$"
+    r"|(?:^|/)(?:tests?|__tests__|acceptance|e2e)/[^/]*\.(?:py|[cm]?[jt]sx?|go|rs|dart)$"
+)
+
+
+def tests_naming(root: Path, spec: ProjectSpec, fid: str, but: str = "") -> list[str]:
+    """The test files anywhere in the project that name a feature, for whoever looks for its
+    test in the wrong place. ``but``: the folder where it was looked for already."""
+    one = replace(spec, features=[f for f in spec.features if f.id == fid])
+    r = git(root, "ls-files", "-coz", "--exclude-standard", check=False)
+    out = []
+    for n in sorted(set(r.stdout.split("\0"))):
+        p = root / n
+        if not n or (but and n.startswith(f"{but}/")) or not _TEST_FILE.search(n):
+            continue
+        read = p.is_file() and not p.is_symlink() and p.stat().st_size < 1_000_000
+        text = p.read_text(encoding="utf-8", errors="replace") if read else ""
+        if read and not unnamed_features(one, f"{p.name}\n{text}"):
+            out.append(n)
+    return out[:3]
+
+
+_RUNNERS = r"(?:pytest|vitest|jest|mocha|playwright|@playwright/test)"
+#: What says that no test ran because its file or the test runner is not there. A test that
+#: names a file of the product in such a line is as red as it should be.
+_NOT_THERE = re.compile(
+    rf"(?:^|[\s/'\"‘]){_RUNNERS}['\"’]?: (?:command )?not found"
+    rf"|(?:^|[\s/'\"‘]){_RUNNERS}['\"’]?: No such file or directory"
+    rf"|No module named '?{_RUNNERS}\b"
+    rf"|Cannot find (?:module|package) '(?:{_RUNNERS}|@testing-library/[\w-]+)'"
+    r"|Cannot find module '[^']*/acceptance/[^']*'"
+    r"|Could not find '[^']*acceptance/[^']*'"
+    r"|(?:can't open file|file or directory not found:) '?\S*acceptance/\S*"
+    r"|No test files found",
+    re.MULTILINE,
+)
+
+
+def not_there(output: str) -> list[str]:
+    """The lines of a test run that name a missing test file or runner."""
+    lines = (x.strip()[:300] for x in output.splitlines() if _NOT_THERE.search(x))
+    return list(dict.fromkeys(lines))[:5]
+
+
 def judge_gate(
     root: Path,
     spec: ProjectSpec,
@@ -394,7 +449,12 @@ def judge_gate(
             f"tests of every service belong there, not into a service's folder{found}"
         )
         return [*out, where]
-    out += unnamed_features(spec, tests)
+    for f in spec.features:
+        for problem in unnamed_features(replace(spec, features=[f]), tests):
+            found = ", ".join(tests_naming(root, spec, f.id, place.tests))
+            out.append(
+                problem + (f"; a test outside of {place.tests}/ does: {found}" if found else "")
+            )
     if out:
         return out
     check, smoke, acceptance = run(place.all())
@@ -421,6 +481,11 @@ def judge_gate(
         out.append(
             f"`{acceptance.command}` is green although nothing is built yet: its tests prove nothing, "
             "or make hides their exit code"
+        )
+    elif gone := not_there(acceptance.output):
+        out.append(
+            f"`{acceptance.command}` is red because a test file or the test runner is not there, "
+            "which says nothing about a feature:\n" + "\n".join(gone)
         )
     elif failed < len(spec.features):
         out.append(
@@ -693,7 +758,8 @@ The specification it was built from:
 
 def docs_problems(root: Path) -> list[str]:
     out = []
-    targets = set(_MAKE_TARGET.findall((root / "Makefile").read_text(encoding="utf-8")))
+    makefiles = [p for n in ("Makefile", PROJECT_MK) if (p := root / n).is_file()]
+    targets = {t for p in makefiles for t in _MAKE_TARGET.findall(p.read_text("utf-8", "replace"))}
     for name in ("README.md", "AGENTS.md"):
         p = root / name
         text = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
@@ -732,8 +798,34 @@ def leftovers(names: list[str]) -> list[str]:
 
 # -- did a formatter only format? ------------------------------------------------------------
 
-_TOKEN = re.compile(
-    r""""(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`|\w+|[^\w\s]""", re.DOTALL
+_ONE_LINE = r""""(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'"""
+_JS_STRINGS = (
+    # A regular expression, where one can begin, then the strings.
+    r"(?:^|(?<=[(,=:\[!&|?{;>])|(?<=\breturn))[ \t]*/(?![/*])"
+    r"(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\[\n])+/\w*"
+    rf"|{_ONE_LINE}|`(?:\\.|[^`\\])*`"
+)
+#: Languages whose tokens are compared, with their strings. In any other (shell, CSS,
+#: Markdown, …) a space between two words may mean something: see :func:`_meaning`.
+_STRINGS = {
+    ".go": rf"{_ONE_LINE}|`[^`]*`",
+    ".rs": r"""b?r(#*)".*?"\1|"(?:\\.|[^"\\])*"|'(?:\\[^'\n]+|\\'|[^'\\\n])'""",
+    **dict.fromkeys((".js", ".mjs", ".cjs", ".ts", ".mts", ".cts"), _JS_STRINGS),
+}
+# Comments, new lines, words, and the operators that are not two operators side by side.
+_REST = (
+    r"|//[^\n]*|/\*.*?\*/|\n|[\w$]+|>>>=|===|!==|\*\*=|&&=|\|\|=|\?\?=|<<=|>>=|>>>|&\^=|\.\.[.=]"
+    r"|[-+*/%&|^!=<>:]=|\+\+|--|&&|\|\||<<|>>|\*\*|::|\?\?|\?\.|->|=>|<-|&\^|\.\.|[^\w\s]"
+)
+_TOKENS = {k: re.compile(v + _REST, re.DOTALL | re.MULTILINE) for k, v in _STRINGS.items()}
+#: Before a ``;`` at the end of a line, or first on the line after it: words with which the
+#: line would go on without it.
+_JS_OPEN = frozenset(
+    re.findall(
+        r"\w+",
+        "else do get set static async abstract declare type interface namespace module public "
+        "private protected readonly accessor override in of instanceof as satisfies",
+    )
 )
 _DOCUMENTED = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
 
@@ -757,11 +849,70 @@ def _meaning(name: str, text: str) -> Any:
         return _python_meaning(text)
     if suffix in (".yaml", ".yml", ".json"):
         return repr(plainyaml.load_all(text))  # no aliases: they would be expanded
-    # Any other language: its tokens, without what formatters add and drop.
-    tokens = (t for t in _TOKEN.findall(text) if t not in (",", ";", "(", ")"))
-    return [
-        ("text", t[1:-1].replace("\\", "")) if t[0] in "\"'`" and len(t) > 1 else t for t in tokens
-    ]
+    if suffix in _TOKENS and not (suffix not in (".go", ".rs") and re.search(r"</|/>", text)):
+        return _tokens(suffix, text)
+    # Any other language, and JSX: its lines, without blanks at their ends.
+    lines = [t if t.rstrip().endswith("\\") else t.rstrip() for t in text.split("\n")]
+    while lines and not lines[-1]:
+        lines.pop()
+    return lines
+
+
+def _tokens(suffix: str, text: str) -> list[str]:
+    """The tokens of a program. New lines and brackets count, but for what never means
+    anything: a line that is broken directly inside ``()`` or ``[]``, and the comma after
+    the last of several. Of JavaScript also the quotes of a plain string, the parentheses
+    of an arrow function's only parameter, and a semicolon where the line ends without it."""
+    script = suffix not in (".go", ".rs")
+    out: list[str] = []
+    opened: list[int] = []  # where in ``out`` the brackets around this token are
+    heads = ("if", "for", "while", "with")
+    head = False  # was the last ")" that of ``if (…)``? A ";" after it is its body.
+
+    def end_line(following: str) -> None:
+        """Drop the ``;`` that ends ``out`` when the line ends there without it too."""
+        inside = bool(opened) and out[opened[-1]] != "{"
+        if not script or inside or len(out) < 2 or out[-1] != ";" or head:
+            return
+        goes_on = following and following != "}" and not re.match(r"[^\W\d]", following)
+        ends = re.fullmatch(r"\w+|[\"'`)\]].*", out[-2]) and out[-2] not in _JS_OPEN
+        if ends and not goes_on and following not in _JS_OPEN:
+            out.pop()
+
+    broken = False  # does a new line come before this token?
+    for m in _TOKENS[suffix].finditer(text):
+        t = m[0].strip(" \t")
+        if t == "\n":
+            broken = True
+            continue
+        if t.startswith(("//", "/*")):
+            t = "\n".join(line.strip() for line in t.split("\n"))
+        elif script and t[0] in "\"'" and len(t) > 1 and not re.search(r"[\"'\\]", t[1:-1]):
+            t = f'"{t[1:-1]}"'
+        elif script and t[0] == "`" and re.search(r"\$\{[^}]*`$", t):
+            raise ValueError("a template inside a template is not read")
+        if broken:
+            end_line(t)
+        inside = bool(opened) and out[opened[-1]] in ("(", "[")
+        if t in (")", "]", "}") and opened:
+            start = opened.pop()
+            lone = suffix == ".rs" and t == ")"  # (a,) is a tuple there, (a) is not
+            if out[-1] == "," and len(out) - start > 2 and out[-2] != "," and not lone:
+                out.pop()
+            head = t == ")" and start > 0 and out[start - 1] in heads
+        elif t != ";":
+            head = False
+        if broken and out and not inside:
+            out.append("\n")
+        broken = False
+        arrow = script and t == "=>" and len(out) > 2 and (out[-3], out[-1]) == ("(", ")")
+        if arrow and re.fullmatch(r"[^\W\d]\w*", out[-2]):
+            out[-3:] = [out[-2]]
+        if t in ("(", "[", "{"):
+            opened.append(len(out))
+        out.append(t)
+    end_line("")
+    return out
 
 
 def only_layout(name: str, before: Path, after: Path) -> bool:
@@ -848,7 +999,7 @@ class Stage:
     )
     tasks: list[dict[str, Any]] = field(default_factory=list)  # of its ladders
     runs: list[dict[str, Any]] = field(default_factory=list)
-    # The judge's `make format`: {} = not tried, else ran, changed, detail.
+    # llm-gate's own `make format`: {} = not tried, else ran, changed, detail.
     format: dict[str, Any] = field(default_factory=dict)
     # Disputed acceptance tests: test, file, verdict (kept | corrected | refused), reason.
     repairs: list[dict[str, str]] = field(default_factory=list)
@@ -899,6 +1050,7 @@ def protected_paths(spec: ProjectSpec) -> tuple[str, ...]:
         *("Makefile", "GNUmakefile", "makefile", "acceptance/**"),
         *(c.path for c in spec.contracts),
         *(f"**/{name}" for name in LOCKFILES),
+        *runner_names([".", *(s.path for s in spec.services)]),
     )
 
 
@@ -911,8 +1063,9 @@ def state_file(root: Path) -> Path:
     return git_dir / "llm-gate" / "new.json"
 
 
-#: ``claims``: the tests that builders called wrong, for the stage after them.
-_STATE_KEYS = ("approved", "ran", "claims")
+#: ``claims``: the tests that builders called wrong, for the stage after them. ``wrote``: the
+#: makefiles that are llm-gate's own (:mod:`.newjudge`); what stands in one proves nothing.
+_STATE_KEYS = ("approved", "ran", "claims", "wrote")
 
 
 def read_state(root: Path) -> dict[str, list[str]]:
@@ -1244,11 +1397,18 @@ class Generator:
         self.drop_compiled(res)
         return res
 
-    def ladder(self, job: str, stage: Stage, *, red: bool = False) -> dict[str, Any]:
-        """``red``: the checks fail now, and making them pass is the job."""
+    def ladder(
+        self, job: str, stage: Stage, *, red: bool = False, tasks: list[Task] | None = None
+    ) -> dict[str, Any]:
+        """``red``: the checks fail now, and making them pass is the job. ``tasks``: the split,
+        so that no planner is asked."""
         if not discover(self.root)[0]:
             raise StageError("the project has no checks, so nothing could judge the work")
         c = self.ladder_cfg
+
+        def tidy(wt: Worktree, results: list[CheckResult], until: float) -> tuple[bool, str]:
+            return self.tidy(stage, results, wt, until)
+
         res = (
             Ladder(
                 self.root,
@@ -1266,20 +1426,68 @@ class Generator:
                 protected=self.protected(),
                 owners=self.owners(),
                 needs=needs_all(self.spec.features),
+                tasks=None if tasks is None else [self.with_kept(t, stage) for t in tasks],
                 fix_baseline=red,
                 climb_unchanged=red,
+                tidy=tidy,
             )
             .run(job)
             .data
         )
         self.account(res, stage)
         self.drop_compiled(res)
-        if res["status"] == "failed" and res["diff"]:
-            kept = state_file(self.root).with_name(f"{stage.name}-failed.diff")
-            kept.parent.mkdir(parents=True, exist_ok=True)
-            kept.write_text(res["diff"], encoding="utf-8")
-            self.notices.append(f"the work of the finished tasks, not applied: {kept}")
+        if res["status"] == "failed" and res["diff"] and tasks is None:
+            self.keep_diff(res, stage)
+        self.keep_failed(res, stage)
         return res
+
+    def keep_diff(self, res: Mapping[str, Any], stage: Stage) -> None:
+        kept = self.kept_file(stage, "", res)
+        kept.write_text(res["diff"], encoding="utf-8")
+        self.notices.append(f"the work of the finished tasks, not applied: {kept}")
+
+    def kept_file(self, stage: Stage, what: str, res: Mapping[str, Any]) -> Path:
+        """A name of its own for each ladder: a later try replaces nothing. And for each
+        task: ``a/1`` is not ``a 1``. ``what``: the task; "" = the finished ones."""
+        part = "_finished"  # no task's: those have no "_"
+        if what:
+            digest = hashlib.sha256(what.encode("utf-8", "replace")).hexdigest()[:8]
+            part = f"{re.sub(r'[^A-Za-z0-9.-]', '-', what)[:80]}-{digest}"
+        name = f"{stage.name}_{part}_{res['ladder']}.diff"
+        kept = state_file(self.root).with_name(name)
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        return kept
+
+    def keep_failed(self, res: Mapping[str, Any], stage: Stage) -> None:
+        """The change of a task that failed is in no diff of the ladder, and its worktree is
+        gone. It may be all but done, so it is kept beside the state of the run."""
+        for t in res["tasks"]:
+            if not str(t["diff"]).strip():
+                continue
+            kept = self.kept_file(stage, t["id"], res)
+            why = " ".join(self.clean(str(t["error"] or t["status"])).split())
+            head = [f"The task {t['id']} ({t['title']}) was not taken: {why}"]
+            head += [_TUNED] if res["privacy"]["private_weights"] else []
+            text = "\n".join([*head, "`git apply` takes this file as it is.", "", t["diff"]])
+            kept.write_text(text, encoding="utf-8")
+            self.notices.append(f"the work of the task {t['id']}, which {t['status']}: {kept}")
+
+    def with_kept(self, task: Task, stage: Stage) -> Task:
+        """``task`` with the last change that was not taken for it, in this run or the one
+        before ``--resume``. Never one that a model with ``private_weights`` worked on."""
+        name = self.kept_file(stage, task.id, {"ladder": "*"}).name
+        found = sorted(state_file(self.root).parent.glob(name), key=lambda p: p.stat().st_mtime)
+        texts = (p.read_text(encoding="utf-8", errors="replace") for p in reversed(found))
+        text = next((t for t in texts if _TUNED not in t), "")
+        if not text:
+            return task
+        said = redact(text)
+        cut = "\n… (cut)" if len(said) > _KEPT_CHARS else ""
+        note = (
+            "This was tried before, and the change was not taken. It is NOT applied here. Use what "
+            f"is right in it:\n{said[:_KEPT_CHARS]}{cut}"
+        )
+        return replace(task, instruction=f"{task.instruction}\n\n{note}")
 
     def refuse(self, stage: Stage, call: Mapping[str, Any], task: str = "") -> None:
         row = {k: str(call.get(k) or "") for k in ("tool", "target", "reason")}
@@ -1528,13 +1736,11 @@ class Generator:
         project has a `format` target, that runs once and the gate looks again:
         no model is needed to add a blank line."""
         problems = self.gate()
-        makefile = self.root / self.place.makefile
-        text = makefile.read_text(encoding="utf-8", errors="replace") if makefile.is_file() else ""
         if (
             stage.format
             or len(problems) != 1
             or not problems[0].startswith(f"`{self.place.check.command}` {_CHECK_RED}")
-            or "format" not in _MAKE_TARGET.findall(text)
+            or not self.has_format(self.root)
         ):
             return problems
         try:
@@ -1547,26 +1753,90 @@ class Generator:
         self.say(f"      {said}")
         return self.gate() if changed else problems
 
-    def run_format(self) -> tuple[bool, list[str], str]:
-        """(ran, files changed, what happened). It runs in a copy, in the
-        sandbox without a network; only pure layout changes are taken over."""
-        links = [(self.root / d).resolve() for d in self.links]
-        tree = Worktree.create(self.root, f"format-{secrets.token_hex(6)}", self.links)
+    def has_format(self, root: Path) -> bool:
+        makefile = root / self.place.makefile
+        text = makefile.read_text(encoding="utf-8", errors="replace") if makefile.is_file() else ""
+        return "format" in _MAKE_TARGET.findall(text)
+
+    def checked(self, checks: list[Check], stage: Stage) -> list[CheckResult]:
+        """:meth:`checks`, once more when `make check` was red and :meth:`tidy` helped."""
+        res = self.checks(checks)
+        changed, said = self.tidy(stage, res)
+        if said:
+            self.notices += [said] if said not in self.notices else []
+            self.say(f"      {said}")
+        return self.checks(checks) if changed else res
+
+    def tidy(
+        self,
+        stage: Stage,
+        results: list[CheckResult],
+        wt: Worktree | None = None,
+        until: float = math.inf,
+    ) -> tuple[bool, str]:
+        """After the judge stage: when `make check` is among the red ``results``, run `make
+        format` as :meth:`formatted` does, on the project or on the worktree ``wt`` of a
+        task. What the builders may not change it may not either. (changed, what to tell)"""
+        red = any(r.command == self.place.check.command and r.status == "fail" for r in results)
+        root = self.root if wt is None else wt.path
+        if not red or self.remaining() <= 0 or not self.has_format(root):
+            return False, ""
         try:
-            deadline = min(self.deadline, time.monotonic() + _FORMAT_TIMEOUT_S)
+            ran, changed, detail = self.run_format(wt, until, self.protected())
+        except (WorkspaceError, OSError, ValueError, subprocess.SubprocessError) as exc:
+            ran, changed, detail = False, [], f"failed: {exc}"
+        with _FORMAT_LOCK:
+            names = sorted({*stage.format.get("changed", ()), *changed})
+            ran = ran or bool(stage.format.get("ran"))
+            stage.format = {"ran": ran, "changed": names, "detail": detail}
+        # A file that a formatter cannot read is what the red check says already.
+        if detail.startswith(("changed nothing", "failed", "timeout")):
+            return False, ""
+        said = f"`{self.place.format}` after a red `{self.place.check.command}`: {detail}"
+        return bool(changed), said
+
+    def run_format(
+        self, wt: Worktree | None = None, until: float = math.inf, closed: Iterable[str] = ()
+    ) -> tuple[bool, list[str], str]:
+        """(ran, files changed, what happened). It runs in a copy, in the
+        sandbox without a network; only pure layout changes are taken over.
+        ``wt``: there, not in the project. ``closed``: globs of files it may not change;
+        the owner's own rules (:class:`.ladder.Rules`) hold always, and a file where
+        lines may only be added is closed too."""
+        root, names = (self.root, self.links) if wt is None else (wt.path, wt.linked)
+        links = [(root / d).resolve() for d in names]
+        tree = Worktree.create(root, f"format-{secrets.token_hex(6)}", names)
+        try:
+            try:  # as they were before a task could write there
+                rules = Rules.load(self.root, root, (tree if wt is None else wt).base_tree)
+            except SetupError as exc:
+                return False, [], f"skipped, the rules about files cannot be read: {exc}"
+            closed = (*closed, *rules.never, *rules.append_only)
+            for d, real in tree.targets.items():  # the sandbox has only the last of a chain
+                (tree.path / d).unlink()
+                (tree.path / d).symlink_to(real, target_is_directory=real.is_dir())
+            deadline = min(self.deadline, until, time.monotonic() + _FORMAT_TIMEOUT_S)
             res = run_offline(self.place.format, tree.path, self.cfg.setup, deadline, ro=links)
             if res.status == "refused":
                 return False, [], f"skipped, it runs only in the sandbox: {res.output}"
             if res.status != "ok":
                 return True, [], f"{res.status}, nothing taken over: {res.output[-300:]}"
             diff, files = tree.diff()
+            files = [{**f, "path": _plain(f["path"])} for f in files]
             names = [f["path"] for f in files]
-            if foreign := self.outside(files):
+            foreign = self.outside(files)
+            foreign += [
+                n
+                for n in names
+                if n not in foreign
+                and any(path_matches(g, tree.path / n, tree.path) for g in closed)
+            ]
+            if foreign:
                 return True, [], f"nothing taken over: it changed {', '.join(foreign[:5])}"
-            if other := [n for n in names if not only_layout(n, self.root / n, tree.path / n)]:
+            if other := [n for n in names if not only_layout(n, root / n, tree.path / n)]:
                 why = f"it changed more than the layout of {', '.join(other[:5])}"
                 return True, [], f"nothing taken over: {why}"
-            if err := apply_diff(self.root, diff):
+            if err := apply_diff(root, diff):
                 return True, [], f"its change cannot be applied: {err}"
             return True, names, f"changed {', '.join(names)}" if names else "changed nothing"
         finally:
@@ -1670,17 +1940,19 @@ class Generator:
     def build_ladder(self, stage: Stage) -> dict[str, Any]:
         """The ladder of the features. When it fails and its workers call acceptance tests
         wrong, those are judged, and after a correction the ladder runs once more."""
-        job = self.build_text() + self.advice()
-        res = self.ladder(job, stage)
+        res = self.build_once(stage)
         if res["status"] not in _USABLE and (said := self.called_wrong()):
             (r,) = self.checks([self.place.acceptance])
             self.red = r.output
             if not self.dispute(stage, said, built=False):
                 stage.status, stage.detail = "ok", ""
-                res = self.ladder(job, stage)
+                res = self.build_once(stage)
         if res["status"] not in _USABLE:
             raise StageError(self.why(res))
         return res
+
+    def build_once(self, stage: Stage) -> dict[str, Any]:
+        return self.ladder(self.build_text() + self.advice(), stage)
 
     def stage_build(self, stage: Stage) -> None:
         self.take(self.build_ladder(stage))
@@ -2004,7 +2276,10 @@ class Generator:
         return bool(r.stdout.strip())
 
     def not_accepted(self) -> str:
-        res = self.checks(self.place.all())
+        stage = self.stages[-1] if self.stages else Stage("accept")
+        accept = stage.name == "accept"
+        checks = self.place.all()
+        res = self.checked(checks, stage) if accept else self.checks(checks)
         self.red = res[-1].output
         if bad := [r for r in res if not r.ok]:
             return "\n".join(f"`{r.command}`: {r.status}\n{r.output[-2000:]}" for r in bad)
@@ -2060,6 +2335,7 @@ class Generator:
 
 __all__ = [
     "NEW_SCHEMA",
+    "PROJECT_MK",
     "PROJECT_RULES",
     "REPAIRS",
     "ROOT_PLACE",

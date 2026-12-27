@@ -184,6 +184,10 @@ or `collect: system` + `units` + `report_dirs` + `private_dirs`.
 `/v1`), `fallback_urls` (more addresses of the same machine), `token_env`, `model` (the name there), `when: reachable` (may be away),
 and `private` (default `false`; `true` = that machine is yours and may see private material).
 
+An `llm` resource of either kind that is an upstream of a coding model may have `context_tokens`: what one request
+may hold there. `GET /v1/models` tells it to the clients ([KNOWLEDGE.md](KNOWLEDGE.md) §4.2). A llama-server and vLLM
+say it themselves; set it for another server or a gateway. 1 024 to 10 000 000; anything else is ignored with a warning.
+
 ## 5. `notify.yaml`
 
 See [OWNER-NOTICES.md](OWNER-NOTICES.md). Off by default.
@@ -212,6 +216,7 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   and `claude.models` (launcher: role → a name the door maps).
 * **The own agent:** `model` (`gate-code-fast`) and `fallback_models`
   (`[gate-code]`); `limits` (`max_steps`, `max_wall_s`, `context_tokens`,
+  `model_context` (served model → its context size; CODING-AGENT.md §5),
   `compact_at`, `compact_to`, `keep_tool_results`, `max_output_tokens`,
   `stream_retries`);
   `timeouts`; `instructions` (`AGENTS.md` / `CLAUDE.md` from the project root,
@@ -245,7 +250,8 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   an error. Your own words for every project are in `~/.config/llm-gate/ai.md`.
   [MEMORY.md](MEMORY.md) §8.
 * **The cascade** (`cascade:`): models per level, rounds and escalation,
-  when a worker that only reads is stopped (`worker.idle_steps`, 10),
+  when a worker that only reads is stopped (`worker.idle_steps`, 10), when one that repeats
+  a failing command is told so (`worker.same_failure_runs`, 4),
   review triggers, the supervisors (`claude -p` on the subscription; the API
   backup off by default, with its ledger purpose `cascade` and daily cap),
   budget lines of a caller's own (`purpose`, `purposes`, `api.max_usd_per_run`),
@@ -265,10 +271,10 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   `max_time_s` (21600), `max_supervisor_calls` (12), `judge_rounds` (3),
   `judge_base_s` (1800) and `judge_feature_s` (900: the time of the judge stage, the second one for
   each feature and each other part a model writes; also the most for one try at a feature's test file),
-  `judge_test_lines` (120) and `judge_tests` (6: the most in one file of acceptance tests, `llm-gate add` only; tests of a Django app use the
+  `judge_test_lines` (120) and `judge_tests` (6: the most in one file of acceptance tests, where llm-gate writes the makefile; tests of a Django app use the
   project's own settings and test database, NEW-PROJECT.md §9),
-  `judge_review` (true: a second local model compares each new acceptance test of `llm-gate add` with the
-  specification) and `judge_review_s` (300: its time for each test, added to the stage's),
+  `judge_review` (true: a second local model compares each such test with the
+  specification) and `judge_review_s` (300: its time for each test, also in the middle of an answer; added to the stage's),
   `accept_repairs` (1), `repair_tests` (`"off"`; `local` or `supervised`: who may correct
   an acceptance test that contradicts the specification), `repair_max_tests` (3) and
   `setup` (`timeout_s` 900, `sandbox` true: bubblewrap, on

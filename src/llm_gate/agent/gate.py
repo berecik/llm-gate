@@ -34,6 +34,7 @@ import urllib.request
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 
+from llm_gate.limits import context_size
 from llm_gate.mesh import HOP_HEADER
 from llm_gate.net import refuse_redirects
 
@@ -138,6 +139,7 @@ class Probe:
     away: bool = False
     why: str = ""
     private: frozenset[str] = frozenset()  # of ``names``: tuned on private material
+    windows: dict[str, int] = field(default_factory=dict)  # name → context size, where it is told
 
 
 def probe(
@@ -177,7 +179,8 @@ def probe(
         return Probe(url, status)
     listed = [r for r in rows if isinstance(r, dict) and r.get("id")]
     private = frozenset(str(r["id"]) for r in listed if r.get("private_weights"))
-    return Probe(url, status, [str(r["id"]) for r in listed], private=private)
+    windows = {str(r["id"]): n for r in listed if (n := context_size(r.get("context_length")))}
+    return Probe(url, status, [str(r["id"]) for r in listed], private=private, windows=windows)
 
 
 def _plain(model: str) -> str:

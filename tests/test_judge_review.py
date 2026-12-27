@@ -5,6 +5,7 @@ to a test in which it finds something."""
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -14,8 +15,9 @@ from agent_fake import FakeModel, text
 from test_add_module import add, make_project
 from test_cascade import _env  # noqa: F401 — autouse fixture
 from test_ladder import rules
-from test_new_project import git, reply
+from test_new_project import git, reply, settings_for
 
+from llm_gate.agent.cascade import LocalWorker
 from llm_gate.agent.generate import NewConfig
 from llm_gate.agent.judgereview import assertions, read_review
 
@@ -204,3 +206,52 @@ def test_an_extra_test_file_is_dropped(tmp_path: Path) -> None:
     assert any("for no feature of the specification" in n for n in r["notices"]), r
     names = git(root, "ls-tree", "-r", "--name-only", "add/table", "acceptance")
     assert "test_f9.py" not in names and kit.F1 in names
+
+
+def test_no_answer_is_no_review() -> None:
+    # Also of a test in which no assertion is known: it was not looked at.
+    with pytest.raises(ValueError, match="no answer"):
+        read_review("", "def test_f1(): ...", SPEC)
+
+
+def test_the_time_of_a_review_holds_in_the_middle_of_an_answer(tmp_path: Path) -> None:
+    def late() -> Any:
+        time.sleep(4)
+        return verdict(CHECKED)
+
+    root = make_project(tmp_path / "p")
+    script = rules(
+        ("You split a job into tasks", reply()),
+        (REVIEW, late),
+        (kit.task(kit.F1), kit.one(kit.F1, CHECKED)),
+        (kit.task(kit.F2), kit.one(kit.F2, kit.test_of("f2"))),
+        ("Build the features of a new module", kit.files(**kit.BUILT)),
+        ("Write apps/table/README.md", kit.files(**kit.README)),
+    )
+    with FakeModel(script) as fake:
+        _, r = add(
+            fake, root, tmp_path, "--allow-setup",
+            spec=kit.SPEC, setup_runner=kit.setup, raw={"judge_review_s": 1.5},
+        )  # fmt: skip
+    assert r["error"] == "", r
+    first = judge(r)["reviews"][0]
+    assert first["found"] == [] and first["error"] == "its time was used up"
+    assert any("was not compared" in n and "time was used up" in n for n in r["notices"])
+
+
+def test_only_a_worker_that_may_do_nothing_is_cut_in_an_answer(tmp_path: Path) -> None:
+    def slow(_b: Any, _n: int) -> Any:
+        time.sleep(1.2)
+        return text("said")
+
+    with FakeModel(slow) as fake:
+        s = settings_for(fake.url)
+        for deny, reason, final in (
+            (("read:**", "write:**", "bash:*"), "time_limit", ""),
+            (("write:**",), "done", "said"),
+        ):
+            worker = LocalWorker(lambda: s, session_dir=tmp_path / "s", deny=deny)
+            began = time.monotonic()
+            wr = worker.run(tmp_path, "x", "gate-code", resume=None, max_steps=2, max_time=0.3)
+            assert (wr.stop_reason, wr.final) == (reason, final), wr
+            assert (time.monotonic() - began < 1.1) is (reason == "time_limit")

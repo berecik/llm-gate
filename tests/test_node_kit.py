@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 import test_judge_kit as jk
-from agent_fake import FakeModel
+from agent_fake import FakeModel, text, tools
 from test_add_module import add, make_project
 from test_cascade import _env  # noqa: F401 — autouse fixture
 from test_ladder import rules
@@ -202,6 +202,29 @@ apps/page/src/App.tsx(1,1): error TS2322: Type 'a' is not assignable to type 'b'
     ]
 
 
+def test_the_reason_behind_an_error_goes_along() -> None:
+    name = "acceptance/page/accept_f1.ts"
+    lines = "\n".join(f"      step {n}" for n in range(20))
+    out = f"""\
+{name}(36,5): error TS2769: No overload matches this call.
+  The last overload gave the following error.
+    Property 'children' is missing in type '{{ data: Data; }}' but required in type 'Props'.
+{name}(40,1): error TS2322: Type 'a' is not assignable to type 'b'.
+{lines}
+apps/page/src/App.tsx(1,1): error TS2322: Type 'a' is not assignable to type 'b'.
+  not about the test
+"""
+    first, second = type_problems(out, name)
+    assert first.splitlines()[0] == "line 36: No overload matches this call. (TS2769)"
+    assert "Property 'children' is missing" in first.splitlines()[2]
+    assert len(second.splitlines()) == 8 and "step 0" in second and "step 19" in second
+    many = "".join(
+        f"{name}({n},1): error TS2322: Type 'a'.\n" + f"  {'x' * 299}\n" * 6 for n in range(1, 9)
+    )
+    found = type_problems(many, name)
+    assert len(found) == 8 and sum(map(len, found)) < 5000
+
+
 def test_a_python_test_that_does_not_compile_goes_back() -> None:
     text = "# feature f1\ndef test_f1():\n    nonlocal x\n    assert x\n"
     (said,) = file_problems("acceptance/x/test_f1.py", text, Limits(), feature="f1")
@@ -276,3 +299,98 @@ def test_types_and_scripts_in_a_whole_run(tmp_path: Path) -> None:
     # The type error of the first build was red in `check`, not only seen by somebody later.
     assert "The project's checks fail" in told
     assert "hello" in git(root, "show", f"add/page:{app}")
+
+
+def typed_run(tmp_path: Path, *answers: Any) -> tuple[dict[str, Any], list[str], Path]:
+    root = make_project(tmp_path / "p")
+
+    def setup(step: SetupStep, at: Path, cfg: Any, deadline: float) -> sr.SetupResult:
+        folder = page(at)
+        (folder / "package-lock.json").write_text("{}")
+        tool(folder, "vitest", VITEST)
+        tool(folder, "tsc", TSC)
+        return sr.SetupResult(step.command, step.cwd, "ok", 0)
+
+    app = f"{WEB}/src/App.tsx"
+    readme = {f"{WEB}/README.md": "`make -f acceptance/page.mk check`\n"}
+    script = rules(
+        ("You split a job into tasks", reply()),
+        (jk.task(F1), jk.in_turn(*answers)),
+        ("Build the features", files(**{app: "export const App = () => 'hello';\n"})),
+        (f"Write {WEB}/README.md", files(**readme)),
+    )
+    with FakeModel(script) as fake:
+        _, r = add(fake, root, tmp_path, "--allow-setup", spec=SPEC, setup_runner=setup)
+        return r, jk.tasks(fake), root
+
+
+BAD = GOOD.replace("expect(1)", "const x = { password: [] }; expect(1)")
+
+
+def test_only_wrong_types_have_one_more_round(tmp_path: Path) -> None:
+    r, asked, root = typed_run(
+        tmp_path, files(**{F1: BAD}), files(**{F1: BAD + "// 2\n"}), files(**{F1: GOOD})
+    )
+    assert r["error"] == "" and len(asked) == 3, r
+    assert "TS2322" in asked[2]
+    assert git(root, "show", f"add/page:{F1}") == GOOD
+    assert not any(n.startswith("dropped") for n in r["notices"])
+
+
+def test_a_test_with_wrong_types_is_never_kept(tmp_path: Path) -> None:
+    bad = [files(**{F1: BAD + f"// {n}\n"}) for n in range(4)]
+    r, asked, _ = typed_run(tmp_path, *bad)
+    assert len(asked) == 3 and "does not fit the types" in r["error"], r
+
+
+def test_another_fault_has_no_more_rounds(tmp_path: Path) -> None:
+    # The types are wrong, and it would pass although nothing is built.
+    bad = BAD.replace("f1 greets", "f1 hello") + "test.skip('f1', () => {});\n"
+    r, asked, _ = typed_run(tmp_path, *(files(**{F1: bad + f"// {n}\n"}) for n in range(4)))
+    assert len(asked) == 2 and "leaves a test out" in r["error"], r
+
+
+def test_the_writer_may_run_the_types_and_nothing_more(tmp_path: Path) -> None:
+    types = "make -f acceptance/page.mk types"
+    seen: list[str] = []
+
+    def answer(body: dict[str, Any], idx: int) -> Any:
+        last = body["messages"][-1]
+        if last["role"] == "tool":
+            seen.append(str(last["content"]))
+            if any(jk.task(F1) in str(m["content"]) for m in body["messages"]):
+                return next(turns, text("Done."))
+        return script(body, idx)
+
+    app = f"{WEB}/src/App.tsx"
+    turns = iter(
+        [
+            tools(("bash", {"command": types})),
+            tools(("bash", {"command": f"{types} --eval=x"})),
+            tools(("bash", {"command": f"{types} SHELL=/bin/true"})),
+            files(**{F1: GOOD}),
+        ]
+    )
+    script = rules(
+        ("You split a job into tasks", reply()),
+        (jk.task(F1), lambda: next(turns)),
+        ("Build the features", files(**{app: "export const App = () => 'hello';\n"})),
+        (
+            f"Write {WEB}/README.md",
+            files(**{f"{WEB}/README.md": "`make -f acceptance/page.mk check`\n"}),
+        ),
+    )
+    root = make_project(tmp_path / "p")
+
+    def setup(step: SetupStep, at: Path, cfg: Any, deadline: float) -> sr.SetupResult:
+        folder = page(at)
+        tool(folder, "vitest", VITEST)
+        tool(folder, "tsc", "echo the types were read")
+        return sr.SetupResult(step.command, step.cwd, "ok", 0)
+
+    with FakeModel(answer) as fake:
+        add(fake, root, tmp_path, "--allow-setup", spec=SPEC, setup_runner=setup)
+        (task, *_) = jk.tasks(fake)
+    assert types in task
+    assert any("the types were read" in s for s in seen), seen
+    assert sum("not permitted" in s for s in seen) == 2, seen

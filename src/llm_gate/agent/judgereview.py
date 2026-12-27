@@ -85,6 +85,8 @@ def _quoted(sentence: str, spec: str) -> bool:
 
 def read_review(answer: str, test: str, spec: str) -> Findings:
     """What of the answer holds. ``ValueError`` when it is no review of this test."""
+    if not answer.strip():  # cut off, or never begun
+        raise ValueError("there is no answer")
     data = find_object(answer) or {}
     rows, against = (_rows(data.get(k)) for k in ("assertions", "contradictions"))
     lines, found, known = test.splitlines(), Findings(), 0

@@ -134,18 +134,22 @@ WORK_LOST = "the changes could not be read"
 #: A worker's stop reason when it ran out of its own bounds, in words.
 RAN_OUT = {
     "max_steps": "steps ran out",
-    "no_progress": "it only read",
+    "no_progress": "it made no progress",
     "time_limit": "time ran out",
 }
 #: What cut a worker that did not come to its own end, in words.
 WORKER_CUT = {
     "max_steps": "the worker ran out of steps",
-    "no_progress": "the worker only read and was stopped",
+    "no_progress": "the worker made no progress and was stopped",
     "time_limit": "the worker ran out of time",
     "context_full": "the worker ran out of context",
     "empty_reply": "the worker stopped answering",
     "upstream_error": "the model server broke off the worker's run",
 }
+_LATE = "the answer took longer than its time"
+#: Ends after which the next round begins a new conversation: the old one is what the server
+#: refused, or it is too long to go on with.
+_START_ANEW = ("upstream_error", "context_full")
 #: How much of what a cut worker left behind goes into the next round's prompt.
 _NOTE_CHARS = 1500
 _NOTE_FILES = 20
@@ -607,6 +611,12 @@ class LocalWorker:
     idle_steps: int = 0
     events: Events | None = None  # who watches the rounds (nobody can be asked)
 
+    @property
+    def only_answers(self) -> bool:
+        """May it use no file and no command? Then an answer that is cut off loses no work,
+        and its time holds for the request too, not only between two steps."""
+        return {"read:**", "write:**", "bash:*"} <= set(self.deny)
+
     def bound_wait(self, s: Settings) -> None:
         """Keep the wait for a gate that is away within the job's own time."""
         if s.gate.gate_wait_s > 0:  # 0 = do not wait at all, which is another answer
@@ -676,8 +686,11 @@ class LocalWorker:
         waited = client.waited_s
         if self.batch:
             client.batch = True
-        with nullcontext() if self.slot is None else self.slot.on_lost(client.stop):
+        late = client.ends_in(max_time, _LATE) if self.only_answers else nullcontext()
+        with late, nullcontext() if self.slot is None else self.slot.on_lost(client.stop):
             result = built.agent.run(task)
+        if result.error == _LATE:
+            result = replace(result, stop_reason="time_limit")
         if self.stop_on_interrupt and result.stop_reason == "interrupted":
             raise KeyboardInterrupt
         t = built.agent.totals
@@ -763,6 +776,14 @@ def fix_prompt(results: list[CheckResult], note: str = "") -> str:
     return (
         f"{lead}\n\n{failure_report(results)}\n\nFind the cause and fix it. Do not weaken, "
         "skip or delete tests. Finish with a short summary of what you changed."
+    )
+
+
+def anew_prompt(task: str, stop: str, prompt: str) -> str:
+    """``prompt`` for a worker that does not have the conversation before it: with the task."""
+    return (
+        f"{task}\n\nAnother worker has begun this: {WORKER_CUT[stop]}. What it changed is in the "
+        f"files already; go on from there.\n\n{prompt}"
     )
 
 
@@ -946,6 +967,9 @@ class Cascade:
     climb_unchanged: bool = False
     #: Leave a result that is ok or unreviewed as this new local branch, one commit.
     branch: str = ""
+    #: Asked after red checks of a round: may mend the layout of the files in the worktree,
+    #: until a time (monotonic). Says whether it changed anything, and what happened.
+    tidy: Callable[[Worktree, list[CheckResult], float], tuple[bool, str]] | None = None
     say: Callable[[str], None] | None = None  # gets each hop as one line
     #: Told the id of the run and its worktree, before any work.
     on_start: Callable[[str, Worktree], None] | None = None
@@ -1097,6 +1121,26 @@ class Cascade:
                 detail=", ".join(f"{r.name}:{r.status}" for r in res),
             )
             return res
+
+        def judge_round() -> list[CheckResult]:
+            """The checks after a round. A red formatter is no matter for a model."""
+            res = checks_now()
+            if self.tidy is None or all_pass(res) or time.monotonic() >= deadline:
+                return res
+            t0 = time.monotonic()
+            changed, said = self.tidy(wt, res, deadline)
+            if not said:
+                return res
+            trace.hop(
+                level="0",
+                role="format",
+                verdict="changed" if changed else "none",
+                seconds=round(time.monotonic() - t0, 2),
+                detail=said[:400],
+            )
+            if said not in st.notices:
+                st.notices.append(said)
+            return checks_now() if changed else res
 
         def cut_reason(why_local: str) -> dict[str, str]:
             if self.local_only:
@@ -1269,6 +1313,7 @@ class Cascade:
                     st.level_idx = later[0] if later else alive[0]
                 level, model = local_levels[st.level_idx]
                 tree = wt.tree()
+                anew = st.last_stop if st.last_stop in _START_ANEW else ""
                 try:
                     with gpu_round(self.slot, deadline):
                         if self.clock() - started > cfg.max_time_s:  # it waited too long
@@ -1276,9 +1321,11 @@ class Cascade:
                             raise _End(level, "time limit", why)
                         wr = worker.run(
                             root,
-                            st.prompt,
+                            anew_prompt(first_prompt(task, checks, st.steps), anew, st.prompt)
+                            if anew
+                            else st.prompt,
                             model,
-                            resume=st.session,
+                            resume=None if anew else st.session,
                             max_steps=self.worker_steps(),
                             max_time=min(
                                 cfg.worker_max_time_s, max(30.0, deadline - time.monotonic())
@@ -1347,7 +1394,7 @@ class Cascade:
                     results = st.last_checks  # the state the earlier rounds left
                 else:
                     st.session = wr.session or st.session
-                    results = checks_now()
+                    results = judge_round()
                     st.last_checks = results
                     passed = (
                         all_pass(results) and not undone if checks else wr.stop_reason == "done"
@@ -1419,7 +1466,7 @@ class Cascade:
                 )
                 if not v.available:
                     raise _End(level, LOCAL_FAILED, unavailable_cut(v))
-                after = checks_now() if cfg.level2_edit else results
+                after = judge_round() if cfg.level2_edit else results
                 st.last_checks = after
                 if v.outcome == "approve" and (all_pass(after) if checks else True):
                     st.trail.append(f"level 2 fixed it: {v.summary[:300]}")
@@ -1489,7 +1536,7 @@ class Cascade:
             status = "no_change"
             error = "the checks pass but nothing was changed"
             if st.undone:
-                error = f"{WORKER_CUT[st.undone]} without a change"
+                error = f"{WORKER_CUT[st.undone]} without a change{st.said_by_server()}"
         elif st.review_wanted and not st.reviewed and end.cut is not None:
             status = "unreviewed"
         else:
@@ -1508,7 +1555,7 @@ class Cascade:
         reason = end.reason
         if reason == LOCAL_FAILED and not checks:  # there was nothing to make pass
             reason = f"the worker did not finish in {st.rounds} round(s): " + RAN_OUT.get(
-                st.last_stop, f"it stopped with {st.last_stop}"
+                st.last_stop, f"it stopped with {st.last_stop}{st.said_by_server()}"
             )
             error = reason if error == end.reason else error
         stop_reason = end.reason
@@ -1738,6 +1785,7 @@ class _State:
     fixed_by_supervisor: bool = False
     gate_lost: bool = False  # the run ended because the gate stayed away
     last_stop: str = ""
+    last_error: str = ""
     undone: str = ""  # the stop reason of a last worker that was cut with nothing changed
     final: str = ""
     final_from: dict[str, Any] | None = None  # the round that ``final`` is from
@@ -1751,12 +1799,17 @@ class _State:
     tool_calls: dict[str, int] = field(default_factory=dict)
     tool_errors: dict[str, int] = field(default_factory=dict)
 
+    def said_by_server(self) -> str:
+        """What the model server answered, for the person who has to mend it."""
+        said = redact(self.last_error).strip()[:300] if self.last_stop == "upstream_error" else ""
+        return f": {said}" if said else ""
+
     def add(self, wr: WorkerRun) -> None:
         self.workers += 1
         if wr.unavailable or (wr.gate_away and wr.steps <= 1):
             return
         self.worked += 1
-        self.last_stop = wr.stop_reason
+        self.last_stop, self.last_error = wr.stop_reason, wr.error
         if wr.final:
             self.final = wr.final
             self.wrong_tests += [x for x in wrong_tests(wr.final) if x not in self.wrong_tests]

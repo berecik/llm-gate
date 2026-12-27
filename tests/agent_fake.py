@@ -31,6 +31,7 @@ class Reply:
     usage: dict[str, int] | None = None
     model: str | None = None  # only answer for this model (else 404)
     message: str = ""  # the error message of a status reply
+    finish: str = ""  # the finish reason, else by what the reply holds
 
 
 def text(t: str, **kw: Any) -> Reply:
@@ -68,6 +69,8 @@ class FakeModel:
         self.lock = threading.Lock()
         self.served: list[str] | None = None  # GET /v1/models lists these (None = 404)
         self.private_weights: set[str] = set()  # models marked so, in the list and in answers
+        self.windows: dict[str, int] = {}  # context sizes in that list; these are in it too
+        self.listed = 0  # how often the list was asked for
         state = self
 
         class H(BaseHTTPRequestHandler):
@@ -77,11 +80,16 @@ class FakeModel:
                 return
 
             def do_GET(self) -> None:
-                if self.path == "/v1/models" and state.served is not None:
+                state.listed += self.path == "/v1/models"
+                if self.path == "/v1/models" and (state.served is not None or state.windows):
                     mark = {"private_weights": True}
                     listed = [
-                        {"id": m, **(mark if m in state.private_weights else {})}
-                        for m in state.served
+                        {
+                            "id": m,
+                            **(mark if m in state.private_weights else {}),
+                            **({"context_length": n} if (n := state.windows.get(m)) else {}),
+                        }
+                        for m in dict.fromkeys([*(state.served or []), *state.windows])
                     ]
                     self._send(200, {"object": "list", "data": listed})
                 else:
@@ -198,7 +206,7 @@ def _sse(r: Reply) -> list[bytes]:
         return out
     if r.cut:
         return out
-    finish = "tool_calls" if r.calls else "stop"
+    finish = r.finish or ("tool_calls" if r.calls else "stop")
     out.append(_data({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}))
     usage = r.usage or {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110}
     out.append(_data({**base, "choices": [], "usage": usage}))

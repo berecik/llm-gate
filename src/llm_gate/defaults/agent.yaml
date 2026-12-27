@@ -42,8 +42,12 @@ temperature: null             # null = the model server's default
 limits:
   max_steps: 60               # model turns per task (each may call several tools)
   max_wall_s: 1800            # wall time per task
-  context_tokens: 32768       # the model's window as the agent budgets it
-  compact_at: 0.75            # compact old tool results and calls above this share of it
+  # The budget of a conversation. A model's own context size counts where it is known:
+  # by model_context, else by what the gate says about the model (it learns that from the
+  # model server); max_output_tokens are kept free in it. Else context_tokens is the budget.
+  context_tokens: 32768
+  model_context: {}           # served model -> its context size, e.g. { gate-code: 131072 }
+  compact_at: 0.75            # compact old tool results and calls above this share of the budget
   compact_to: 0.5             # ... down to this share, so that it runs rarely
   keep_tool_results: 6        # the most recent tool results are never compacted
   max_output_tokens: 8192     # max_tokens of each request
@@ -371,6 +375,8 @@ cascade:
     max_steps: 40             # model turns per local round
     idle_steps: 10            # after so many turns in a row that only read, one reminder; after
                               # as many again the round ends and the next level goes on. 0 = off
+    same_failure_runs: 4      # after so many runs of one command with the same failure, whatever was
+                              # edited in between, the worker is told once to stop repeating it. 0 = off
     max_time_s: 900
   checks:
     baseline: true            # run the checks once before the work (reported)
@@ -443,13 +449,13 @@ new:
   max_time_s: 21600           # of the whole generation, setup included
   max_supervisor_calls: 12    # Claude calls of the whole generation
   judge_rounds: 3             # tries to write checks that pass the gate (not where llm-gate itself
-                              # writes a module's makefile: there each test file is given back once)
+                              # writes the makefile: there each test file is given back once)
   judge_base_s: 1800          # the judge stage may take this long, and …
   judge_feature_s: 900        # … this much more for each feature and each other part a model writes.
                               # It is also the most that one try at a feature's test file may take
-  judge_test_lines: 120       # `llm-gate add`: lines of one file of acceptance tests, and
+  judge_test_lines: 120       # lines of one file of acceptance tests, and
   judge_tests: 6              # … tests in it. A file over it goes back once, then it is dropped
-  judge_review: true          # `llm-gate add`: a second local model compares each new acceptance test
+  judge_review: true          # a second local model compares each new acceptance test
                               # with the specification; what is not in it goes back to the writer once
   judge_review_s: 300         # … for so long for each test at most; the judge stage gets as much more
   accept_repairs: 1           # ladders to mend red acceptance tests

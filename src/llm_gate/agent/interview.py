@@ -76,7 +76,10 @@ Needed when one service uses another
 - "features": [{{"id": "f1", "text": "…", "acceptance": ["what one can see from outside \
 when it works: a request and its answer, a command and its output"], "needs": ["ids of the \
 features that create what this one reads"]}}]. A feature that reads or counts what another one \
-creates (an average of ratings: the ratings) must name it in "needs": it is built after it
+creates (an average of ratings: the ratings) must name it in "needs": it is built after it. \
+With several services each feature also has "service": the id of the one whose tests show it. What \
+a person sees on a page belongs to the page, what a request gets to the service that answers it; \
+a feature that is both is better two
 - "constraints": ["what must or must not be"]
 - "assumptions": ["what you decided without asking"]
 - "setup": [{{"command": "…", "cwd": ".", "why": "…"}}]. The commands that create the empty \

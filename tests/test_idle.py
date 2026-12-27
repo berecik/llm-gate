@@ -23,7 +23,7 @@ from test_cascade import (  # noqa: F401 — _env is an autouse fixture
 )
 
 from llm_gate.agent.cascade import CascadeConfig
-from llm_gate.agent.idle import acts
+from llm_gate.agent.idle import Repeats, acts, failure_of, repeat_limit
 from llm_gate.agent.supervisor import Verdict
 
 LOOK = ("read", {"path": "calc.py"})
@@ -133,3 +133,64 @@ def test_a_run_that_may_not_write_is_a_question(tmp_path: Path) -> None:
 def test_the_setting() -> None:
     assert CascadeConfig.from_config({}).worker_idle_steps == 10
     assert CascadeConfig.from_config({"worker": {"idle_steps": 0}}).worker_idle_steps == 0
+
+
+# -- the same failure, again and again ---------------------------------------------------------
+
+
+def outcome(n: int = 1, *, value: int = 4, seconds: str = "0.12") -> str:
+    return f"calc.py:{n}: assert {value} == 5\nE  line {n}\n1 failed in {seconds}s\n"
+
+
+def test_the_same_failure_is_said_once_and_then_ends_the_run() -> None:
+    r = Repeats(3)
+    # Places in a file and times differ; the failure does not.
+    said = [r.ran("make test", outcome(n, seconds=f"0.{n}"), 1) for n in range(1, 7)]
+    assert [bool(s) for s in said] == [False, False, True, False, False, False]
+    assert "failed 3 times in the same way" in said[2]
+    assert r.stuck == "the same command failed in the same way 6 times"
+    assert r.ran("ls", "", 0) == "" and r.stuck
+
+
+def test_another_result_starts_the_count_again() -> None:
+    r = Repeats(2)
+    assert not r.ran("make test", outcome(), 1)
+    assert not r.ran("make test", outcome(value=3), 1)  # another failure: progress
+    assert not r.ran("make lint", outcome(value=3), 1)  # another command
+    assert r.ran("make  test 2>&1 | tail -20", outcome(value=3), 0)  # the same one, cut
+    assert not r.ran("make test", "2 passed", 0)
+    assert not r.ran("make test", outcome(value=3), 1)
+    assert not any(Repeats(0).ran("make test", outcome(), 1) for _ in range(9))
+
+
+@pytest.mark.parametrize(
+    ("command", "output", "code", "failed"),
+    [
+        ("make test", "1 failed", 0, False),
+        ("make test | tail -5", "3 passed, 0 failed", 0, False),
+        ("make test | tail -5", "2 failed, 3 passed", 0, True),
+        ("tsc | head -n 3", "a.ts(1,2): error TS2322: x", 0, True),
+        ("make | tail", "make: *** [Makefile:3: test] Error 1", 0, True),
+        ("node --test | tail", "\u2139 fail 2", 0, True),
+        ("grep x y", "", 1, True),
+    ],
+)
+def test_what_a_failure_is(command: str, output: str, code: int, failed: bool) -> None:
+    assert (failure_of(command, output, code) is not None) is failed
+
+
+def test_a_worker_reads_it_in_the_result_of_the_command(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj")
+    runs = [tools(("bash", {"command": CHECK})) for _ in range(5)]
+    with FakeModel(by_model(gate_code_fast=[*runs, tools(FIX), text("Fixed.")])) as fake:
+        res = cascade(fake, repo, tmp_path).run("fix add").data
+    assert res["status"] == "ok"
+    results = [m["content"] for m in fake.bodies[-1]["messages"] if m["role"] == "tool"]
+    assert ["in the same way" in r for r in results] == [False] * 3 + [True] + [False] * 2
+
+
+def test_the_setting_of_repeats() -> None:
+    assert repeat_limit({}) == 4
+    assert repeat_limit({"cascade": {"worker": {"same_failure_runs": 0}}}) == 0
+    with pytest.raises(ValueError, match="same_failure_runs"):
+        repeat_limit({"cascade": {"worker": {"same_failure_runs": "x"}}})

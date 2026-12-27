@@ -27,6 +27,7 @@ from typing import Any, NoReturn, TextIO
 
 from llm_gate.agent.client import ChatClient, Completion, GateAway
 from llm_gate.agent.cloud import fallback_allowed
+from llm_gate.agent.idle import Repeats, repeat_limit
 from llm_gate.agent.loop import Agent, Events, RunResult, target_of
 from llm_gate.agent.memory import MemoryConfig, memory_dir
 from llm_gate.agent.memory_run import RunMemory, open_memory
@@ -214,6 +215,11 @@ def build(
         for kind in ("read", "write"):
             policy.forbid(kind, f"{notes}/**")
     ctx = ToolContext(root, policy, s, client, web=web, project=project, privacy=privacy)
+    if opts.returns_diff:  # a worker: nobody is there to see that it is stuck
+        try:
+            ctx.repeats = Repeats(repeat_limit(s.raw))
+        except ValueError as exc:
+            raise SetupError(f"agent.yaml: {exc}") from exc
     session, resumed = _session(opts, root, s.model, session_dir)
     cloud = cloud and _cloud_allowed(project or root, root, s)
     memory = None

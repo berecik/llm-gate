@@ -43,6 +43,8 @@ def said(tmp_path: Path, text: str) -> list[str]:
         "`src/App.tsx`, `App.tsx`, [the interface](../../contracts/api.yaml), `apps/web/`, `src`",
         "`GET /api/items`, `/login`, `https://example.org/a.py`, `@scope/pkg`, `text/html`, `and/or`",
         "`.env.local`, `node_modules/x`, `dist/index.html`, `db.sqlite3`, `reports/a.html`, `src/*.tsx`",
+        "`.js`, `.mjs`, `.cjs`, `.d.ts`, `.test.ts`, `Node.js`, `../../apps/web/src/...`, `src/.../a.ts`",
+        "[code](../../apps/web/src/...), `npm run ...`, `make ...`",
         "```sh\n# make it so\n$ make run-api  # starts it\nmake -C ../.. check\ncd apps/web\nnpm run test\n```",
     ],
 )
@@ -61,6 +63,7 @@ def test_what_is_there_or_no_claim(tmp_path: Path, text: str) -> None:
         ("`make -f acceptance/other.mk check`", "there is no acceptance/other.mk"),
         ("`npm run build`", "has the script `build`"),
         ("`npm start`", "has the script `start`"),
+        ("`.eslintrc.js`", "`.eslintrc.js`: there is no such file"),
         ("`src/api/client.ts`", "`src/api/client.ts`: there is no such file"),
         ("The code is in `src/routes/`.", "`src/routes/`: there is no such file"),
         ("[more](docs/GUIDE.md#start)", "`docs/GUIDE.md`: there is no such file"),

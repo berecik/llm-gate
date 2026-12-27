@@ -28,7 +28,7 @@ import yaml
 from llm_gate import env
 from llm_gate.agent.gate import find_waiting
 from llm_gate.config import PACKAGE_DEFAULTS, load
-from llm_gate.limits import amount, count
+from llm_gate.limits import CONTEXT_SIZES, amount, count
 from llm_gate.net import refuse_redirects
 
 DEFAULT_PORT = 18100
@@ -285,11 +285,20 @@ class Limits:
     max_steps: int = 60
     max_wall_s: float = 1800.0
     context_tokens: int = 32768
+    model_context: dict[str, int] = field(default_factory=dict)
     compact_at: float = 0.75
     compact_to: float = 0.5
     keep_tool_results: int = 6
     max_output_tokens: int = 8192
     stream_retries: int = 1
+
+    def budget(self, window: int) -> int:
+        """The tokens above which a conversation is shortened where the model takes
+        ``window``: without the room for the answer, and at least half. 0 = not known:
+        ``context_tokens``."""
+        if window <= 0:
+            return self.context_tokens
+        return max(window - self.max_output_tokens, window // 2)
 
 
 def _links(value: Any) -> list[str] | None:
@@ -304,11 +313,21 @@ def _links(value: Any) -> list[str] | None:
 def _limits(cfg: Mapping[str, Any]) -> Limits:
     """``agent.yaml limits``."""
     out = Limits()
+    own = cfg.get("model_context") or {}
+    if not isinstance(own, Mapping):
+        raise GateConfigError(f"agent.yaml: limits.model_context is {own!r}, not model: tokens")
     try:
         for f in fields(Limits):
             default = getattr(out, f.name)
+            if f.name == "model_context":
+                continue
             read = count if isinstance(default, int) else amount
             setattr(out, f.name, read(cfg.get(f.name, default), f"limits.{f.name}"))
+        for k, v in own.items():
+            size = count(v, f"limits.model_context.{k}")
+            if size and size not in CONTEXT_SIZES:
+                raise ValueError(f"limits.model_context.{k}: {size} is no context size")
+            out.model_context[str(k)] = size
     except ValueError as exc:
         raise GateConfigError(f"agent.yaml: {exc}") from exc
     return out

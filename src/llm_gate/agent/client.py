@@ -26,8 +26,10 @@ import json
 import math
 import os
 import socket
+import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
@@ -163,6 +165,21 @@ class ChatClient:
         """A new job for this client, with its own end for waiting."""
         self._stopped, self.wait_until = "", wait_until
 
+    @contextmanager
+    def ends_in(self, seconds: float, why: str) -> Iterator[None]:
+        """What is asked inside ends after ``seconds``, also in the middle of an answer: the
+        timeouts of a request only look at its silence. Then :class:`ClientStopped` with ``why``."""
+        timer = threading.Timer(max(0.0, seconds), self.stop, (why,))
+        timer.daemon = True
+        timer.start()
+        try:
+            yield
+        finally:
+            timer.cancel()
+            timer.join()
+            if self._stopped == why:
+                self._stopped = ""
+
     def _check_stop(self) -> None:
         self.check_time()
         if self._stopped:
@@ -209,6 +226,11 @@ class ChatClient:
         others = [u for u in self.urls if u != self.base_url]
         best = find(others, self.token, self.probe_s, [model] if model else []).best
         return best.url if best and (best.names is not None or not model) else None
+
+    def context_length(self, model: str) -> int:
+        """How many tokens the model takes, by the gate's list of models; 0 = the list does
+        not say, or cannot be read. Never waits for a gate that is away."""
+        return probe(self.base_url, self.token, self.probe_s).windows.get(model, 0)
 
     def post_json(self, path: str, body: dict[str, Any], *, timeout: float = 30.0) -> Any:
         """A small non-streamed request (the knowledge search)."""

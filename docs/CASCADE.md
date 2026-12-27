@@ -88,7 +88,8 @@ check's output is kept trimmed (`cascade.checks.output_chars`, head and tail).
 | Escalate | `escalate_after: 2` | after this many failed rounds at a level: 1 → 1b → 2 (a level whose model does not answer is skipped) |
 | Nothing done is a failed round | — | a worker that is **cut** (steps, time, context) before it changed anything did not do the task, also when the checks pass: the round counts as failed. The next one gets the files it read and its last words; a supervisor is told the files only. A worker that **says** it is done without a change ends the chain, as before |
 | Only reading is stopped | `worker.idle_steps: 10` | a worker that only read for so many steps in a row (files, searches, commands such as `ls` or `git log`, refused calls) is told once to make the change or to say what blocks it. After as many again the round ends (`no_progress`), and the next level goes on at once with the list of files it read; where there is no next level it is tried again here. A test run, a script or any edit starts the count again. Not for a run that may not write (`--deny 'write:**'`), which is a question, nor for `local_prepare` and the ladder's planner. For other questions use `llm-gate code -p`; 0 = off |
-| Fix rounds | — | carry the failing checks' output and resume the same session |
+| The same failure again | `worker.same_failure_runs: 4` | when one command has failed so many times in the same way, the worker is told once, in the result of that command, to read the failure and the code instead of running it again. Two failures are the same when the last 30 lines are, without times, dates, addresses, temporary folders and line numbers; what was edited in between does not matter. A pipe into `tail` or `head` is not part of the command, and hides no failure that the output shows. Another failure, or a run that passes, starts the count again. For every run in a worktree of its own; 0 = off |
+| Fix rounds | — | carry the failing checks' output and resume the same session. After a round whose conversation the server refused, or that was too long (`upstream_error`, `context_full`), the next one starts a new session with the whole task. The run's `error` says what the server answered |
 | Review triggers | `review.lines: 300`, `review.files: 10`, `review.sample_rate: 0.0`, the risk areas below | a change whose checks pass goes to level 3 for review when any fires |
 | Stop rule | — | the chain ends at the first supervisor that answers `approve`; a level-2 fix counts when the checks pass after it |
 | Changes go down | `changes_to: fast` | a supervisor's `changes` become a new round at the lowest local level (`deep` to start at 1b) |
@@ -305,6 +306,7 @@ models are local); nothing the supervisor sees comes from the knowledge base.
 | `changes_to` | `fast` | `fast` or `deep` |
 | `worker.max_steps`, `worker.max_time_s` | 40, 900 | per local round |
 | `worker.idle_steps` | 10 | §2, *Only reading is stopped* |
+| `worker.same_failure_runs` | 4 | §2, *The same failure again* |
 | `checks.baseline`, `checks.output_chars` | true, 6000 | |
 | `plan.enabled`, `plan.task_chars` | true, 2000 | |
 | `review.enabled`, `review.lines`, `review.files`, `review.sample_rate`, `review.risk` | true, 300, 10, 0.0, built in | §2 |

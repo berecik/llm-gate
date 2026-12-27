@@ -25,7 +25,10 @@ from llm_gate.agent.judgekit import _PLAIN, _json, _sources, _tops, python_packa
 PYTHON = "{python}"
 PORT = "{port}"
 _VERBS = ("run", "start", "serve", "dev")
-_TARGET = r"^{name}\s*:(?!=)[^\n]*\n((?:\t[^\n]*(?:\n|$))+)"
+#: Also one of several names in front of the colon.
+_TARGET = (
+    r"^(?:[\w.%/-]+[ \t]+)*{name}(?:[ \t]+[\w.%/-]+)*[ \t]*:(?!=)[^\n]*\n((?:\t[^\n]*(?:\n|$))+)"
+)
 #: Servers of JavaScript that take the port as an option.
 _OPTION = re.compile(r"^(?:vite|next (?:dev|start)|astro (?:dev|preview))\b")
 _APPS = {"FastAPI": "uvicorn", "Starlette": "uvicorn", "Flask": "flask"}

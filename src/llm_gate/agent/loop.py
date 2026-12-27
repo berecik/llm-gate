@@ -19,15 +19,19 @@ a GPU slot that another job took (``slot_lost``), or Ctrl-C (``interrupted``).
   with arguments that are not JSON, an unknown tool or a missing argument gets
   an error result that says how to fix it. Tool calls written as
   ``<tool_call>{…}</tool_call>`` text (some local models do that when their
-  server does not parse them) are read too.
+  server does not parse them) are read too. What the conversation keeps of a call
+  always is a JSON object (:func:`sound_calls`): a model server that reads the
+  arguments of earlier calls refuses every further request with one that is cut.
 * **Permissions.** Every call is checked (:mod:`.permissions`); ``ask`` goes
   to :meth:`Events.ask` when interactive and is refused when headless; every
   refusal is kept in :attr:`Agent.refused`.
 * **Context.** Before each request the size is estimated; above
-  ``compact_at`` of ``context_tokens`` the oldest tool results (never the last
+  ``compact_at`` of :meth:`Agent.budget` the oldest tool results (never the last
   ``keep_tool_results``) are shortened to one line, then the long arguments of
   the calls before those, until ``compact_to`` is reached: every compaction
-  costs the model server its prompt cache, so it must not run at every step.
+  costs the model server its prompt cache, so it must not run at every step. When
+  even that does not fit, the oldest steps are left out whole. A server that says
+  the prompt is too long for it gets the shortened conversation once.
 """
 
 from __future__ import annotations
@@ -37,7 +41,7 @@ import json
 import re
 import time
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -78,6 +82,7 @@ from llm_gate.agent.webtools import is_material, known_values, map_strings, with
 from llm_gate.knowledge.secrets import redact
 
 CHARS_PER_TOKEN = 3.5
+WINDOW_AGAIN_S = 20.0  # between two questions about a model's context size
 STOP_REASONS = (
     "done",
     "max_steps",
@@ -92,12 +97,28 @@ STOP_REASONS = (
 )
 _TEXT_CALL = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
 _CONTEXT_ERR = re.compile(r"context|too long|too many tokens|exceed", re.IGNORECASE)
+#: The same from a gate whose model servers all refused: its answer quotes them, so only
+#: words that cannot be about anything else.
+_CONTEXT_REFUSED = re.compile(
+    r"context (size|length|window)|(prompt|input|request) is too long|too many tokens"
+    r"|exceed_context|exceeds? the (available |maximum )?context",
+    re.IGNORECASE,
+)
+#: A limit of requests or tokens for a time: shortening the conversation is no answer to it.
+_RATE_LIMIT = re.compile(r"\bper (second|minute|hour|day)\b|rate.?limit|HTTP 429", re.IGNORECASE)
+_AFTER_REFUSAL = 0.9  # of the size that was refused
+MIN_ANSWER = 1024  # tokens; less is no answer
 _TEXT_IDS = itertools.count(1)
 _LONG_ARGUMENT = 400  # characters of one argument that compaction leaves alone
 NUDGE = (
     "Your last reply was empty. Either call a tool to continue the task, or reply "
     "with a short summary of what you did."
 )
+NUDGE_CUT = (
+    "Your last reply was cut off at the limit of {limit} tokens before it said anything. "
+    "Think briefly, then call one tool to take the next small step."
+)
+LEFT_OUT = "[{n} earlier step(s) of this work were left out here to save space.]"
 
 
 class Events:
@@ -231,6 +252,10 @@ class Agent:
         #: After so many steps in a row that only read: one reminder, and after as many
         #: again the end. 0 = off: only the caller knows whether a change is expected.
         self.idle_steps = 0
+        self._windows: dict[str, int] = {}  # model → its context size, as the gate told it
+        self._window_asked: dict[str, float] = {}  # … and when it was asked for
+        self._caps: dict[str, int] = {}  # model → its budget after a refusal for length
+        self._max_tokens = self.settings.limits.max_output_tokens  # of the last request
         self._acted = False  # did a call of this step do more than read?
         self._logged = 0  # messages already written to the session
         self._log_new()
@@ -246,7 +271,8 @@ class Agent:
 
     def load_history(self, messages: list[dict[str, Any]]) -> None:
         """Continue an earlier conversation (system prompt kept from now)."""
-        self.messages = [self.messages[0], *close_open_calls(messages)]
+        kept = [sound_calls(m) for m in close_open_calls(messages)]
+        self.messages = [self.messages[0], *kept]
         self._logged = len(self.messages)
 
     def resume(self, session: Session) -> None:
@@ -325,6 +351,37 @@ class Agent:
     def estimate_tokens(self) -> int:
         return int(self._size() / CHARS_PER_TOKEN)
 
+    def budget(self) -> int:
+        """The tokens above which this conversation is shortened for the current model: by
+        its context size, else ``limits.context_tokens``; less once it refused that much."""
+        budget = self.settings.limits.budget(self.window())
+        return min(budget, self._caps.get(self.model, budget))
+
+    def window(self) -> int:
+        """The context size of the current model: ``limits.model_context``, else what the
+        gate says about it; 0 = not known."""
+        own = self.settings.limits.model_context.get(self.model, 0)
+        return own or self._windows.get(self.model, 0)
+
+    def _learn_window(self) -> None:
+        """Ask the gate how much the model takes. It may know only after the model's first
+        answer, so it is asked again when the conversation would be shortened for want of
+        that number. Without an answer the default holds."""
+        limits, model = self.settings.limits, self.model
+        if limits.model_context.get(model) or model in self._windows:
+            return
+        now, asked = time.monotonic(), self._window_asked.get(model)
+        full = self.estimate_tokens() > self.budget() * limits.compact_at
+        if asked is not None and (not full or now - asked < WINDOW_AGAIN_S):
+            return
+        self._window_asked[model] = now
+        try:
+            size = self.client.context_length(model)
+        except Exception:  # noqa: BLE001 — a size is never worth a failed run
+            return
+        if size > 0:
+            self._windows[model] = size
+
     def compact(self, *, force: bool = False) -> tuple[int, int]:
         """Shorten old tool results, then the long arguments of old tool calls,
         oldest first, until the context is down to ``compact_to``. Forced: all
@@ -333,7 +390,7 @@ class Agent:
         limits = self.settings.limits
         keep = 2 if force else max(0, limits.keep_tool_results)
         share = min(limits.compact_to, limits.compact_at)
-        target = 0 if force else limits.context_tokens * share * CHARS_PER_TOKEN
+        target = 0 if force else self.budget() * share * CHARS_PER_TOKEN
         size = self._size()
         tool_idx = [i for i, m in enumerate(self.messages) if m.get("role") == "tool"]
         old = tool_idx[: max(0, len(tool_idx) - keep)]
@@ -371,38 +428,89 @@ class Agent:
             self._log({"type": "compact", "messages": n, "chars_saved": saved, "forced": force})
         return n, saved
 
+    def drop_oldest(self, target: int) -> int:
+        """Leave out the oldest steps (a call with its results) whole, and what the
+        user said between them, until the context is down to ``target`` tokens. The first
+        message of the user, the last one and the last two steps stay. A long session
+        needs it: many short calls and placeholders add up. Returns the steps left out."""
+        users = [i for i, m in enumerate(self.messages) if m.get("role") == "user"]
+        steps = [i for i, m in enumerate(self.messages) if m.get("tool_calls")]
+        if not users or len(steps) <= 2:
+            return 0
+        first, last = users[0], users[-1]
+        end = steps[-2]
+        room = self._size() - int(target * CHARS_PER_TOKEN)
+        gone: set[int] = set()
+        for i in range(first + 1, end):
+            # A result goes with its call.
+            if room <= 0 and self.messages[i].get("role") != "tool":
+                break
+            if i != last:
+                gone.add(i)
+                room -= len(json.dumps(self.messages[i], ensure_ascii=False))
+        n = sum(1 for i in gone if self.messages[i].get("tool_calls"))
+        if not n:
+            return 0
+        note = LEFT_OUT.format(n=n)
+        head = self.messages[first]
+        self.messages[first] = {**head, "content": f"{head.get('content') or ''}\n\n{note}"}
+        self.messages = [m for i, m in enumerate(self.messages) if i not in gone]
+        self._logged = len(self.messages)
+        self._log({"type": "compact", "messages": len(gone), "dropped": True, "forced": True})
+        return n
+
     def _fit(self) -> None:
-        budget = self.settings.limits.context_tokens
+        """Shorten the conversation when it is over the budget. It ends only when it does not
+        fit the model at all; short of that the answer gets less room (:meth:`_body`)."""
+        self._learn_window()
+        budget, window = self.budget(), self.window()
         if self.estimate_tokens() <= budget * self.settings.limits.compact_at:
             return
         n, _ = self.compact()
         if n:
             self.events.notice(f"compacted {n} old message(s) to fit the context")
-        if self.estimate_tokens() > budget * 0.95:
+        # In a small window half of it may be less than the job itself: before the newest
+        # steps go too, a quarter is enough for the answer.
+        room = max(budget, min(window * 3 // 4, self._caps.get(self.model, window)))
+        if self.estimate_tokens() > room * 0.95:
             n, _ = self.compact(force=True)
             if n:
                 self.events.notice(f"compacted {n} more message(s)")
-        if self.estimate_tokens() > budget:
+        if self.estimate_tokens() > room * 0.95:
+            n = self.drop_oldest(int(room * self.settings.limits.compact_at))
+            if n:
+                self.events.notice(f"left out the {n} oldest step(s)")
+        most = window or self.settings.limits.context_tokens
+        if self.estimate_tokens() > most:
             raise _Stop(
                 "context_full",
                 f"the conversation (~{self.estimate_tokens()} tokens) no longer fits "
-                f"the context budget of {budget}",
+                f"the context {'size' if window else 'budget'} of {most}",
             )
 
     # -- one model turn ----------------------------------------------------------------
     def _body(self) -> dict[str, Any]:
+        most = self.settings.limits.max_output_tokens
+        if window := self.window():
+            most = min(most, max(MIN_ANSWER, window - self.estimate_tokens()))
+        self._max_tokens = most
         body: dict[str, Any] = {
             "model": self.model,
             "messages": self.messages,
             "tools": [t.schema() for t in self.tools.values()],
-            "max_tokens": self.settings.limits.max_output_tokens,
+            "max_tokens": most,
         }
         if self.settings.temperature is not None:
             body["temperature"] = self.settings.temperature
         return body
 
     def _request(self) -> Completion:
-        retried_context = False
+        shorter: Iterator[Callable[[], int]] = iter(
+            (
+                lambda: self.compact(force=True)[0],
+                lambda: self.drop_oldest(self.estimate_tokens() // 2),
+            )
+        )
         broken = 0
         paid = False  # may an answer to this turn have been paid for already?
         while True:
@@ -426,17 +534,29 @@ class Agent:
             except GateAway as exc:  # no other model of this gate can answer either
                 raise _Stop("gate_unreachable", str(exc)) from exc
             except GateError as exc:
+                parts = [] if exc.status == 429 else str(exc).split(";")  # one for each server
+                said = ";".join(x for x in parts if not _RATE_LIMIT.search(x))
+                full = (_CONTEXT_ERR if exc.status == 400 else _CONTEXT_REFUSED).search(said)
+                if full:  # another server may have answered than the one that was known
+                    self._windows.pop(self.model, None)
+                    self._window_asked.pop(self.model, None)
+                if _CONTEXT_REFUSED.search(said):
+                    # The gate may tell the same size again. This much was too much.
+                    cap = int(self.estimate_tokens() * _AFTER_REFUSAL)
+                    self._caps[self.model] = min(cap, self._caps.get(self.model, cap))
+                # First what is long is shortened, then the oldest steps go.
+                if full and any(shorten() for shorten in shorter):
+                    self.events.notice("the model's context is full; compacted and retrying")
+                    continue
                 if exc.failover and self.model_index + 1 < len(self.models):
                     self.model_index += 1
                     self.events.notice(f"{exc}; trying {self.model}")
+                    self._fit()  # this one may take less
                     continue
-                if exc.status == 400 and _CONTEXT_ERR.search(str(exc)) and not retried_context:
-                    retried_context = True
-                    n, _ = self.compact(force=True)
-                    if n:
-                        self.events.notice("the model's context is full; compacted and retrying")
-                        continue
-                raise _Stop("upstream_error", str(exc)) from exc
+                # A 400 may be about anything; only the certain words end it as full.
+                sure = _CONTEXT_REFUSED.search(said)
+                reason = "context_full" if full and sure else "upstream_error"
+                raise _Stop(reason, str(exc)) from exc
 
     # -- tools -------------------------------------------------------------------------
     def _instead(self, d: Decision) -> str:
@@ -500,7 +620,8 @@ class Agent:
             return Decision("deny", "the owner said no", d.parts, d.kind, d.target)
         return d
 
-    def _call(self, call: ToolCall) -> str:
+    def _call(self, call: ToolCall, *, cut: bool = False) -> str:
+        """``cut``: the answer with this call ended at the limit of its length."""
         started = time.monotonic()
         tool = resolve_tool(self.tools, call.name)
         args: dict[str, Any] = {}
@@ -515,7 +636,18 @@ class Agent:
         else:
             name = tool.name
             parsed, err = _parse_args(call.arguments)
-            if err:
+            if err and cut:
+                limit = self._max_tokens
+                about = _path_in(call.arguments)
+                result = ToolResult(
+                    f"Error: your answer was cut off at the limit of {limit} tokens in the "
+                    f"middle of this call of {name}{f' ({about})' if about else ''}, so it "
+                    "did not run. Do it in smaller parts: a long file as a first part with "
+                    "write (at most about 150 lines), then the rest with edit, one part per "
+                    "answer. Think briefly.",
+                    ok=False,
+                )
+            elif err:
                 result = ToolResult(
                     f"Error: the arguments of {name} are not a JSON object ({err}). "
                     f"Call it again with arguments like {_example(tool)}.",
@@ -644,21 +776,26 @@ class Agent:
                 content = comp.content
                 if not calls:
                     calls, content = text_tool_calls(content)
+                cut = comp.finish_reason == "length"
                 msg = Completion(content=content, tool_calls=calls).message()
-                self._add(msg)
+                self._add(sound_calls(msg))
                 if not calls:
                     if not content.strip():
                         if nudged:
                             raise _Stop("empty_reply")
                         nudged = True
-                        self._add({"role": "user", "content": NUDGE})
+                        limit = self._max_tokens
+                        nudge_text = NUDGE_CUT.format(limit=limit) if cut else NUDGE
+                        self._add({"role": "user", "content": nudge_text})
                         continue
                     final = content
                     raise _Stop("done")
                 self._acted = False
                 for call in calls:
-                    out = self._call(call)
+                    out = self._call(call, cut=cut)
                     self._add({"role": "tool", "tool_call_id": call.id, "content": out})
+                if self.ctx.repeats and self.ctx.repeats.stuck:
+                    raise _Stop("no_progress", self.ctx.repeats.stuck)
                 idle = 0 if self._acted else idle + 1
                 if self.idle_steps and idle == self.idle_steps:
                     self._add({"role": "user", "content": nudge(idle)})
@@ -765,6 +902,41 @@ def _parse_args(raw: str) -> tuple[dict[str, Any], str]:
     return val, ""
 
 
+def _sound(text: str) -> bool:
+    """A JSON object for a strict reader too: Python also takes ``NaN``, ``1e999`` and half
+    of a surrogate pair."""
+    try:
+        val = json.loads(text)
+        json.dumps(val, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (ValueError, RecursionError):  # a UnicodeEncodeError is a ValueError
+        return False
+    return isinstance(val, dict)
+
+
+def sound_calls(m: dict[str, Any]) -> dict[str, Any]:
+    """The message with arguments that every model server can read: a JSON object. What
+    is none (an answer cut at its length limit, a line that the session file redacted)
+    becomes ``{}``; the result of the call says what was wrong with it."""
+    if not m.get("tool_calls"):
+        return m
+    calls = []
+    for call in m["tool_calls"]:
+        fn = call.get("function") or {}
+        raw = fn.get("arguments")
+        text = raw if isinstance(raw, str) else json.dumps(raw or {}, ensure_ascii=False)
+        if not _sound(text):
+            text = json.dumps(_parse_args(text)[0], ensure_ascii=False)
+            text = text if _sound(text) else "{}"
+        calls.append(call if text == raw else {**call, "function": {**fn, "arguments": text}})
+    return {**m, "tool_calls": calls}
+
+
+def _path_in(raw: str) -> str:
+    """The file that a broken call named, when it got that far."""
+    m = re.search(r'"path"\s*:\s*"([^"\\]{1,200})"', raw or "")
+    return m.group(1) if m else ""
+
+
 def _example(tool: Tool) -> str:
     ex = {k: ("…" if tool.params.get(k, {}).get("type") == "string" else 1) for k in tool.required}
     return json.dumps(ex, ensure_ascii=False)
@@ -802,4 +974,13 @@ def text_tool_calls(content: str) -> tuple[list[ToolCall], str]:
     return calls, _TEXT_CALL.sub("", content).strip()
 
 
-__all__ = ["STOP_REASONS", "Agent", "Events", "RunResult", "Totals", "target_of", "text_tool_calls"]
+__all__ = [
+    "STOP_REASONS",
+    "Agent",
+    "Events",
+    "RunResult",
+    "Totals",
+    "sound_calls",
+    "target_of",
+    "text_tool_calls",
+]

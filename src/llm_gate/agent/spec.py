@@ -50,6 +50,8 @@ class Feature:
     acceptance: list[str] = field(default_factory=list)
     #: Features that must be built before this one: it reads what they create.
     needs: list[str] = field(default_factory=list)
+    #: The service whose tests show it; "" = llm-gate chooses by the acceptance lines.
+    service: str = ""
 
 
 @dataclass
@@ -90,8 +92,10 @@ class ProjectSpec:
 
 
 def feature_rows(features: Iterable[Feature]) -> list[dict[str, Any]]:
-    """As they stand in a specification: ``needs`` only where there is one."""
-    return [{k: v for k, v in asdict(f).items() if v or k != "needs"} for f in features]
+    """As they stand in a specification: ``needs`` and ``service`` only where there is one."""
+    return [
+        {k: v for k, v in asdict(f).items() if v or k not in ("needs", "service")} for f in features
+    ]
 
 
 def needs_all(features: Iterable[Feature]) -> dict[str, set[str]]:
@@ -230,6 +234,7 @@ def parse_spec(data: Any, *, there: Iterable[str] = ()) -> ProjectSpec:
             _text(f.get("text"), f"features[{i}].text"),
             _texts(f.get("acceptance"), f"features[{i}].acceptance"),
             _texts(f.get("needs"), f"features[{i}].needs"),
+            _text(f.get("service"), f"features[{i}].service"),
         )
         for i, f in enumerate(
             _items(data.get("features"), "features", tuple(Feature.__dataclass_fields__)), 1
@@ -239,6 +244,8 @@ def parse_spec(data: Any, *, there: Iterable[str] = ()) -> ProjectSpec:
     for f in features:
         if unknown := [n for n in f.needs if n not in {x.id for x in features}]:
             raise SpecError(f"features {f.id} needs an unknown feature: {', '.join(unknown)}")
+        if f.service and f.service not in (*ids, *there):
+            raise SpecError(f"features {f.id} names an unknown service: {f.service!r}")
     needs_all(features)
     conventions = []
     for i, c in enumerate(

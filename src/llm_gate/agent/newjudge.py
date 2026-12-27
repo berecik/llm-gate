@@ -1,0 +1,1024 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""``llm-gate new`` with a judge that llm-gate writes itself (docs/NEW-PROJECT.md §4): a
+makefile for each service from the templates of :mod:`.judgekit`, a root ``Makefile`` that runs
+them all, and one small test file for each feature, in the service whose tests show it. The build
+then follows the features, one task each, with that file as what the task has to turn green.
+
+A service that no template fits gets its part from a model, as every service did before. When that
+is so for all of them, or when the project has a judge from before, :class:`.Generator` does
+everything.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Iterable, Mapping
+from dataclasses import replace
+from functools import cached_property
+from pathlib import PurePosixPath
+from typing import Any
+
+import yaml
+
+from llm_gate.agent.cascade import LocalWorker
+from llm_gate.agent.checks import _MAKE_TARGET, Check
+from llm_gate.agent.fixedtests import (
+    REQUESTS,
+    TOGETHER,
+    FixedTest,
+    requests_test,
+    together_test,
+)
+from llm_gate.agent.generate import (
+    _CONTRACTS,
+    _IF_WRONG,
+    _INSTALLED,
+    _USABLE,
+    PROJECT_MK,
+    Place,
+    Stage,
+    StageError,
+    contract_problems,
+    count_tests,
+    read_state,
+    unnamed_features,
+    write_state,
+)
+from llm_gate.agent.judgekit import (
+    HEADER,
+    SETTINGS,
+    Facts,
+    Kit,
+    django_home,
+    kit_for,
+    run_problem,
+    slug,
+)
+from llm_gate.agent.kitjudge import _ONE_TEST_S, KitJudge, TestPart, in_short
+from llm_gate.agent.ladder import DONE, Task, in_order
+from llm_gate.agent.spec import Contract, Feature, ProjectSpec, Service, needs_all
+from llm_gate.agent.topics import kind_of
+from llm_gate.agent.webtext import one_line
+from llm_gate.agent.workspace import _GIT_ID, git
+
+#: The targets that every service has for the judge; the last two only with a formatter.
+_JUDGE_TARGETS = ("check", "smoke", "unit", "acceptance")
+_LAYOUT_TARGETS = ("format", "format-check")
+#: Lines of a contract; a longer one goes back once.
+_CONTRACT_LINES = 200
+#: The commit of the features that were done when others were not.
+_PART_TRAILER = "llm-gate-part"
+_PART = "a part of the build"
+#: A rule for the target ``{}``, for `grep -E` and for Python alike.
+_RULE = "^{}( [^=:]*)?:([^=]|$)"
+
+
+# -- which service a feature belongs to --------------------------------------------------------
+
+_SERVER = re.compile(
+    r"fastapi|django|flask|starlette|litestar|aiohttp|http\.server|express|fastify|nestjs|\bnest\b|\bkoa\b|"
+    r"hono|\bgin\b|\bchi\b|\becho\b|fiber|axum|actix|rocket|net/http",
+    re.IGNORECASE,
+)
+
+
+def role_of(s: Service) -> str:
+    """``http`` (asked over its address), ``page`` (looked at), ``library`` or ``cli``."""
+    if _SERVER.search(s.stack):
+        return "http"
+    kind = kind_of(s.stack)
+    if kind in ("web", "mobile"):
+        return "page"
+    if kind not in ("library", "cli"):
+        kind = kind_of(f"{s.stack} {s.role}")
+    return {"backend": "http", "library": "library", "web": "page"}.get(kind, "cli")
+
+
+_WORDS = {
+    "http": re.compile(
+        r"\b(?:GET|POST|PUT|PATCH|DELETE|HEAD)\s+/|\b(?:answers?|returns?|status|responds?"
+        r"(?: with)?)\s+[1-5](?:\d\d|xx)\b|\b(?:endpoint|header|database|restart)\b"
+    ),
+    "page": re.compile(
+        r"\b(?:page|screen|click\w*|tick\w*|typ(?:es?|ing)|form|button|heading|picker|picks?|"
+        r"picking|choos\w+|select\w*|shows?|shown|displays?|render\w*|browser|dialog|menu|"
+        r"submit\w*|pixels?|layout|colou?r)\b",
+        re.IGNORECASE,
+    ),
+    "cli": re.compile(
+        r"\b(?:prints?|exit(?:s| code| status)|stdout|stderr|command|option|argument|terminal)\b",
+        re.IGNORECASE,
+    ),
+    "library": re.compile(r"\b(?:import\w*|function|call(?:s|ed)?|raises?|class)\b", re.IGNORECASE),
+}
+#: Who is seen first: of two services that fit as well, the test goes to the one a person sees.
+_SEEN = ("page", "cli", "http", "library")
+
+
+def service_for(f: Feature, services: list[Service]) -> str:
+    """The id of the service whose tests show the feature: what the specification says, else
+    the one that most of its acceptance lines talk about. When that is even, the one that a person
+    sees, which is a page before all others."""
+    known = {s.id for s in services}
+    if f.service in known:
+        return f.service
+    lines = f.acceptance or [f.text]
+    points: dict[str, int] = {}
+    for s in services:
+        name = re.compile(rf"(?<![\w/]){re.escape(s.id)}(?![\w-])", re.IGNORECASE)
+        words = _WORDS[role_of(s)]
+        # What a page asks for is said as a request too: its own words weigh more.
+        points[s.id] = sum(
+            (3 if role_of(s) == "page" else 2) * bool(words.search(x)) + bool(name.search(x))
+            for x in lines
+        )
+    best = max(points.values())
+    return min(
+        (s for s in services if points[s.id] == best), key=lambda s: _SEEN.index(role_of(s))
+    ).id
+
+
+def _texts(spec: ProjectSpec) -> str:
+    """All that the specification says in words."""
+    rows = [spec.summary, *spec.constraints, *spec.assumptions, *(s.role for s in spec.services)]
+    rows += [x for f in spec.features for x in (f.text, *f.acceptance)]
+    return "\n".join(rows)
+
+
+_SETTING = re.compile(r"\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b")
+_ENDS = (
+    *(("_PORT", "port"), ("_HOST", "host"), ("_DIR", "dir"), ("_FOLDER", "dir")),
+    *((e, "file") for e in ("_DB", "_DATABASE", "_FILE", "_PATH")),
+)
+
+
+def settings_of(spec: ProjectSpec) -> dict[str, str]:
+    """What a service gets in a test: three names that are always the same, and those of the
+    specification whose ending says what they hold."""
+    out = {"PORT": "port", "HOST": "host", "DATA_DIR": "dir"}
+    for name in _SETTING.findall(_texts(spec)):
+        if kind := next((k for e, k in _ENDS if name.endswith(e)), ""):
+            out.setdefault(name, kind)
+    return out
+
+
+def wanted_targets(spec: ProjectSpec) -> list[str]:
+    """The make targets that the specification names as commands (`` `make run` ``) and that are
+    not the judge's: the builders write them."""
+    own = {*_JUDGE_TARGETS, *_LAYOUT_TARGETS}
+    named = re.findall(r"`make ([a-z][a-z0-9_-]*)", _texts(spec))
+    return [t for t in dict.fromkeys(named) if t not in own]
+
+
+# -- what llm-gate writes ----------------------------------------------------------------------
+
+_ROOT = """\
+{header}
+# Each service has a makefile of its own in acceptance/; these targets run all of them.
+# One file of the acceptance tests: make acceptance ONLY=acceptance/SERVICE/FILE
+# Everything else that `make` can do here is in project.mk.
+SERVICES := {services}
+ONE = $(if $(filter 1,$(words $(ONLY))),$(word 2,$(subst /, ,$(patsubst ./%,%,$(ONLY)))))
+ASKED = $(if $(filter undefined,$(origin ONLY)),{shown},$(or $(filter $(ONE),$(SERVICES)),\
+	$(error ONLY is a file of a service of this project, acceptance/SERVICE/FILE, not "$(ONLY)")))
+EACH = @rc=0; for s in $(1); do echo "== $$s"; \\
+	$(MAKE) --no-print-directory -f acceptance/$$s.mk $@ || rc=1; done; exit $$rc
+
+.PHONY: {phony}
+"""
+
+
+def root_makefile(
+    services: Mapping[str, Iterable[str]], wanted: Iterable[str], shown: Iterable[str] | None = None
+) -> str:
+    """``services``: id → the targets of its makefile. ``wanted``: those that are handed on
+    although a folder may have the same name. ``shown``: the services that have acceptance
+    tests; None = all."""
+    has = {s: set(t) for s, t in services.items()}
+    rules = []
+    for t in (*_JUDGE_TARGETS, *_LAYOUT_TARGETS):
+        there = [s for s in has if t in has[s] or t in ("check", "smoke", "acceptance")]
+        if not there:
+            continue
+        which = "$(ASKED)" if t == "acceptance" else " ".join(there)
+        rules.append((t, f"\t$(call EACH,{which})"))
+    on = f"\t@$(MAKE) --no-print-directory -f {PROJECT_MK} $@"
+    rules += [(t, on) for t in wanted]
+    head = _ROOT.format(
+        header=HEADER,
+        services=" ".join(has),
+        shown="$(SERVICES)" if shown is None else " ".join(s for s in has if s in set(shown)),
+        phony=" ".join(t for t, _ in rules),
+    )
+    return (
+        head
+        + "".join(f"\n{t}:\n{body}\n" for t, body in [*rules, (".DEFAULT", on)])
+        + "\nMakefile: ;\n"
+    )
+
+
+_ROUTE = re.compile(r"\b(GET|POST|PUT|PATCH|DELETE)\s+(/[^\s?,;`'\"]*)")
+_STATUS = re.compile(r"\b(?:answers?|returns?|status|with)\s+([1-5]\d\d)\b")
+
+
+def derived_contract(c: Contract, features: Iterable[Feature]) -> str:
+    """The least that can stand in a contract nobody could write: the requests that the
+    specification names and the statuses it gives for them."""
+    paths: dict[str, dict[str, Any]] = {}
+    for line in (x for f in features for x in f.acceptance):
+        found = list(_ROUTE.finditer(line))
+        for n, m in enumerate(found):
+            end = found[n + 1].start() if n + 1 < len(found) else len(line)
+            said = _STATUS.search(line[m.end() : end])
+            path = re.sub(r"/\d+(?=/|$)", "/{id}", m[2].rstrip(".:)"))
+            answers = paths.setdefault(path, {}).setdefault(m[1].lower(), {"responses": {}})
+            answers["responses"].setdefault(said[1] if said else "default", {"description": line})
+    data = {
+        "openapi": "3.1.0",
+        "info": {"title": c.provider or PurePosixPath(c.path).stem, "version": "1"},
+        "paths": paths,
+    }
+    if c.path.endswith(".json"):
+        return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    return yaml.safe_dump(data, sort_keys=False, allow_unicode=True, width=100)
+
+
+# -- the generator -----------------------------------------------------------------------------
+
+
+class NewGenerator(KitJudge):
+    """:class:`.Generator` with the judge and the split described above."""
+
+    what = "a new project"
+    outdated_what = "a make target that the specification names is not there"
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        self.by_model: Service | None = None  # the service whose judge a model writes just now
+
+    # -- what is there, once the setup has run -------------------------------------------
+    @cached_property
+    def kits(self) -> dict[str, Kit | None]:
+        """Service → its templates. None where a model writes the makefile, or did."""
+        spec, out = self.spec, {}
+        settings = settings_of(spec)
+        for s in spec.services:
+            role, mk = role_of(s), self.root / self.place_for(s.id).makefile
+            kit = kit_for(
+                self.root,
+                s.path,
+                s.id,
+                "library" if role == "library" else "cli",
+                self.key_of(s) if role == "cli" else "",
+                stack=s.stack,
+                django=django_home(self.root, s.path, s.stack),
+                role=role if role in ("http", "page") else "other",
+                settings=settings,
+            )
+            if mk.is_file():
+                own = self.is_own(self.place_for(s.id).makefile)
+                if own and kit is None:
+                    raise StageError(
+                        f"acceptance/{s.id}.mk is llm-gate's own, but what it was made for is not "
+                        f"installed for {s.path}/ any more. Install it there, or delete that file"
+                    )
+                kit = kit if own else None
+            out[s.id] = kit
+        return out
+
+    @cached_property
+    def old(self) -> bool:
+        """Does :class:`.Generator` do everything? It does where the root Makefile is not
+        llm-gate's (a model wrote it, in an older run too, or the setup left it), and where no
+        template fits any service."""
+        if (self.root / "Makefile").is_file():
+            return not self.is_own("Makefile")
+        return not any(self.kits.values())
+
+    def is_own(self, name: str) -> bool:
+        """Did llm-gate write this makefile? The state of the run says it: the first line of
+        a file can be copied."""
+        return name in read_state(self.root)["wrote"]
+
+    def now_own(self, name: str) -> None:
+        state = read_state(self.root)
+        if name not in state["wrote"]:
+            write_state(self.root, {**state, "wrote": [*state["wrote"], name]})
+
+    @cached_property
+    def shown_by(self) -> dict[str, str]:
+        """Feature → the service whose tests show it."""
+        return {f.id: service_for(f, self.spec.services) for f in self.spec.features}
+
+    def key_of(self, s: Service) -> str:
+        """The setting that tells a program where the service is that it uses."""
+        if not s.depends_on:
+            return ""
+        named = [n for n in _SETTING.findall(_texts(self.spec)) if n.endswith("_URL")]
+        return named[0] if named else f"{slug(s.depends_on[0]).upper()}_URL"
+
+    def service(self, sid: str) -> Service:
+        return next(s for s in self.spec.services if s.id == sid)
+
+    def without_kit(self) -> list[Service]:
+        return [s for s in self.spec.services if self.kits[s.id] is None]
+
+    @staticmethod
+    def place_for(sid: str) -> Place:
+        mk = f"acceptance/{sid}.mk"
+        return Place(mk, f"acceptance/{sid}", f"make -f {mk}", sid)
+
+    # -- what a file of the judge belongs to ---------------------------------------------
+    def owner(self, name: str) -> Service:
+        return self.service(PurePosixPath(name).parts[1])
+
+    def kit_of(self, name: str) -> Kit | None:
+        return self.kits[self.owner(name).id]
+
+    def place_of(self, name: str) -> Place:
+        return self.place_for(self.owner(name).id)
+
+    def folders_of(self, name: str) -> tuple[str, list[str]]:
+        own = self.owner(name)
+        return own.path, [s.path for s in self.spec.services if s is not own]
+
+    def one_test(self, name: str) -> str:
+        return f"{self.place.acceptance.command} ONLY={name}"
+
+    def all_parts(self) -> list[TestPart]:
+        return [
+            TestPart(f, kit.test_file(f.id))
+            for f in self.spec.features
+            if (kit := self.kits[self.shown_by[f.id]])
+        ]
+
+    def rows_of(self, part: TestPart) -> list[str]:
+        s = self.owner(part.file)
+        rows = [f"What is tested: {s.id} ({s.stack}) in {s.path}/: {one_line(s.role, 500)}"]
+        rows += [f"- {c}" for c in self.spec.constraints]
+        rows += [f"- the interface of {c.provider}: read {c.path}" for c in self.contracts_of(s)]
+        return rows
+
+    def contracts_of(self, s: Service) -> list[Contract]:
+        """Those that a service gives or uses."""
+        return [c for c in self.spec.contracts if s.id in (c.provider, *c.consumers)]
+
+    def facts_of(self, part: TestPart) -> str:
+        s = self.owner(part.file)
+        ran = [r for r in self.setup_ran() if r.startswith(f"{s.path}: ")]
+        return Facts(self.root, [s.path], ran).text()
+
+    # -- the judge -----------------------------------------------------------------------
+    def stage_judge(self, stage: Stage) -> None:
+        names = ", ".join(s.id for s in self.without_kit())
+        if self.old and (self.root / "Makefile").is_file():
+            note = (
+                "the project has a root Makefile that llm-gate did not write (a command of the "
+                "setup left it, or a model wrote it in an earlier run), so a model writes the whole "
+                "judge. For llm-gate's own templates delete that file before this stage"
+            )
+            self.notices.append(note)
+            self.say(f"      judge: {note}")
+        elif names:
+            note = (
+                f"no template of llm-gate fits what is installed for {names} (no test runner that "
+                "it knows, or more than one manifest), or a model wrote its makefile before: a "
+                "model writes that part of the judge"
+            )
+            self.notices.append(note)
+            self.say(f"      judge: {note}")
+        super().stage_judge(stage)
+
+    def judge_parts(self) -> int:
+        if self.old:
+            return super().judge_parts()
+        models = sum(len(self.jobs_for(s)) for s in self.without_kit())
+        return len(self.all_parts()) + bool(self.spec.contracts) + models
+
+    def judge_reviews(self) -> int:
+        return 0 if self.old or not self.cfg.judge_review else len(self.all_parts())
+
+    def write_root(self) -> None:
+        """The root Makefile, for what the makefiles of the services have now."""
+        has = {}
+        for s in self.spec.services:
+            p = self.root / self.place_for(s.id).makefile
+            text = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
+            has[s.id] = _MAKE_TARGET.findall(text)
+        shown = {*self.shown_by.values(), *(s.id for s in self.without_kit())}
+        shown |= {t.service for t in self.fixed_tests()}
+        text = root_makefile(has, wanted_targets(self.spec), shown)
+        p = self.own_file("Makefile")
+        self.now_own("Makefile")
+        p.write_text(text, encoding="utf-8")
+
+    def write_judge(self, stage: Stage, problems: list[str]) -> None:
+        """The makefiles and what belongs to them by code, then the contracts, then one small
+        task for each feature."""
+        if self.old:
+            super().write_judge(stage, problems)
+            return
+        self.write_root()  # first: it says to a resumed run whose judge this is
+        for sid, kit in self.kits.items():
+            if kit is None:
+                continue
+            place = self.place_for(sid)
+            self.say(f"      judge: {place.makefile} is written by llm-gate, for {kit.name}")
+            if new := not (self.root / place.makefile).exists():
+                self.now_own(place.makefile)
+            self.write_missing({place.makefile: kit.makefile, **kit.files, **kit.skeleton})
+            if new:
+                self.try_scripts(kit, place)
+        self.write_root()
+        self.tell_services()
+        self.provide_contracts(stage)
+        self.write_fixed()
+        self.write_root()  # again: it runs the tests of those services that have some
+        parts = self.all_parts()
+        for sid, kit in self.kits.items():
+            if kit is not None:
+                self.drop_extra(kit, self.place_for(sid), parts)
+        self.write_parts(parts, stage)
+        self.write_by_model(stage)
+        if problems := self.formatted(stage):
+            raise self.not_good(problems)
+
+    def tell_services(self) -> None:
+        """Where the features are tested, when llm-gate had to choose that."""
+        chosen = [f.id for f in self.spec.features if not f.service]
+        if len(self.spec.services) > 1 and chosen:
+            rows = ", ".join(f"{fid} in {self.shown_by[fid]}" for fid in chosen)
+            note = f"llm-gate chose the service whose tests show a feature: {rows}"
+            self.notices.append(f"{note} (`service` in the specification decides it)")
+            self.say(f"      judge: {note}")
+
+    # -- the tests that belong to no feature
+    @cached_property
+    def fixed(self) -> tuple[list[FixedTest], list[str]]:
+        """What llm-gate can ask of the services beside the features, and what it cannot.
+        The contracts must be there."""
+        spec, text = self.spec, _texts(self.spec)
+        over_http = [s for s in spec.services if role_of(s) == "http"]
+        found: list[FixedTest | str] = []
+
+        def lines(s: Service) -> list[str]:
+            only = len(over_http) == 1
+            shown = [f for f in spec.features if only or self.shown_by[f.id] == s.id]
+            return [x for f in shown for x in f.acceptance]
+
+        for s in over_http:
+            found.append(requests_test(self.root, spec, s, self.kits[s.id], lines(s)))
+        for page in (s for s in spec.services if role_of(s) == "page"):
+            behind = [s for s in over_http if s.id in page.depends_on]
+            behind = behind or (over_http if len(over_http) == 1 else [])
+            for s in behind[:1]:
+                kit = self.kits[s.id]
+                found.append(together_test(self.root, spec, page, s, kit, lines(s), text))
+            for s in behind[1:]:
+                found.append(f"no test shows that {page.id} and {s.id} fit together")
+        tests: dict[str, FixedTest] = {}
+        notes = [x for x in found if isinstance(x, str)]
+        for t in (x for x in found if isinstance(x, FixedTest)):
+            if t.file in tests:  # a second page of the same service
+                notes.append(f"no test shows that {t.title}")
+            else:
+                tests[t.file] = t
+        return list(tests.values()), notes
+
+    def fixed_tests(self) -> list[FixedTest]:
+        """Those that this project has; one from before has none."""
+        names = (f"acceptance/*/{n}.json" for n in (REQUESTS, TOGETHER))
+        if self.old or not any(any(self.root.glob(n)) for n in names):
+            return []  # what they ask is not looked for yet: the contracts may not be there
+        return [t for t in self.fixed[0] if (self.root / t.file).is_file()]
+
+    def write_fixed(self) -> None:
+        """One that does not fail as it should now would prove nothing, or stay red for
+        ever: it is left out, and a notice says so."""
+        tests, notes = self.fixed
+        for t in tests:
+            if (self.root / t.file).is_file():
+                continue
+            self.write_missing(t.files)
+            (r,) = self.checks([Check(t.title, self.one_test(t.file), _ONE_TEST_S)])
+            kit = self.kits[t.service]
+            assert kit is not None
+            why = run_problem(r.output, *count_tests(r.output), kit.package)
+            if not why:
+                self.say(f"      judge: {t.file} is written by llm-gate: {t.title}")
+                continue
+            for name in t.files:
+                (self.root / name).unlink(missing_ok=True)
+            notes = [*notes, f"left out, {t.title}: {in_short(self.clean(why))}"]
+        self.notices += [n for n in notes if n not in self.notices]
+        for n in notes:
+            self.say(f"      judge: {n}")
+
+    def drop_extra(self, kit: Kit, place: Place, parts: list[TestPart]) -> None:
+        for t in self.fixed_tests():
+            feature = Feature(t.id, t.title)
+            parts = [*parts, TestPart(feature, t.file)]
+        super().drop_extra(kit, place, parts)
+
+    def acceptance_files(self) -> dict[str, str]:
+        """No model corrects a test that llm-gate wrote."""
+        own = {n for t in self.fixed_tests() for n in t.files}
+        return {n: x for n, x in super().acceptance_files().items() if n not in own}
+
+    def gate(self) -> list[str]:
+        return (not self.old and self.parts_missing()) or super().gate()
+
+    # -- the contracts
+    def provide_contracts(self, stage: Stage) -> None:
+        """The interfaces, before the tests that go by them, as one small task. When it fails
+        twice, llm-gate writes down what the specification itself says of them."""
+        paths = [c.path for c in self.spec.contracts]
+        for _ in range(2):
+            if not (wrong := self.contracts_wrong()):
+                return
+            self.need_judge_time(f"{_CONTRACTS}, and the tests")
+            job = f"{self.contract_text(wrong)}\n\n{self.facts()}"
+            try:
+                res = self.cascade(
+                    job,
+                    stage,
+                    judged=False,
+                    task=_CONTRACTS,
+                    deny=self.only(*paths),
+                    limit_s=self.cfg.judge_feature_s,
+                )
+                self.take_only(res, paths, _CONTRACTS, stage, _CONTRACTS)
+            except StageError as exc:
+                self.notices.append(str(exc))
+        bad = "\n".join(contract_problems(self.root, self.spec))
+        for c in self.spec.contracts:
+            if f"the contract {c.path} " in bad:
+                p = self.own_file(c.path)
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(derived_contract(c, self.spec.features), encoding="utf-8")
+                self.notices.append(
+                    f"no model wrote a usable {c.path}: llm-gate put down the requests and "
+                    "statuses that the specification names, and nothing about their bodies"
+                )
+        self.notices += self.too_long()
+
+    def contracts_wrong(self) -> list[str]:
+        return contract_problems(self.root, self.spec) + self.too_long()
+
+    def too_long(self) -> list[str]:
+        out = []
+        for c in self.spec.contracts:
+            p = self.root / c.path
+            n = len(p.read_bytes().splitlines()) if p.is_file() else 0
+            if n > _CONTRACT_LINES:
+                out.append(f"the contract {c.path} has {n} lines; at most {_CONTRACT_LINES}")
+        return out
+
+    def contract_text(self, wrong: list[str]) -> str:
+        rows = [
+            f"- {c.path}: what {c.provider or 'the service'} offers"
+            + (f" to {', '.join(c.consumers)}" if c.consumers else "")
+            for c in self.spec.contracts
+        ]
+        features = "\n\n".join(self.asked_of(f) for f in self.spec.features)
+        return f"""\
+Write the contracts between the services of a new project, and no other file:
+{chr(10).join(rows)}
+
+Now:
+{chr(10).join(f"- {w}" for w in wrong)}
+
+The form: OpenAPI 3.1 for an HTTP interface. Each path with its methods, parameters, the fields of \
+the request and of each answer with their types, and every status that is named below. At most \
+{_CONTRACT_LINES} lines: use `components` for what comes twice; no examples, no descriptions longer \
+than a line. Write the file in parts when it is long. Add nothing that is not asked for.
+
+{chr(10).join(f"- {c}" for c in self.spec.constraints)}
+
+{features}
+
+When the files are written, stop."""
+
+    # -- a service without a template
+    def jobs_for(self, s: Service) -> list[tuple[str, str]]:
+        """What a model writes for it: short name → the task."""
+        p = self.place_for(s.id)
+        jobs = [
+            (
+                f"the makefile of {s.id}",
+                f"""\
+The file {p.makefile}, called from the root of the project as `{p.make} TARGET`, with the .PHONY \
+targets `check` (formatter in check mode, linter, type checker, unit tests and smoke tests of \
+{s.path}/ only), `smoke` and `acceptance` (the tests in {p.tests}/). No target hides an exit code \
+or cuts a test runner's summary. Only tools that are installed.""",
+            ),
+            (
+                f"the smoke tests of {s.id}",
+                f"""\
+Smoke tests in {s.path}/: at least one real test that {s.id} starts (or loads) and answers. \
+`{p.check.command}` and `{p.smoke.command}` pass once they are written. When there is no program \
+yet, write the smallest one that starts, and no feature. A test waits at most 30 seconds.""",
+            ),
+        ]
+        for f in self.spec.features:
+            if self.shown_by[f.id] == s.id:
+                jobs.append(
+                    (
+                        f"feature {f.id}",
+                        f"""\
+One file of acceptance tests in {p.tests}/, run by `{p.acceptance.command}`, for this feature alone.
+{self.asked_of(f)}
+The tests look at {s.id} from outside. Every test's name holds the id of the feature, for example \
+test_{slug(f.id)}_….{self.rules_text()}""",
+                    )
+                )
+        return jobs
+
+    def jobs_left(self, s: Service) -> list[tuple[str, str]]:
+        """Without what an earlier run wrote."""
+        folder = self.root / self.place_for(s.id).tests
+        text = "\n".join(
+            p.read_text(encoding="utf-8", errors="replace")
+            for p in sorted(folder.rglob("*"))
+            if p.is_file() and "__pycache__" not in p.parts
+        )
+        there = {
+            f"feature {f.id}"
+            for f in self.spec.features
+            if not unnamed_features(replace(self.spec, features=[f]), text)
+        }
+        jobs = self.jobs_for(s)
+        if there:
+            there |= {name for name, _ in jobs[:2]}
+        elif (self.root / self.place_for(s.id).makefile).is_file():
+            there.add(jobs[0][0])
+        return [j for j in jobs if j[0] not in there]
+
+    def write_by_model(self, stage: Stage) -> None:
+        """The parts of the services without a template; what the gate says goes back."""
+        services = self.without_kit()
+        for s in services:
+            self.by_model = s
+            left = self.jobs_left(s)
+            for n, (name, job) in enumerate(left):
+                self.need_judge_time(", ".join(x for x, _ in left[n:]))
+                if not self.judge_part(name, self.model_text(s, job), stage):
+                    self.notices.append(f"{name}: it changed files that are not its own; not taken")
+            self.write_root()
+        for _ in range(self.cfg.judge_rounds - 1 if services else 0):
+            if not (problems := self.formatted(stage)):
+                break
+            self.need_judge_time("; ".join(problems)[:1500])
+            wrong = "\n".join(f"- {p}" for p in problems)
+            job = f"Other agents wrote this already, and this is wrong:\n{wrong}\n\nFix only that."
+            for s in services:
+                self.by_model = s
+                self.judge_part(f"the judge of {s.id}", self.model_text(s, job), stage)
+            self.write_root()
+        self.by_model = None
+
+    def outside(self, files: Iterable[Mapping[str, str]]) -> list[str]:
+        """While a model writes the judge of one service: what is llm-gate's or another's."""
+        s = self.by_model
+        if s is None:
+            return super().outside(files)
+        p = self.place_for(s.id)
+        closed = {"Makefile", *(c.path for c in self.spec.contracts)}
+        folders = [f"{x.path}/" for x in self.spec.services if x is not s and x.path != "."]
+        return [
+            n
+            for n in (f["path"] for f in files)
+            if n in closed
+            or (n.startswith("acceptance/") and n != p.makefile and not n.startswith(f"{p.tests}/"))
+            or n.startswith(tuple(folders))
+        ]
+
+    def model_text(self, s: Service, what: str) -> str:
+        p = self.place_for(s.id)
+        rows = [f"The service: {s.id} ({s.stack}) in {s.path}/: {one_line(s.role, 500)}"]
+        rows += [f"- {c}" for c in self.spec.constraints]
+        rows += [f"- the interface of {c.provider}: read {c.path}" for c in self.contracts_of(s)]
+        return f"""\
+This is a new project. Its services were just created; no feature exists yet. Prepare how the \
+service {s.id} will be judged. Do NOT build its features.
+
+{chr(10).join(rows)}
+
+{what}
+
+You may write {p.makefile}, in {p.tests}/ and in {s.path}/, and nowhere else. The acceptance tests \
+must run and FAIL now, because nothing is built. Later agents build against these files and \
+cannot change them.
+
+{installed_here(p)}"""
+
+    # -- the build ----------------------------------------------------------------------
+    def ruled(self) -> LocalWorker:
+        worker = super().ruled()
+        if not isinstance(worker, LocalWorker):
+            return worker
+        if self.by_model:
+            p = self.place_for(self.by_model.id)
+            more = [f"bash:{x}" for x in (*(c.command for c in p.all()), p.format)]
+            return replace(worker, allow=(*worker.allow, *more))
+        return worker
+
+    def targets_checks(self) -> list[Check]:
+        """Are the targets there that the specification names? The file is read. `make`, also
+        with ``-n``, would run what is in it."""
+        return [
+            Check(f"target {t}", f"grep -nE '{_RULE.format(t)}' {PROJECT_MK}", 60)
+            for t in wanted_targets(self.spec)
+        ]
+
+    def targets_missing(self) -> str:
+        wanted, p = wanted_targets(self.spec), self.root / PROJECT_MK
+        if self.old or not wanted:
+            return ""
+        text = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
+        phony = {
+            x for row in re.findall(r"^\.PHONY\s*:(.*)$", text, re.MULTILINE) for x in row.split()
+        }
+        gone = [t for t in wanted if not re.search(_RULE.format(t), text, re.MULTILINE)]
+        out = [f"{PROJECT_MK} has no line that begins with `{t}:`" for t in gone]
+        for t in wanted:
+            if t not in phony and t not in gone and (self.root / t).exists():
+                out.append(
+                    f"`make {t}` does nothing: {t} is a file or folder too; list it in .PHONY"
+                )
+        return "\n".join(out)
+
+    def ways(self) -> str:
+        """What the builders must keep to so that the tests reach what they build."""
+        rows = []
+        for s in self.spec.services:
+            if not (kit := self.kits[s.id]):
+                continue
+            rows.append(f"- {s.id}: the tests reach it so: {kit.start}.")
+            if role_of(s) == "http" and not kit.django:
+                names = ", ".join(f"{k} ({SETTINGS[v]})" for k, v in settings_of(self.spec).items())
+                rows.append(
+                    f"  So that command starts {s.id}, listens on HOST and PORT and keeps all data "
+                    f"where these settings say: {names}. Without them it takes the project's own "
+                    "defaults"
+                )
+            if role_of(s) == "cli" and (key := self.key_of(s)):
+                rows.append(f"  The setting {key} tells it where {s.depends_on[0]} is")
+            rows.append(f"  Its unit tests go into {kit.unit}")
+        rows.append(
+            "- The root Makefile is llm-gate's and has the targets check, smoke, unit and "
+            f"acceptance. Every other target (run, stop, …) goes into the file {PROJECT_MK} at the "
+            "root, where `make NAME` finds it; recipes start at the root of the project"
+        )
+        for t in self.fixed_tests():
+            rows.append(f"- When all features are built this must hold too: {t.told}")
+        return "\n".join(rows)
+
+    def red_parts(self) -> list[TestPart]:
+        """The features whose own test is not green now."""
+        parts = self.all_parts()
+        res = self.checks([Check(p.name, self.one_test(p.file), _ONE_TEST_S) for p in parts])
+        return [p for p, r in zip(parts, res, strict=True) if not r.ok]
+
+    def red_fixed(self) -> list[FixedTest]:
+        tests = self.fixed_tests()
+        res = self.checks([Check(t.title, self.one_test(t.file), _ONE_TEST_S) for t in tests])
+        return [t for t, r in zip(tests, res, strict=True) if not r.ok]
+
+    def tasks_left(self) -> list[Task]:
+        """What is not built yet: nothing is, when all tests are green and no target is
+        missing."""
+        return self.tasks_for(self.red_parts(), self.red_fixed(), bool(self.targets_missing()))
+
+    def by_feature(self) -> bool:
+        """Has every feature a test file of its own that can be run alone?"""
+        return not self.old and not self.without_kit()
+
+    def tasks_for(self, red: list[TestPart], fixed: list[FixedTest], targets: bool) -> list[Task]:
+        """One task for each of these features: what others use first (the services that a
+        service depends on), then as they stand, each behind those that it needs. Then what
+        belongs to no feature."""
+        depth: dict[str, int] = {}
+
+        def deep(sid: str, seen: tuple[str, ...] = ()) -> int:
+            if sid not in depth:
+                below = [d for d in self.service(sid).depends_on if d not in (*seen, sid)]
+                depth[sid] = max((deep(d, (*seen, sid)) + 1 for d in below), default=0)
+            return depth[sid]
+
+        ids, needs = {p.feature.id for p in red}, needs_all(self.spec.features)
+        tasks = [
+            Task(
+                id=p.feature.id,
+                title=f"{p.feature.id}: {one_line(p.feature.text, 90)}",
+                instruction=self.feature_job(p),
+                # By way of one that is built already, too.
+                depends_on=sorted(needs[p.feature.id] & ids),
+                checks=[Check(p.name, self.one_test(p.file), _ONE_TEST_S)],
+            )
+            for p in sorted(red, key=lambda p: deep(self.shown_by[p.feature.id]))
+        ]
+        tasks += [
+            Task(
+                id=t.id,
+                title=t.title,
+                instruction=self.fixed_job(t),
+                checks=[Check(t.title, self.one_test(t.file), _ONE_TEST_S)],
+            )
+            for t in fixed
+        ]
+        if targets:
+            tasks.append(
+                Task(
+                    id=PROJECT_MK,
+                    title="how the project is run",
+                    instruction=self.targets_job(),
+                    checks=self.targets_checks(),
+                )
+            )
+        return in_order(tasks)
+
+    def around(self) -> str:
+        """The project in short, for a task that builds one feature of it."""
+        s = self.spec
+        rows = [f"The project {s.name}: {s.summary}", "Its services:"]
+        rows += [f"- {x.id} in {x.path}/ ({x.stack}): {x.role}" for x in s.services]
+        rows += [f"- {c.path}: the interface of {c.provider}; keep to it" for c in s.contracts]
+        for title, lines in (
+            ("What must or must not be:", s.constraints),
+            ("What was decided:", s.assumptions),
+            ("How the owner usually builds, where it fits:", [c.text for c in s.conventions]),
+        ):
+            rows += [title, *(f"- {x}" for x in lines)] if lines else []
+        return "\n".join(rows)
+
+    def feature_job(self, part: TestPart) -> str:
+        f, s = part.feature, self.owner(part.file)
+        behind = ""
+        if role_of(s) == "page" and s.depends_on:
+            behind = (
+                f"\n- In that test the service behind {s.id} is replaced. So look whether "
+                f"{', '.join(s.depends_on)} really answers what this feature asks for; if not, "
+                "build that too, with a unit test."
+            )
+        return f"""\
+Build ONE feature of this new project, {f.id}, and no other.
+
+{self.asked_of(f)}
+
+- Its test is {part.file}. `{self.one_test(part.file)}` is red now and must be green at the end. \
+`make check` must stay green.{behind}
+- The feature needs unit tests of its own, run by `make check`.
+- The root Makefile, the contracts and everything in acceptance/ are given: do not change them.
+{_IF_WRONG}
+{self.around()}
+
+{self.ways()}
+
+{_INSTALLED}{self.advice()}"""
+
+    def fixed_job(self, t: FixedTest) -> str:
+        return f"""\
+The features of this new project are built. See to it that this holds as well, and build nothing \
+else: {t.title}.
+
+- {t.told}.
+- `{self.one_test(t.file)}` must be green at the end, and `make check` must stay green. Run it first; \
+when it is green already, change nothing and say so.
+- Mend the cause where all such requests pass, not one request alone.
+- The root Makefile, the contracts and everything in acceptance/ are given: do not change them.
+{_IF_WRONG}
+{self.around()}
+
+{self.ways()}
+
+{_INSTALLED}{self.advice()}"""
+
+    def targets_job(self) -> str:
+        names = ", ".join(f"`make {t}`" for t in wanted_targets(self.spec))
+        said = [x for x in _texts(self.spec).splitlines() if "`make " in x]
+        return f"""\
+Write the file {PROJECT_MK} at the root of this new project with the targets behind {names}, all \
+.PHONY, each in a line of its own that begins with its name (`run:`), and what they need. The features are built. What the specification \
+says about them:
+{chr(10).join(f"- {x}" for x in said)}
+
+- Only the names are looked up in the file. You cannot run the targets, so read what they start.
+- A target that runs tests calls `$(MAKE) check acceptance`.
+- The root Makefile and everything in acceptance/ are given: do not change them.
+
+{self.around()}
+
+{self.ways()}
+
+{_INSTALLED}{self.advice()}"""
+
+    def build_text(self) -> str:
+        if self.old:
+            return super().build_text()
+        if not self.by_feature():
+            return f"{super().build_text()}\n\n{self.ways()}"
+        features = "\n".join(f"- {f.id}: {one_line(f.text, 160)}" for f in self.spec.features)
+        return f"Build the features of the new project {self.spec.name}:\n{features}"
+
+    def build_once(self, stage: Stage) -> dict[str, Any]:
+        """With a test for each feature the split is known, and no planner is asked. What is
+        done is kept when something else fails, so ``--resume`` goes on with the rest."""
+        if not self.by_feature():
+            return super().build_once(stage)
+        tasks = self.tasks_left()
+        while True:
+            if not tasks:  # the rest was done with what is kept; :meth:`stage_build` knows it
+                stage.status, stage.detail = "unreviewed", ""
+                return {"status": "unreviewed", "diff": "", "compiled": []}
+            res = self.ladder(self.build_text(), stage, tasks=tasks)
+            if res["status"] in _USABLE or not self.keep_part(res, stage):
+                return res
+            tasks = self.tasks_left()
+            # Only the time of one ladder was up: the next one has its own.
+            if tasks and (
+                not any(t["status"] in ("skipped", "dropped") for t in res["tasks"])
+                or any(t["status"] == "failed" for t in res["tasks"])
+            ):
+                return res
+
+    def keep_part(self, res: dict[str, Any], stage: Stage) -> bool:
+        """Take the finished tasks of a ladder that failed, when the checks pass with them.
+        When every task is done, it was the look at the whole change that failed it: what the
+        reviewer asked for is not made, so nothing is taken."""
+        done = [t["id"] for t in res["tasks"] if t["status"] == "ok"]
+        if all(t["status"] in DONE for t in res["tasks"]):
+            done = []
+        own = any(f["path"].startswith(".llm-gate/") for f in res["files_changed"])
+        good = done and res["checks"] and all(c["status"] == "pass" for c in res["checks"])
+        if not good or own or res["project_moved"] or not res["diff"].strip():
+            if res["diff"].strip():
+                self.keep_diff(res, stage)
+            return False
+        self.take(res)
+        git(self.root, "add", "-A")
+        message = f"llm-gate new: {_PART}: {', '.join(done)}\n\n{_PART_TRAILER}: {stage.name}"
+        git(self.root, "commit", "--no-gpg-sign", "-q", "-m", message, env=_GIT_ID)
+        note = f"done and kept, although others are not: {', '.join(done)}"
+        self.notices.append(note)
+        self.say(f"      build: {note}")
+        return True
+
+    def stage_build(self, stage: Stage) -> None:
+        ready = self.by_feature() and self.parts_kept()
+        if ready and not self.tasks_left():
+            stage.detail = "every feature is built already"
+            self.relock()
+        else:
+            super().stage_build(stage)
+        if self.parts_kept():
+            stage.status = "unreviewed"
+            stage.detail = stage.detail or "a part of the build was kept before any review"
+
+    def parts_kept(self) -> bool:
+        r = git(self.root, "log", "-1", "--format=%H", f"--grep=^{_PART_TRAILER}: build$")
+        return bool(r.stdout.strip())
+
+    # -- after the build -----------------------------------------------------------------
+    def not_accepted(self) -> str:
+        self.outdated = ""
+        if problem := super().not_accepted():
+            return problem
+        self.outdated = self.targets_missing()
+        return self.outdated
+
+    def accept_text(self) -> str:
+        text = super().accept_text()
+        if self.old:
+            return text
+        found = f"\n\nWhat is wrong:\n{self.outdated}" if self.outdated else ""
+        return f"{text}\n\n{self.ways()}{found}"
+
+    def facts(self) -> str:
+        found = super().facts()
+        p = self.root / PROJECT_MK
+        if not p.is_file():
+            return found
+        text = p.read_text(encoding="utf-8", errors="replace")
+        targets = [t for t in dict.fromkeys(_MAKE_TARGET.findall(text)) if t != ".PHONY"]
+        return f"{found}\n- more targets of `make`, in {PROJECT_MK}: {', '.join(targets)}"
+
+
+def installed_here(p: Place) -> str:
+    """What an agent is told that writes the judge of one service."""
+    commands = [c.command for c in p.all()]
+    return _INSTALLED.replace(
+        "these commands run: ", f"these commands run: `{'`, `'.join(commands)}`, "
+    )
+
+
+__all__ = [
+    "NewGenerator",
+    "derived_contract",
+    "role_of",
+    "root_makefile",
+    "service_for",
+    "settings_of",
+    "wanted_targets",
+]

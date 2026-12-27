@@ -16,6 +16,8 @@ topics:
 traps:
   - "Everything in a variable that starts with VITE_ is in the bundle and public. No secret may have that prefix, and envPrefix stays as it is."
   - "The browser refuses calls to another origin unless the backend allows it (CORS), or the dev server proxies them."
+  - "A page that calls `/api` reaches the dev server, not the backend: set `server.proxy` in the Vite configuration, or an explicit base address in the page and CORS in the backend. The proxy is not in the build."
+  - "When one port is promised for the page and the API, the backend must serve `dist/`: the dev server is no way to deliver the page."
   - "The dev server's port must not be one that another service has; set strictPort, or it silently takes the next one."
   - "`npm test` with vitest watches files and never ends: the script must be `vitest run`."
 ---

@@ -33,4 +33,14 @@ def count(value: Any, name: str) -> int:
     return int(number)
 
 
-__all__ = ["amount", "count"]
+#: What a context size can be. Anything else is a mistake of whoever says it.
+CONTEXT_SIZES = range(1024, 10_000_001)
+
+
+def context_size(value: Any) -> int:
+    """``value`` as the context size of a model, in tokens; 0 = that is none."""
+    ok = isinstance(value, int) and not isinstance(value, bool) and value in CONTEXT_SIZES
+    return int(value) if ok else 0
+
+
+__all__ = ["CONTEXT_SIZES", "amount", "context_size", "count"]

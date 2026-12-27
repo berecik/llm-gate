@@ -4,6 +4,7 @@ the templates, the limits of a test file, and the stage with the fake model serv
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -782,3 +783,25 @@ def test_the_settings() -> None:
 def test_a_placeholder_is_no_test_file(name: str) -> None:
     (found,) = file_problems(name, call_stub("x" * 900, name), Limits(), feature="a")
     assert "placeholder" in found and "write the whole file" in found
+
+
+def test_a_rust_module_in_a_folder_with_a_space(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`cargo` ran in the root of such a project, and what was red there was green."""
+    root, tests = tmp_path / "my project", "acceptance/table/tests"
+    (root / "table").mkdir(parents=True)
+    (root / "table/Cargo.toml").write_text('[package]\nname = "table"\nversion = "0.1.0"\n')
+    cargo = tmp_path / "bin/cargo"
+    cargo.parent.mkdir()
+    cargo.write_text('#!/bin/sh\necho "cargo in $PWD"\nexit 1\n')
+    cargo.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{cargo.parent}:{os.environ['PATH']}")
+    kit = kit_for(root, "table", "table", "cli")
+    assert kit is not None
+    write(root, kit)
+    code, out = make(root, "acceptance")
+    assert code == 0 and "no acceptance tests in acceptance/table/" in out
+    (root / tests / "test_a.rs").write_text("")
+    code, out = make(root, "acceptance")
+    assert code != 0 and f"cargo in {root}/acceptance/table" in out

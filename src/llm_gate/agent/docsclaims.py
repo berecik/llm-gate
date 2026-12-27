@@ -17,12 +17,18 @@ _FENCE = re.compile(r"^[ \t]*```.*?^[ \t]*```", re.DOTALL | re.MULTILINE)
 _SPAN = re.compile(r"(\bno\s+(?:such\s+)?)?`([^`\n]+)`", re.IGNORECASE)
 _LINK = re.compile(r"\]\(<?([^)\s>#]+)")
 _COMMAND = re.compile(r"&&|\|\||;|\|")
-_MAKEFILES = ("GNUmakefile", "makefile", "Makefile")
+#: The last: what the root Makefile of a new project hands on to (:mod:`.newjudge`).
+_MAKEFILES = ("GNUmakefile", "makefile", "Makefile", "project.mk")
 #: A plain path: no address, route, pattern, placeholder or scoped package.
 _PATH = re.compile(r"(?:\.{1,2}/)*[\w.][\w.()\[\]@-]*(?:/[\w.()\[\]@-]+)*/?")
 _MEDIA = re.compile(r"(?:application|text|image|audio|video|font|multipart|message|model)/")
 _FILE = re.compile(
     r"\.(?:py|pyi|js|jsx|mjs|cjs|ts|tsx|json|toml|ya?ml|md|html|css|mk|sh|rs|go|sql|ini|cfg)$"
+)
+#: Endings of files, not files: `.js`, `.d.ts`; and names of things that end like one.
+_NO_FILE = re.compile(
+    r"(?:\.(?:d|test|spec|stories|module|config|min))?\.[A-Za-z]\w*"
+    r"|(?:Node|Next|Nuxt|Vue|Nest|Express|Three|Alpine|Ember|Chart|D3)\.js"
 )
 #: What is made later, or by a person.
 _MADE = re.compile(
@@ -93,7 +99,7 @@ def _scripts(words: list[str], folders: list[Path]) -> list[str]:
         script = rest[0]
     else:
         return []
-    if not re.fullmatch(r"[\w:.-]+", script):
+    if not re.fullmatch(r"[\w:.-]+", script) or "..." in script:
         return []
     for f in folders:
         try:
@@ -107,6 +113,8 @@ def _scripts(words: list[str], folders: list[Path]) -> list[str]:
 
 def _path(said: str, root: Path, home: Path, known: set[str]) -> str:
     if not _PATH.fullmatch(said) or _MEDIA.match(said) or _MADE.search(said):
+        return ""
+    if "..." in said or (_NO_FILE.fullmatch(said) and _FILE.search(said)):
         return ""
     if any((f / said).exists() for f in (root, home)):
         return ""

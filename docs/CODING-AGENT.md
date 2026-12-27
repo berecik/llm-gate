@@ -149,6 +149,9 @@ Common misspellings of tool and argument names (`read_file`, `file_path`,
 inside a string are unpacked; tool calls that a model writes as
 `<tool_call>{…}</tool_call>` text are read too.
 
+In a worker's run, a command that fails again and again in the same way says so in its
+result ([CASCADE.md](CASCADE.md) §2, *The same failure again*).
+
 `bash` never keeps state between calls (each starts in the root), never
 outlives the task's time limit, keeps the head and tail of long
 output, and does not pass the gate
@@ -557,12 +560,23 @@ notes that the agent itself keeps from run to run come last, as data: [MEMORY.md
 |---|---|---|
 | `max_steps` | 60 | model turns per task (a turn may call several tools) |
 | `max_wall_s` | 1800 | wall time per task; no command outlives it |
-| `context_tokens` | 32768 | the model's window as the agent budgets it |
-| `compact_at` | 0.75 | compact above this share of the window |
+| `context_tokens` | 32768 | the budget of a conversation with a model whose context size is not known |
+| `model_context` | `{}` | served model → its context size, e.g. `{gate-code: 131072}` |
+| `compact_at` | 0.75 | compact above this share of the budget |
 | `compact_to` | 0.5 | … down to this share, when enough of it is old; more than `compact_at` counts as `compact_at` |
 | `keep_tool_results` | 6 | the newest tool results are never compacted |
 | `max_output_tokens` | 8192 | `max_tokens` of each request |
 | `stream_retries` | 1 | a stream cut mid-way is asked again this often |
+
+**The budget** goes by the model. Its context size is what `model_context` says, else what the
+gate says in `GET /v1/models` (`context_length`, [KNOWLEDGE.md](KNOWLEDGE.md) §4.2). From that
+`max_output_tokens` are kept free for the answer, but at most half of it. A size below 1 024 or above
+10 000 000 is not believed (in `model_context` it is an error). When neither is known,
+or the gate cannot be asked, the budget is `context_tokens`. The gate knows a size only after the
+model has answered once, so the agent asks at the start and again before it would shorten
+anything. `context_tokens` is no upper bound for a model whose size is known: to keep one shorter,
+name it in `model_context`. After a refusal because of the length, the budget of that model is for the rest of
+the run at most 90 % of what was refused, whatever the gate says.
 
 The size is estimated from the messages (≈ 3.5 characters a token). Above
 `compact_at`, old tool results are replaced by one line (`[compacted: an
@@ -577,10 +591,21 @@ applied. The same holds for the mark in the middle of a tool's long output
 (`… [N characters cut] …`, with a number for N). Every compaction costs the model server its
 prompt cache, so the next answer is slow; the gap between the two shares keeps
 it rare. The newest `keep_tool_results` results and their calls stay whole, unless
-the context is still above 95 %: then only the newest two do, and old long replies are
-shortened too. If it still does not fit, the task stops with
-`context_full`. A server answer of 400 that says the context is exceeded
-compacts and retries once.
+the context is still above 95 % of the budget (in a small window: of three quarters of
+the window, if that is more): then only the newest two do, and old long replies are
+shortened too. The budget only says when to shorten. A conversation that is over it and still fits
+the model is sent, with a lower `max_tokens` where the room is short (at least 1 024). The task stops with
+`context_full` when it does not fit the context size itself, or `context_tokens` where that size is not
+known. A fallback model may take less, so the conversation is fitted again before it is asked. A server's refusal that says the context is exceeded (also one that
+the gate quotes in a 503; not a limit of tokens per minute) compacts and tries again; when nothing is left to shorten, the oldest
+steps are left out whole, with a line in the first message, and it is tried once more. The
+same is done before a request when compaction alone does not get below the window: many short
+steps add up.
+
+An answer that ends at `max_output_tokens` in the middle of a tool call leaves arguments that
+are no JSON. Some servers (llama.cpp) refuse every later request with such a call in it. So the
+conversation keeps `{}` in its place (also for `NaN`, `Infinity` and half of a surrogate pair, which only Python reads), and the model is told that its answer was cut and to
+write the file in smaller parts.
 
 **Models.** `agent.model` (`gate-code-fast`) first; when the gate does not
 know it or none of its upstreams answers before the first byte (404, 408,
@@ -856,8 +881,8 @@ the MCP tools `local_generate`, `local_fix` and `local_prepare` (off until
 ## 10. Limits of this version
 
 * No images, no sub-agents; one model at a time. The limits of the internet tools: §11.
-* The context size is an estimate; set `limits.context_tokens` to what your
-  model server is started with.
+* The size of a conversation is an estimate. Where the gate does not know the context
+  size of a model, set `limits.model_context` to what your model server is started with.
 * Outside a git repository, files changed by commands (not by the tools) are
   not in the diff.
 * The instruction files (`AGENTS.md`, `CLAUDE.md`) are ordinary project files: the agent

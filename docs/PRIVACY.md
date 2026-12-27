@@ -11,7 +11,11 @@ local models for everything personal. These are the rules the code enforces.
 * The knowledge base, notices and the Ollama port are off until switched on.
 * llm-gate sends no telemetry. Logs hold metadata (client, model, engine,
   timings, token counts, passage counts), never question or answer text. A name that a caller
-  sent is logged as one short printable line, with what looks like a token masked.
+  sent is logged as one short printable line, with what looks like a token masked. When a
+  model server refuses a request, the log has its status only: an error message can quote the
+  request. A caller with your own token also reads which known error it was ("exceeds the
+  available context size", "failed to parse input"), in fixed words and nothing around them.
+  The reason that another gateway gives goes to that caller as it is, and not into the log.
 
 ## 2. Private and shareable knowledge
 

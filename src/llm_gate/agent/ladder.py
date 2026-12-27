@@ -68,6 +68,7 @@ from llm_gate.agent.cascade import (
 )
 from llm_gate.agent.checks import (
     BASELINE_FAILED,
+    Check,
     CheckResult,
     ChecksError,
     all_pass,
@@ -178,6 +179,9 @@ class Task:
     risk: str = "low"  # low | medium | high
     start_level: str = ""  # "" = by the size
     planner_note: str = ""  # the planner's own words, when the instruction is the job's
+    #: Only for tasks that llm-gate makes itself: what this one must turn green, beside the
+    #: project's checks. From then on it holds for the tasks after it and for the whole change.
+    checks: list[Check] = field(default_factory=list)
 
 
 def _texts(v: Any) -> list[str]:
@@ -722,6 +726,8 @@ class Ladder:
     #: Work although the checks fail before any work: making them pass is the job.
     fix_baseline: bool = False
     climb_unchanged: bool = False  # for every task, as in Cascade
+    #: As in Cascade, for every task; called from several threads.
+    tidy: Callable[[Worktree, list[CheckResult], float], tuple[bool, str]] | None = None
     say: Callable[[str], None] | None = None  # as in Cascade, also of every task
     on_start: Callable[[str, Worktree], None] | None = None
 
@@ -771,7 +777,7 @@ class _Outcome:
             if h.get("role") == "worker" and h.get("verdict") != "unavailable"
         ]
         return {
-            **{k: v for k, v in asdict(self.task).items() if k != "start_level"},
+            **{k: v for k, v in asdict(self.task).items() if k not in ("start_level", "checks")},
             "status": self.status,
             "error": self.error,
             "started_at_level": started[0] if started else "",
@@ -935,18 +941,25 @@ class _Run:
             "dropped": self.dropped,
         }
 
+    def asked(self, task: Task | None = None) -> list[Check]:
+        """The project's checks, those of the tasks that are done, and those of ``task``."""
+        done = [o.task for o in self.outcomes if o.status in DONE]
+        more = [c for t in (*done, *([task] if task else [])) for c in t.checks]
+        return [*self.checks, *(c for c in more if c not in self.checks)]
+
     def run_checks(self, role: str, *, timed: bool = True) -> list[CheckResult]:
         """The checks on the integration worktree. Files the checks themselves
         leave behind are taken out again: they are no part of the change.
         ``timed=False``: only their own ``timeout_s`` bounds them (the last
         word on a result is worth having after the deadline too)."""
-        if not self.checks:
+        checks = self.asked()
+        if not checks:
             return []
         root, linked = self.wt.path, self.wt.linked
         t0 = time.monotonic()
         before = snapshot(root, exclude=linked)
         res = run_checks(
-            self.checks,
+            checks,
             root,
             self.policy,
             output_chars=self.ccfg.checks_output_chars,
@@ -1281,7 +1294,7 @@ class _Run:
                 task.id,
                 self.project,
                 self.privacy,
-                tuple(self.checks),
+                tuple(self.asked(task)),
                 self.checks_source,
                 self.tuned,
             ),
@@ -1289,6 +1302,7 @@ class _Run:
             clock=self.clock,
             slot=self.ladder.slot,
             climb_unchanged=self.ladder.climb_unchanged,
+            tidy=self.ladder.tidy,
             say=self.ladder.say,
         )
         res: dict[str, Any] | None = None
