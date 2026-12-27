@@ -978,7 +978,10 @@ the cascade and the ladder, by `worktree.link` in `agent.yaml`:
 * a list, e.g. `[.venv]`: exactly these, also with that risk; `[]`: none.
 
 The agent can read them and run what is in them, not write there (§3). A program can: a
-test runner that keeps a cache in `node_modules` keeps it in yours. They are no part of the
+test runner that keeps a cache in `node_modules` keeps it in yours. At the levels
+`contained` and `open` on Linux it cannot either: a command gets empty folders of its own
+for `.vite-temp`, `.vite` and `.cache` of a linked `node_modules` (Vite stops without the
+first), and nothing of them stays. They are no part of the
 diff, and git does not show them in the worktree, also where `.gitignore` says `.venv/`, which
 does not match a link (not when the repository sets a `core.excludesFile` of its own).
 

@@ -30,6 +30,7 @@ enters what it creates. Nothing in a repository does.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -93,6 +94,7 @@ BY_OWNER = "the owner"
 _MAX_ENTRIES = 50_000  # files and folders of one named place that are looked at
 _MAX_BLOB, _MAX_BLOBS = 20_000_000, 200_000_000  # bytes: one file, all files of git's copy
 _MAX_MOUNTS = 2_000  # of one command: bubblewrap takes 9000 arguments
+_SPARE = (".vite-temp", ".vite", ".cache")
 _INSTALLED = frozenset({"node_modules", "site-packages", ".venv", "venv", "__pycache__", ".tox"})
 #: No file in them is looked at where git ignores them (:meth:`Box._folders`).
 _NOT_WALKED = _INSTALLED | {".git", "target"}
@@ -1217,6 +1219,8 @@ class Box:
         # another name of a place is a link here too.
         for what, where in dict.fromkeys((a, _real_home(b)) for a, b in tools):
             under += ["--ro-bind-try", str(what), str(where)]
+        for spare in self._spares():
+            under += ["--tmpfs", str(spare)]
         if not opened:
             taken = [*(v.top for v in plan.views), *(_real_home(w) for _, w in tools)]
             for alias, to in _aliases(plan, root, home, taken):
@@ -1257,6 +1261,22 @@ class Box:
         if at + len(more) > 8_500:
             raise OSError(self._too_many(kept, shut))
         return [*argv[:at], *more, *argv[at:]]
+
+    def _spares(self) -> list[Path]:
+        """The folders in a linked ``node_modules`` where a build tool keeps what it can make
+        again (Vite stops when it cannot write its own settings there). Each is an empty one of
+        the command's own: nothing of it stays, and the project's packages stay read-only."""
+        found = []
+        for real in self.policy.links.values():
+            if real.name != "node_modules" or not real.is_dir():
+                continue
+            for name in _SPARE:
+                at = real / name
+                with contextlib.suppress(OSError):
+                    at.mkdir(exist_ok=True)  # a mount needs its place; the tool makes it too
+                if at.is_dir() and not at.is_symlink():
+                    found.append(at)
+        return found
 
     def _too_many(self, kept: Sequence[Path], shut: Sequence[Path]) -> str:
         files = sorted({p.relative_to(self.root).as_posix() for p in (*kept, *shut)})

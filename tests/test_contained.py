@@ -409,6 +409,43 @@ def test_the_checks_are_contained(make: Make, home: Path) -> None:
     assert not policy.box.cache.exists()
 
 
+WRITES_SPARE = """
+import os
+at = "web/node_modules"
+with open(f"{at}/.vite-temp/settings.mjs", "w") as f:
+    f.write("x")
+print("spare:", os.listdir(f"{at}/.vite-temp"), os.listdir(f"{at}/.cache"))
+try:
+    open(f"{at}/pkg/index.js", "w")
+except OSError as e:
+    print("packages:", type(e).__name__)
+"""
+
+
+@needs_bwrap
+def test_a_build_tool_has_its_spare_folders_in_linked_packages(make: Make) -> None:
+    """Vite writes its settings to ``node_modules/.vite-temp`` and stops when it cannot."""
+    ctx = make()
+    assert ctx.policy.box is not None
+    real = ctx.policy.box.project / "web" / "node_modules"
+    (real / "pkg").mkdir(parents=True)
+    (real / "pkg" / "index.js").write_text("old\n")
+    (real / ".cache").mkdir()
+    (real / ".cache" / "kept").write_text("of the project\n")
+    (ctx.root / "web").mkdir()
+    (ctx.root / "web" / "node_modules").symlink_to(real)
+    ctx.policy.links = {"web/node_modules": Path(os.path.realpath(real))}
+    (ctx.root / "spare.py").write_text(WRITES_SPARE)
+    ctx.policy.grant("bash", "python3 *")
+    out = run(ctx, "python3 spare.py").text
+    assert "spare: ['settings.mjs'] []" in out and "packages: " in out, out
+    assert (real / "pkg" / "index.js").read_text() == "old\n"
+    assert not (real / ".vite-temp" / "settings.mjs").exists()  # nothing of it stays
+    assert (real / ".cache" / "kept").exists()
+    check = Check("spare", "python3 spare.py", 30)
+    assert run_check(check, ctx.root, ctx.policy).status == "pass"
+
+
 ASKS_GIT = "git rev-parse HEAD; git log --all --format=%s; git ls-files; git status --short\n"
 
 
