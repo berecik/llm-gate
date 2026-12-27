@@ -206,7 +206,8 @@ dev, start, install, lint, format, clean, check). Best use code marks. That a ta
 look, and `--resume` keeps the files that are good. How a test reaches the service depends on what it is:
 
 * *A service over HTTP* (by its `stack`: FastAPI, Express, …) in Python or Node.js: a helper that llm-gate wrote starts the real program
-  inside the test, on a free port with an empty store, and stops it. It gets `HOST`, `PORT`, `DATA_DIR` and the settings
+  inside the test, on a free port with an empty store, and stops it. When the service ends before it answers, or within 0.3 s
+  of the first connection (another program had taken the port), it is started again on a new port, three times at most. It gets `HOST`, `PORT`, `DATA_DIR` and the settings
   that the specification names by an ending that says what they hold (`…_PORT`, `…_HOST`, `…_DIR`, `…_DB`, `…_FILE`, `…_PATH`). The
   builders are told the same names, and the command: `python -m <package>`, or `npm start`.
 * *A page* with vitest, React, Testing Library and jsdom (or happy-dom): it is rendered in the test, and `fetch` is replaced by one that

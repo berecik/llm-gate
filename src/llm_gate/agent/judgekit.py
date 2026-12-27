@@ -443,30 +443,38 @@ import time
 import pytest@IMPORT@
 
 
+def answers(p, port):
+    for _ in range(250):
+        if p.poll() is not None:
+            return False
+        with socket.socket() as s:
+            up = s.connect_ex(("127.0.0.1", port)) == 0
+        time.sleep(0.3 if up else 0.1)
+        if up:  # by another program, when the service ends now: it could not have the port
+            return p.poll() is None
+    pytest.fail("the service does not answer")
+
+
 @pytest.fixture
 def url(tmp_path):
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-    # Settings that the service needs go in here, made up; its store goes into tmp_path.
-    env = {**os.environ, "PORT": str(port)}
-    env.pop("PYTHONPATH", None)
-    command = @COMMAND@
-    p = subprocess.Popen(command, cwd="@CWD@", env=env, start_new_session=True)
-    try:
-        for _ in range(250):
-            assert p.poll() is None, "the service does not answer: it has ended"
-            with socket.socket() as s:
-                if s.connect_ex(("127.0.0.1", port)) == 0:
-                    break
-            time.sleep(0.1)
-        else:
-            pytest.fail("the service does not answer")
-        yield f"http://127.0.0.1:{port}"
-    finally:
-        if p.poll() is None:
-            os.killpg(p.pid, signal.SIGKILL)
-        p.wait()
+    for _ in range(3):  # another program can take the port before the service does
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        # Settings that the service needs go in here, made up; its store goes into tmp_path.
+        env = {**os.environ, "PORT": str(port)}
+        env.pop("PYTHONPATH", None)
+        command = @COMMAND@
+        p = subprocess.Popen(command, cwd="@CWD@", env=env, start_new_session=True)
+        try:
+            if answers(p, port):
+                yield f"http://127.0.0.1:{port}"
+                return
+        finally:
+            if p.poll() is None:
+                os.killpg(p.pid, signal.SIGKILL)
+            p.wait()
+    raise AssertionError("the service does not answer: it has ended")
 
 
 def test_hello_live_greets(url):
@@ -504,28 +512,44 @@ class Service:
     """The real service, on a free port with an empty store of its own."""
 
     def __init__(self, folder):
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            self.port = s.getsockname()[1]
-        self.url = f"http://127.0.0.1:{self.port}"
         self.headers, self.process = {}, None
         self.said = folder / "service-output.txt"
         self.data = folder / "data"
         self.data.mkdir()
+        self.env = dict(os.environ)
+        self.move()
+
+    def move(self):
+        """To a free port. Another program can take it before the service does: see `start`."""
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
+        self.url = f"http://127.0.0.1:{self.port}"
         port, data = str(self.port), str(self.data)
-        self.env = {**os.environ, @SETTINGS@}
+        self.env.update({@SETTINGS@})
+
+    def listens(self):
+        with socket.socket() as s:
+            return s.connect_ex(("127.0.0.1", self.port)) == 0
 
     def start(self):
         if self.process is not None and self.process.poll() is None:
             return
-        with self.said.open("ab") as out:
-            self.process = subprocess.Popen(COMMAND, env=self.env, stdout=out, stderr=out)
-        until = time.monotonic() + 15
-        while time.monotonic() < until and self.process.poll() is None:
-            with socket.socket() as s:
-                if s.connect_ex(("127.0.0.1", self.port)) == 0:
+        for mode in ("ab", "wb", "wb"):  # only the last of several starts is shown
+            if self.listens():  # another program: the service is not started yet
+                self.move()
+            with self.said.open(mode) as out:
+                self.process = subprocess.Popen(COMMAND, env=self.env, stdout=out, stderr=out)
+            until = time.monotonic() + 15
+            while time.monotonic() < until and self.process.poll() is None:
+                up = self.listens()
+                time.sleep(0.3 if up else 0.05)
+                # Another program answered when the service ends now: it could not have the port.
+                if up and self.process.poll() is None:
                     return
-            time.sleep(0.05)
+            if self.process.poll() is None:
+                break
+            self.move()
         ended = self.process.poll()
         state = "does not listen on its port" if ended is None else f"ended with {ended}"
         said = self.said.read_text(encoding="utf-8", errors="replace")[-1500:]
@@ -1181,21 +1205,27 @@ const answers = (port) =>
   });
 
 test("hello_live greets", async () => {
-  const port = await freePort();
-  // Settings that the service needs go in here, made up.
-  const env = { ...process.env, PORT: String(port) };
-  const p = spawn(@PROGRAM@, @ARGS@, { cwd: "@CWD@", env, detached: true, stdio: "ignore" });
+  let p, port;
+  let up = false;
+  const ended = () => p.exitCode !== null || p.signalCode !== null;
   try {
-    let up = false;
-    for (let i = 0; i < 250 && !up && p.exitCode === null; i++) {
-      up = await answers(port);
-      if (!up) await sleep(100);
+    // Another program can take the port before the service does: then once more, on a new one.
+    for (let n = 0; n < 3 && !up && (!p || ended()); n++) {
+      port = await freePort();
+      // Settings that the service needs go in here, made up.
+      const env = { ...process.env, PORT: String(port) };
+      p = spawn(@PROGRAM@, @ARGS@, { cwd: "@CWD@", env, detached: true, stdio: "ignore" });
+      for (let i = 0; i < 250 && !up && !ended(); i++) {
+        up = await answers(port);
+        await sleep(up ? 300 : 100);
+      }
+      up &&= !ended(); // it was another program when the service ends now
     }
     if (!up) throw new Error("the service does not answer");
     const url = `http://127.0.0.1:${port}`;
 @USE@
   } finally {
-    if (p.exitCode === null) process.kill(-p.pid, "SIGKILL");
+    if (p && !ended()) process.kill(-p.pid, "SIGKILL");
   }
 }@TIMEOUT@);
 """
@@ -1340,32 +1370,45 @@ const listens = (port) =>
 
 /** Runs `use(service)` against the service and stops it, also when the test fails. */
 export async function withService(use) {
-  const port = await freePort();
   const data = mkdtempSync(join(tmpdir(), "service-"));
-  const env = { ...process.env, @SETTINGS@ };
   const own = JSON.parse(readFileSync(join(cwd, "package.json"), "utf8")).scripts?.start;
   const [program, args] =
     own || !existsSync(join(cwd, "main.mjs"))
       ? ["npm", ["start", "--silent"]]
       : [process.execPath, ["main.mjs"]];
-  let child;
+  let child, port, env;
   let said = "";
+  const ended = () => child.exitCode !== null || child.signalCode !== null;
+  // To a free port. Another program can take it before the service does: see `start`.
+  const move = async () => {
+    port = await freePort();
+    env = { ...process.env, @SETTINGS@ };
+    service.url = `http://127.0.0.1:${port}`;
+  };
   const service = {
-    url: `http://127.0.0.1:${port}`,
+    url: "",
     async start() {
-      if (child && child.exitCode === null && child.signalCode === null) return;
-      child = spawn(program, args, { cwd, env, detached: true });
-      child.on("error", (e) => (said += e.message));
-      child.stdout.on("data", (d) => (said += d));
-      child.stderr.on("data", (d) => (said += d));
-      for (let i = 0; i < 300 && child.exitCode === null && child.pid; i++) {
-        if (await listens(port)) return;
-        await sleep(50);
+      if (child && !ended()) return;
+      for (let n = 0; n < 3; n++) {
+        if (await listens(port)) await move(); // another program: the service is not started yet
+        if (n) said = ""; // only the last of several starts is shown
+        child = spawn(program, args, { cwd, env, detached: true });
+        child.on("error", (e) => (said += e.message));
+        child.stdout.on("data", (d) => (said += d));
+        child.stderr.on("data", (d) => (said += d));
+        for (let i = 0; i < 300 && !ended() && child.pid; i++) {
+          const up = await listens(port);
+          await sleep(up ? 300 : 50);
+          // Another program answered when the service ends now: it could not have the port.
+          if (up && !ended()) return;
+        }
+        if (!ended()) break;
+        await move();
       }
       throw new Error(`@ID@ is not up: "${program} ${args.join(" ")}": ${said.slice(-1500)}`);
     },
     async stop() {
-      if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
+      if (!child?.pid || ended()) return;
       const gone = new Promise((done) => child.on("exit", done));
       process.kill(-child.pid, "SIGTERM");
       const late = setTimeout(() => process.kill(-child.pid, "SIGKILL"), 5000);
@@ -1387,6 +1430,7 @@ export async function withService(use) {
     },
   };
   try {
+    await move();
     return await use(service);
   } finally {
     await service.stop();

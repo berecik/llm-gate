@@ -617,26 +617,29 @@ def one_port(url):
 
 @contextlib.contextmanager
 def dev_server(url):
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
     vite = str((PAGE / "node_modules/.bin/vite").absolute())
-    command = [vite, "--host", "127.0.0.1", "--port", str(port), "--strictPort"]
     env = {**os.environ, SAID["key"]: url}
     quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
-    p = subprocess.Popen(command, cwd=PAGE, env=env, start_new_session=True, **quiet)
-    try:
-        until = time.monotonic() + 40
-        while time.monotonic() < until and p.poll() is None:
-            with socket.socket() as s:
-                if s.connect_ex(("127.0.0.1", port)) == 0:
-                    break
-            time.sleep(0.1)
-        yield f"http://127.0.0.1:{port}"
-    finally:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(p.pid, signal.SIGKILL)
-        p.wait()
+    for left in (2, 1, 0):  # another program can take the port before the server does
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        command = [vite, "--host", "127.0.0.1", "--port", str(port), "--strictPort"]
+        p = subprocess.Popen(command, cwd=PAGE, env=env, start_new_session=True, **quiet)
+        try:
+            until, up = time.monotonic() + 40, False
+            while not up and time.monotonic() < until and p.poll() is None:
+                with socket.socket() as s:
+                    up = s.connect_ex(("127.0.0.1", port)) == 0
+                time.sleep(0.3 if up else 0.1)
+            # Another program answered when the server has ended by now.
+            if p.poll() is None or not left:
+                yield f"http://127.0.0.1:{port}"
+                return
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(p.pid, signal.SIGKILL)
+            p.wait()
 
 
 def two_ports(url):
@@ -750,18 +753,24 @@ const twoPorts = async (url) => {
   const configs = readdirSync(folder).filter((n) => n.startsWith("vite.config."));
   const config = configs.map((n) => readFileSync(join(folder, n), "utf8")).join("");
   const own = /\\bport\\s*:\\s*(\\d+)/.exec(config)?.[1] ?? "5173";
-  const port = await freePort();
-  const page = `http://127.0.0.1:${port}`;
-  const args = ["--host", "127.0.0.1", "--port", String(port), "--strictPort"];
   const env = { ...process.env, [said.key]: url };
   const vite = join(folder, "node_modules/.bin/vite");
-  const child = spawn(vite, args, { cwd: folder, env, detached: true, stdio: "ignore" });
-  child.on("error", () => {});
+  let child, page, first;
+  const ended = () => child.exitCode !== null || child.signalCode !== null;
   try {
-    let first = await get(`${page}/`);
-    for (let i = 0; i < 200 && !first.status && child.exitCode === null; i++) {
-      await sleep(100);
+    // Another program can take the port before the server does: then once more, on a new one.
+    for (let n = 0; n < 3 && (!child || ended()); n++) {
+      const port = await freePort();
+      page = `http://127.0.0.1:${port}`;
+      const args = ["--host", "127.0.0.1", "--port", String(port), "--strictPort"];
+      child = spawn(vite, args, { cwd: folder, env, detached: true, stdio: "ignore" });
+      child.on("error", () => {});
       first = await get(`${page}/`);
+      for (let i = 0; i < 200 && !first.status && !ended(); i++) {
+        await sleep(100);
+        first = await get(`${page}/`);
+      }
+      if (first.status) await sleep(300); // it was another program when the server ends now
     }
     if (first.status !== 200 || !first.kind.includes("html")) {
       return [`the page's own server (vite) gives ${first.status} "${first.kind}" for /`];
