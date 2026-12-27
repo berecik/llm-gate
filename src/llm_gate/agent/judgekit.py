@@ -238,6 +238,9 @@ class Names:
         return "; ".join(p for p in parts if p)
 
 
+_NO_NAMES = Names()
+
+
 def importable(
     root: Path, path: str, others: Iterable[str] = (), *, django: str = "", package: str = ""
 ) -> Names:
@@ -1862,7 +1865,7 @@ def file_problems(
     text: str,
     limits: Limits,
     *,
-    names: Names = Names(),
+    names: Names = _NO_NAMES,
     feature: str = "",
     own_path: bool = False,
 ) -> list[str]:

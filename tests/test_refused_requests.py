@@ -11,7 +11,14 @@ from typing import Any
 
 from agent_fake import FakeModel, Reply, text, tools
 from test_agent_loop import make_agent
-from test_cascade import FIX, _env, by_model, cascade, hops, make_repo  # noqa: F401 — autouse fixture
+from test_cascade import (  # noqa: F401 — autouse fixture
+    FIX,
+    _env,
+    by_model,
+    cascade,
+    hops,
+    make_repo,
+)
 
 from llm_gate.agent.loop import sound_calls
 from llm_gate.agent.session import Session
