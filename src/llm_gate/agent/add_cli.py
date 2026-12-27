@@ -453,6 +453,7 @@ class AddCommand(NewCommand):
             catalog=self.catalog,
             recipes=list(own),
             lacking=self.lacking,
+            alone=not self.interactive,
         )
         got = self.interview.run(text)
         assert isinstance(got, ModuleSpec)

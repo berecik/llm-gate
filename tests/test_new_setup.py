@@ -92,6 +92,8 @@ def _user(tmp_path: Path, text: str = "") -> Path:
         "uv init --bare",
         "uv add fastapi",
         "npm install",
+        "uv add 'uvicorn[standard]'",
+        "uv init --name x --app api && uv add --directory api fastapi 'uvicorn[standard]' pytest",
         "npm create vite@latest web -- --template react-ts",
         "cargo add serde",
         "go get example.com/x",

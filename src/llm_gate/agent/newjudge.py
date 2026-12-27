@@ -57,7 +57,8 @@ from llm_gate.agent.judgekit import (
 )
 from llm_gate.agent.kitjudge import _ONE_TEST_S, KitJudge, TestPart, in_short
 from llm_gate.agent.ladder import DONE, Task, in_order
-from llm_gate.agent.spec import Contract, Feature, ProjectSpec, Service, needs_all
+from llm_gate.agent.spec import Contract, Feature, ProjectSpec, Service, decided, needs_all
+from llm_gate.agent.specwords import for_a_test, make_names
 from llm_gate.agent.topics import kind_of
 from llm_gate.agent.webtext import one_line
 from llm_gate.agent.workspace import _GIT_ID, git
@@ -140,8 +141,9 @@ def service_for(f: Feature, services: list[Service]) -> str:
 
 
 def _texts(spec: ProjectSpec) -> str:
-    """All that the specification says in words."""
-    rows = [spec.summary, *spec.constraints, *spec.assumptions, *(s.role for s in spec.services)]
+    """All that the specification says in words. A question that nobody answered says nothing."""
+    rows = [spec.summary, *spec.constraints, *decided(spec.assumptions)]
+    rows += [s.role for s in spec.services]
     rows += [x for f in spec.features for x in (f.text, *f.acceptance)]
     return "\n".join(rows)
 
@@ -164,11 +166,10 @@ def settings_of(spec: ProjectSpec) -> dict[str, str]:
 
 
 def wanted_targets(spec: ProjectSpec) -> list[str]:
-    """The make targets that the specification names as commands (`` `make run` ``) and that are
-    not the judge's: the builders write them."""
+    """The make targets that the specification names (:func:`.specwords.make_names`) and that
+    are not the judge's: the builders write them."""
     own = {*_JUDGE_TARGETS, *_LAYOUT_TARGETS}
-    named = re.findall(r"`make ([a-z][a-z0-9_-]*)", _texts(spec))
-    return [t for t in dict.fromkeys(named) if t not in own]
+    return [t for t in make_names(_texts(spec)) if t not in own]
 
 
 # -- what llm-gate writes ----------------------------------------------------------------------
@@ -356,7 +357,7 @@ class NewGenerator(KitJudge):
     def rows_of(self, part: TestPart) -> list[str]:
         s = self.owner(part.file)
         rows = [f"What is tested: {s.id} ({s.stack}) in {s.path}/: {one_line(s.role, 500)}"]
-        rows += [f"- {c}" for c in self.spec.constraints]
+        rows += [f"- {c}" for c in self.spec.constraints if for_a_test(c)]
         rows += [f"- the interface of {c.provider}: read {c.path}" for c in self.contracts_of(s)]
         return rows
 
@@ -847,7 +848,7 @@ cannot change them.
         rows += [f"- {c.path}: the interface of {c.provider}; keep to it" for c in s.contracts]
         for title, lines in (
             ("What must or must not be:", s.constraints),
-            ("What was decided:", s.assumptions),
+            ("What was decided:", decided(s.assumptions)),
             ("How the owner usually builds, where it fits:", [c.text for c in s.conventions]),
         ):
             rows += [title, *(f"- {x}" for x in lines)] if lines else []
@@ -897,7 +898,7 @@ when it is green already, change nothing and say so.
 
     def targets_job(self) -> str:
         names = ", ".join(f"`make {t}`" for t in wanted_targets(self.spec))
-        said = [x for x in _texts(self.spec).splitlines() if "`make " in x]
+        said = [x for x in _texts(self.spec).splitlines() if make_names(x)]
         return f"""\
 Write the file {PROJECT_MK} at the root of this new project with the targets behind {names}, all \
 .PHONY, each in a line of its own that begins with its name (`run:`), and what they need. The features are built. What the specification \

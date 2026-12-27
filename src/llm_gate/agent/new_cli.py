@@ -58,6 +58,7 @@ from llm_gate.agent.spec import (
     load_spec,
     missing,
 )
+from llm_gate.agent.specwords import misplaced, routed
 from llm_gate.agent.toolchain import closed_sdk, missing_toolchain
 from llm_gate.agent.topics import INTERVIEWS
 from llm_gate.agent.webtext import one_line, printable
@@ -200,6 +201,7 @@ class NewCommand:
             self.cascade_cfg.deep_model = a.deep_model
         self.confirmed = bool(a.privacy)
         self.interview: Interview | None = None
+        self.said: list[str] = []  # of the specification: the result has it among its notices
 
     # -- the way through -----------------------------------------------------------------
     def run(self) -> GenerateResult | ProjectSpec:
@@ -216,9 +218,12 @@ class NewCommand:
                 f"{spec.privacy}: the project is private."
             )
             spec = replace(spec, privacy="private")
-        if self.interactive:
-            spec = self.confirm(spec)
+        spec = self.confirm(spec) if self.interactive else self.routed(spec)
         if self.args.spec_only:
+            wrong = [f"the setup cannot run: {p}" for p in self.setup_problems(spec.setup)]
+            for w in wrong:
+                self.term.say(f"warning: {w}")
+            self.said += wrong
             return spec
         spec, approved = self.approve(spec, [])
         return self.generate(spec, approved)
@@ -256,6 +261,15 @@ class NewCommand:
         if gaps := missing(spec):
             raise Usage("the specification is not complete: " + "; ".join(gaps))
 
+    def routed(self, spec: ProjectSpec) -> ProjectSpec:
+        """What no test of a feature can show is a constraint, whoever wrote it as a feature."""
+        spec, notes = routed(spec)
+        for n in notes:
+            if n not in self.said:
+                self.said.append(n)
+                self.term.say(f"notice: {n}")
+        return spec
+
     # -- the specification ---------------------------------------------------------------
     def specification(self) -> ProjectSpec:
         a = self.args
@@ -286,6 +300,10 @@ class NewCommand:
             lacking=lambda spec: missing_toolchain(
                 " ".join(s.stack for s in spec.services), self.cfg.setup
             ),
+            objections=lambda spec: [*self.command_problems(spec.setup), *misplaced(spec)],
+            alone=not self.interactive,
+            review=True,
+            notes=self.said,
         )
         return self.interview.run(text)
 
@@ -326,6 +344,7 @@ class NewCommand:
         show = True
         while True:
             if show:
+                spec = self.routed(spec)
                 self.term.say(f"\n{spec.to_yaml()}")
                 self.term.say(f"Folder: {self.root}")
                 self.term.say("\n".join(self.privacy_lines(spec)))
@@ -379,7 +398,11 @@ class NewCommand:
     def setup_problems(self, steps: list[SetupStep]) -> list[str]:
         if not steps:
             return []
-        out = [sandbox_problem(self.cfg.setup)]
+        return [x for x in (sandbox_problem(self.cfg.setup), *self.command_problems(steps)) if x]
+
+    def command_problems(self, steps: list[SetupStep]) -> list[str]:
+        """Those that other commands would not have."""
+        out = []
         base, user = self.settings.permissions, user_permissions_file()
         for s in steps:
             if why := refusal(s.command, self.root, base, user, cwd=s.cwd):
@@ -389,7 +412,7 @@ class NewCommand:
             "see new.setup.tool_dirs"
             for n in missing_programs(steps, self.cfg.setup)
         ]
-        return [x for x in out if x]
+        return out
 
     def setup_notes(self, steps: list[SetupStep]) -> list[str]:
         """What the person should know before the commands run; nothing of it stops them."""
@@ -442,7 +465,7 @@ class NewCommand:
 
     # -- building ------------------------------------------------------------------------
     def generate(self, spec: ProjectSpec, approved: list[str]) -> GenerateResult:
-        return NewGenerator(
+        generator = NewGenerator(
             self.root,
             spec,
             self.cfg,
@@ -458,7 +481,9 @@ class NewCommand:
                 stack=" ".join(f"{s.stack} {s.role}" for s in spec.services)
             ),
             **(self.generator or {}),
-        ).run()
+        )
+        generator.notices += self.said
+        return generator.run()
 
 
 def not_reviewed(r: dict[str, Any], cfg: CascadeConfig) -> list[str]:
@@ -562,7 +587,8 @@ def main(
         return 130
     if isinstance(got, ProjectSpec):
         if args.output == "json":
-            out.write(json.dumps(got.as_dict(), ensure_ascii=False, indent=2) + "\n")
+            data = {**got.as_dict(), **({"warnings": command.said} if command.said else {})}
+            out.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
         else:
             out.write(got.to_yaml())
         return 0

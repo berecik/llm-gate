@@ -187,6 +187,12 @@ def test_where_the_page_is_by_the_words_of_the_specification() -> None:
         ("Keeps notes.", "any"),
         ("nginx serves the page", "any"),
         ("One port for the page, and separate ports in development", "any"),
+        ("After `make run`, GET http://localhost:8000/ serves the page.", "one"),
+        ("GET / answers 200 with the page", "one"),
+        ("GET http://localhost:5173/ serves the page.", "any"),  # vite's own port
+        ("GET http://localhost:8080/ is the page, the API is http://localhost:8000/", "any"),
+        ("GET /page answers 200", "any"),
+        ("GET / does not serve the page", "any"),
     ):
         assert ports_said(spec, api, text) == said, text
     assert ports_said(spec, Service("api", role="serves the page too"), "x") == "one"

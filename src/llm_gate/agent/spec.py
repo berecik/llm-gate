@@ -91,6 +91,19 @@ class ProjectSpec:
         return yaml.safe_dump(self.as_dict(), sort_keys=False, allow_unicode=True, width=88)
 
 
+#: What :mod:`.interview` writes under ``assumptions`` for the person to read: a question or a
+#: topic that nobody settled. It says nothing about the project.
+_UNSETTLED = re.compile(
+    r"Not (?:answered|discussed)(?:, decided by the model)?:"
+    r"|A topic of the recipe .+ was not discussed\.?$"
+)
+
+
+def decided(assumptions: Iterable[str]) -> list[str]:
+    """The assumptions that say something about the project: without the open questions."""
+    return [a for a in assumptions if not _UNSETTLED.match(a)]
+
+
 def feature_rows(features: Iterable[Feature]) -> list[dict[str, Any]]:
     """As they stand in a specification: ``needs`` and ``service`` only where there is one."""
     return [
@@ -285,9 +298,12 @@ def parse_spec(data: Any, *, there: Iterable[str] = ()) -> ProjectSpec:
 
 def load_spec(text: str) -> ProjectSpec:
     try:
-        return parse_spec(yaml.safe_load(text))
+        data = yaml.safe_load(text)
     except yaml.YAMLError as exc:
         raise SpecError(f"not readable as YAML: {exc}") from exc
+    if isinstance(data, dict):  # `--spec-only --output json` puts them beside the specification
+        data.pop("warnings", None)
+    return parse_spec(data)
 
 
 def missing(spec: ProjectSpec) -> list[str]:
@@ -322,6 +338,7 @@ __all__ = [
     "Service",
     "SetupStep",
     "SpecError",
+    "decided",
     "feature_rows",
     "load_spec",
     "missing",

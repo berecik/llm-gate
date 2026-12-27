@@ -488,7 +488,7 @@ class RuleSet:
 
     def add(self, verdict: str, kind: str, pattern: str) -> None:
         lst = self.rules.setdefault(verdict, {}).setdefault(kind, [])
-        if pattern not in lst:
+        if not any(p == pattern and type(p) is type(pattern) for p in lst):
             lst.append(pattern)
 
     def as_dict(self) -> dict[str, dict[str, list[str]]]:
@@ -541,10 +541,17 @@ def host_matches(pattern: str, host: str) -> bool:
     return fnmatch.fnmatchcase(inner_address(host), _host_pattern(pattern))
 
 
+class _Exact(str):
+    """The rule for one command that was approved as it stands: no word may follow it. Its
+    text has the globs escaped, so that it widens nothing where it is handed on as text."""
+
+    __slots__ = ()
+
+
 def command_matches(pattern: str, words: list[str]) -> bool:
     """A command rule matches when its words are a prefix of the command's
     words; ``*`` / ``?`` / ``[…]`` glob inside a word; a lone ``*`` matches
-    any command."""
+    any command. The rule of :meth:`Policy.grant_command` matches that command alone."""
     try:
         pw = shlex.split(pattern)
     except ValueError:
@@ -553,7 +560,7 @@ def command_matches(pattern: str, words: list[str]) -> bool:
         return False
     if pw == ["*"]:
         return bool(words)
-    if len(words) < len(pw):
+    if len(words) < len(pw) or (isinstance(pattern, _Exact) and len(words) > len(pw)):
         return False
     return all(fnmatch.fnmatchcase(w, p) for w, p in zip(words, pw, strict=False))
 
@@ -748,6 +755,15 @@ class Policy:
     def grant(self, kind: str, pattern: str) -> None:
         self.session.add("allow", kind, pattern)
 
+    def grant_command(self, part: str) -> None:
+        """Allow this one command (a part of :attr:`Decision.parts`), and no other: ``*``,
+        ``?`` and ``[`` in it stand for themselves."""
+        try:
+            words = shlex.split(part)
+        except ValueError:  # it cannot be read, so no rule can allow it
+            return
+        self.session.add("allow", "bash", _Exact(" ".join(_quote(glob.escape(w)) for w in words)))
+
     def forbid(self, kind: str, pattern: str) -> None:
         self.session.add("deny", kind, pattern)
 
@@ -755,7 +771,7 @@ class Policy:
         """Allow, for this session, exactly what ``d`` asked about."""
         if d.kind == "bash":
             for p in d.parts:
-                self.grant("bash", p)
+                self.grant_command(p)
         elif d.kind in ("read", "write") and d.target:
             self.grant(d.kind, d.target)
         elif d.kind == "web":  # the hosts, and for a download the file

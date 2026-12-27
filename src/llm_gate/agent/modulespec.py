@@ -38,7 +38,7 @@ from llm_gate.agent.spec import (
     missing,
     parse_spec,
 )
-from llm_gate.agent.topics import kind_of
+from llm_gate.agent.topics import kind_of_piece
 from llm_gate.knowledge.secrets import is_forbidden
 
 MODULES = ".llm-gate/modules"
@@ -201,7 +201,7 @@ def parse_module(data: Any, m: ProjectMap, *, default_id: str = "") -> ModuleSpe
     if kind and kind not in KINDS:
         raise SpecError(f"module.kind must be one of {', '.join(KINDS)}")
     if not kind and row:
-        kind = kind_of(f"{row.get('stack') or ''} {row.get('role') or ''}")
+        kind = kind_of_piece(str(row.get("stack") or ""), str(row.get("role") or ""))
     port = row.get("port")
     if port is None and row and not inside:  # a part of a service listens nowhere itself
         port = _port_for(m, kind)

@@ -94,7 +94,7 @@ from llm_gate.agent.setup_run import (
     run_step,
     stale_sources,
 )
-from llm_gate.agent.spec import SPEC_FILE, ProjectSpec, needs_all
+from llm_gate.agent.spec import SPEC_FILE, ProjectSpec, decided, needs_all
 from llm_gate.agent.supervisor import Supervisor
 from llm_gate.agent.testguard import (
     Change,
@@ -501,7 +501,8 @@ def judge_gate(
 
 def describe(spec: ProjectSpec) -> str:
     """The specification as the agents read it, of a project or of a module of one."""
-    d = {k: v for k, v in spec.as_dict().items() if v and k not in _NOT_SHOWN}
+    d = {**spec.as_dict(), "assumptions": decided(spec.assumptions)}
+    d = {k: v for k, v in d.items() if v and k not in _NOT_SHOWN}
     return yaml.safe_dump(d, sort_keys=False, allow_unicode=True, width=100)
 
 

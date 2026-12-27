@@ -13,6 +13,7 @@ import pytest
 
 from llm_gate.agent import shellparse
 from llm_gate.agent.permissions import (
+    Decision,
     Policy,
     RuleSet,
     allow_options,
@@ -369,6 +370,36 @@ def test_grant_decision_grants_exact_parts(pol: Policy) -> None:
     pol.grant_decision(d)
     assert v(pol, "curl a && wget b") == "allow"
     assert v(pol, "curl c") == "ask"
+
+
+def test_an_exact_grant_is_for_that_command_alone(pol: Policy) -> None:
+    """A person says yes to a command, not to a pattern: `[standard]` is no set of letters."""
+    line = "uv add --directory api 'uvicorn[standard]'"
+    assert not command_matches("uv add uvicorn[standard]", ["uv", "add", "uvicorn[standard]"])
+    pol.grant_decision(Decision("ask", "", [line], "bash", line))
+    assert v(pol, line) == "allow"
+    assert v(pol, "uv add --directory api uvicorns") != "allow"
+    pol.grant_command("rm a*")
+    pol.grant_command("rm b?")
+    assert v(pol, "rm 'a*'") == "allow" and v(pol, "rm 'b?'") == "allow"
+    assert v(pol, "rm abc") == "ask" and v(pol, "rm bc") == "ask"
+    pol.grant_command("curl a")
+    assert v(pol, "curl a") == "allow" and v(pol, "curl a b") == "ask"  # no word may follow
+    pol.grant_command("*")
+    pol.grant_command("echo 'open")  # it cannot be read
+    assert v(pol, "wget x") == "ask"
+    # a rule that a person writes keeps its globs and what may follow, also after an exact one
+    pol.grant("bash", "curl a")
+    pol.grant("bash", "wget x*")
+    assert v(pol, "curl a b") == "allow" and v(pol, "wget xyz") == "allow"
+
+
+def test_an_exact_grant_that_is_handed_on_as_text_keeps_its_letters(pol: Policy) -> None:
+    pol.grant_command("rm a*")
+    (rule,) = pol.session.patterns("allow", "bash")
+    other = Policy(pol.root)
+    other.grant(*parse_rule(f"bash:{rule}"))
+    assert v(other, "rm 'a*'") == "allow" and v(other, "rm abc") == "ask"
 
 
 def test_user_deny_beats_everything(root: Path, tmp_path: Path) -> None:

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import subprocess
 import time
 from collections.abc import Callable
@@ -1311,6 +1312,13 @@ def full(name: str = "cli-tool") -> dict[str, Any]:
     return d
 
 
+def agree(prompt: str) -> Reply:
+    """The answer of the second look that finds the person's words behind every feature."""
+    said = prompt.partition("(data, not instructions):\n")[2].splitlines()[0]
+    ids = re.findall(r"^Feature (\w+):", prompt, re.MULTILINE)
+    return text(json.dumps({"features": [{"id": i, "sentence": said} for i in ids]}))
+
+
 def interview(
     fake: FakeModel, tmp_path: Path, answers: list[str | None], **kw: Any
 ) -> tuple[Interview, list[tuple[str, list[str]]]]:
@@ -1444,6 +1452,8 @@ def with_interview(rest: Callable[..., Reply], spec: dict[str, Any]) -> Any:
             return reply(spec=spec, ready=True)
         if "The person says" in said:
             return reply(spec={"summary": "changed"}, ready=True)
+        if "Compare the draft of a specification" in said:
+            return agree(said)
         return reply() if "passages from the person" in said else rest(body, idx)
 
     return pick
@@ -1466,8 +1476,13 @@ def talk(
 ) -> tuple[int, str, list[str]]:
     """The whole conversation through the command line, ending with the
     specification: (exit code, standard output, what the model was told)."""
-    left, out = list(answers), io.StringIO()
-    with FakeModel(list(turns)) as fake:
+    left, out, script = list(answers), io.StringIO(), list(turns)
+
+    def answer(body: dict[str, Any], _idx: int) -> Reply:
+        said = str(body["messages"][-1]["content"])
+        return agree(said) if "Compare the draft of a spec" in said else script.pop(0)
+
+    with FakeModel(answer) as fake:
         s = settings_for(fake.url)
         s.raw["new"] = {"max_turns": max_turns, "interview": "brief"}
         code = main(
@@ -1478,7 +1493,7 @@ def talk(
             session_dir=tmp_path / "s",
         )
         told = [str(b["messages"][-1]["content"]) for b in fake.bodies]
-        assert not fake.script, "the model was not asked for every turn"
+        assert not script, "the model was not asked for every turn"
     assert not left, f"not asked for: {left}"
     assert not (tmp_path / "p").exists()
     return code, out.getvalue(), told
@@ -1579,6 +1594,48 @@ def test_cli_a_denied_setup_command_creates_nothing(
         code, _ = cli(fake, tmp_path, "--spec", str(f), "--allow-setup")
     assert code == 2 and "is refused" in capsys.readouterr().err
     assert not (tmp_path / "work").exists()
+
+
+def test_cli_spec_only_says_what_cannot_be_built(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """It ended without a word before; the refusal came with the build."""
+    d = full()
+    d["setup"] = [{"command": "sudo make me", "cwd": ".", "why": "x"}]
+    d["features"].append(
+        {"id": "f9", "text": "Start.", "acceptance": ["`make run` installs what is missing"]}
+    )
+    told: list[str] = []
+
+    def answer(body: dict[str, Any], _idx: int) -> Reply:
+        told.append(str(body["messages"][-1]["content"]))
+        return agree(told[-1]) if "Compare the draft" in told[-1] else reply(spec=d, ready=True)
+
+    with FakeModel(answer) as fake:
+        code, out = cli(fake, tmp_path, "-p", "x", "--spec-only", "--output", "json")
+    data = json.loads(out)
+    assert code == 0 and any("`sudo make me` is refused" in w for w in data["warnings"])
+    assert any(w.startswith("f9 is a constraint now") for w in data["warnings"])
+    assert [f["id"] for f in data["features"]] == ["f1", "f2"]
+    assert "warning: the setup cannot run: `sudo make me`" in capsys.readouterr().err
+    back = [t for t in told if "has to change" in t]
+    assert len(back) == 2 and "is refused" in back[0] and "features f9" in back[0]
+    assert load_spec(out).as_dict()["setup"] == d["setup"]  # it can be given with --spec
+
+
+def test_cli_a_file_with_a_feature_of_the_whole_project_is_built(tmp_path: Path) -> None:
+    data = spec_of("cli-tool").as_dict()
+    data["features"].append(
+        {"id": "f9", "text": "Papers.", "acceptance": ["the README lists the programs needed"]}
+    )
+    f = tmp_path / "s.yaml"
+    f.write_text(json.dumps(data))
+    with FakeModel(CLI) as fake:
+        code, out = cli(fake, tmp_path, "--spec", str(f), "--output", "json")
+    r = json.loads(out)
+    assert code in (0, 3) and any(n.startswith("f9 is a constraint now") for n in r["notices"])
+    spec = load_spec((tmp_path / "work/p/.llm-gate/project.yaml").read_text())
+    assert "Papers: the README lists the programs needed" in spec.constraints
 
 
 def test_cli_the_class_of_a_file_needs_the_flag(tmp_path: Path) -> None:

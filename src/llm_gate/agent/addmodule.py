@@ -121,7 +121,7 @@ from llm_gate.agent.setup_run import (
     run_step,
     stale_sources,
 )
-from llm_gate.agent.spec import Feature, SetupStep
+from llm_gate.agent.spec import Feature, SetupStep, decided
 from llm_gate.agent.testguard import read_tests, readable
 from llm_gate.agent.treeguard import Guard, blobs, entries, is_folder, put, scan, unreadable
 from llm_gate.agent.webtext import one_line
@@ -2281,7 +2281,8 @@ class AddGenerator(KitJudge):
         """The module, the project around it, and what of it may change."""
         m = self.module
         apart = ("version", "setup", "patches", "generators", "derived")
-        d = {k: v for k, v in m.as_dict().items() if v and k not in apart}
+        d = {**m.as_dict(), "assumptions": decided(m.assumptions)}
+        d = {k: v for k, v in d.items() if v and k not in apart}
         yes = self.approved_patches()
         no = [p for p in m.patches if not p.approved]
         out = [

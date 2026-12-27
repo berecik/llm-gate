@@ -25,8 +25,10 @@ from llm_gate.agent import setup_run as sr
 from llm_gate.agent.cascade import CascadeConfig, LocalWorker
 from llm_gate.agent.checks import CheckResult
 from llm_gate.agent.docsclaims import false_claims
+from llm_gate.agent.fixedtests import ports_said
 from llm_gate.agent.generate import (
     NewConfig,
+    describe,
     docs_problems,
     judge_gate,
     protected_paths,
@@ -36,6 +38,7 @@ from llm_gate.agent.judgekit import HEADER, kit_for
 from llm_gate.agent.ladder import LadderConfig
 from llm_gate.agent.newjudge import (
     NewGenerator,
+    _texts,
     derived_contract,
     role_of,
     root_makefile,
@@ -43,7 +46,15 @@ from llm_gate.agent.newjudge import (
     settings_of,
     wanted_targets,
 )
-from llm_gate.agent.spec import Contract, Feature, ProjectSpec, Service, SpecError, parse_spec
+from llm_gate.agent.spec import (
+    Contract,
+    Feature,
+    ProjectSpec,
+    Service,
+    SpecError,
+    decided,
+    parse_spec,
+)
 from llm_gate.agent.supervisor import Verdict
 
 needs_node = pytest.mark.skipif(
@@ -262,6 +273,26 @@ def test_what_the_specification_says_of_settings_and_targets() -> None:
         "NOTES_DB": "file",
     }
     assert wanted_targets(spec) == ["run", "stop"]
+
+
+def test_a_question_that_nobody_answered_says_nothing() -> None:
+    """Found in a field trial: the question "… or two ports?" made one address "any"."""
+    spec = parse_spec(SPEC)
+    spec.summary, spec.constraints = "Keeps notes.", ["The API serves the page on one port."]
+    asked = "Should there be one address, or two ports? Is it `make up`, with NOTES_LOG_DIR?"
+    spec.assumptions = [
+        f"Not answered, decided by the model: {asked}",
+        f"Not discussed: {asked}",
+        f"Not discussed, decided by the model: {asked}",  # as an older version wrote it
+        "A topic of the recipe acme was not discussed",
+        "The file is notes.db.",
+    ]
+    assert decided(spec.assumptions) == ["The file is notes.db."]
+    assert ports_said(spec, spec.services[1], _texts(spec)) == "one"
+    assert wanted_targets(spec) == [] and "NOTES_LOG_DIR" not in settings_of(spec)
+    told = describe(spec)
+    assert "notes.db" in told and "Not answered" not in told and "not discussed" not in told
+    assert len(spec.assumptions) == 5  # the person still reads them
 
 
 def test_a_contract_from_the_specification() -> None:

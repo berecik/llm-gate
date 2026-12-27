@@ -483,14 +483,34 @@ _ONE_PORT = re.compile(
 )
 _TWO_PORTS = re.compile(r"\b(?:two|separate|different|own) (?:ports?|origins?)\b", re.IGNORECASE)
 _SERVES = r"\bserves? (?:the |a )?(?:built |static |compiled |finished )*(?:page|frontend|front end|ui|web app)\b"
+#: The page asked for at the root of an address.
+_PAGE_AT = re.compile(
+    r"\bGET\s+[`'\"]?(?:https?://(?:localhost|127\.0\.0\.1)(?::(?P<port>\d+))?)?/(?![\w-])"
+    r"(?![^.\n]*\bnot\b)[^.\n]*\b(?:page|html|front ?-?end|web app)\b",
+    re.IGNORECASE,
+)
+_PORTS = re.compile(r"(?:localhost|127\.0\.0\.1):(\d+)")
+#: Where the page's own server listens, unless it is told otherwise.
+_PAGE_PORTS = frozenset({"3000", "4173", "5173"})
+
+
+def _page_at_service(text: str) -> bool:
+    """Is the page to be had from the service? Yes for ``GET /`` alone, and for an address
+    when it is the only one that the specification names."""
+    for m in _PAGE_AT.finditer(text):
+        if m["port"] is None:
+            return True
+        if set(_PORTS.findall(text)) == {m["port"]} and m["port"] not in _PAGE_PORTS:
+            return True
+    return False
 
 
 def ports_said(spec: ProjectSpec, s: Service, text: str) -> str:
     """``one``: the service gives the page out too; ``two``; ``any``: it is not said."""
     by_it = re.compile(rf"(?<![\w-]){re.escape(s.id)}(?![\w-])[^.\n]*{_SERVES}", re.IGNORECASE)
     one = _ONE_PORT.search(text) or by_it.search(text) or re.search(_SERVES, s.role, re.IGNORECASE)
-    two = _TWO_PORTS.search(text)
-    return "any" if bool(one) == bool(two) else "one" if one else "two"
+    is_one, two = bool(one) or _page_at_service(text), bool(_TWO_PORTS.search(text))
+    return "any" if is_one == two else "one" if is_one else "two"
 
 
 def page_key(text: str, service: str) -> str:

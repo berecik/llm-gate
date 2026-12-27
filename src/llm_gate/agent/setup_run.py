@@ -183,7 +183,7 @@ def refusal(
     if d.verdict == "deny":
         return d.reason
     for part in d.parts:
-        policy.grant("bash", part)
+        policy.grant_command(part)
     d = policy.check_bash(command, at)
     if d.verdict != "allow":  # the person's word does not make it readable for the deny rules
         return f"{d.reason}; write it as a plain command that stays inside the project"

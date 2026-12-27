@@ -46,7 +46,13 @@ Each turn it says what it now knows and what is still open. Code checks the
 parts and tells the model what is missing. The conversation ends when nothing
 is missing and nothing is open, when you answer `/done`, or after
 `new.max_turns`. Then the model decides the rest; every question you did not
-answer is listed under `assumptions`. `/quit` leaves; nothing is created.
+answer is listed under `assumptions` (*Not answered, …*). `/quit` leaves; nothing is created.
+
+**What goes back to the model.** When the specification is complete, code looks at it once more. A setup
+command that would be refused (§4) or whose program is not there, and a feature that no test of a feature
+can show (§3), go back to the model with the reason, two rounds at most. What is left of the
+setup's problems is shown at the approval; with `--spec-only` it is a warning on standard error, and
+in the JSON it is under `warnings`. `--spec` takes such a file as it is and does not read `warnings`.
 
 **How far it goes** is `new.interview`, or `--interview`:
 
@@ -57,18 +63,36 @@ answer is listed under `assumptions`. `/quit` leaves; nothing is created.
 * `brief`: asks only for what the specification needs.
 
 Code keeps the list of topics for each kind of part. A topic counts as settled when you
-were asked about it, or when the model quotes words that you really said. Topics you leave out are decided and
-listed under `assumptions`. Questions come with options and a recommendation; an empty
+were asked about it, or when the model quotes words that you really said. When you answer `no`, the model decides
+the other topics and writes each decision as a sentence under `assumptions`. Each topic that you did not talk about is also listed
+there as *Not discussed: …*. That line, like *Not answered, …*, is for you alone: it claims no decision, and llm-gate gives it to no builder and reads
+no fact from it. Questions come with options and a recommendation; an empty
 answer means that the model decides. The model may suggest up to three features a round
 that you did not name, marked as optional. It gets the recipes that fit the stack
 ([RECIPES.md](RECIPES.md)), and tells you at once when a program the stack needs is not
 installed.
+
+**With nobody to ask** (`-p`) the model is told to ask and suggest nothing, and to write only what your text asks for
+as a feature; it decides the open topics in one more answer (not with `brief`).
 
 Then the knowledge base is searched for how you usually build this kind of
 service. What the model finds goes into `conventions` as one sentence with its
 source (project and path, no code). A source that was not among the passages is
 dropped. Only shareable passages are searched, because you choose the privacy
 class later, and it may be one that reaches Claude.
+
+**A second look at the draft.** At the end a fresh local model gets what you said and the draft, nothing else. For each
+feature it copies your sentence that asks for it, and it names sentences that cannot be true together. Code looks
+the copies up; one that is not in the text counts as none.
+
+* A feature without a sentence is left out with `-p`. In a conversation you are asked: `yes`, `no`, or the numbers of those to keep.
+  One that another feature needs stays, and so does one that the look does not mention.
+* Contradictions go back to the first model once. It may change the features, constraints, assumptions and the summary, and may
+  neither add nor lose a feature; otherwise the draft stays. Nobody looks a third time.
+
+It is one answer of at most 300 seconds. When it fails, takes longer or finds a sentence for no feature at all, the draft stays as it was. Each of these
+is a notice, also in the result of the build. A specification from `--spec` is not looked at, since there is no request to hold it
+against. It can miss things and be wrong: read the specification.
 
 ## 2. Your word
 
@@ -112,6 +136,20 @@ for `f1` first, also when its planner had them in another order ([LADDER.md](LAD
 
 With several services a feature can name the one whose tests show it: `service: web`. It must be one of `services`.
 Without it llm-gate chooses, and a notice says what it chose (§4, *Which service shows a feature*).
+
+**What is no feature.** Each feature gets a test in one service. What concerns the project as a whole goes under `constraints`:
+
+| Written as a constraint | Who sees to it |
+|---|---|
+| `` `make run` installs what is missing and starts everything `` | the target in `project.mk` (§4) |
+| the README lists the programs needed | the `docs` stage, which reads the constraints |
+| api serves the built page too: one port for both | the test that page and service fit together (§4) |
+| no horizontal scrolling at 360 px | **nobody**: the tests render a page in jsdom, which has no layout. The builders read it; look at it in a browser |
+
+When such a line is among the `acceptance` of a feature, also in a file for `--spec`, llm-gate moves it to `constraints`, and a notice
+names it. A feature with other lines keeps those; one without goes. It goes by words, so a line with a
+request of its own (``After `make run`, GET /todos answers 200``) stays. If no feature were left, nothing is moved.
+Whoever writes the test of a feature does not see these constraints.
 
 ## 4. The stages
 
@@ -159,9 +197,10 @@ notice says so. If you want the templates, stop the run before the judge is done
 
 Every other target (`make run`, `make stop`) is the builders' work: they write `project.mk`, and the root `Makefile` hands on to it
 every target that it does not have. It is started as a `make` of its own, so nothing in it can change what `check` means. For
-each target that the specification names in code marks (`` `make run` ``) llm-gate looks for a line in `project.mk` that begins with its name
+each target that the specification names llm-gate looks for a line in `project.mk` that begins with its name
 (`run:`), in the build and in `accept`. It reads the file and runs nothing: `make -n` would run some of it. A target in an included
-file is not seen. That a target *works* nobody has tried: start the project yourself.
+file is not seen. A name counts in code marks (`` `make run` ``) and in quotes; without marks only the usual ones do (run, test, stop, build,
+dev, start, install, lint, format, clean, check). Best use code marks. That a target *works* nobody has tried: start the project yourself.
 
 **One task for each feature**, as in §9: the same limits, the same proof that the test fails as it should, the same second
 look, and `--resume` keeps the files that are good. How a test reaches the service depends on what it is:
@@ -201,7 +240,8 @@ is not looked at, and where a login is needed most answers are 401, so little is
 
 *Together* (`_kit_together`), for a page and the service over HTTP that it uses (the first one). The real service is started with an empty store:
 
-* **One port** (the specification says "one port", "same origin" or that the service serves the page): `npm run build` must work, `GET /` of the
+* **One port** (the specification says "one port", "same origin", that the service serves the page, or that `GET /` gives the page, at no address or at the only
+  one it names): `npm run build` must work, `GET /` of the
   service must be that page, the scripts and styles it names must be there, and up to five plain `GET` requests of the service must still
   answer JSON and not the page.
 * **Two ports**: the page is started with `vite`, which gets the address of the service in a setting (`API_URL`, by the service's id, or
@@ -217,8 +257,8 @@ does not fail as it should before anything is built is left out with a notice.
 read or is longer goes back once. When there is still none that can be read, llm-gate puts down the requests and statuses that the specification
 names, and a notice says so.
 
-**A test that hangs** does not use up the stage. In Python each file is stopped after 120 seconds by `timeout` of the coreutils, where
-that is installed (not on macOS as it comes), and the next one runs; with `pytest-timeout` in the environment each test has 60 seconds instead. vitest
+**A test that hangs** does not use up the stage. In Python each file is stopped after 120 seconds by `timeout`, and the next one
+runs (not where the system has no `timeout`); with `pytest-timeout` in the environment each test has 60 seconds instead. vitest
 has 30 seconds for a test (`testTimeout`), which cannot stop a loop that never waits. `node --test` has 120 seconds
 (`--test-timeout`), Go (`-timeout`) and Rust (`timeout`) 300 for each file, because they compile first. Django gets 600 for all files that one
 command runs. The makefile of the service says which it is.
@@ -640,7 +680,7 @@ bounds the `ladder:` keys.
   two command-line tools in 10 and 15. Their checks and acceptance tests pass.
   How good a project a local model builds from nothing is **hardly measured**.
   The defaults are guesses.
-* The conversation (§1) has been tested with a scripted model only.
+* The conversation (§1) has been tested with a scripted model only, its second look at the draft too.
 * The judge that llm-gate writes for `new`, and the build with one task for each feature (§4), have run with a scripted
   model only. The live runs above and their times are from before.
 * The macOS sandbox has run on a Mac once, and little of it was tested (§4).

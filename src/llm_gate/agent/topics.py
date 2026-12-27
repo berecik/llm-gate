@@ -77,7 +77,13 @@ _LATER = {
 }
 
 _KIND_WORDS = (
-    ("mobile", r"flutter|react[ -]native|expo|swiftui|android|\bios\b|kotlin multiplatform|mobile"),
+    (
+        "mobile",
+        (
+            r"flutter|react[ -]native|expo|swiftui|android|\bios\b|kotlin multiplatform|"
+            r"mobile(?![ -]?first|[ -]friendly)"
+        ),
+    ),
     (
         "web",
         r"react|vue|svelte|angular|vite|next\.?js|nuxt|astro|htmx|html|front ?-?end|web (page|app)",
@@ -101,6 +107,11 @@ def kind_of(text: str) -> str:
     return next((k for k, w in _KIND_WORDS if re.search(w, text.lower())), "")
 
 
+def kind_of_piece(stack: str, role: str) -> str:
+    """The kind of a piece: by its stack, and only when that does not say it by its role too."""
+    return kind_of(stack) or kind_of(f"{stack} {role}")
+
+
 def topics_for(kinds: Iterable[str], more: Iterable[Topic] = ()) -> list[Topic]:
     """The checklist for pieces of these kinds, core topics first, each once.
     ``more``: those that recipes bring. Without a kind: what every project needs."""
@@ -120,4 +131,4 @@ def topic_of(question: str, topics: Iterable[Topic]) -> str:
     return next((t.id for t in topics if t.words and re.search(t.words, low)), "")
 
 
-__all__ = ["INTERVIEWS", "Topic", "kind_of", "topic_of", "topics_for"]
+__all__ = ["INTERVIEWS", "Topic", "kind_of", "kind_of_piece", "topic_of", "topics_for"]
