@@ -1034,6 +1034,25 @@ def test_a_worker_does_not_see_files_and_folders_by_their_ids(tried: Path) -> No
             assert pol.check_bash(cmd).verdict == "deny", (name, cmd)
 
 
+def test_an_older_commit_of_the_worker_is_shown_by_its_id(tmp_path: Path) -> None:
+    """Its tree is not in the current commit; the commit itself is the worker's own."""
+    from llm_gate.agent import gitwrites
+
+    repo = tmp_path / "r"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    for n in ("1", "2", "3"):
+        (repo / "b.txt").write_text(n)
+        git(repo, "add", "-A")
+        git(repo, "-c", "user.name=t", "-c", "user.email=t@example.org", "commit", "-qm", n)
+    sha = git(repo, "rev-parse", "HEAD~2").strip()
+    tree = git(repo, "rev-parse", "HEAD~2^{tree}").strip()
+    assert gitwrites._not_in_head(repo, sha) == gitwrites._not_in_head(repo, sha[:10]) == ""
+    assert gitwrites._not_in_head(repo, tree) == tree
+    git(repo, "switch", "-q", "--detach", "HEAD~1")
+    assert gitwrites._not_in_head(repo, git(repo, "rev-parse", "@{-1}").strip())  # ahead of HEAD
+
+
 def test_a_branch_that_moved_on(tried: Path) -> None:
     git(tried, "switch", "-q", "--detach", "HEAD~1")
     pol = Policy(tried, base=RuleSet.of(RULES), returns_diff=True, own_history=True)

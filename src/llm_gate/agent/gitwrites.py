@@ -576,6 +576,8 @@ def _not_in_head(at: Path, word: str) -> str:
             if is_commit(at, sha):
                 if _ask_git(at, ["merge-base", "--is-ancestor", sha, "HEAD"]) is None:
                     return rev
+                if t == rev:
+                    break  # git reads the plain id as this commit: its tree is not asked for
             # Of `A:PATH` and `A^{tree}` the A is looked at by itself; `:PATH` is the index.
             elif not re.search(r"[:^]", rev) and not _in_tree_of_head(at, sha):
                 return rev
