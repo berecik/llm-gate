@@ -107,7 +107,13 @@ class Recipe:
             (  # after the traps: the text is cut at its end
                 "Commands that own folders, for the key `generators` of `llm-gate add` alone (the "
                 + "person approves each one)",
-                [_proposal(g) for g in self.generators],
+                [_proposal(g) for g in self.generators if g.is_script],
+            ),
+            (
+                "Commands that the person has to put in a script first. Never list one under "
+                + "`generators`; when the module needs it, write under `assumptions`: commit a script "
+                + "with this line and add it as a generator",
+                [_proposal(g) for g in self.generators if not g.is_script],
             ),
         ):
             if items:
@@ -131,13 +137,16 @@ def _generators(v: Any) -> tuple[owned.TreeGenerator, ...]:
     if len(out) > MAX_GENERATORS:
         raise RecipeError(f"generators has {len(out)} entries; {MAX_GENERATORS} are the most")
     for g in out:
-        if not g.owns:
+        if not g.everything:
             raise RecipeError(f"generators {g.id}: owns: at least one folder")
         for o in g.owns:
             if why := owned.name_problem(o):
                 raise RecipeError(f"generators {g.id}: {o} {why}")
+        for f in g.owns_files:
+            if why := owned.file_name_problem(f):
+                raise RecipeError(f"generators {g.id}: {f} {why}")
         # Shown to a person and to a model: no look-alike marks, no long text.
-        texts = (g.command, g.check, g.why, *g.owns, g.cwd)
+        texts = (g.command, g.check, g.why, *g.everything, g.cwd)
         if any(one_line(t, 400) != " ".join(t.split()) for t in texts):
             raise RecipeError(f"generators {g.id}: a text is too long or has characters of a mark")
     return tuple(out)

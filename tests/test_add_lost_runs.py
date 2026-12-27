@@ -13,7 +13,7 @@ import test_judge_kit as kit
 import yaml
 from agent_fake import FakeModel, text, tools
 from test_add_generators import Tree, spec_with
-from test_add_module import ACCEPT, BUILT, JUDGE, MODULE_README, SPEC, add, make_project
+from test_add_module import ACCEPT, BUILT, JUDGE, MODULE_README, SERVER, SPEC, add, make_project
 from test_cascade import _env, settings_for  # noqa: F401 — autouse fixture
 from test_ladder import rules
 from test_new_project import files, git, reply
@@ -214,22 +214,23 @@ def test_what_the_code_did_to_the_generator_goes_to_the_agents(tmp_path: Path) -
     assert r["error"] == "", r
 
 
-@pytest.mark.parametrize("how", ["the plan", "the files"])
+@pytest.mark.parametrize("how", ["a patch", "the files"])
 def test_what_is_not_built_any_more_is_built(tmp_path: Path, how: str) -> None:
     root, tree = make_project(tmp_path / "p"), Broken("connection refused")
     with FakeModel(script(**GOOD)) as fake:
         _, r = add(fake, root, tmp_path, *GENERATED, spec=spec_with(), tree_runner=tree)
-        at = Path(r["branch"]["worktree"])
+        at, word = Path(r["branch"]["worktree"]), tuple[str, ...]()
         if how == "the files":
             git(at, "checkout", "-q", "HEAD", "--", "apps/mobile")
         else:
-            plan = at / ".llm-gate/modules/mobile.yaml"
-            plan.write_text(plan.read_text().replace("is listed", "is listed at once"))
-            more = files(**{"apps/mobile/client.py": BUILT + "# at once\n"})
+            more = files(**{"apps/api/server.py": SERVER.replace('""', '"app"')})
             fake.script = script(**GOOD, build=more)
+            spec = {**spec_with(), "patches": SPEC["patches"]}
+            word = ("--spec", str(tmp_path / "spec.yaml"), "--allow-patches", "p1")
+            (tmp_path / "spec.yaml").write_text(yaml.safe_dump(spec))
         tree.down = False
         fake.bodies.clear()
-        _, r = add(fake, root, tmp_path, "--resume", tree_runner=tree)
+        _, r = add(fake, root, tmp_path, "--resume", *word, tree_runner=tree)
         assert asked(fake, BUILD)
     assert r["error"] == "", r
 

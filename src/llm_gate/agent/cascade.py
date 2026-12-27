@@ -79,6 +79,7 @@ from llm_gate.agent.checks import (
 from llm_gate.agent.client import ChatClient, GateAway
 from llm_gate.agent.gate import find_waiting
 from llm_gate.agent.gitrun import run_git
+from llm_gate.agent.handover import clean_new_files
 from llm_gate.agent.headless import (
     RESULT_SCHEMA_VERSION,
     Options,
@@ -971,6 +972,9 @@ class Cascade:
     #: Asked after red checks of a round: may mend the layout of the files in the worktree,
     #: until a time (monotonic). Says whether it changed anything, and what happened.
     tidy: Callable[[Worktree, list[CheckResult], float], tuple[bool, str]] | None = None
+    #: Asked about the last reply of each round: why more rounds would be of no use, as the
+    #: worker says; ``""`` = go on. It ends the chain, but for a change whose checks pass.
+    gives_up: Callable[[str], str] | None = None
     say: Callable[[str], None] | None = None  # gets each hop as one line
     #: Told the id of the run and its worktree, before any work.
     on_start: Callable[[str, Worktree], None] | None = None
@@ -1143,7 +1147,11 @@ class Cascade:
             return res
 
         def judge_round() -> list[CheckResult]:
-            """The checks after a round. A red formatter is no matter for a model."""
+            """The checks after a round. A red formatter is no matter for a model, nor is a
+            copied header that says who wrote a new file."""
+            if parent is None:
+                for told in clean_new_files(root, wt.base_tree, wt.diff()[1]):
+                    st.notices += [told] if told not in st.notices else []
             res = checks_now()
             if self.tidy is None or all_pass(res) or time.monotonic() >= deadline:
                 return res
@@ -1420,6 +1428,9 @@ class Cascade:
                     passed = (
                         all_pass(results) and not undone if checks else wr.stop_reason == "done"
                     )
+                    why_not = self.gives_up(wr.final) if self.gives_up and wr.final else ""
+                    if why_not and (not passed or now == wt.base_tree):
+                        raise _End(level, why_not, {"kind": "not_open", "why": why_not})
                     if passed:
                         diff, files = wt.diff()
                         review_or_end(

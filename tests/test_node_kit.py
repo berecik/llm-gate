@@ -20,11 +20,14 @@ from test_new_project import files, git, reply
 
 from llm_gate.agent import judgekit, livestart
 from llm_gate.agent import setup_run as sr
+from llm_gate.agent.generate import count_tests
 from llm_gate.agent.judgekit import (
     Kit,
     Limits,
     file_problems,
+    how_it_fails,
     kit_for,
+    run_problem,
     type_problems,
     without_target,
 )
@@ -128,8 +131,75 @@ console.log(JSON.stringify({ ...c, plugins: c.plugins.map((x) => x.name), asked 
     assert c["asked"] == [["react", manifest], ["@x/y", manifest]]
     assert c["test"].get("environment") == ("jsdom" if own else None)
     assert c["test"].get("setupFiles") == (["src/setup.ts"] if own else None)
-    assert c["plugins"] == (["own"] if own else []) + ["llm-gate-packages"]
+    assert c["plugins"] == (["own"] if own else []) + ["llm-gate-not-built", "llm-gate-packages"]
     assert ("resolve" in c) == bool(own)
+
+
+def test_an_import_of_what_is_not_there_yet_fails_in_the_test(tmp_path: Path) -> None:
+    """vite looks up the text of an `import("…")` before any test runs, and a file that is
+    missing would stop the whole file. The settings of llm-gate give it a stand-in that throws."""
+    folder = page(tmp_path)
+    kit = kit_of(tmp_path)
+    assert 'await import("' in kit.example and "with the path as plain text" in kit.notes
+    write(tmp_path, kit)
+    script = """\
+const c = (await import(process.argv[1])).default;
+const p = c.plugins.find((x) => x.name === "llm-gate-not-built");
+const [test, root, there] = [process.argv[2], c.root, `${c.root}/src/App.tsx`];
+const self = { resolve: async (s) => (s.endsWith("App.tsx") ? { id: there } : null) };
+const out = [];
+for (const [s, from] of [
+  ["../../apps/page/src/price.ts", test],
+  [`${root}/src/price`, test], // an alias, as vite hands it on
+  ["../../apps/page/src/App.tsx", test],
+  ["./helper.ts", test],
+  ["react", test],
+  ["../../other/x.ts", test],
+  ["./gone", there],
+]) {
+  const id = await p.resolveId.call(self, s, from, {});
+  let said = id?.id ?? id;
+  if (typeof id === "string") {
+    const code = p.load(id);
+    said = await import("data:text/javascript," + encodeURIComponent(code)).catch((e) => e.message);
+  }
+  out.push(said);
+}
+console.log(JSON.stringify([...out, p.load(there)]));
+"""
+    at = tmp_path / "acceptance/page"
+    r = subprocess.run(
+        ["node", "--input-type=module", "-e", script, str(at / "vitest.config.mjs"), str(at / "a.ts")],
+        capture_output=True, text=True, check=False,
+    )  # fmt: skip
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout) == [
+        "not built yet: apps/page/src/price.ts",
+        "not built yet: apps/page/src/price",
+        f"{folder}/src/App.tsx",
+        *[None] * 5,
+    ]
+
+
+def test_the_file_that_is_not_built_yet_is_named() -> None:
+    said = "Error: not built yet: apps/page/src/price.ts\n"
+    assert how_it_fails(said, "") == "apps/page/src/price.ts is not built yet"
+    assert run_problem(said, 0, 1) == ""
+    assert "imports apps/page/src/price.ts, which is not built yet, outside" in run_problem(
+        said, 0, 0
+    )
+
+
+def test_node_finds_a_missing_file_when_the_import_runs(tmp_path: Path) -> None:
+    """So the runner of Node.js needs no such stand-in."""
+    (tmp_path / "a.mjs").write_text(
+        'import { test } from "node:test";\n'
+        'test("f1 a", async () => { await import("./gone.js"); });\ntest("f1 b", () => {});\n'
+    )
+    r = subprocess.run(
+        ["node", "--test", "a.mjs"], cwd=tmp_path, capture_output=True, text=True, check=False
+    )
+    assert count_tests(r.stdout) == (1, 1), r.stdout
 
 
 def test_the_check_runs_the_scripts_of_the_module(tmp_path: Path) -> None:

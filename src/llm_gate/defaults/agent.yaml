@@ -466,6 +466,8 @@ new:
                               # with the specification; what is not in it goes back to the writer once
   judge_review_s: 300         # … for so long for each test at most; the judge stage gets as much more
   accept_repairs: 1           # ladders to mend red acceptance tests
+  service_repair_s: 900       # llm-gate add: the time of such a ladder when only the project's own try
+                              # or tests of another service are red: the cause may be out of its reach
   repair_tests: "off"         # who may correct a wrong acceptance test: off | local | supervised
   repair_max_tests: 3         # tests and helpers that one correction may change
   interview: adaptive         # adaptive: what shapes the build, then an offer of the rest |

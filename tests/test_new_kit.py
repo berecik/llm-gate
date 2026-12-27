@@ -204,7 +204,7 @@ def generator(fake: FakeModel, tmp_path: Path, spec: ProjectSpec, **kw: Any) -> 
             "worker": LocalWorker(
                 settings_factory=lambda: own_settings(fake.url), session_dir=tmp_path / "sessions"
             ),
-            "approved": [x.command for x in spec.setup],
+            "approved": [sr.step_key(x) for x in spec.setup],
             "supervisors": {"2": [FakeSup([])], "3": [FakeSup([])]},
             "setup_runner": setup,
             **kw,

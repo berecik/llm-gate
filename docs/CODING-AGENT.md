@@ -869,6 +869,9 @@ exactly this one. No option is named for a secret-shaped file, for the environme
 or for a line that cannot be read with confidence: there is none, or it is yours to
 decide.
 
+With `--worktree`, a comment at the top of a **new** file that says who wrote it and cannot be true is taken out of the
+diff, with a notice ([CASCADE.md](CASCADE.md) §2, *Who wrote a file*).
+
 **Exit codes**
 
 | Code | Stop |

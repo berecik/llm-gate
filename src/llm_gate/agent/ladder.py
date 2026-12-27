@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import http.client
 import os
+import posixpath
 import random
 import re
 import socket
@@ -286,6 +287,27 @@ def ordered_files(t: Task) -> list[str]:
     said = f"{t.title}\n{t.instruction}"
     found = [m[1] for m in _ORDER.finditer(said) if not _NOT.search(said[: m.start()][-40:])]
     return list(dict.fromkeys([*t.files, *found]))
+
+
+def left_out(must: Iterable[Task], tasks: list[Task]) -> list[Task]:
+    """Those of ``must`` with a file that no task of a planner takes: in its list, or named in
+    its words other than as one to leave alone ("is left to llm-gate")."""
+
+    def takes(t: Task, name: str) -> bool:
+        if any(f"{posixpath.normpath(f)}/".startswith(f"{name}/") for f in t.files):
+            return True
+        word = re.compile(rf"(?<![\w./-]){re.escape(name)}(?![\w-]|\.\w)")
+        for said in re.split(r"(?<=[.!?;])\s+|\n", f"{t.title}\n{t.instruction}"):
+            m = None if re.search(r"\b(?:left|leave|leaves)\b", said) else word.search(said)
+            if m and not _NOT.search(said[: m.start()][-40:]):
+                return True
+        return False
+
+    return [m for m in must if not all(any(takes(t, f) for t in tasks) for f in m.files)]
+
+
+def _free(tid: str, taken: Collection[str]) -> str:
+    return tid if tid not in taken else _free(f"{tid}-more", taken)
 
 
 _TASK_KEYS = ("id", "title", "instruction", "files", "depends_on", "size", "risk")
@@ -728,6 +750,10 @@ class Ladder:
     climb_unchanged: bool = False  # for every task, as in Cascade
     #: As in Cascade, for every task; called from several threads.
     tidy: Callable[[Worktree, list[CheckResult], float], tuple[bool, str]] | None = None
+    gives_up: Callable[[str], str] | None = None  # as in Cascade, for every task
+    #: What the job asks for and a planner may not leave out: each of these files is in one of
+    #: its tasks, else the plan goes back once, and then this very task is added.
+    must: list[Task] = field(default_factory=list)
     say: Callable[[str], None] | None = None  # as in Cascade, also of every task
     on_start: Callable[[str, Worktree], None] | None = None
 
@@ -1029,6 +1055,14 @@ class _Run:
         if closed and not last:
             listed = "; ".join(f"task {i} changes {', '.join(n[:3])}" for i, n in closed.items())
             raise ValueError(f"no task can change protected files, but {listed}")
+        # A single task gets the whole job, whatever the planner wrote in it.
+        left = left_out(self.ladder.must, tasks) if len(tasks) > 1 else []
+        if left and not last:
+            listed = "; ".join(f"{t.title} ({', '.join(t.files)})" for t in left)
+            raise ValueError(
+                f"no task makes these changes, which the job asks for: {listed}. Nobody else makes "
+                "them: give each to a task that names its files"
+            )
         for t in [t for t in tasks if t.id in closed]:
             bad = closed[t.id]
             t.files, only = [f for f in t.files if f not in bad], bool(t.files)
@@ -1045,6 +1079,10 @@ class _Run:
             )
         if not tasks:
             raise ValueError("every task would change only protected files")
+        for t in left:
+            self.notices.append(f"the plan left out {t.title}: llm-gate added a task for it")
+            behind = [o.id for o in tasks]
+            tasks.append(replace(t, id=_free(t.id, behind), depends_on=behind))
         return tasks
 
     def mend_first(self, tasks: list[Task]) -> list[Task]:
@@ -1307,6 +1345,7 @@ class _Run:
             slot=self.ladder.slot,
             climb_unchanged=self.ladder.climb_unchanged,
             tidy=self.ladder.tidy,
+            gives_up=self.ladder.gives_up,
             say=self.ladder.say,
         )
         res: dict[str, Any] | None = None

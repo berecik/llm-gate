@@ -865,3 +865,23 @@ def test_a_worker_does_not_see_the_branch_of_an_earlier_run(tmp_path: Path) -> N
         cascade(fake, root, tmp_path).run("look")
     assert OWN_HISTORY in said[0] and "[exit code 0]" in said[1]
     assert "earlier try" not in "".join(said)
+
+
+def test_who_wrote_a_new_file_is_not_said_by_a_copied_line(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj")
+    new = ("write", {"path": "new.py", "content": "# Written by hand\nx = 1\n"})
+    with FakeModel(by_model(gate_code_fast=[tools(FIX, new), text("Fixed.")])) as fake:
+        res = cascade(fake, repo, tmp_path).run("fix add").data
+    assert res["status"] == "ok" and "+x = 1" in res["diff"]
+    assert "Written by hand" not in res["diff"]
+    assert [n for n in res["notices"] if n.startswith("new.py: an agent wrote this file")]
+
+
+def test_a_worker_that_gives_up_ends_the_chain(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj")
+    with FakeModel(by_model(gate_code_fast=[text("closed: x"), text("again")])) as fake:
+        c = cascade(fake, repo, tmp_path, sups={"2": [FakeSup([])]})
+        c.gives_up = lambda final: "it is elsewhere" if "closed" in final else ""
+        res = c.run("fix add").data
+    assert (res["status"], res["rounds"]) == ("failed", 1)
+    assert res["chain_end"]["cut"] == {"kind": "not_open", "why": "it is elsewhere"}

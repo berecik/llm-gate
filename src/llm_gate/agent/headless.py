@@ -28,6 +28,7 @@ from typing import Any, NoReturn, TextIO
 from llm_gate.agent import contained
 from llm_gate.agent.client import ChatClient, Completion, GateAway
 from llm_gate.agent.cloud import fallback_allowed
+from llm_gate.agent.handover import clean_new_files
 from llm_gate.agent.idle import Repeats, repeat_limit
 from llm_gate.agent.loop import Agent, Events, RunResult, target_of
 from llm_gate.agent.memory import MemoryConfig, memory_dir
@@ -421,9 +422,15 @@ def run_headless(
         return usage_error(str(exc), output, out, "gate_unreachable")
     try:
         result = built.agent.run(task)
-        diff, files, wrong = "", list[dict[str, str]](), ""
+        diff, files, wrong, headers = "", list[dict[str, str]](), "", list[str]()
         try:
-            diff, files = wt.diff() if wt is not None else tracker.result(built.ctx.originals)
+            if wt is not None:
+                diff, files = wt.diff()
+                if cleaned := clean_new_files(wt.path, wt.base_tree, files):
+                    headers += cleaned
+                    diff, files = wt.diff()
+            else:
+                diff, files = tracker.result(built.ctx.originals)
         except (WorkspaceError, OSError, ValueError, subprocess.SubprocessError) as exc:
             wrong = f"{exc}; the files are as the run left them"
         if wt is not None and (moved := wt.moved()):
@@ -443,6 +450,8 @@ def run_headless(
         code = 130 if result.stop_reason == "interrupted" else 1
         result.error = "; ".join(x for x in (result.error, wrong) if x)
     report = result_json(built, result, diff, files, code, time.monotonic() - started, wt, keep)
+    if headers:
+        report["notices"] = [*report.get("notices", []), *headers]
     if output == "json":
         out.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     else:

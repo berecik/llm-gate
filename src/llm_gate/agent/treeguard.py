@@ -155,6 +155,7 @@ class Guard:
     rows: dict[str, Row]
     copies: dict[str, str] = field(default_factory=dict)  # path → its copy in ``folder``
     extra: dict[str, Any] = field(default_factory=dict)  # the caller's own
+    files: list[str] = field(default_factory=list)  # single files that it may write as well
 
     # -- keeping it ----------------------------------------------------------------------
     @classmethod
@@ -166,11 +167,13 @@ class Guard:
         before: str,
         inside: Sequence[str],
         extra: Mapping[str, Any] | None = None,
+        files: Sequence[str] = (),
     ) -> Guard:
         head = git(root, "rev-parse", "HEAD").stdout.strip()
         shutil.rmtree(folder, ignore_errors=True)
         folder.mkdir(parents=True)
         g = cls(root, folder, what, before, head, list(inside), scan(root), {}, dict(extra or {}))
+        g.files = list(files)
         known, left = entries(root, before), MAX_COPIES
         for name, row in g.rows.items():
             if not stat.S_ISREG(row[0]) or name in known or g.may_write(name) or row[1] > left:
@@ -208,20 +211,29 @@ class Guard:
 
     # -- looking -------------------------------------------------------------------------
     def may_write(self, name: str) -> bool:
-        return any(name.startswith(f"{d}/") for d in self.inside)
+        return name in self.files or any(name.startswith(f"{d}/") for d in self.inside)
 
     def changed(self, now: Mapping[str, Row]) -> list[str]:
         """Every path that is new, gone or another one."""
         return sorted(n for n in {*self.rows, *now} if self.rows.get(n) != now.get(n))
 
     def foreign(self, now: Mapping[str, Row], folders: Iterable[str] = ()) -> list[str]:
-        """What changed outside of ``inside``. The folders above those, and ``folders`` with
-        the ones above them, may come and go."""
+        """What changed outside of ``inside`` and ``files``. The folders above those, and
+        ``folders`` with the ones above them, may come and go. One of ``files`` stays a plain
+        file, no link and no folder, and one that is there stays as executable as it was."""
         own = set(self.inside)
         way = {p for d in (*own, *folders) for p in (d, *ancestors(d))}
+        way |= {p for f in self.files for p in ancestors(f)}
         out = []
         for n in self.changed(now):
             old, new = self.rows.get(n), now.get(n)
+            if n in self.files:
+                was = old is not None and stat.S_ISREG(old[0])
+                if new is not None and (
+                    not stat.S_ISREG(new[0]) or (was and old and (old[0] ^ new[0]) & 0o111)
+                ):
+                    out.append(n)
+                continue
             if self.may_write(n):
                 continue
             plain = all(r is None or is_folder(r) for r in (old, new))

@@ -77,7 +77,7 @@ from llm_gate.agent.checks import (
     discover,
     run_checks,
 )
-from llm_gate.agent.docsclaims import false_claims
+from llm_gate.agent.docsclaims import doubtful_counts, false_claims
 from llm_gate.agent.headless import SetupError
 from llm_gate.agent.judgekit import Facts, runner_names
 from llm_gate.agent.ladder import Ladder, LadderConfig, Rules, Task, _plain
@@ -210,6 +210,7 @@ class NewConfig:
     judge_review: bool = True
     judge_review_s: float = 300.0
     accept_repairs: int = 1
+    service_repair_s: float = 900.0
     repair_tests: str = "off"
     repair_max_tests: int = 3
     interview: str = "adaptive"
@@ -238,6 +239,9 @@ class NewConfig:
                 c.get("judge_review_s", cls.judge_review_s), "new.judge_review_s"
             ),
             accept_repairs=count(c.get("accept_repairs", cls.accept_repairs), "new.accept_repairs"),
+            service_repair_s=amount(
+                c.get("service_repair_s", cls.service_repair_s), "new.service_repair_s"
+            ),
             repair_tests=repair_mode(c.get("repair_tests", cls.repair_tests)),
             repair_max_tests=count(
                 c.get("repair_max_tests", cls.repair_max_tests), "new.repair_max_tests"
@@ -1077,10 +1081,17 @@ def read_state(root: Path) -> dict[str, list[str]]:
         return {k: [] for k in _STATE_KEYS}
 
 
+def replace_file(p: Path, text: str) -> None:
+    """All of it or nothing: who reads the file never finds half of it."""
+    part = p.with_name(f"{p.name}.{os.getpid()}.part")
+    part.write_text(text, encoding="utf-8")
+    os.replace(part, p)
+
+
 def write_state(root: Path, state: dict[str, list[str]]) -> None:
     p = state_file(root)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    replace_file(p, json.dumps(state, ensure_ascii=False, indent=2))
 
 
 def stages_done(root: Path, since: str = "") -> list[str]:
@@ -1130,7 +1141,7 @@ def stage_commit(root: Path, name: str, since: str = "") -> str:
 
 @dataclass
 class Generator:
-    """Builds ``spec`` in ``root``. ``approved`` are the setup commands the
+    """Builds ``spec`` in ``root``. ``approved`` are (:func:`.step_key`) the setup commands the
     person allowed; ``supervisors`` and ``setup_runner`` replace the real ones
     in tests."""
 
@@ -1280,6 +1291,31 @@ class Generator:
 
     def outside(self, files: Iterable[Mapping[str, str]]) -> list[str]:
         """The changed files that this run may not change at all."""
+        return []
+
+    # -- when the cause of a red check is where nobody may write (:mod:`.addmodule`) -----
+    def hopeless(self, problem: str) -> str:
+        """Why no agent can mend ``problem``, for the person; ``""`` = one may try."""
+        return ""
+
+    def gives_up(self, final: str) -> str:
+        """Does a worker's last reply say that the cause is in a file that is not open?"""
+        return ""
+
+    def gave_up(self) -> str:
+        """The same after a ladder, for the person."""
+        return ""
+
+    def may_be_closed(self) -> str:
+        """For the person, when agents have looked in vain: what may be missing."""
+        return ""
+
+    def mend_limit(self) -> float:
+        """Seconds for the next ladder of ``accept``."""
+        return math.inf
+
+    def must_change(self) -> list[Task]:
+        """What a planner may not leave out, each as the task that is added when it does."""
         return []
 
     def cloud(self) -> bool:
@@ -1446,10 +1482,16 @@ class Generator:
         return res
 
     def ladder(
-        self, job: str, stage: Stage, *, red: bool = False, tasks: list[Task] | None = None
+        self,
+        job: str,
+        stage: Stage,
+        *,
+        red: bool = False,
+        tasks: list[Task] | None = None,
+        limit_s: float = math.inf,
     ) -> dict[str, Any]:
         """``red``: the checks fail now, and making them pass is the job. ``tasks``: the split,
-        so that no planner is asked."""
+        so that no planner is asked. ``limit_s``: its time."""
         if not discover(self.root)[0]:
             raise StageError("the project has no checks, so nothing could judge the work")
         c = self.ladder_cfg
@@ -1463,7 +1505,7 @@ class Generator:
                 replace(
                     c,
                     max_supervisor_calls=min(c.max_supervisor_calls, self.calls_left),
-                    max_time_s=max(1.0, min(c.max_time_s, self.remaining())),
+                    max_time_s=max(1.0, min(c.max_time_s, self.remaining(), limit_s)),
                 ),
                 self.cascade_cfg,
                 worker=self.ruled(),
@@ -1478,6 +1520,8 @@ class Generator:
                 fix_baseline=red,
                 climb_unchanged=red,
                 tidy=tidy,
+                gives_up=self.gives_up if red else None,
+                must=[] if red or tasks is not None else self.must_change(),
             )
             .run(job)
             .data
@@ -2039,16 +2083,20 @@ class Generator:
                     continue
                 what = "the acceptance tests fail" if problem else "a lock file is out of date"
                 what = self.outdated_what if self.outdated else what
+                if problem and (why := self.hopeless(problem)):
+                    raise StageError(f"{what}:\n{why}")
                 if left <= 0:
-                    error = f"{what}:\n{problem or stale}"
+                    error = f"{what}:\n{problem or stale}{self.may_be_closed()}"
                 else:
                     left -= 1
                     stage.status, stage.detail = "ok", ""
                     job = self.accept_text() if problem else self.lock_text(stale)
-                    res = self.ladder(job, stage, red=True)
+                    res = self.ladder(job, stage, red=True, limit_s=self.mend_limit())
                     if res["status"] in _USABLE:
                         self.take(res)
                         continue
+                    if why := self.gave_up():
+                        raise StageError(f"{what}:\n{why}")
                     more = (
                         f"\n{self.outdated}" if self.outdated else "" if problem else f"\n{stale}"
                     )
@@ -2382,6 +2430,9 @@ class Generator:
         if hard:
             raise StageError("; ".join(hard))
         self.unproved(stage, wrong)
+        self.notices += [
+            x for n in ("README.md", "AGENTS.md") for x in doubtful_counts(self.root, n)
+        ]
         if problem := self.not_accepted():
             raise StageError(f"the finished project does not pass its checks:\n{problem}")
 

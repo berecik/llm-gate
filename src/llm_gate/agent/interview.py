@@ -320,6 +320,7 @@ class Interview:
     lacking: Callable[[ProjectSpec], list[str]] = lambda _s: []
     #: What the model has to change in a complete specification.
     objections: Callable[[ProjectSpec], list[str]] = lambda _s: []
+    max_objections: int = _OBJECTIONS  # so often it is told
     alone: bool = False  # there is nobody to ask
     review: bool = False  # compare the draft with what the person said
     review_s: float = 300.0  # … for so long at most, also in the middle of an answer
@@ -511,7 +512,9 @@ class Interview:
     def _objection(self) -> str:
         """What code has against the complete draft, as the next prompt; ``""`` = nothing, or
         it was said often enough. Who runs the conversation tells the person what is left."""
-        if self._objected >= _OBJECTIONS or not (found := self.objections(self.parse(self.draft))):
+        if self._objected >= self.max_objections or not (
+            found := self.objections(self.parse(self.draft))
+        ):
             return ""
         self._objected += 1
         return OBJECTED.format(found="\n".join(f"- {x}" for x in found))

@@ -256,7 +256,7 @@ def generator(fake: FakeModel, tmp_path: Path, spec: ProjectSpec, **kw: Any) -> 
             "worker": LocalWorker(
                 settings_factory=lambda: settings_for(fake.url), session_dir=tmp_path / "sessions"
             ),
-            "approved": [x.command for x in spec.setup],
+            "approved": [sr.step_key(x) for x in spec.setup],
             "supervisors": {"2": [FakeSup([])], "3": [FakeSup([])]},
             "setup_runner": fake_setup,
             **kw,
@@ -402,7 +402,7 @@ def test_shareable_shares_one_budget_and_no_private_passages(tmp_path: Path) -> 
 def test_setup_runs_only_what_was_approved(tmp_path: Path) -> None:
     spec = spec_of("todo-api")
     with FakeModel([]) as fake:
-        r = go(fake, tmp_path, spec, approved=[spec.setup[0].command])
+        r = go(fake, tmp_path, spec, approved=[sr.step_key(spec.setup[0])])
         assert not fake.bodies
     assert by_stage(r) == {"init": "ok", "setup": "failed"} and r["exit_code"] == 1
     assert "nobody approved" in r["error"]
@@ -1447,8 +1447,7 @@ def cli(
         out=out,
         settings=s,
         session_dir=tmp_path / "s",
-        generator={"setup_runner": fake_setup, "supervisors": {}},
-        **{**kw, **parts},
+        **{"generator": {"setup_runner": fake_setup, "supervisors": {}}, **kw, **parts},
     )
     assert not left, f"not asked for: {left}"
     return code, out.getvalue()

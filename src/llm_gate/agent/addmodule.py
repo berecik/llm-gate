@@ -27,6 +27,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import time
@@ -40,18 +41,20 @@ from urllib.parse import unquote
 import yaml
 
 from llm_gate import paths
-from llm_gate.agent import djangoapp, owned, plainfile, privacy_registry
+from llm_gate.agent import djangoapp, owned, plainfile, privacy_registry, starts
 from llm_gate.agent.branches import check_branch, identity
 from llm_gate.agent.cascade import LocalWorker, classify_project, cloud_allowed
 from llm_gate.agent.checks import (
     _MAKE_TARGET,
     CHECKS_FILE,
     Check,
+    CheckResult,
     ChecksError,
+    _decide,
     _from_file,
     discover,
 )
-from llm_gate.agent.docsclaims import false_claims
+from llm_gate.agent.docsclaims import doubtful_counts, false_claims
 from llm_gate.agent.generate import (
     _CONTRACTS,
     _IF_WRONG,
@@ -68,6 +71,7 @@ from llm_gate.agent.generate import (
     judge_gate,
     leftovers,
     read_state,
+    replace_file,
     stage_commit,
     stages_done,
     state_file,
@@ -77,11 +81,11 @@ from llm_gate.agent.generate import (
 from llm_gate.agent.gitrun import filtered, run_git
 from llm_gate.agent.handover import (
     Install,
+    clean_file,
     has_readme,
     install_steps,
     make_section,
     root_readme,
-    without_headers,
 )
 from llm_gate.agent.headless import SetupError
 from llm_gate.agent.judgekit import (
@@ -98,18 +102,26 @@ from llm_gate.agent.judgekit import (
     slug,
 )
 from llm_gate.agent.kitjudge import KitJudge, TestPart, closed_paths
+from llm_gate.agent.ladder import Rules as Protected
+from llm_gate.agent.ladder import Task
 from llm_gate.agent.livestart import Start, find_start
 from llm_gate.agent.modulespec import (
     MODULES,
+    READS,
     ModuleSpec,
     Patch,
+    agents_write,
     contract_text,
     link_in,
     map_file,
+    marks,
+    patch_problem,
     path_problem,
     spec_file,
+    spec_mark,
 )
-from llm_gate.agent.permissions import Policy
+from llm_gate.agent.openings import NOT_OPEN_FORM, blamed, not_open, patch_entry
+from llm_gate.agent.permissions import Policy, parse_rule, path_matches
 from llm_gate.agent.projectmap import Found, ProjectMap, env_key, is_example_env
 from llm_gate.agent.rulesfile import Rules, with_rules
 from llm_gate.agent.settings import parse_env, user_permissions_file
@@ -117,14 +129,17 @@ from llm_gate.agent.setup_run import (
     SetupResult,
     dependency_dirs,
     drop_nested_repos,
+    refusal,
     run_setup,
     run_step,
     stale_sources,
+    step_key,
 )
 from llm_gate.agent.spec import Feature, SetupStep, decided
 from llm_gate.agent.testguard import read_tests, readable
 from llm_gate.agent.treeguard import Guard, blobs, entries, is_folder, put, scan, unreadable
 from llm_gate.agent.webtext import one_line
+from llm_gate.agent.words import GENERATOR, PATCH, Words
 from llm_gate.agent.workspace import (
     STATUS,
     WorkspaceError,
@@ -295,8 +310,32 @@ def leaks(root: Path, spec: ModuleSpec, values: Mapping[str, str]) -> list[str]:
 # -- what is not the module's ----------------------------------------------------------------
 
 
+def kept_files(project: Path, root: Path, tree: str, files: Iterable[str]) -> list[str]:
+    """Those of ``files`` that ``.llm-gate/protected.yaml`` keeps from every change, or from
+    all but new lines: what replaces a file, or mends a line of it, is neither."""
+    files = list(files)
+    rules = Protected.load(project, root, tree) if files else Protected()
+    globs = (*rules.never, *rules.append_only)
+    return [f for f in files if any(path_matches(g, root / f, root) for g in globs)]
+
+
 def _through(link: str) -> str:
     return f"goes through a link ({link}), so it may lead out of the project" if link else ""
+
+
+def written_services(
+    m: ProjectMap, generators: Iterable[owned.TreeGenerator], module: str
+) -> dict[str, dict[str, list[str]]]:
+    """Service → generator → what it owns there; a folder ends with a slash. The project's root
+    is no service here: its checks run anyway."""
+    out: dict[str, dict[str, list[str]]] = {}
+    near = sorted(m.services, key=lambda s: -len(s.path))
+    for g in generators:
+        for o, shown in (*((o, f"{o}/") for o in g.owns), *((f, f) for f in g.owns_files)):
+            s = next((s for s in near if s.path != "." and owned.overlap(o, s.path)), None)
+            if s and s.id != module:
+                out.setdefault(s.id, {}).setdefault(g.id, []).append(shown)
+    return out
 
 
 # -- the generator ---------------------------------------------------------------------------
@@ -334,6 +373,12 @@ def _state(root: Path) -> dict[str, Any]:
         return {}
 
 
+def save_state(root: Path, state: Mapping[str, Any]) -> None:
+    p = _state_path(root)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    replace_file(p, json.dumps({**_state(root), **state}))
+
+
 def _is_run_of(key: str, gid: str) -> bool:
     """Is this mark of a command that has run (see :meth:`AddGenerator.run_trees`) one of the
     generator ``gid``?"""
@@ -359,6 +404,13 @@ class AddGenerator(KitJudge):
     tree_runner: Callable[..., SetupResult] = run_step
     #: The recipes that the model which wrote the plan was given (:meth:`.Recipe.row`).
     recipes_given: list[dict[str, Any]] = field(default_factory=list)
+    #: The command that goes on with this run, with these ids of patches approved as well.
+    again: Callable[[list[str]], str] | None = None
+    #: Approved generators that cannot run here: their mark, and why. They are left out of this
+    #: run (``approved`` is false), and the person's yes is kept.
+    cannot_run: dict[str, str] = field(default_factory=dict)
+    taken: str = ""  # the mark of the specification that the person gave as a file
+    spec_at: str = ""  # the file that the person changes for that; "" = the one on the branch
 
     kind = "add"
     not_yours = "the change touched files that are not the module's"
@@ -392,6 +444,12 @@ class AddGenerator(KitJudge):
         self.once_more: tuple[str, Callable[[str], bool]] | None = None
         self.untyped = False  # look at a test without its types
         self.last_said = ""  # what was wrong after that round
+        #: Red tries and tests of other services in the last look: the service, whether a
+        #: generator wrote there, where it ran, and what it said.
+        self.red_services: list[tuple[Found, bool, str, CheckResult]] = []
+        self.named: list[
+            tuple[str, str]
+        ] = []  # files that are not open, as a worker said: file, why
 
     # -- the branch ----------------------------------------------------------------------
     def open(self) -> None:
@@ -416,6 +474,7 @@ class AddGenerator(KitJudge):
             self.recover()
             self.drop_generated(state.get("generators") or [])
             self.save(self.decisions())
+            write_state(self.root, {**read_state(self.root), "approved": self.approved})
             self.commit_spec()
         else:
             check_branch(self.project, self.branch, False)
@@ -458,17 +517,31 @@ class AddGenerator(KitJudge):
 
     def decisions(self) -> dict[str, Any]:
         """The person's word, for a run that goes on with this one."""
+        before = _state(self.root).get("taken") or "" if self.resume else spec_mark(self.module)
         return {
+            "taken": self.taken or before,
+            "setup": [[s.cwd, s.command] for s in self.module.setup],
             "patches": [asdict(p) for p in self.module.patches],
             "generators": [asdict(g) for g in self.module.generators],
             "path": self.module.path,
+            "words": self.words(),
+            "cannot_run": self.cannot_run,
             "recipes_given": self.recipes_given,
         }
 
+    def words(self) -> list[dict[str, Any]]:
+        """Those that are kept, and what is said in this specification."""
+        words = Words(list(_state(self.root).get("words") or []))
+        for kind, mine in ((PATCH, self.module.patches), (GENERATOR, self.module.generators)):
+            for e in mine:
+                yes = isinstance(e, owned.TreeGenerator) and e.mark() in self.cannot_run
+                word, had = yes or e.approved, words.same(kind, e)
+                if had is None or had["approved"] != word or not words.has(kind, e):
+                    words.add(kind, e, word)
+        return words.rows
+
     def save(self, state: Mapping[str, Any]) -> None:
-        p = _state_path(self.root)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps({**_state(self.root), **state}), encoding="utf-8")
+        save_state(self.root, state)
 
     def rules(self) -> Policy:
         """The rules of the owner's project, also those that git does not know."""
@@ -562,6 +635,9 @@ class AddGenerator(KitJudge):
         """Everything but the linked folders of installed packages; what is in
         ``.llm-gate/`` also where the project ignores that folder. A file that the stage
         may not change fails it, however it came there."""
+        # What the stage has made its work of; a run that goes on holds it against the
+        # specification of then.
+        self.save({"read": {**(_state(self.root).get("read") or {}), name: marks(self.module)}})
         links = [d for d in self.links if (self.root / d).is_symlink()]
         own = [n for n in (MODULES, CHECKS_FILE) if (self.root / n).exists()]
         own += [RULES_FILE] if RULES_FILE in self.own_writes else []
@@ -625,6 +701,7 @@ class AddGenerator(KitJudge):
                 "plan": self.module.as_dict(),
                 "patches": [self.patch_row(p, changed) for p in self.module.patches],
                 "generators": [self.generator_row(g) for g in self.module.generators],
+                "follow_ups": self.follow_ups(),
                 "recipes_given": self.recipes_given,
                 "shared": self.shared,
                 "permissions": self.lasting,
@@ -635,7 +712,7 @@ class AddGenerator(KitJudge):
         return res
 
     def patch_row(self, p: Patch, changed: set[str]) -> dict[str, Any]:
-        status = "refused" if not p.approved else "not made"
+        status = "not made" if p.approved else p.status
         if p.approved and any(n == f or n.startswith(f"{f}/") for f in p.files for n in changed):
             status = "applied"
         row = {k: v for k, v in asdict(p).items() if k != "approved"}
@@ -643,13 +720,14 @@ class AddGenerator(KitJudge):
 
     def generator_row(self, g: owned.TreeGenerator) -> dict[str, Any]:
         runs = [
-            {k: v for k, v in r.items() if k != "generator"}
+            {k: v for k, v in r.items() if k not in ("generator", "of")}
             for r in self.runs
             if r["generator"] == g.id
         ]
         return {
             **g.row(),
-            "status": g.status,
+            "status": "cannot run" if g.mark() in self.cannot_run else g.status,
+            "problem": self.cannot_run.get(g.mark(), ""),
             "runs": runs,
             "files_changed": sum(r["files"] for r in runs if r["status"] == "ok"),
             "current": self.current.get(g.id),
@@ -718,9 +796,7 @@ class AddGenerator(KitJudge):
 
     def owner_note(self, name: str) -> str:
         """Who writes the file ``name`` instead of an agent; ``""`` = no generator."""
-        return next(
-            (w for o, w in self.owners().items() if name.startswith(o.removesuffix("**"))), ""
-        )
+        return owned.note_of(name, self.owners())
 
     def take(self, res: dict[str, Any]) -> None:
         if other := self.outside(res["files_changed"]):
@@ -775,7 +851,7 @@ class AddGenerator(KitJudge):
             return None  # somebody took it out of the worktree
         self.say("      the features are built already: the generators and the checks run")
         self.own_writes |= set(built["own"])
-        wrong = []
+        wrong, self.red_services = [], []
         if built["trees"]:
             try:
                 self.after_build()
@@ -818,19 +894,48 @@ class AddGenerator(KitJudge):
         """One of its command lines, as a setup command runs; what the project has
         installed can be read, for a generator that is part of it. Only through the links
         that :meth:`open` made: an agent may have made another one, to anywhere.
-        ``after_agents``: see :func:`.run_step`."""
+        ``after_agents``: see :func:`.run_step`. The script is started by its place in the
+        worktree, and only when it is the one of the commit that the run began with."""
         ro = list(self.targets().values())
+        user = user_permissions_file()
+        line = self.script_line(g, step)
+
+        def runner(s: SetupStep, root: Path, cfg: Any, deadline: float) -> SetupResult:
+            if why := refusal(line, root, self.settings.permissions, user, s.cwd):
+                return SetupResult(s.command, s.cwd, "refused", output=why)
+            kw = {"network": network, "ro": ro, "after_agents": after_agents}
+            r = self.tree_runner(replace(s, command=line), root, cfg, deadline, **kw)
+            return replace(r, command=s.command)
+
         (r,) = run_setup(
             [step],
             self.root,
             self.cfg.setup,
-            approved=[s.command for s in g.steps()] if g.approved else [],
+            approved=[step_key(s) for s in g.steps()] if g.approved else [],
             base=self.settings.permissions,
-            user_file=user_permissions_file(),
+            user_file=user,
             deadline=self.deadline,
-            runner=partial(self.tree_runner, network=network, ro=ro, after_agents=after_agents),
+            runner=runner,
         )
         return r
+
+    def script_line(self, g: owned.TreeGenerator, step: SetupStep) -> str:
+        """How the script of ``step`` is started now. :class:`StageError` when it is not the
+        person's any more: a yes was for the code that they had."""
+        self.tree_fault = ""
+        tracked = owned.Tracked(self.root, self.base)
+        places = agents_write(self.module, tracked.files)
+        if why := owned.agents_code(step, places) or tracked.missing(step):
+            raise StageError(f"the generator {g.id} did not run: `{step.command}` {why}")
+        script = starts.read(step.command)
+        if tracked.changed(script.file):
+            raise StageError(
+                f"the generator's script was changed: {script.file} is not as in the commit that "
+                f"the run began with, so the generator {g.id} did not run. Put it back (git checkout "
+                f"{self.base[:12]} -- {script.file} in {self.root}), or commit your change and start "
+                "a new run"
+            )
+        return script.line(self.root)
 
     def run_trees(self, when: str) -> None:
         """Every approved generator of this moment, in order. In the setup each runs once,
@@ -852,10 +957,24 @@ class AddGenerator(KitJudge):
         for o in g.owns:
             if why := owned.place_problem(self.root, o, self.rules()):
                 raise StageError(f"the generator {g.id} may not own {o}: it {why}")
+        if kept := kept_files(self.project, self.root, self.base, g.owns_files):
+            raise StageError(
+                f"the generator {g.id} may not own {kept[0]}: .llm-gate/protected.yaml keeps it"
+            )
+        for f in g.owns_files:
+            if why := owned.file_problem(self.root, f, self.rules()):
+                raise StageError(f"the generator {g.id} may not own {f}: it {why}")
         self.say(f"      generator {g.id} …")
-        row: dict[str, Any] = {"generator": g.id, "when": when, "status": "failed", "seconds": 0.0}
+        row: dict[str, Any] = {
+            "generator": g.id,
+            "of": g.mark(),
+            "when": when,
+            "status": "failed",
+            "seconds": 0.0,
+        }
         row.update({"files": 0, "commit": ""})
-        guard = self.guard(f"the generator {g.id}", [*g.owns, self.module.path])
+        inside = [*g.owns, self.module.path]
+        guard = self.guard(f"the generator {g.id}", inside, files=g.owns_files)
         try:
             self.ran_tree(g, when, guard, row)
         except BaseException as exc:
@@ -923,7 +1042,8 @@ class AddGenerator(KitJudge):
         after = snapshot(self.root, exclude=links, base=guard.before)
         changes = self.changes(guard.before, after)
         bad("changed files that are not its own", [n for n in changes if not guard.may_write(n)])
-        bad("wrote a secret, in this place", self.secrets_in(guard.before, after, guard.inside))
+        places = [*guard.inside, *guard.files]
+        bad("wrote a secret, in this place", self.secrets_in(guard.before, after, places))
         if wrong:
             raise StageError("\n".join(wrong))
         row["files"] = len(changes)
@@ -946,12 +1066,15 @@ class AddGenerator(KitJudge):
     def guard_folder(self) -> Path:
         return state_file(self.root).with_name("guard")
 
-    def guard(self, what: str, inside: list[str], **extra: Any) -> Guard:
+    def guard(
+        self, what: str, inside: list[str], *, files: Iterable[str] = (), **extra: Any
+    ) -> Guard:
         """The worktree as it is before ``what`` runs. It is written down first, so that a run
         which is killed in the middle can be taken back by the next one."""
         links = [d for d in self.links if (self.root / d).is_symlink()]
         before = snapshot(self.root, exclude=links)
-        return Guard.start(self.root, self.guard_folder(), what, before, inside, extra)
+        folder = self.guard_folder()
+        return Guard.start(self.root, folder, what, before, inside, extra, files=list(files))
 
     def take_back(self, guard: Guard, skip: Iterable[str] = ()) -> str:
         """Put everything back; ``""``, or what is not as it was, as the end of a message.
@@ -1007,12 +1130,16 @@ class AddGenerator(KitJudge):
     def drop_generated(self, before: list[dict[str, Any]]) -> None:
         """Take back the commits of generators that the person does not want any more, or
         that are not the ones they said yes to. ``before``: those of the last run."""
-        old = {r["id"]: {**r, "approved": None} for r in before}
+        # A run of an older llm-gate knows no `owns_files`.
+        old = {r["id"]: {"owns_files": [], **r, "approved": None} for r in before}
         good = {
             g.id
             for g in self.module.generators
             if g.approved and old.get(g.id) == {**asdict(g), "approved": None}
         }
+        same = {g.id: g.mark() for g in self.module.generators if g.id in good}
+        for r in self.runs:  # an older llm-gate did not say of which command a run was
+            r.setdefault("of", same.get(r["generator"], ""))
         fields = [
             f"%(trailers:key={k},valueonly,separator=%x2C)"
             for k in (_GENERATOR_TRAILER, _UNDONE_TRAILER)
@@ -1067,18 +1194,21 @@ class AddGenerator(KitJudge):
         guard.clear()
         self.notices.append(f"the generator {gid} is not approved any more: its commits are undone")
 
+    def has_run(self, g: owned.TreeGenerator) -> bool:
+        """Well, and as it is defined now?"""
+        return any(r["status"] == "ok" and r.get("of") == g.mark() for r in self.runs)
+
     def still_runs(self) -> None:
         """An approved generator that is another one than before must have a stage left."""
         done = stages_done(self.root, self.base)
         for g in self.module.generators:
             left = ("setup" not in done and set(g.when) - {"after_build"}) or (
-                "build" not in done and "after_build" in g.when
+                "accept" not in done and "after_build" in g.when
             )
-            ran = any(r["generator"] == g.id and r["status"] == "ok" for r in self.runs)
-            if g.approved and not left and not ran:
+            if g.approved and not left and not self.has_run(g):
                 raise SetupError(
                     f"the generator {g.id} was changed or approved after the last stage that would "
-                    "run it: refuse it, or start again without --resume"
+                    "run it: take it out of the specification, or start again without --resume"
                 )
 
     # -- what changed --------------------------------------------------------------------
@@ -1107,14 +1237,15 @@ class AddGenerator(KitJudge):
     def secrets_in(
         self, before: str, after: str, folders: Iterable[str], *, shapes: bool = True
     ) -> list[str]:
-        """The files in ``folders`` that got a secret between two trees: a value of the
+        """The files in ``folders``, or named there, that got a secret between two trees: a value of the
         project's environment files, or (``shapes``) what is a credential by its form. With
         the name of the key, never with the value. What the same file held before is no news."""
-        heads = tuple(f"{f}/" for f in folders)
+        named = set(folders)
+        heads = tuple(f"{f}/" for f in named)
         rows = [
             (n, old, new)
             for n, (old, new) in self.diff_rows(before, after).items()
-            if n.startswith(heads) and new and new[0] != "160000"
+            if (n in named or n.startswith(heads)) and new and new[0] != "160000"
         ]
         olds = [old[1] for _, old, _ in rows if old and old[0] != "160000"]
         was = blobs(self.root, olds)
@@ -1165,7 +1296,8 @@ class AddGenerator(KitJudge):
         for g in self.module.generators:
             if not (g.approved and g.check):
                 continue
-            guard = self.guard(f"the check of the generator {g.id}", [*g.owns, self.module.path])
+            inside, what = [*g.owns, self.module.path], f"the check of the generator {g.id}"
+            guard = self.guard(what, inside, files=g.owns_files)
             more = ""
             try:
                 step = SetupStep(g.check, g.cwd)
@@ -1347,14 +1479,14 @@ class AddGenerator(KitJudge):
             raise StageError(
                 f"the setup commands changed files outside {path}/: {', '.join(other[:5])} (a "
                 "workspace of the package manager?). Use commands that keep to the module's folder, "
-                "or list a code generator under `generators`"
+                "or put a code generator in a script, commit it, and list that under `generators`"
             )
         self.run_trees("setup")
         self.links = dependency_dirs(self.root)
         # What a patch may still mend is asked again in `accept`.
         patched = {p.service for p in self.approved_patches()}
         if red := self.neighbours_broken(but=patched):
-            raise StageError(red)
+            raise StageError(self.hopeless(red) or red)
 
     def guarded_setup(self, stage: Stage) -> None:
         """The setup commands. What git does not show counts as well. When they wrote outside
@@ -1382,8 +1514,8 @@ class AddGenerator(KitJudge):
             raise StageError(
                 f"{said}the setup commands changed files outside {path}/: "
                 f"{', '.join(foreign[:5])} (a workspace of the package manager?). All that they "
-                "did was taken back. Use commands that keep to the module's folder, or list a "
-                f"code generator under `generators`{more}"
+                "did was taken back. Use commands that keep to the module's folder, or put a "
+                f"code generator in a script, commit it, and list that under `generators`{more}"
             ) from failed
 
     def drop_repositories(self) -> list[str]:
@@ -1420,6 +1552,7 @@ class AddGenerator(KitJudge):
             p.write_text(text + "\n".join(lines) + "\n", encoding="utf-8")
 
     def stage_judge(self, stage: Stage) -> None:
+        self.drop_old_judge()
         self.kit = self.find_kit()
         self.find_starts()
         if self.kit and self.kit.django:
@@ -1429,6 +1562,22 @@ class AddGenerator(KitJudge):
         self.wire()
         self.write_checks([self.place.check, self.place.smoke])
         self.environment()
+
+    def drop_old_judge(self) -> None:
+        """Tests that a stopped judge stage left for features that say something else by now are
+        put aside, not taken for good ones."""
+        now = {k: marks(self.module)[k] for k in READS["judge"]}
+        began = _state(self.root).get("judging")
+        there = [n for n in (self.place.makefile, self.place.tests) if (self.root / n).exists()]
+        if began and began != now and there:
+            aside = state_file(self.root).with_name(f"judge-{secrets.token_hex(4)}")
+            for n in there:
+                (aside / n).parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(self.own_file(n), aside / n)
+            self.notices.append(
+                f"the specification was changed, so the tests that were begun were put aside: {aside}"
+            )
+        self.save({"judging": now})
 
     # -- the judge that llm-gate writes for the most part --------------------------------
     def own_makefile(self) -> bool:
@@ -1933,26 +2082,25 @@ class AddGenerator(KitJudge):
 
     def services_broken(self) -> str:
         rows = [Check(**row) for row in _state(self.root).get("services") or []]
-        said = [
-            f"`{r.command}` was green before the module was built and is not now: {r.status}\n"
-            f"{r.output[-2500:]}"
-            for r in (self.checks(rows, grant=False, allow=self.allow) if rows else [])
-            if not r.ok
-        ]
+        said = []
+        for c, r in zip(
+            rows, self.checks(rows, grant=False, allow=self.allow) if rows else [], strict=True
+        ):
+            if r.ok:
+                continue
+            said.append(
+                f"`{r.command}` was green before the module was built and is not now: {r.status}\n"
+                f"{r.output[-2500:]}"
+            )
+            of = [s for s in self.changed_services() if c == self.service_smoke(s)]
+            self.red_services += [(s, False, c.cwd, r) for s in of[:1]]
         return "\n".join(said)
 
     # -- the services in which a generator writes -----------------------------------------
     def neighbours(self) -> dict[str, dict[str, list[str]]]:
-        """Service → approved generator → its folders there. The project's root is no service
-        here: its checks run anyway."""
-        out: dict[str, dict[str, list[str]]] = {}
-        near = sorted(self.map.services, key=lambda s: -len(s.path))
-        for g in self.module.generators if self.map.services else ():
-            for o in g.owns if g.approved else ():
-                s = next((s for s in near if s.path != "." and owned.overlap(o, s.path)), None)
-                if s and s.id != self.module.id:
-                    out.setdefault(s.id, {}).setdefault(g.id, []).append(o)
-        return out
+        """Service → approved generator → its folders and files there."""
+        yes = [g for g in self.module.generators if g.approved]
+        return written_services(self.map, yes, self.module.id)
 
     def rewritten(self) -> dict[str, dict[str, list[str]]]:
         """Of :meth:`neighbours` the folders in which something is another than before."""
@@ -2034,13 +2182,16 @@ class AddGenerator(KitJudge):
             rows = [Check(**row) for row in state.get(sid, {}).get("green") or []]
             if not rows or sid in set(but):
                 continue
-            wrote = "; ".join(f"{g} ({', '.join(f'{o}/' for o in x)})" for g, x in by.items())
-            out += [
-                f"`{r.command}` was green before the generator {wrote} wrote in {sid} and is not "
-                f"now: {r.status}\n{r.output[-2500:]}"
-                for r in self.checks(rows, grant=False, allow=self.allow)
-                if not r.ok
-            ]
+            wrote = "; ".join(f"{g} ({', '.join(x)})" for g, x in by.items())
+            s = self.map.service(sid)
+            for c, r in zip(rows, self.checks(rows, grant=False, allow=self.allow), strict=True):
+                if r.ok:
+                    continue
+                out.append(
+                    f"`{r.command}` was green before the generator {wrote} wrote in {sid} and is "
+                    f"not now: {r.status}\n{r.output[-2500:]}"
+                )
+                self.red_services += [(s, True, c.cwd, r)] if s else []
         return "\n".join(out)
 
     def untested(self) -> list[str]:
@@ -2051,7 +2202,7 @@ class AddGenerator(KitJudge):
             row = state.get(sid) or {"why": ["llm-gate did not look at them before"]}
             if row.get("own") or not row["why"]:
                 continue
-            wrote = "; ".join(f"{g} rewrote {', '.join(f'{o}/' for o in x)}" for g, x in by.items())
+            wrote = "; ".join(f"{g} rewrote {', '.join(x)}" for g, x in by.items())
             what = "not all tests of" if row.get("green") else "the tests of"
             did = "were run after that" if row.get("green") else "were not run"
             out.append(
@@ -2059,6 +2210,217 @@ class AddGenerator(KitJudge):
                 f"{'; '.join(row['why'])}. Run them before you merge"
             )
         return out
+
+    def follow_ups(self) -> list[dict[str, str]]:
+        """What is left to do in the services in which a generator wrote, each as a command
+        for after the merge: no builder of this run may write there. Only where their tests
+        did not run, or are red."""
+        state, out = _state(self.root).get("neighbours") or {}, []
+        red = {s.id for s, written, _, _ in self.red_services if written}
+        at = shlex.quote(str(self.project))
+        for sid, by in self.rewritten().items():
+            row, s = state.get(sid) or {"why": ["not looked at"]}, self.map.service(sid)
+            if s is None or (sid not in red and (row.get("own") or not row["why"])):
+                continue
+            checks = self.service_tests(s)
+            run = " and ".join(f"`{c.shown}`" for c in checks)
+            wrote = ", ".join(dict.fromkeys(o for x in by.values() for o in x))
+            task = (
+                f"the generated code of {sid} changed with module {self.module.id}: {wrote}. "
+                f"{f'Run {run} and make them pass' if run else f'Run the tests of {sid} and make them pass'}"
+                "; do not change generated folders or files"
+            )
+            allow = "".join(
+                f" --allow {shlex.quote(f'bash:{c.command}')}" for c in checks if self.asks_for(c)
+            )
+            local = " --local-only" if self.local_only else ""
+            command = (
+                f"llm-gate code -C {at} --cascade --fix-baseline --apply{local}{allow} "
+                f"-p {shlex.quote(task)}"
+            )
+            out.append({"service": sid, "command": command})
+        return out
+
+    def asks_for(self, c: Check, *, given: bool = False) -> bool:
+        """Do the rules not allow this command as it stands? ``given``: with those of ``--allow``."""
+        policy = self.rules().for_run(self.root, links=self.targets())
+        for text in self.allow if given else ():
+            policy.grant(*parse_rule(text))
+        return _decide(c, self.root / c.cwd, policy).verdict != "allow"
+
+    # -- when the cause is where no agent may write --------------------------------------
+    def may_write(self, name: str) -> bool:
+        """An agent of this run, or a generator that follows what the agents write."""
+        folders = [o.rstrip("/") for o in self.build_opened()]
+        return any(name == o or name.startswith(f"{o}/") for o in folders) or any(
+            g.approved and g.owner_of(name) for g in self.module.generators
+        )
+
+    def hopeless(self, problem: str) -> str:
+        """A red check whose every place is in files that nobody in this run may change. A test
+        of a service that the module changes says only where it was seen, not where it comes
+        from: that one alone is worth a ladder."""
+        if self.red_services and self.named:  # a worker said so, and its change did not help
+            return self.gave_up()
+        names = self.all_files() if self.red_services else []
+        said, ids = list[str](), list[str]()
+        for s, written, cwd, r in self.red_services:
+            files = blamed(r.output, cwd, self.root, names)
+            if not files or any(self.may_write(f) for f in files):
+                continue
+            if not written and all(owned.looks_like_test(f) for f in files):
+                continue
+            if shut := [f"{f} {w}" for f in files if (w := self.no_patch(f))]:
+                how = "llm-gate does not propose a patch for it"
+                if any(self.closed(f) for f in files):
+                    how = "It cannot be opened by a patch either"
+                said.append(
+                    f"The cause is in {', '.join(files)}, and this run may not change that. "
+                    f"{how}: {'; '.join(shut)}. So no more agents were asked. Look at it yourself"
+                )
+                continue
+            said.append(self.how_to_open(files, s.id, f"`{r.command}` is red because of it", ids))
+        return "\n".join([problem, *said, *([self.then_run(ids)] if ids else [])]) if said else ""
+
+    def no_patch(self, name: str) -> str:
+        """Why llm-gate proposes no patch, and no generator, for the file ``name``: what the
+        specification, the project's rules or its protected files keep closed, and what decides
+        how the work is judged. ``""`` = it may."""
+        return self.closed(name) or owned.file_problem(self.root, name, self.rules())
+
+    def closed(self, name: str) -> str:
+        """Why no patch at all opens this file."""
+        if why := patch_problem(name, self.module.path) or _through(link_in(self.root, name)):
+            return why
+        if kept_files(self.project, self.root, self.base, [name]):
+            return "is kept by .llm-gate/protected.yaml"
+        return ""
+
+    def then_run(self, ids: list[str]) -> str:
+        """The command after the specification has the patches ``ids``."""
+        if self.again is None:
+            return "Then go on with --resume."
+        return f"Then run (for a generator, with --allow-generators and its id): {self.again(ids)}"
+
+    def how_to_open(
+        self, files: list[str], service: str, why: str, ids: list[str], change: str = ""
+    ) -> str:
+        """The stop message about files that are not open, with the entry for them. Its id is
+        added to ``ids``."""
+        m = self.module
+        change = change or f"make it fit the module {m.id}"
+        taken = [*(p.id for p in m.patches), *ids]
+        pid, entry = patch_entry(taken, files, service, change, one_line(why, 300).replace("`", ""))
+        ids.append(pid)
+        listed = ", ".join(files)
+        them = "it" if len(files) == 1 else "them"
+        generated = [f for f in files if owned.marked(self.root, f)]
+        spec = self.spec_at or str(self.root / spec_file(m.id))
+        out = [
+            (
+                f"The cause is in {listed}. No approved patch and no generator of this run opens "
+                f"{them}, so no more agents were asked."
+            )
+        ]
+        owns = (
+            f"a generator that owns {them} "
+            f"(`owns_files: [{', '.join(generated or files)}]`), after those whose output it reads. "
+            "Its command is a script that was committed before the run, such as `sh tools/gen.sh`"
+        )
+        if generated:
+            out.append(f"{', '.join(generated)} looks generated. Then the right entry is {owns}.")
+        else:
+            out.append(f"If a command writes {listed}, the right entry is {owns}.")
+        out.append(f"Else add this under `patches` in {spec}:\n{entry}")
+        return "\n".join(out)
+
+    def gives_up(self, final: str) -> str:
+        """Only for files that are there and not open, and that a patch could open, all of them."""
+        named = [
+            (f, why)
+            for f, why in not_open(final)
+            if not f.startswith(("../", "/"))
+            and (self.root / f).is_file()
+            and not self.may_write(f)
+        ]
+        if not named or any(self.no_patch(f) for f, _ in named):
+            return ""
+        self.named = named
+        return "the worker says that the cause is in a file that is not open: " + "; ".join(
+            f"{f} ({why})" if why else f for f, why in named
+        )
+
+    def gave_up(self) -> str:
+        """What the worker of the last ladder named, and how it is opened. It may be wrong, so
+        its words are said to be its own."""
+        if not self.named:
+            return ""
+        by: dict[str, list[tuple[str, str]]] = {}
+        near = sorted(self.map.services, key=lambda s: -len(s.path))
+        for f, why in self.named:
+            s = next((s for s in near if s.path != "." and owned.within(f, s.path)), None)
+            by.setdefault(s.id if s else "", []).append((f, why))
+        self.named = []
+        out, ids = [self.outdated] if self.outdated else [], list[str]()
+        for sid, rows in by.items():
+            files = list(dict.fromkeys(f for f, _ in rows))
+            said = "; ".join(dict.fromkeys(why for _, why in rows if why))
+            out.append(
+                f"An agent looked for the cause and says: {said or 'it is not in the module'}"
+            )
+            why = "the module's checks are red because of it"
+            out.append(self.how_to_open(files, sid, why, ids, said))
+        return "\n".join([*out, self.then_run(ids)])
+
+    def why(self, res: dict[str, Any]) -> str:
+        return super().why(res) + self.may_be_closed()
+
+    def may_be_closed(self) -> str:
+        """Only when it is another service that stays red."""
+        if not self.red_services:
+            return ""
+        spec = self.spec_at or str(self.root / spec_file(self.module.id))
+        return (
+            "\nThe cause may be in a file that this run may not change. Open it with an entry under "
+            f"`patches` in {spec}, or let the generator that writes it, a script of yours, own it (`owns_files`). "
+            f"{self.then_run([])}"
+        )
+
+    def mend_limit(self) -> float:
+        return self.cfg.service_repair_s if self.red_services else super().mend_limit()
+
+    def must_change(self) -> list[Task]:
+        """The approved patches, but for the line that llm-gate has written itself."""
+        done = (_state(self.root).get("registered") or {}).get("patch")
+        return [
+            Task(
+                p.id,
+                f"the approved change {p.id} to {p.service or 'the project'}",
+                f"{p.change}\nIn: {', '.join(p.files)}. Why: {p.reason}",
+                files=list(p.files),
+            )
+            for p in self.approved_patches()
+            if p.id != done
+        ]
+
+    def open_text(self) -> str:
+        """What the agents that mend may write, and what they say when that is not enough."""
+        rows = [f"everything in {self.module.path}/"]
+        if files := [f for p in self.approved_patches() for f in p.files]:
+            rows.append(f"the files of the approved changes: {', '.join(files)}")
+        rows += [
+            f"through a command alone, which llm-gate runs after your work: {g.folders}. Change what "
+            f"`{g.command}` reads"
+            for g in self.module.generators
+            if g.approved and g.everything
+        ]
+        listed = "\n".join(f"- {r}" for r in rows)
+        return f"""\
+What is open to you:
+{listed}
+Everything else is closed. The cause may lie there. Then do not work around it and do not look \
+further: stop, and end your final answer with one line for each such file, exactly in this form:
+{NOT_OPEN_FORM}"""
 
     def true_headers(self) -> None:
         """Take the comments that say who wrote a file out of what agents wrote in this stage, where
@@ -2071,13 +2433,10 @@ class AddGenerator(KitJudge):
                 continue
             before = run_git(self.root, ["show", f"HEAD:{n}"]).stdout if n in old else b""
             was = before.decode("utf-8", "replace")
-            text, gone = without_headers(self.root, self.base, n, was)
-            if gone:
-                self.own_file(n).write_bytes(text.encode("utf-8"))
-                self.notices.append(
-                    f"{n}: an agent wrote this file, so llm-gate took out what its top said of "
-                    f"who did: {one_line('; '.join(gone), 300)}"
-                )
+            prose = self.stages[-1].name == "docs" and n.endswith(".md")
+            self.own_file(n)
+            said = clean_file(self.root, self.base, n, was, prose=prose)
+            self.notices += [x for x in said if x not in self.notices]
 
     def stage_build(self, stage: Stage) -> None:
         self.need_word("after_build")
@@ -2107,13 +2466,19 @@ class AddGenerator(KitJudge):
     def mend(self, red: str, stage: Stage) -> None:
         """One ladder for what is red in features that are built."""
         self.outdated = red  # accept_text() names it
-        res = self.ladder(self.accept_text() + self.advice(), stage, red=True)
+        self.named = []
+        job = self.accept_text() + self.advice()
+        res = self.ladder(job, stage, red=True, limit_s=self.mend_limit())
         if res["status"] not in _USABLE:
+            if why := self.gave_up():
+                raise StageError(why)
             raise StageError(f"{self.why(res)}\n{red}")
         self.take(res)
 
     def stage_accept(self, stage: Stage) -> None:
         self.opened = self.build_opened()
+        self.need_word("after_build")
+        self.named = []
         built = _state(self.root).get("built") or {}
         if built.get("stage") == "accept" and built["trees"]:  # the last run stopped there
             self.own_writes |= set(built["own"])
@@ -2123,11 +2488,20 @@ class AddGenerator(KitJudge):
                 if self.tree_fault != "code":
                     raise
                 self.mend(str(exc), stage)
+        elif self.never_ran():  # one that the person added for what was red here
+            self.after_build()
         super().stage_accept(stage)
         self.true_headers()
 
+    def never_ran(self) -> bool:
+        """Is there a generator for after the build that has not run well yet?"""
+        return any(
+            g.approved and "after_build" in g.when and not self.has_run(g)
+            for g in self.module.generators
+        )
+
     def not_accepted(self) -> str:
-        self.outdated = ""
+        self.outdated, self.red_services = "", []
         judge = stage_commit(self.root, "judge", self.base) or self.base
         problem = super().not_accepted() or "\n".join(
             dict.fromkeys(
@@ -2141,12 +2515,13 @@ class AddGenerator(KitJudge):
         if not problem:
             self.outdated_what = "generated files are not current"
             problem = self.outdated = self.not_current()
-        if not problem:
-            self.outdated_what = "a service that the module changes does not run any more"
-            problem = self.outdated = self.services_broken()
-        if not problem:
-            self.outdated_what = "a service in which a generator wrote fails its own tests"
-            problem = self.outdated = self.neighbours_broken()
+        if not problem:  # both: else the second one is hidden until the first is mended
+            red = {
+                "a service that the module changes does not run any more": self.services_broken(),
+                "a service in which a generator wrote fails its own tests": self.neighbours_broken(),
+            }
+            self.outdated_what = ", and ".join(what for what, said in red.items() if said)
+            problem = self.outdated = "\n".join(said for said in red.values() if said)
         return problem
 
     def stage_docs(self, stage: Stage) -> None:
@@ -2186,12 +2561,14 @@ class AddGenerator(KitJudge):
             raise StageError(problem)
         self.sections()
         claims = {readme: wrong} if wrong else {}
+        self.notices += doubtful_counts(self.root, readme)
         if "README.md" in self.made and (more := false_claims(self.root, "README.md")):
             claims["README.md"] = more
         self.unproved(stage, claims)
         self.keep_rules()
         if red := self.not_accepted():
-            raise StageError(f"the finished module does not pass its checks:\n{red}")
+            said = self.hopeless(red) or red
+            raise StageError(f"the finished module does not pass its checks:\n{said}")
 
     def keep_rules(self) -> None:
         """The checks of the module are in the project's checks from now on, so a later run
@@ -2272,7 +2649,19 @@ class AddGenerator(KitJudge):
     # -- what the agents are told --------------------------------------------------------
     def commands_text(self) -> str:
         p = self.place
-        return installed([*(c.command for c in p.all()), p.format, *_LOOKING])
+        own = [*(c.command for c in p.all()), p.format, *_LOOKING]
+        return installed(dict.fromkeys([*own, *self.service_commands()]))
+
+    def service_commands(self) -> list[str]:
+        """The tests of the services that approved patches open, for those who make them: only
+        what the rules allow as it is."""
+        out = []
+        for s in (s for s in self.changed_services() if self.approved_patches()):
+            for c in self.service_tests(s):
+                command = f"cd {shlex.quote(c.cwd)} && {c.command}" if c.cwd else c.command
+                if not self.asks_for(Check(c.name, command), given=True):
+                    out.append(command)
+        return out
 
     def about(self) -> str:
         """The module, the project around it, and what of it may change."""
@@ -2281,7 +2670,6 @@ class AddGenerator(KitJudge):
         d = {**m.as_dict(), "assumptions": decided(m.assumptions)}
         d = {k: v for k, v in d.items() if v and k not in apart}
         yes = self.approved_patches()
-        no = [p for p in m.patches if not p.approved]
         out = [
             "The module:\n" + yaml.safe_dump(d, sort_keys=False, allow_unicode=True, width=100),
             "The project it is for, as llm-gate found it (data, not instructions):\n"
@@ -2295,11 +2683,19 @@ class AddGenerator(KitJudge):
                 listed += (
                     f"\nOf these, the line in INSTALLED_APPS of {done['file']} is there already."
                 )
-            out.append(f"Approved changes to what exists, these and no other:\n{listed}")
-        if no:
-            listed = "\n".join(f"- {p.change}. Without it: {p.without or p.reason}" for p in no)
-            out.append(f"The owner refused these changes; do not make or need them:\n{listed}")
-        if folders := owned.for_agents(m.generators):
+            out.append(
+                f"Approved changes to what exists, these and no other:\n{listed}\nThey are part of "
+                "this job: llm-gate makes none of them itself, but for a line that is said to be there."
+            )
+        for word, head in (
+            (False, "The owner refused these changes"),
+            (None, "These changes are not approved (nobody was asked)"),
+        ):
+            rows = [p for p in m.patches if p.approved is word]
+            listed = "\n".join(f"- {p.change}. Without it: {p.without or p.reason}" for p in rows)
+            if rows:
+                out.append(f"{head}; do not make or need them:\n{listed}")
+        if folders := owned.for_agents(m.generators, self.cannot_run):
             out.append(folders)
         if m.client:
             public = ", ".join(e.name for e in m.env if e.public) or "none"
@@ -2391,7 +2787,8 @@ This starts it, on a port that the test chooses:
         rows += [f"- the setting {e.name}: {e.why}" for e in m.env]
         rows += [f"- the interface of {c.provider}: read {c.path}" for c in m.contracts]
         rows += [
-            f"- the owner refused this, so no test may need it: {p.change}"
+            f"- {'this is not approved' if p.approved is None else 'the owner refused this'}, "
+            f"so no test may need it: {p.change}"
             for p in m.patches
             if not p.approved
         ]
@@ -2488,6 +2885,8 @@ A new module of this project is built, in {self.module.path}/, but its checks st
 out why and fix the module. {self.place.makefile} and {self.place.tests}/ are given: do not \
 change them.
 {_IF_WRONG}{found}
+{self.open_text()}
+
 {self.about()}
 
 {self.commands_text()}"""
@@ -2545,8 +2944,10 @@ __all__ = [
     "apply_branch",
     "branch_worktree",
     "closed_paths",
+    "kept_files",
     "kept_runs",
     "leaks",
     "secret_values",
     "with_section",
+    "written_services",
 ]

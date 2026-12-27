@@ -139,7 +139,7 @@ def _run(
         root,
         cfg or sr.SetupConfig(sandbox=False),
         **{
-            "approved": [s.command for s in steps],
+            "approved": [sr.step_key(s) for s in steps],
             "base": BASE,
             "user_file": _user(tmp_path),
             "deadline": time.monotonic() + 60,
@@ -150,7 +150,7 @@ def _run(
 
 def test_only_approved_commands_run_and_a_refusal_stops(tmp_path: Path) -> None:
     steps = [SetupStep("touch a"), SetupStep("touch b"), SetupStep("touch c")]
-    got = _run(tmp_path, steps, approved=["touch a", "touch c"])
+    got = _run(tmp_path, steps, approved=[sr.step_key(steps[0]), sr.step_key(steps[2])])
     assert [r.status for r in got] == ["ok", "refused"]
     assert "nobody approved" in got[1].output
     assert sorted(p.name for p in (tmp_path / "p").iterdir()) == ["a"]

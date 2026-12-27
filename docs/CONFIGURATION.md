@@ -287,7 +287,8 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   project's own settings and test database, NEW-PROJECT.md §9),
   `judge_review` (true: a second local model compares each such test with the
   specification) and `judge_review_s` (300: its time for each test, also in the middle of an answer; added to the stage's),
-  `accept_repairs` (1), `repair_tests` (`"off"`; `local` or `supervised`: who may correct
+  `accept_repairs` (1), `service_repair_s` (900: `llm-gate add`, the time of such a ladder when only the project's own try or
+  tests of another service are red, NEW-PROJECT.md §9), `repair_tests` (`"off"`; `local` or `supervised`: who may correct
   an acceptance test that contradicts the specification), `repair_max_tests` (3) and
   `setup` (`timeout_s` 900, `sandbox` true: bubblewrap, on
   macOS `sandbox-exec`; `tool_dirs` `[]`; `writable_dirs` `[]`: folders outside the project that setup

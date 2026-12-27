@@ -10,7 +10,7 @@ import json
 import shlex
 import shutil
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -18,13 +18,22 @@ from typing import Any, TextIO
 
 import yaml
 
-from llm_gate.agent import djangoapp, owned, plainyaml
+from llm_gate.agent import djangoapp, owned, plainfile, plainyaml, starts
 from llm_gate.agent import recipes as rec
-from llm_gate.agent.addmodule import AddGenerator, apply_branch, branch_worktree, kept_runs
+from llm_gate.agent.addmodule import (
+    AddGenerator,
+    apply_branch,
+    branch_worktree,
+    kept_files,
+    kept_runs,
+    save_state,
+    written_services,
+)
 from llm_gate.agent.cascade import CASCADE_EXIT, LocalWorker, classify_project, cloud_allowed
 from llm_gate.agent.client import GateAway
 from llm_gate.agent.contained import LEVELS
 from llm_gate.agent.generate import (
+    _TRAILER,
     NEW_SCHEMA,
     REPAIRS,
     RESULT_VERSION,
@@ -38,24 +47,31 @@ from llm_gate.agent.headless import ResultParser, SetupError, load_settings, wan
 from llm_gate.agent.interview import Interview, InterviewError, find_object, reader
 from llm_gate.agent.ladder import LadderConfig, check_branch
 from llm_gate.agent.modulespec import (
+    READS,
     ModuleSpec,
     Patch,
+    agents_write,
     app_of,
     django_problems,
-    generator_problems,
+    kept_problems,
     link_in,
+    marks,
     module_problems,
     parse_module,
     spec_file,
+    spec_mark,
 )
 from llm_gate.agent.new_cli import (
+    _ANSWER,
     PRIVATE_COST,
     NewCommand,
     Quit,
     Terminal,
     Usage,
     _Events,
+    _put,
     _usage,
+    setup_line,
 )
 from llm_gate.agent.permissions import Policy, parse_rule
 from llm_gate.agent.procgroup import orderly_stop
@@ -66,6 +82,7 @@ from llm_gate.agent.spec import ProjectSpec, SpecError
 from llm_gate.agent.toolchain import missing_toolchain
 from llm_gate.agent.topics import INTERVIEWS
 from llm_gate.agent.webtext import neutralise, one_line, visible
+from llm_gate.agent.words import GENERATOR, PATCH, Words, row_of, rows_problem
 from llm_gate.agent.workspace import STATUS, WorkspaceError, find_root, git, is_repo
 from llm_gate.knowledge.secrets import redact
 
@@ -120,15 +137,23 @@ decides on each one. List a patch ONLY when a file of an existing service must c
 features above; when nothing must change, leave the list empty and never write a patch that says \
 "none". An idea for later, or a change that only another choice would need, is a sentence under \
 "assumptions"
-- "generators": [{{"id": "g1", "command": "…", "cwd": ".", "owns": ["contract/generated"], \
+- "generators": [{{"id": "g1", "command": "sh tools/gen.sh", "cwd": ".", "owns": ["contract/generated"], \
 "check": "optional: a command that exits 0 when these folders are current", "when": \
 ["setup", "after_build"], "network": false, "why": "…"}}]. Only for a code generator of this \
 project that writes whole folders OUTSIDE the module's folder: a scaffold that also writes a \
 shared package, a command that rewrites generated files whenever a model changes. "owns" are \
 folders that hold generated files and nothing else; it may write nowhere but there and in the \
-module's folder. One command, no shell operators. "when" may also have "before_setup": before \
-the setup commands. After the build it has no network unless "network" is true. The person \
-decides on each one. Most modules need none: leave the list empty
+module's folder. "command" and "check" have ONE form: sh, bash, python, python3 or node, then a \
+script that is in the project ALREADY and tracked by git, named from the project's root, then its \
+arguments (or ./tools/gen for an executable file). No option before the file, no other program, no \
+npx, make, dart, go or `python -m`, no shell operators. When the project has no such script, list no \
+generator, and write under "assumptions": the person has to commit a script with this line and add \
+it as a generator: LINE. "when" may also have "before_setup": before \
+the setup commands. After the build it has no network unless "network" is true. A generated \
+file that lies among other files is named alone, under "owns_files": ["app/src/bridge.rs"], never \
+its folder. A step that needs two commands is two generators: they run in the order of the list, \
+also in the same service. The person decides on each one. Most modules need none: leave the list \
+empty
 - "constraints", "assumptions": lists of sentences
 - "setup": [{{"command": "…", "cwd": ".", "why": "…"}}]. The commands that create the empty \
 module and install EVERY dependency, development tools included: nothing can be installed later. \
@@ -165,10 +190,14 @@ def parser() -> ResultParser:
         metavar="TEXT",
         help="what to add, without a conversation ('-' = standard input)",
     )
-    src.add_argument(
-        "--spec", type=Path, metavar="FILE", help="add this module, without a conversation"
-    )
     src.add_argument("--resume", action="store_true", help="go on after the last finished stage")
+    p.add_argument(
+        "--spec",
+        type=Path,
+        metavar="FILE",
+        help="add this module, without a conversation; with --resume: FILE as it is now takes the "
+        "place of the specification on the branch",
+    )
     p.add_argument("--spec-only", action="store_true", help="print the specification, no more")
     p.add_argument(
         "--plan-only",
@@ -194,8 +223,9 @@ def parser() -> ResultParser:
         "--allow-generators",
         default="",
         metavar="IDS",
-        help="approve these commands that rewrite whole folders of the project: ids of the plan "
-        "with commas, or all (default: none; --allow-setup does not approve them)",
+        help="approve these commands that rewrite whole folders or files of the project: ids of the plan "
+        "with commas, or all, only of a plan from --spec (default: none; --allow-setup does not "
+        "approve them)",
     )
     p.add_argument(
         "--allow",
@@ -230,20 +260,89 @@ def parser() -> ResultParser:
     return p
 
 
-def _still_said(words: Sequence[Patch], same_folder: bool) -> list[Patch]:
-    """The words that still hold. That of a patch with ``installs_app`` was given for an app
-    in one folder: in another it has another name."""
-    return [w for w in words if same_folder or not w.installs_app]
+_FIXED = "the id and the folder of the module cannot change with --resume"
 
 
-def _again(args: argparse.Namespace, branch: str) -> str:
-    """The command that goes on. The rules of ``--allow`` are kept nowhere, so they are in it;
-    one that looks like it holds a secret is left for the person to add."""
-    said = [f" --allow {shlex.quote(r)}" for r in args.allow if redact(r) == r]
-    lost = "" if len(said) == len(args.allow) else "  # and the --allow with a secret in it"
+def _again(
+    args: argparse.Namespace, branch: str, patches: Sequence[str] = (), *, edited: bool = False
+) -> str:
+    """The command that goes on, with what this one was given and what is kept nowhere. The
+    person's word on patches, generators and setup commands is kept, each for the very same one,
+    so no flag repeats it: it would count for what the id names by then. An ``--allow`` that
+    looks like it holds a secret is left for the person to add. ``patches``: the ids of what
+    llm-gate itself has just proposed. ``edited``: the specification was, in the conversation, so
+    the one on the branch counts and not the file."""
+    file = args.spec and not edited
+    said = [f" --spec {shlex.quote(str(args.spec.resolve()))}"] if file else []
+    for flag, value in (
+        ("--allow-patches", ",".join(patches)),
+        ("--repair-tests", args.repair_tests),
+        ("--model", args.model),
+        ("--deep-model", args.deep_model),
+    ):
+        if value or (flag == "--deep-model" and value is not None):
+            said.append(f" {flag} {shlex.quote(value)}")
+    for flag in ("local_only", "apply"):
+        said += [f" --{flag.replace('_', '-')}"] if getattr(args, flag) else []
+    said += [f" --allow {shlex.quote(r)}" for r in args.allow if redact(r) == r]
+    notes = (
+        [] if all(redact(r) == r for r in args.allow) else ["and the --allow with a secret in it"]
+    )
+    if args.spec and edited:
+        notes.append("without --spec: you edited the specification, and the branch has the edit")
+    lost = f"  # {'; '.join(notes)}" if notes else ""
     head = f"llm-gate add {shlex.quote(str(args.dir))} --resume --branch {shlex.quote(branch)}"
     level = f" --commands {args.commands}" if args.commands else ""
     return head + level + "".join(said) + lost
+
+
+def _on(row: Mapping[str, Any]) -> str:
+    return f" on {row['when']}" if row["when"] else ""
+
+
+def damaged(at: Path, why: str) -> Usage:
+    return Usage(
+        f"the state of this run is damaged: {why} ({at}). What you said yes or no to is not known "
+        "any more; start again without --resume, on another --branch or after deleting this one"
+    )
+
+
+def load_state(at: Path) -> dict[str, Any]:
+    """The state of the run. What does not look like one counts for nothing: a word that
+    is lost is no word that nobody said."""
+    try:
+        state = json.loads(at.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise damaged(at, str(exc)) from exc
+    if not isinstance(state, dict) or not isinstance(state.get("base"), str):
+        raise damaged(at, "it names no commit")
+    for key in ("patches", "generators"):
+        rows = state.get(key, [])
+        if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+            raise damaged(at, f"{key} is no list of entries")
+    for key in ("read", "cannot_run"):
+        if not isinstance(state.get(key) or {}, dict):
+            raise damaged(at, f"{key} is no mapping")
+    setup = state.get("setup")
+    pairs = setup is None or (
+        isinstance(setup, list)
+        and all(isinstance(x, list) and [type(y) for y in x] == [str, str] for x in setup)
+    )
+    if not pairs:
+        raise damaged(at, "setup is no list of folders and commands")
+    if "words" in state and (why := rows_problem(state["words"])):
+        raise damaged(at, why)
+    if "words" not in state and "cannot_run" in state:
+        raise damaged(at, "the words are gone")
+    return state
+
+
+def known(given: Sequence[str], ids: Sequence[str], flag: str, what: str) -> None:
+    if unknown := [x for x in given if x != "all" and x not in ids]:
+        raise Usage(
+            f"{flag}: the plan has no {what} {', '.join(unknown)} "
+            f"(it has: {', '.join(ids) or 'none'})"
+        )
 
 
 def _indented(text: str) -> str:
@@ -275,12 +374,30 @@ class AddCommand(NewCommand):
             parse_rule(rule)
         self.given = self.ids("--allow-patches", a.allow_patches)
         self.given_generators = self.ids("--allow-generators", a.allow_generators)
+        #: What the person has said. An option counts for the first questions only, so it never
+        #: stands against one of these.
+        self.words = Words()
+        #: Approved generators that cannot run here, by their mark, and why. The yes stays.
+        self.cannot_run: dict[str, str] = {}
+        #: Id and folder of the module, in a run that goes on.
+        self.fixed: tuple[str, str] | None = None
+        self.base = "HEAD"  # the commit that the run begins with
+        self.taken = ""  # the mark of the specification as FILE has it
+        self.edited = False  # the run goes on with another one than FILE has
 
     def ids(self, flag: str, text: str) -> list[str]:
         out = [x.strip() for x in text.split(",") if x.strip()]
-        if self.args.spec is None and any(x != "all" for x in out):
+        if self.args.resume and "all" in out:
+            raise Usage(f"{flag} all: with --resume, name the ids")
+        if flag == "--allow-generators" and self.args.spec is None and "all" in out:
             raise Usage(
-                f"{flag} takes ids only with --spec FILE, a plan you have seen "
+                f"{flag} all: a generator that a model drafts in this run must be seen first. Answer "
+                "the questions in a terminal, or write the plan with --spec-only and name the ids with "
+                "--spec FILE"
+            )
+        if self.args.spec is None and not self.args.resume and any(x != "all" for x in out):
+            raise Usage(
+                f"{flag} takes ids only with --spec FILE or --resume, a plan you have seen "
                 "(--spec-only prints one): without it the model numbers the changes in this very "
                 f"run. `{flag} all` approves whatever it plans"
             )
@@ -409,16 +526,81 @@ class AddCommand(NewCommand):
             out.append(f"module.path: {spec.path} is there already (git ignores what is in it)")
         return out + self.owned_problems(spec)
 
+    def not_there(self, spec: ModuleSpec) -> dict[str, list[tuple[str, str]]]:
+        """The generators whose command or check runs no script that the person has: their id, and
+        each such line with the reason."""
+        if not spec.generators:
+            return {}
+        tracked, places = owned.Tracked(self.root, self.base), agents_write(spec, set(self.names))
+        out: dict[str, list[tuple[str, str]]] = {}
+        for g in spec.generators:
+            for step in g.steps():
+                if why := owned.agents_code(step, places) or tracked.missing(step):
+                    out.setdefault(g.id, []).append((step.command, why))
+        return out
+
+    def draft_gaps(self, spec: ProjectSpec) -> list[str]:
+        """The problems of a model's draft, but for such generators."""
+        assert isinstance(spec, ModuleSpec)
+        bad = self.not_there(spec)
+        return self.problems(
+            replace(spec, generators=[g for g in spec.generators if g.id not in bad])
+        )
+
+    def draft_objections(self, spec: ProjectSpec) -> list[str]:
+        """What a model is told once of those."""
+        assert isinstance(spec, ModuleSpec)
+        return [
+            f"generators {gid}: its command {why}. When the project has no such script, leave the "
+            'generator out, and write under "assumptions": the person has to commit a script with '
+            f"this line and add it as a generator: {line}"
+            for gid, rows in self.not_there(spec).items()
+            for line, why in rows
+        ]
+
+    def without_drafted(self, spec: ModuleSpec) -> ModuleSpec:
+        """A model may only propose scripts that are there. The person is told of the rest."""
+        bad = self.not_there(spec)
+        for g in (g for g in spec.generators if g.id in bad):
+            lines = "; ".join(line for line, _ in bad[g.id])
+            note = (
+                f"the draft had a generator {g.id} that runs no script of yours; it was left out. "
+                f"If you want it to write {g.folders}, commit a script with this line and add it as a "
+                f"generator: {lines}"
+            )
+            self.notes.append(note)
+            self.term.say(f"  note: {note}")
+        return replace(spec, generators=[g for g in spec.generators if g.id not in bad])
+
     def owned_problems(self, spec: ModuleSpec) -> list[str]:
-        """Owned folders that cannot be, by what is there now."""
+        """Owned folders that cannot be, by what is there now, and commands that the commit which
+        the run begins with has not."""
         if not spec.generators:
             return []
         rules = Policy.load(self.root, self.settings.permissions, user_permissions_file())
-        return [
+        tracked = owned.Tracked(self.root, self.base)
+        folders = [
+            f"generators {g.id}: its command {why}"
+            for g in spec.generators
+            for step in g.steps()
+            if (why := tracked.missing(step))
+        ]
+        folders += [
             f"generators {g.id}: {o} {why}"
             for g in spec.generators
             for o in g.owns
             if not owned.name_problem(o) and (why := owned.place_problem(self.root, o, rules))
+        ]
+        single = [f for g in spec.generators for f in g.owns_files]
+        folders += [
+            f"generators: {f} is kept from every change by .llm-gate/protected.yaml"
+            for f in kept_files(self.root, self.root, self.base, single)
+        ]
+        return folders + [
+            f"generators {g.id}: {f} {why}"
+            for g in spec.generators
+            for f in g.owns_files
+            if not owned.file_name_problem(f) and (why := owned.file_problem(self.root, f, rules))
         ]
 
     def lacking(self, spec: ProjectSpec) -> list[str]:
@@ -431,6 +613,7 @@ class AddCommand(NewCommand):
                 spec = self.read_spec(a.spec.read_text(encoding="utf-8"))
             except OSError as exc:
                 raise Usage(str(exc)) from exc
+            self.taken = spec_mark(spec)
             if gaps := self.problems(spec):
                 raise Usage("the specification cannot be used: " + "; ".join(gaps))
             return spec
@@ -457,7 +640,9 @@ class AddCommand(NewCommand):
             start=START,
             more_text=f"{found}\n{rec.for_model(own)}\n",
             parse=partial(parse_module, m=self.map),
-            gaps=self.problems,
+            gaps=self.draft_gaps,
+            objections=self.draft_objections,
+            max_objections=1,
             root=self.root,
             settled=self.map.answers(),
             catalog=self.catalog,
@@ -467,7 +652,7 @@ class AddCommand(NewCommand):
         )
         got = self.interview.run(text)
         assert isinstance(got, ModuleSpec)
-        spec = self.honest(got)
+        spec = self.without_drafted(self.honest(got))
         if gaps := self.problems(spec):
             raise InterviewError("the specification cannot be used: " + "; ".join(gaps))
         return spec
@@ -524,7 +709,7 @@ class AddCommand(NewCommand):
             "patches": [
                 {"id": p.id, "service": p.service, "files": p.files, "change": p.change}
                 | {"reason": p.reason, "without": p.without, "installs_app": p.installs_app}
-                | {"status": "approved" if p.approved else "refused"}
+                | {"status": p.status}
                 for p in spec.patches
             ],
             "generators": [self.generator_row(g) for g in spec.generators],
@@ -533,22 +718,48 @@ class AddCommand(NewCommand):
             "toolchain": self.lacking(spec),
             "recipes": [r.row() for r in self.module_recipes(spec)],
             "recipes_given": self.recipes_given(),
-            "notices": [*self.notes, *self.setup_notes(spec.setup)],
+            "notices": [*self.notes, *self.setup_notes(spec.setup), *self.likely(spec)],
             "plan": spec.as_dict(),
             "map": self.map.as_dict(),
         }
 
+    def likely(self, spec: ModuleSpec) -> list[str]:
+        """What a generator that writes in another service will leave to do there."""
+        opened = [f for p in spec.patches for f in p.files]
+        out = []
+        for sid, by in written_services(self.map, spec.generators, spec.id).items():
+            s = self.map.service(sid)
+            if s and any(owned.within(f, s.path) and owned.looks_like_test(f) for f in opened):
+                continue
+            wrote = ", ".join(dict.fromkeys(o for x in by.values() for o in x))
+            out.append(
+                f"{', '.join(by)} rewrites {wrote} of the service {sid}. Tests and fixtures there "
+                "may have to follow, and the builders may not change them: expect a follow-up "
+                "command at the end, or offer those files as a change under `patches` now"
+            )
+        return out
+
     def generator_row(self, g: owned.TreeGenerator) -> dict[str, Any]:
         said = "; ".join(self.warnings(g))
-        found = {"warning": said, "problems": self.setup_problems(g.steps())}
+        found = {"warning": said, "problems": self.cannot(g)}
         return {**g.row(), "status": g.status, **found}
 
+    def cannot(self, g: owned.TreeGenerator) -> list[str]:
+        """Why its lines would not run here. The script is named from the root of the project,
+        and the rest is read from the folder it runs in."""
+        out, root = self.setup_problems(g.steps()), self.root.resolve()
+        if g.cwd != ".":
+            steps = [replace(s, command=starts.read(s.command).line(root)) for s in g.steps()]
+            out += [x.replace(f"{root}/", "") for x in self.setup_problems(steps)]
+        return list(dict.fromkeys(out))
+
     def warnings(self, g: owned.TreeGenerator) -> list[str]:
-        both = (
-            owned.warning(owned.unmarked(self.root, g.owns)),
+        said = (
+            owned.warning(owned.unmarked(self.root, g.everything)),
             owned.tests_in(self.root, g.owns),
+            owned.steering(g.owns_files),
         )
-        return [x for x in both if x]
+        return [x for x in said if x]
 
     def proposals(self, spec: ModuleSpec) -> list[dict[str, Any]]:
         """The generators that recipes propose. None of them runs unless it is in the
@@ -556,12 +767,13 @@ class AddCommand(NewCommand):
         that is the same; ``similar_to``: those that may be it in other words."""
 
         def key(g: owned.TreeGenerator) -> tuple[str, str, frozenset[str]]:
-            return g.command, g.cwd, frozenset(g.owns)
+            return g.command, g.cwd, frozenset(g.everything)
 
         planned = {key(g): g.id for g in spec.generators}
         return [
             {"recipe": r.name, "source": r.source, "untrusted": r.untrusted, **g.row()}
             | {"planned_as": (same := planned.get(key(g), ""))}
+            | {"advice": "" if g.is_script else owned.advice(g.command)}
             | {
                 "similar_to": [
                     x.id for x in spec.generators if x.id != same and owned.similar(x, g)
@@ -620,10 +832,12 @@ class AddCommand(NewCommand):
         if spec.patches:
             say(f"It needs {len(spec.patches)} change(s) to what exists; you decide on each one.")
         if spec.generators:
-            say(f"{len(spec.generators)} command(s) would own folders; you decide on each one.")
+            say(
+                f"{len(spec.generators)} command(s) would own folders or files; you decide on each one."
+            )
         for x in plan["toolchain"]:
             say(f"  ! {x}")
-        for x in self.setup_notes(spec.setup):
+        for x in [*self.setup_notes(spec.setup), *self.likely(spec)]:
             say(f"  note: {x}")
         cls, why = classify_project(self.root, self.cascade_cfg)
         say(f"Privacy: {cls} ({why})")
@@ -651,62 +865,108 @@ class AddCommand(NewCommand):
                 self.interview.draft = {k: v for k, v in spec.as_dict().items() if k != "version"}
                 more = self.interview.more(text)
                 assert isinstance(more, ModuleSpec)
-                spec = self.honest(more)
+                spec = self.without_drafted(self.honest(more))
             else:
                 self.term.say(f"Answer with one of: {HELP}.")
                 show = False
 
     def read_edited(self, text: str) -> ProjectSpec:
         spec = self.read_spec(text)
+        if self.fixed and (spec.id, spec.path) != self.fixed:
+            raise SpecError(_FIXED)
         if gaps := self.problems(spec):
             raise SpecError("; ".join(gaps))
         return spec
 
     def edit_setup(self, spec: ProjectSpec) -> ProjectSpec:
         """A file that was edited approves nothing: each patch and each generator that is not
-        the very one the person said yes to is put to them again."""
+        the very one the person has decided on is put to them."""
         assert isinstance(spec, ModuleSpec)
         new = self.edit(spec)
         assert isinstance(new, ModuleSpec)
         if new is spec:
             return spec
-        # A generator may write in the module's folder as well: another one, another question.
-        kept = [g for g in spec.generators if g.approved and new.path == spec.path]
-        return self.decide_generators(
-            self.decide_patches(
-                new, _still_said([p for p in spec.patches if p.approved], spec.path == new.path)
-            ),
-            kept,
-        )
+        if new.path != spec.path:
+            # A generator may write in the module's folder as well: another one, another question.
+            self.words.forget(lambda r: r["kind"] == GENERATOR or r["entry"].get("installs_app"))
+        return self.decide_generators(self.decide_patches(new))
 
-    def decide_patches(self, spec: ModuleSpec, before: Sequence[Patch] = ()) -> ModuleSpec:
-        """The person's word on each change to an existing service; nobody else has one.
-        ``before``: those that have one already. It holds for the very same patch only."""
-        given = self.given
-        ids = [p.id for p in spec.patches]
-        if unknown := [x for x in given if x != "all" and x not in ids]:
-            raise Usage(
-                f"--allow-patches: the plan has no patch {', '.join(unknown)} "
-                f"(it has: {', '.join(ids) or 'none'})"
-            )
+    def decide_patches(self, spec: ModuleSpec) -> ModuleSpec:
+        """The person's word on each change to an existing service; nobody else has one."""
+        given, self.given = self.given, []  # for the first questions only
+        known(given, [p.id for p in spec.patches], "--allow-patches", "patch")
         out = []
         for p in spec.patches:
-            old = next((b for b in before if replace(b, approved=p.approved) == p), None)
-            yes = "all" in given or p.id in given or bool(old and old.approved)
+            word, ask, note = self.word(PATCH, p, "--allow-patches", given)
             # What a model wrote stays behind the margin: it cannot look like our own lines.
             who = one_line(p.service, 60) or "the project"
-            self.term.say(f"\nChange {p.id} to {who}: {_indented(p.change)}")
-            self.term.say(f"  files: {one_line(', '.join(p.files), 2000)}")
+            self.term.say(note)
+            self.term.say(f"Change {p.id} to {who}: {_indented(p.change)}")
+            self.term.say("  files:")
+            for f in p.files:
+                self.term.say(f"    {f}")
+                for line in owned.escaped("a file", f):
+                    self.term.say(line)
             self.term.say(f"  why: {_indented(p.reason)}")
             self.term.say(f"  without it: {_indented(p.without) or 'not said'}")
             if p.installs_app:
                 self.term.say(f"  {self.installs(spec, p)}")
-            if not yes and old is None and self.interactive:
-                word = self.term.choose("  May it be made? [yes | no] > ").lower()
-                yes = word in ("y", "yes")
-            self.term.say(f"  {'approved' if yes else 'refused'}")
-            out.append(replace(p, approved=yes))
+            if ask:
+                word = self.term.choose("  May it be made? [yes | no] > ").lower() in ("y", "yes")
+            p = replace(p, approved=word)
+            self.words.add(PATCH, p, word)
+            self.term.say(f"  {p.status}")
+            out.append(p)
         return replace(spec, patches=out)
+
+    def word(
+        self, kind: str, entry: Any, flag: str, given: Sequence[str]
+    ) -> tuple[bool | None, bool, str]:
+        """What holds for a patch or a generator, whether the person has to be asked, and what they
+        should know then. With --resume (the table in docs/NEW-PROJECT.md §9): a yes and a no
+        hold for the very entry they were said to. An id on the command line is a yes only where
+        nobody has said a word. With nobody to ask, what needs a word stops the run."""
+        had, named = self.words.same(kind, entry), entry.id in given
+        said = had["approved"] if had else None
+        other = None if had else self.words.last(kind, entry)
+        what, now = f"{kind} {entry.id}", json.dumps(row_of(entry))
+        if not self.fixed:
+            if said is None and (named or "all" in given):
+                return True, False, ""
+            note = f"\nThe {what} was changed since you were asked." if other else ""
+            return said, said is None and self.interactive, note
+        if other:
+            word = {True: "yes", False: "no", None: "nothing"}[other["approved"]]
+            note = (
+                f"The {what} was changed since you were asked (you said {word}{_on(other)}). "
+                + self.compared(other["entry"], row_of(entry))
+            )
+            if not self.interactive:
+                raise Usage(
+                    f"{note} It needs your approval, and {flag} gives none to what was changed. "
+                    f"{_ANSWER}, or put the old one back"
+                )
+            return None, True, f"\n{note}"
+        if had and said is False:
+            if not named:
+                return False, False, f"\nYou said no to this{_on(had)}."
+            note = f"You said no to the {what}{_on(had)}"
+            if not self.interactive:
+                raise Usage(
+                    f"{note}, and {flag} does not take that back: {now}. {_ANSWER}, or leave the "
+                    "option out to go on without it"
+                )
+            return None, True, f"\n{note}."
+        if said or named:
+            return True, False, ""
+        if self.interactive:
+            return None, True, ""
+        if had and kind == PATCH:  # the last run went on without it, too
+            return None, False, ""
+        raise Usage(
+            f"the {what} {'needs' if had else 'is new and needs'} your approval: {now}. Read it; "
+            f"then name it ({flag} {entry.id}). Or: {_ANSWER}"
+        )
 
     def installs(self, spec: ModuleSpec, p: Patch) -> str:
         """What llm-gate itself will do when this patch is approved."""
@@ -724,52 +984,52 @@ class AddCommand(NewCommand):
             f'llm-gate itself adds "{app}" to INSTALLED_APPS in {name} before the tests are written'
         )
 
-    def decide_generators(
-        self, spec: ModuleSpec, before: Sequence[owned.TreeGenerator] = ()
-    ) -> ModuleSpec:
+    def decide_generators(self, spec: ModuleSpec) -> ModuleSpec:
         """The person's word on each command that owns folders, apart from the setup commands
-        and the patches. ``before``: those that have one already."""
-        given = self.given_generators
-        ids = [g.id for g in spec.generators]
-        if unknown := [x for x in given if x != "all" and x not in ids]:
-            raise Usage(
-                f"--allow-generators: the plan has no generator {', '.join(unknown)} "
-                f"(it has: {', '.join(ids) or 'none'})"
-            )
+        and the patches."""
+        given, self.given_generators = self.given_generators, []  # for the first questions only
+        known(given, [g.id for g in spec.generators], "--allow-generators", "generator")
         say, sandbox = self.term.say, self.cfg.setup.sandbox
         patches = [p.id for p in spec.patches if p.approved]
+        places = agents_write(spec, set(self.names))
         out = []
         for g in spec.generators:
-            flag = "all" in given or g.id in given
-            old = next((b for b in before if b.approved is not None and b.same(g)), None)
-            word = True if flag else old.approved if old else None
-            say("")
-            for line in owned.shown(g, spec.path, sandbox=sandbox, patches=patches):
+            word, ask, note = self.word(GENERATOR, g, "--allow-generators", given)
+            say(note)
+            for line in owned.shown(g, spec.path, sandbox=sandbox, patches=patches, places=places):
                 say(line)
             for line in self.origin(spec, g):
                 say(f"  {line}")
             for warning in self.warnings(g):
                 say(f"  ! {warning}")
-            problems = self.setup_problems(g.steps())
+            problems = self.cannot(g)
             for p in problems:
                 say(f"  ! {p}")
-            if problems and word and not self.args.plan_only:
+            left_out = bool(problems) and g.mark() in self.cannot_run  # as the person was told
+            if problems and word and not (left_out or self.args.plan_only):
                 raise Usage(f"the generator {g.id} cannot run: " + "; ".join(problems))
-            if word is None and self.interactive:
+            if ask:
                 answer = self.term.choose("  May it run and own them? [yes | no = without it] > ")
                 word = answer.lower() in ("y", "yes")
-                if word and problems and not self.args.plan_only:
-                    say("  it cannot run, so it is left out")
-                    word = False
+                left_out = word and bool(problems) and not self.args.plan_only
+            self.words.add(GENERATOR, g, word)
             g = replace(g, approved=word)
             say(f"  {g.status}" + ("" if word is not None else " (see --allow-generators)"))
+            self.cannot_run.pop(g.mark(), None)
+            if left_out:
+                say("  it cannot run, so it is left out")
+                self.cannot_run[g.mark()] = "; ".join(problems)
+                g = replace(g, approved=False)
+            if self.where:
+                save_state(self.where, {"cannot_run": self.cannot_run})
             out.append(g)
         for x in self.proposals(spec):
             if not (x["planned_as"] or x["similar_to"]):
                 say(
                     f"\nThe recipe {x['recipe']} ({x['source']}) proposes a generator that is not in "
                     f"this plan and does not run: [{x['cwd']}] {x['command']} (it would own "
-                    f"{', '.join(x['owns'])})"
+                    f"{', '.join([*x['owns'], *x.get('owns_files', [])])})"
+                    + (f". {x['advice']}" if x["advice"] else "")
                 )
         return replace(spec, generators=out)
 
@@ -785,7 +1045,8 @@ class AddCommand(NewCommand):
         where = branch_worktree(self.root, branch)
         if where is None:
             raise Usage(f"no run on the branch {branch!r} is kept")
-        state = json.loads(state_file(where).with_name("add.json").read_text(encoding="utf-8"))
+        state = load_state(state_file(where).with_name("add.json"))
+        self.base = str(state["base"])
         self.map = inspect_project(self.root)
         self.catalog = rec.load(self.root)
         self.names = [n for n in git(self.root, "ls-files", "-z").stdout.split("\0") if n]
@@ -793,47 +1054,151 @@ class AddCommand(NewCommand):
         own = [n for n in new if n.startswith(".llm-gate/modules/") and ".map." not in n]
         if len(own) != 1:
             raise Usage(f"the specification of {branch!r} is not on the branch")
-        text = (where / own[0]).read_text(encoding="utf-8")
+        try:
+            text = plainfile.read_text(where, own[0])
+        except OSError as exc:
+            raise Usage(f"the specification of {branch!r} cannot be read: {exc}") from exc
         spec = parse_module(plainyaml.load(text), self.map)
+        was = spec_mark(spec)
+        last = parse_module(plainyaml.load(git(where, "show", f"HEAD:{own[0]}").stdout), self.map)
+        # An older llm-gate kept no marks. HEAD may have an edit that somebody committed.
+        first = self.begun_with(where, str(state["base"]), own[0]) or last
+        self.fixed = (first.id, state.get("path") or first.path)
+        if (spec.id, spec.path) != self.fixed:
+            raise Usage(_FIXED)
+        if self.args.spec:
+            spec = self.given_again(spec, state.get("taken") or spec_mark(last), where / own[0])
         self.given_before = [r for r in state.get("recipes_given") or [] if isinstance(r, dict)]
         done = stages_done(where, str(state["base"]))
         # Whole patches: the same id may be another change by now.
         rows = [r for r in state.get("patches") or [] if isinstance(r, dict)]
         words = [Patch(**r) for r in rows]
-        if gaps := django_problems(spec, self.names):  # it may have been edited
+        gaps = [  # it may have been edited
+            *django_problems(spec, self.names),
+            *kept_problems(spec, self.names, resumed=True),
+            *self.owned_problems(spec),
+        ]
+        if gaps:
             raise Usage("the specification cannot be used: " + "; ".join(gaps))
-        if spec.patches:
-            spec = self.decide_patches(spec, _still_said(words, state.get("path") == spec.path))
-        yes = [replace(p, approved=True) for p in spec.patches if p.approved]
+        self.still_asked(spec, done, state.get("read") or {}, marks(first))
+        now = [replace(p, approved=True) for p in spec.patches]
         # The judge makes one line of a patch already (AddGenerator.install_app).
         made = (state.get("registered") or {}).get("patch") if "judge" in done else None
         gone = [
-            w.id for w in words if w.approved and w not in yes and ("build" in done or made == w.id)
+            w.id for w in words if w.approved and w not in now and ("build" in done or made == w.id)
         ]
         if gone:
             raise Usage(
                 f"the approved patch {', '.join(gone)} was changed or taken away after the stage "
                 "that made it: put it back in the specification, or start again without --resume"
             )
-        if spec.generators:
-            if gaps := [*generator_problems(spec, self.names), *self.owned_problems(spec)]:
-                raise Usage("the specification cannot be used: " + "; ".join(gaps))
-            rows = (state.get("generators") or []) if state.get("path") == spec.path else []
-            said = {r["id"]: r.get("approved") for r in rows}
-            before = [replace(g, approved=said[g.id]) for g in owned.parse(rows)]
-            spec = self.decide_generators(spec, before)
+        self.where = where
+        kept_in = state_file(where).with_name("add.json")
+        self.whole = f"{self.args.spec or where / own[0]} and, as it was, {kept_in}"
+        self.whole_state(state, [words, owned.parse(state.get("generators") or [])], first)
+        self.words = self.kept_words(state, words, lambda rows: save_state(where, {"words": rows}))
+        self.cannot_run = dict(state.get("cannot_run") or {})
+        spec = self.decide_patches(spec)
+        if spec.generators or self.given_generators:
+            spec = self.decide_generators(spec)
         approved = read_state(where)["approved"]
         if "setup" not in done:
-            got, approved = self.approve(spec, approved)
+            had = state.get("setup")
+            if had is None:  # of an older llm-gate
+                had = [[s.cwd, s.command] for s in first.setup]
+            lines = [setup_line(cwd, command) for cwd, command in had]
+            got, approved = self.approve_again(spec, approved, lines)
             assert isinstance(got, ModuleSpec)
-            if (got.id, got.path) != (spec.id, spec.path):
-                raise Usage("the id and the folder of the module cannot change with --resume")
+            if (got.id, got.path) != self.fixed:
+                raise Usage(_FIXED)
             spec = got
+            # An edit in the conversation, too, may not change what is made already.
+            self.still_asked(spec, done, state.get("read") or {}, marks(first))
+        if spec_mark(spec) != was:  # the run commits it, as an edit of the person
+            (where / own[0]).write_text(spec.to_yaml(), encoding="utf-8")
         return self.build(spec, approved, branch, resume=True)
+
+    def whole_state(
+        self, state: Mapping[str, Any], stored: Sequence[Sequence[Any]], first: ModuleSpec
+    ) -> None:
+        """Every patch and generator that this run had was shown, so there is a word on it."""
+        if "words" not in state or self.where is None:
+            return
+        words = Words(list(state["words"]))
+        began: list[Any] = [*first.patches, *first.generators]
+        for e in (*(x for rows in stored for x in rows), *began):
+            kind = PATCH if isinstance(e, Patch) else GENERATOR
+            if not words.knows(kind, e):
+                at = state_file(self.where).with_name("add.json")
+                raise damaged(at, f"it has no word on the {kind} {e.id}")
+
+    def kept_words(
+        self, state: Mapping[str, Any], patches: list[Patch], keep: Callable[[Any], None]
+    ) -> Words:
+        """Those of the runs before. An older llm-gate kept only the last word on each entry, and
+        wrote a no also where nobody was asked: it is read as one."""
+        if "words" in state:
+            return Words(list(state["words"]), keep)
+        out = Words()
+        for p in patches:
+            out.add(PATCH, p, bool(p.approved), "")
+        rows = state.get("generators") or []
+        said = {r["id"]: r.get("approved") for r in rows}
+        for g in owned.parse(rows):
+            out.add(GENERATOR, g, said[g.id], "")
+        out.keep = keep
+        return out
+
+    def begun_with(self, where: Path, base: str, name: str) -> ModuleSpec | None:
+        """The specification ``name`` in the commit of the first stage."""
+        fmt = f"--format=%H %(trailers:key={_TRAILER},valueonly,separator=%x2C)"
+        for line in git(where, "log", "--reverse", fmt, f"{base}..HEAD").stdout.splitlines():
+            commit, _, stage = line.partition(" ")
+            if stage.strip() == "init":
+                text = git(where, "show", f"{commit}:{name}").stdout
+                return parse_module(plainyaml.load(text), self.map)
+        return None
+
+    def still_asked(
+        self, spec: ModuleSpec, done: list[str], read: Mapping[str, Any], last: dict[str, str]
+    ) -> None:
+        """A stage that has ended is not run again, so what it was made of must be what the
+        specification says now. ``read``: the marks of each such stage; ``last``: those of the
+        specification that the run began with, for a stage of an older llm-gate."""
+        now = marks(spec)
+        for stage in done:
+            then = read.get(stage) or last
+            if other := [k for k in READS[stage] if then.get(k) != now[k]]:
+                raise Usage(
+                    f"{', '.join(other)} in the specification changed after the stage {stage} had "
+                    "used it, and --resume does not run that stage again: the result would be judged "
+                    "by the old words. Put it back, or start the module again without --resume, on "
+                    "another --branch or after deleting this one"
+                )
+
+    def given_again(self, kept: ModuleSpec, taken: str, at: Path) -> ModuleSpec:
+        """``--spec FILE`` with ``--resume``: the file takes the place of the kept one, but not of
+        an edit on the branch. ``taken``: the mark of what the person gave as a file last."""
+        file = self.args.spec
+        try:
+            new = self.read_spec(file.read_text(encoding="utf-8"))
+        except OSError as exc:
+            raise Usage(str(exc)) from exc
+        self.taken = spec_mark(new)
+        if (new.id, new.path) != (kept.id, kept.path):
+            raise Usage(_FIXED)
+        if spec_mark(kept) not in (spec_mark(new), taken):
+            raise Usage(
+                f"two specifications differ: {at}, which was edited on the branch, and {file}. To "
+                f"keep the one on the branch, go on without --spec; or copy it over {file}, make "
+                "your change there, and go on with --spec"
+            )
+        return new
 
     def build(
         self, spec: ModuleSpec, approved: list[str], branch: str, *, resume: bool = False
     ) -> GenerateResult:
+        self.edited = bool(self.args.spec) and spec_mark(spec) != self.taken
         self.running = AddGenerator(
             self.root,
             spec,
@@ -851,7 +1216,11 @@ class AddCommand(NewCommand):
             map=self.map,
             recipes_given=self.recipes_given(),
             allow=tuple(self.args.allow),
+            again=partial(_again, self.args, branch, edited=self.edited),
+            taken=self.taken,
+            spec_at=str(self.args.spec.resolve()) if self.args.spec and not self.edited else "",
             resume=resume,
+            cannot_run=self.cannot_run,
             **(self.generator or {}),
         )
         res = self.running.run()
@@ -877,13 +1246,14 @@ def summary(r: dict[str, Any], say: Callable[[str], None]) -> None:
         stages = ", ".join(s["name"] for s in r["stages"] if s["status"] == "unreviewed")
         say(f"  All checks pass; nobody reviewed the work of the stages {stages}.")
     for x in r["patches"]:
-        tail = f"; without it: {x['without']}" if x["status"] == "refused" else ""
+        tail = f"; without it: {x['without']}" if x["status"] in ("refused", "not approved") else ""
         say(f"  change {x['id']} to {x['service']}: {x['status']}{tail}")
     for x in r["generators"]:
         say(
             f"  generator {x['id']}: {x['status']}, {len(x['runs'])} run(s), "
             f"{x['files_changed']} file(s) changed"
             + ("" if x["current"] is None else ", current" if x["current"] else ", NOT current")
+            + (f": {x['problem']}" if x["problem"] else "")
         )
     if (kept := r["permissions"]) and kept["written"]:
         say(f"  {kept['file']} now has these rules, for every later run in the project:")
@@ -903,6 +1273,9 @@ def summary(r: dict[str, Any], say: Callable[[str], None]) -> None:
     else:
         say(f"  read it: git -C {at} log -p {b['base'][:10]}..{b['name']}")
         say(f"  take it: git -C {at} merge --ff-only {b['name']}")
+    if not r["error"]:
+        for x in r["follow_ups"]:
+            say(f"  then, for the tests of {x['service']}: {x['command']}")
 
 
 def plan_text(plan: dict[str, Any]) -> str:
@@ -938,7 +1311,9 @@ def main(
     def failed(message: str, reason: str = "usage", **more: Any) -> int:
         return _usage(message, args.output, out, reason, kind="add", more=more)
 
-    headless = args.prompt is not None or args.spec is not None
+    if args.spec is not None and args.prompt is not None:
+        p.error("argument --spec: not allowed with argument -p")
+    headless = args.prompt is not None or (args.spec is not None and not args.resume)
     interactive = not headless and (reader is not input or sys.stdin.isatty())
     if not headless and not args.resume and not interactive:
         return failed("nobody can answer here; use -p TEXT or --spec FILE")
@@ -973,14 +1348,16 @@ def main(
     if isinstance(got, (ModuleSpec, Plan)):
         data = got.as_dict() if isinstance(got, ModuleSpec) else got.data
         if args.output == "json":
-            out.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+            _put(out, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
         else:
-            out.write(got.to_yaml() if isinstance(got, ModuleSpec) else plan_text(data))
+            _put(out, got.to_yaml() if isinstance(got, ModuleSpec) else plan_text(data))
         return 0
     again = got.data["error"] and got.data["branch"]["worktree"]
-    got.data["resume"] = _again(args, got.data["branch"]["name"]) if again else ""
+    got.data["resume"] = (
+        _again(args, got.data["branch"]["name"], edited=command.edited) if again else ""
+    )
     if args.output == "json":
-        out.write(json.dumps(got.data, ensure_ascii=False, indent=2) + "\n")
+        _put(out, json.dumps(got.data, ensure_ascii=False, indent=2) + "\n")
     else:
         summary(got.data, term.say)
     out.flush()

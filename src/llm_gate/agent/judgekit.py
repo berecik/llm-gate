@@ -1052,7 +1052,7 @@ _JS_VITEST = """\
 // Written by llm-gate: the module's own vitest and its own settings, for the tests in this folder.
 import {{ existsSync, realpathSync }} from "node:fs";
 import {{ createRequire }} from "node:module";
-import {{ resolve }} from "node:path";
+import {{ dirname, relative, resolve }} from "node:path";
 import {{ fileURLToPath, pathToFileURL }} from "node:url";
 
 const project = fileURLToPath(new URL("../../", import.meta.url));
@@ -1083,11 +1083,34 @@ const packages = {{
   }},
 }};
 
+// A file of the module that is not there yet fails when a test imports it, not when the file
+// with the tests is read: so an `await import("…")` inside a test fails that test alone.
+const NOT_BUILT = "\\0llm-gate-not-built:";
+const absent = {{
+  name: "llm-gate-not-built",
+  enforce: "pre",
+  async resolveId(source, importer, options) {{
+    const from = importer?.split("?")[0];
+    if (!from?.startsWith(`${{tests}}/`)) return null;
+    const named = source.split("?")[0];
+    const file = /^\\.{{1,2}}\\//.test(named) ? resolve(dirname(from), named) : named;
+    if (!file.startsWith(`${{root}}/`) || /\\/(?:node_modules|acceptance)\\//.test(file.slice(project.length - 1))) return null;
+    const found = await this.resolve(source, importer, {{ ...options, skipSelf: true }});
+    // The colon at the end: no other plugin takes the name for a file of its own kind.
+    return found ?? `${{NOT_BUILT}}${{relative(project, file)}}:`;
+  }},
+  load(id) {{
+    if (!id.startsWith(NOT_BUILT)) return null;
+    const said = `not built yet: ${{id.slice(NOT_BUILT.length, -1)}}`;
+    return `throw new Error(${{JSON.stringify(said)}});\\nexport {{}};\\n`;
+  }},
+}};
+
 const mine = await own();
 export default {{
   ...mine,
   root,
-  plugins: [...(mine.plugins ?? []), packages],
+  plugins: [...(mine.plugins ?? []), absent, packages],
   server: {{ ...mine.server, fs: {{ ...mine.server?.fs, allow: [project] }} }},
   test: {{
     ...mine.test,{page}
@@ -1511,7 +1534,7 @@ def _node(
             f"-p {tests}/tsconfig.json\n"
         )
     static = "A static import of a file that is not there yet stops the whole file: use `await "
-    static += "import(…)` inside the test. "
+    static += "import(…)` inside the test, with the path as plain text, as in the pattern below. "
     packages = "Packages in node_modules cannot be imported from this folder."
     if vitest:
         packages = "Packages that the module has installed can be imported by their names."
@@ -1990,6 +2013,8 @@ _OWN_MISTAKE = re.compile(rf"^E\s+{_MISTAKE}", re.MULTILINE)  # as pytest prints
 _OWN_MISTAKE_BARE = re.compile(rf"^{_MISTAKE}", re.MULTILINE)  # … and unittest
 _UNITTEST = re.compile(r"^Ran \d+ tests? in ", re.MULTILINE)
 _CLASS_FAILS = re.compile(r"^ERROR: setUp(?:Class|Module) \(", re.MULTILINE)
+#: As the settings of vitest say it (:data:`_JS_VITEST`).
+_JS_ABSENT = re.compile(r"^\W*(?:Error: )?not built yet: (\S+)$", re.MULTILINE)
 _ABSENT = re.compile(
     r"No module named '([\w.]+)'|cannot import name '(\w+)' from '([\w.]+)'"
     r"|cannot import name '(\w+)' from partially initialized module '([\w.]+)'"
@@ -2000,7 +2025,10 @@ _NOT_LOADED = re.compile(r"^\W*(\S*accept_\S+\.mjs)(?: \(.*\))?$", re.MULTILINE)
 
 def not_built(output: str, package: str) -> str:
     """The part of the module's own ``package`` that an import did not find; ``""`` = none.
-    Before the build that is how a right test fails; another missing package is not."""
+    Before the build that is how a right test fails; another missing package is not. For
+    vitest: the file of the module."""
+    if m := _JS_ABSENT.search(output):
+        return m[1]
     for m in _ABSENT.finditer(output) if package else ():
         name = m[1] or f"{m[3] or m[5]}.{m[2] or m[4]}"
         if name == package or name.startswith(f"{package}."):

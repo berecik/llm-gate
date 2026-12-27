@@ -10,16 +10,20 @@ A specification approves nothing: ``approved`` of a patch or of a generator
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
-from collections.abc import Iterable, Mapping
+import unicodedata
+from collections.abc import Container, Iterable, Mapping
 from dataclasses import asdict, dataclass, field
-from pathlib import Path, PurePosixPath
+from pathlib import PurePosixPath
 from typing import Any
 
 import yaml
 
 from llm_gate.agent import owned
 from llm_gate.agent.judgekit import django_package, says_django
+from llm_gate.agent.owned import link_in
 from llm_gate.agent.projectmap import ProjectMap, env_key, is_example_env, propose_path
 from llm_gate.agent.projectmap import propose_port as _port_for
 from llm_gate.agent.recipes import KINDS
@@ -39,6 +43,7 @@ from llm_gate.agent.spec import (
     parse_spec,
 )
 from llm_gate.agent.topics import kind_of_piece
+from llm_gate.agent.webtext import visible
 from llm_gate.knowledge.secrets import is_forbidden
 
 MODULES = ".llm-gate/modules"
@@ -78,7 +83,11 @@ class Patch:
     #: Of an app of a Django project: llm-gate itself writes the line in INSTALLED_APPS of
     #: the one file of this patch, before the tests are written (:mod:`.djangoapp`).
     installs_app: bool = False
-    approved: bool = False
+    approved: bool | None = None  # None: nobody was asked
+
+    @property
+    def status(self) -> str:
+        return {True: "approved", False: "refused", None: "not approved"}[self.approved]
 
 
 @dataclass
@@ -168,6 +177,18 @@ def _flag(v: Any, where: str) -> bool:
     return v
 
 
+def _seen(text: str, where: str) -> None:
+    """A person says yes to this text, so all of it can be seen: no control, zero-width or
+    direction character. (A sign that only chooses the look of an emoji may stay.)"""
+    for at, c in enumerate(text):
+        hidden = unicodedata.category(c) in ("Cc", "Cf", "Cs", "Zl", "Zp") or not visible(c)
+        if hidden and c not in "\n\t\ufe0e\ufe0f":
+            raise SpecError(
+                f"{where} has the invisible character U+{ord(c):04X} at position {at + 1} (line "
+                f"{text.count(chr(10), 0, at) + 1}): take it out"
+            )
+
+
 def parse_module(data: Any, m: ProjectMap, *, default_id: str = "") -> ModuleSpec:
     """A specification from YAML or JSON data, completed by what the project says: the
     folder, the port and the contract when they are not given. What is wrong with it in this
@@ -242,8 +263,11 @@ def parse_module(data: Any, m: ProjectMap, *, default_id: str = "") -> ModuleSpe
             said = _as_notes(of, [change, reason, without])
             base.assumptions += [x for x in said if x not in base.assumptions]
             continue
+        for k, shown in (("service", of), ("change", change), ("reason", reason)):
+            _seen(shown, f"patches[{i}].{k}")
+        _seen(without, f"patches[{i}].without")
         files = [
-            _path(f, f"patches[{i}].files", dot=False)
+            owned._plain(_path(f, f"patches[{i}].files", dot=False), f"patches[{i}].files")
             for f in _texts(p.get("files"), f"patches[{i}].files")
         ]
         patches.append(
@@ -333,26 +357,63 @@ def module_problems(spec: ModuleSpec, m: ProjectMap, names: list[str]) -> list[s
         out.append("module.path: acceptance/ is the folder of the tests")
     if spec.port is not None and spec.port in m.ports:
         out.append(f"module.port: {spec.port} is used by {m.ports[spec.port]}")
-    have = set(names)
+    return out + kept_problems(spec, names)
+
+
+def kept_problems(spec: ModuleSpec, names: Iterable[str], *, resumed: bool = False) -> list[str]:
+    """What the contracts, patches and generators of ``spec`` may not say, also in a run that goes
+    on. ``resumed``: a contract of the module may be there by now."""
+    out, have = list[str](), set(names)
     for c in spec.contracts:
-        if c.provider != sid and c.path not in have and not spec.derived:
+        if c.provider != spec.id and c.path not in have and not spec.derived:
             out.append(
                 f"contracts {c.path}: this file of {c.provider} does not exist; name the real one, "
                 'or list the routes you read in its code under "derived"'
             )
-        if c.provider == sid and c.path in have:
+        if c.provider == spec.id and c.path in have and not resumed:
             out.append(f"contracts {c.path}: this file exists already")
     for p in spec.patches:
         if not (p.files and p.change and p.reason):
             out.append(f"patches {p.id}: files, change and reason are needed")
-        for f in p.files:
-            if f == path or f.startswith(f"{path}/"):
-                out.append(f"patches {p.id}: {f} belongs to the new module, that is no patch")
-            elif f.split("/")[0] in ("acceptance", ".llm-gate"):
-                out.append(f"patches {p.id}: {f} is not to be changed by a build")
-            elif is_forbidden(f) and not is_example_env(f):
-                out.append(f"patches {p.id}: {f} is a file for secrets")
-    return out + generator_problems(spec, names)
+        out += [f"patches {p.id}: {f} {w}" for f in p.files if (w := patch_problem(f, spec.path))]
+    return out + generator_problems(spec, have)
+
+
+def patch_problem(name: str, module: str) -> str:
+    """Why no patch may name the file ``name``; ``""`` = one may."""
+    if owned.within(name, module):
+        return "belongs to the new module, that is no patch"
+    if any(owned.within(name, d) for d in ("acceptance", ".llm-gate", ".git")):
+        return "is not to be changed by a build"
+    if is_forbidden(name) and not is_example_env(name):
+        return "is a file for secrets"
+    return ""
+
+
+#: What each stage that ends makes its work of. Patches and generators are looked at one by one.
+_ASKED = ("module", "features", "contracts", "derived", "constraints", "conventions", "env")
+READS: dict[str, tuple[str, ...]] = {
+    "init": ("contracts", "derived"),
+    "setup": ("module", "setup"),
+    **dict.fromkeys(("judge", "build", "accept", "docs"), _ASKED),
+}
+
+
+def marks(spec: ModuleSpec) -> dict[str, str]:
+    """Part of the specification → a mark, another one for each other content."""
+    rows = spec.as_dict()
+    return {
+        k: hashlib.sha256(json.dumps(rows[k], sort_keys=True).encode()).hexdigest()
+        for k in (*_ASKED, "setup")
+    }
+
+
+def spec_mark(spec: ModuleSpec) -> str:
+    """The same for all of it, but for the person's word on its patches and generators."""
+    rows = spec.as_dict()
+    for k in ("patches", "generators"):
+        rows[k] = [{x: v for x, v in r.items() if x != "approved"} for r in rows[k]]
+    return hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()
 
 
 def path_problem(path: str) -> str:
@@ -362,17 +423,6 @@ def path_problem(path: str) -> str:
             return f"is in {part}/: installed packages, or what a build makes"
         if part.startswith("."):
             return f"is in the hidden folder {part}/"
-    return ""
-
-
-def link_in(root: Path, path: str) -> str:
-    """The first part of ``path`` that is a link in ``root``; ``""`` = none. What is written
-    through one may land anywhere."""
-    at = root
-    for part in PurePosixPath(path).parts:
-        at = at / part
-        if at.is_symlink():
-            return at.relative_to(root).as_posix()
     return ""
 
 
@@ -456,25 +506,47 @@ def inside_problems(spec: ModuleSpec, m: ProjectMap, names: Iterable[str]) -> li
     return []
 
 
+def agent_places(spec: ModuleSpec, have: Container[str]) -> dict[str, str]:
+    """What the agents of the run write apart from the files of patches, and how to call it."""
+    tests = f"acceptance/{spec.id}"
+    out = {spec.path: f"is in {spec.path}/, which agents write"}
+    out |= dict.fromkeys(
+        (tests, f"{tests}.mk"), "belongs to the module's tests, which agents write"
+    )
+    for c in spec.contracts:
+        if c.provider == spec.id or (spec.derived and c.path not in have):
+            out[c.path] = "is a contract that an agent writes"
+    return out
+
+
+def agents_write(spec: ModuleSpec, have: Container[str]) -> dict[str, str]:
+    """:func:`agent_places`, and the files of patches."""
+    patched = {f: f"the patch {p.id} changes" for p in spec.patches for f in p.files}
+    return agent_places(spec, have) | patched
+
+
 def generator_problems(spec: ModuleSpec, names: Iterable[str]) -> list[str]:
-    """Folders that a generator of ``spec`` may not own, by their names."""
+    """Folders and files that a generator of ``spec`` may not own, by their names."""
     out, path, have = [], spec.path, set(names)
-    patched = {f: p.id for p in spec.patches for f in p.files}
+    steps = [(x.id, step) for x in spec.generators for step in x.steps()]
+    contracts, places = agent_places(spec, have), agents_write(spec, have)
     for n_th, g in enumerate(spec.generators):
         where = f"generators {g.id}"
         for other in spec.generators[:n_th]:
-            if both := [o for o in g.owns if any(owned.overlap(o, x) for x in other.owns)]:
+            theirs = other.everything
+            if both := [o for o in g.everything if any(owned.overlap(o, x) for x in theirs)]:
                 out.append(f"{where}: {both[0]} belongs to the generator {other.id} already")
-        for f in [e for c in g.steps() for e in owned.entry_points(c.command, c.cwd)]:
-            by = next((i for n, i in patched.items() if owned.within(n, f)), "")
-            in_module = owned.within(f, path)
-            if in_module or by:
-                whose = f"the patch {by} changes" if by else f"is in {path}/, which agents write"
-                out.append(
-                    f"{where}: its command runs {f}, a file that {whose}. A generator must be "
-                    "code that you have already"
-                )
-        if not g.owns:
+        for step in g.steps():
+            if why := owned.agents_code(step, places):
+                out.append(f"{where}: its command {why}")
+        for o in g.everything:
+            for whose_id, step in steps:
+                ran = owned.script_of(step.command)
+                if ran and owned.within(ran, o):
+                    whose = "its own" if whose_id == g.id else f"the generator {whose_id}'s"
+                    out.append(f"{where}: it owns {o}, and {whose} command runs {ran}")
+                    break
+        if not g.everything:
             out.append(f"{where}: owns: at least one folder that the command writes")
         for o in g.owns:
             if why := owned.name_problem(o):
@@ -484,12 +556,20 @@ def generator_problems(spec: ModuleSpec, names: Iterable[str]) -> list[str]:
                     f"{where}: {o} holds the new module, which agents write; name only the "
                     "generated folders"
                 )
+        for f in g.owns_files:
+            if why := owned.file_name_problem(f):
+                out.append(f"{where}: {f} {why}")
+            if owned.within(path, f):
+                out.append(f"{where}: {f} is the folder of the new module")
+            if owned.within(f, f"{path}/README.md"):
+                out.append(f"{where}: {f} is written by an agent")
         for p in spec.patches:
-            if mine := [f for f in p.files if f in g.owns or g.owner_of(f)]:
+            mine = [f for f in p.files if f in g.owns or g.owner_of(f)]
+            mine += [f for f in g.owns_files if any(owned.overlap(f, x) for x in p.files)]
+            if mine:
                 out.append(f"{where}: it owns {mine[0]}, so the patch {p.id} cannot change it")
         for c in spec.contracts:
-            written = c.provider == spec.id or (spec.derived and c.path not in have)
-            if written and g.owner_of(c.path):
+            if c.path in contracts and g.owner_of(c.path):
                 out.append(f"{where}: it owns {c.path}, a contract that an agent writes")
     return out
 
@@ -520,17 +600,23 @@ def contract_text(service: str, routes: list[dict[str, Any]]) -> str:
 __all__ = [
     "CLIENTS",
     "MODULES",
+    "READS",
     "EnvKey",
     "ModuleSpec",
     "Patch",
+    "agents_write",
     "app_of",
     "contract_text",
     "django_problems",
     "generator_problems",
+    "kept_problems",
     "link_in",
     "map_file",
+    "marks",
     "module_problems",
     "parse_module",
+    "patch_problem",
     "path_problem",
     "spec_file",
+    "spec_mark",
 ]

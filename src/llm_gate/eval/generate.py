@@ -35,7 +35,7 @@ from typing import Any
 from llm_gate.agent.generate import LOCKFILES, STAGES, count_tests, highest_level
 from llm_gate.agent.gitrun import run_git
 from llm_gate.agent.settings import Settings, user_permissions_file
-from llm_gate.agent.setup_run import SANDBOX_PATH, SetupConfig, cache_dir, run_setup
+from llm_gate.agent.setup_run import SANDBOX_PATH, SetupConfig, cache_dir, run_setup, step_key
 from llm_gate.eval import blackbox, run, sandbox
 from llm_gate.eval.cases import Case, Start, set_digest
 
@@ -508,7 +508,7 @@ def rebuild(
         case.rebuild,
         root,
         replace(place.o.setup, sandbox=True),
-        approved=[s.command for s in case.rebuild] if place.o.allow_setup else [],
+        approved=[step_key(s) for s in case.rebuild] if place.o.allow_setup else [],
         base=place.o.permissions,
         user_file=user_permissions_file(),
         deadline=time.monotonic() + place.o.setup.timeout_s * max(1, len(case.rebuild)),

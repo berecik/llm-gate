@@ -225,7 +225,7 @@ def test_a_step_is_checked_in_its_own_folder(tmp_path: Path) -> None:
         [step],
         root,
         sr.SetupConfig(sandbox=False),
-        approved=[step.command],
+        approved=[sr.step_key(step)],
         base=BASE,
         user_file=root / "none.yaml",
         deadline=time.monotonic() + 60,

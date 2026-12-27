@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """What a document says is there, held against what is there: make targets, npm scripts,
-files and folders (docs/NEW-PROJECT.md §7). Only what can be looked up; no program is started."""
+files and folders (docs/NEW-PROJECT.md §7); and whether a list is as long as the words before it
+say. Only what can be looked up or counted; no program is started."""
 
 from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
 from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
@@ -36,6 +38,23 @@ _NO_FILE = re.compile(
 _MADE = re.compile(
     r"(?:^|/)(?:\.env[\w.-]*|node_modules|\.?venv|dist|build|coverage|target|__pycache__)(?:/|$)"
 )
+#: Where a sentence ends: not at the dot in a name.
+_END = re.compile(r"[.!?](?=\s|$)|\n[ \t]*\n|\n[ \t]*(?:[-*+]|\d+\.)[ \t]")
+#: A sentence that says itself that what it names is not there, or need not be.
+_ABSENT = re.compile(
+    r"\b(?:ignore[sd]?|not (?:committed|in the repository)|do(?:es)? not exist)\b", re.IGNORECASE
+)
+#: … and one that says so of what stands before these words, not of the tool behind them.
+_MADE_BY = re.compile(r"\b(?:is|are) (?:created|generated) by\b", re.IGNORECASE)
+
+_NUMBERS = ("one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten")
+_COUNTED = re.compile(
+    rf"\b(?:has|have)\s+({'|'.join(_NUMBERS)}|\d{{1,3}})\s+(?:fields|columns|endpoints|tests|targets)\b",
+    re.IGNORECASE,
+)
+_BULLET = re.compile(r"([ \t]*)(?:[-*+]|\d+[.)])[ \t]+(.*)")
+#: Between two names of a list in a sentence.
+_BETWEEN = re.compile(r"\s*(?:,\s*(?:and|or)\b|,|\band\b|\bor\b)\s*")
 
 
 def false_claims(root: Path, name: str) -> list[str]:
@@ -63,10 +82,85 @@ def false_claims(root: Path, name: str) -> list[str]:
                 out += _targets(root, words[1:], folders)
             elif words[:1] in (["npm"], ["pnpm"], ["yarn"]):
                 out += _scripts(root, words, [*folders, *_packages(root, known)])
-    for path in [*spans, *_LINK.findall(prose)]:
+    named = [(m[2].strip(), m) for m in _SPAN.finditer(prose) if not m[1]]
+    named = [(path, m) for path, m in named if not _said_absent(prose, m)]
+    for path in [*(path for path, _ in named), *_LINK.findall(prose)]:
         if said := _path(path, root, home, known):
             out.append(said)
     return list(dict.fromkeys(out))
+
+
+def doubtful_counts(root: Path, name: str) -> list[str]:
+    """Questions for the person about the numbers in the document ``name``. A list may have an
+    item that is none of what was counted, so nobody is sent back for one."""
+    text = plainfile.text(root, name)
+    return [f"{name}: is this number right? {x}" for x in _counts(_FENCE.sub("", text))]
+
+
+def _said_absent(prose: str, m: re.Match[str]) -> bool:
+    """Does the sentence around this name say that it is ignored, absent or made later?"""
+    start = max((e.end() for e in _END.finditer(prose, 0, m.start())), default=0)
+    end = _END.search(prose, m.end())
+    before, after = prose[start : m.start()], prose[m.end() : end.start() if end else len(prose)]
+    # What is in code marks is a name (`ignored/`), no word of the sentence.
+    before, after = (_SPAN.sub(" ", x) for x in (before, after))
+    return bool(_ABSENT.search(before) or _ABSENT.search(after) or _MADE_BY.search(after))
+
+
+def _counts(prose: str) -> list[str]:
+    """Numbers that the list right behind them contradicts. Where it is not plain what the
+    list has, nothing is said."""
+    out = []
+    for m in _COUNTED.finditer(prose):
+        word = m[1].lower()
+        want = _NUMBERS.index(word) + 1 if word in _NUMBERS else int(word)
+        have = _listed(prose[m.end() :])
+        if have and len(have) != want:
+            said = " ".join(m[0].split())
+            out.append(f'"{said}": the list behind it has {len(have)} ({", ".join(have)})')
+    return out
+
+
+def _listed(rest: str) -> list[str]:
+    """The names in the list that ``rest`` begins with; ``[]`` = none, or it cannot be told."""
+    if m := re.match(r"[ \t]*:[ \t]*\n(?:[ \t]*\n)?(?=[ \t]*(?:[-*+]|\d+[.)])[ \t])", rest):
+        return _bullets(rest[m.end() :])
+    if not (m := re.match(r"\s*(?:[:(,]|—|–|-(?=\s))\s*(?=`)", rest)):
+        return []
+    end = _END.search(rest, m.end())
+    text = rest[m.end() : end.start() if end else len(rest)]
+    if "(" in m[0]:
+        text = text.partition(")")[0]
+    text = re.sub(r"\s*\([^()`]*\)", "", text).strip()
+    names, at = [], 0
+    while name := re.compile(r"`[^`\n]+`").match(text, at):
+        names.append(name[0])
+        at = name.end()
+        if at == len(text):
+            return names
+        if not (gap := _BETWEEN.match(text, at)):
+            return []
+        at = gap.end()
+    return []
+
+
+def _bullets(text: str) -> list[str]:
+    out: list[str] = []
+    first = ""
+    for line in text.splitlines():
+        if not (m := _BULLET.match(line)):
+            if line.strip() and not line[0].isspace():
+                break
+            continue
+        first = m[1] if not out else first
+        if len(m[1]) > len(first):
+            continue  # it belongs to the one above
+        name = re.match(r"[*_]*(`[^`]+`)[*_]*(.*)", m[2])
+        # "- `a`, `b`: …" is more than one.
+        if not name or re.match(r"\s*(?:,|/|&|and\b|or\b)\s*[*_]*`", name[2]):
+            return []
+        out.append(name[1])
+    return out
 
 
 def _at(folder: Path, name: str) -> Path:
@@ -138,9 +232,12 @@ def _path(said: str, root: Path, home: Path, known: set[str]) -> str:
     )
     if not sure or any(f"/{plain}/" in f"/{n}/" for n in known):
         return ""
-    if git(root, "check-ignore", "-q", "--no-index", "--", plain, check=False).returncode == 0:
+    here = posixpath.normpath(posixpath.join(home.relative_to(root).as_posix(), said))
+    # `none/` in a .gitignore is for a folder alone, and git cannot see that this is one.
+    names = [f"{n}{end}" for n in (plain, here) if not n.startswith("..") for end in ("", "/")]
+    if git(root, "check-ignore", "--no-index", "--", *names, check=False).returncode == 0:
         return ""
     return f"`{said}`: there is no such file or folder"
 
 
-__all__ = ["false_claims"]
+__all__ = ["doubtful_counts", "false_claims"]

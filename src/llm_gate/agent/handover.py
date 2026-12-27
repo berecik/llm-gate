@@ -9,13 +9,14 @@ import os
 import posixpath
 import re
 import shlex
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from llm_gate.agent import plainfile
 from llm_gate.agent.gitrun import run_git
 from llm_gate.agent.spec import SetupStep
+from llm_gate.agent.webtext import one_line
 from llm_gate.agent.workspace import git
 
 # -- how it is installed ---------------------------------------------------------------------
@@ -150,7 +151,7 @@ def root_readme(
 
 _TOP = 5  # lines at the beginning of a file that are looked at
 _BY_HAND = re.compile(
-    r"\b(?:written|created|made|maintained|edited)\s+(?:(?:entirely|completely|only)\s+)?"
+    r"\b(?:written|created|made)\s+(?:(?:entirely|completely|only)\s+)?"
     r"(?:by\s+hand|manually|by\s+an?\s+(?:human|person))\b",
     re.IGNORECASE,
 )
@@ -158,6 +159,16 @@ _BY_HAND = re.compile(
 _BY_TOOL = re.compile(
     r"\b(?:written|created|scaffolded|bootstrapped)\s+(?:(?:once|initially|automatically)\s+)?"
     r"(?:by|with)\s+\S",
+    re.IGNORECASE,
+)
+#: A line with one of these says more than who wrote the file: a licence, a mark of a generator,
+#: an order to a tool, a credit. It stays, whatever else is in it.
+_STAYS = re.compile(
+    r"copyright|licen[cs]e|spdx|all rights reserved|generated|do not edit|coding:|type:|eslint|noqa"
+    r"|pragma|lint"
+    # whose work it is, or was
+    r"|based on|adapted from|derived from|permission|\bcc-|credit|contributors|courtesy|thanks to"
+    r"|na podstawie|za zgodą|autorstwa",
     re.IGNORECASE,
 )
 #: A line that is a comment as a whole, by the ending of the file.
@@ -172,34 +183,127 @@ _COMMENTS = {
 }
 
 
-def without_headers(root: Path, base: str, name: str, before: str = "") -> tuple[str, list[str]]:
+#: "This page was written by …": a line of prose that speaks of its own file.
+_OF_ITSELF = re.compile(
+    r"\W*(?:this\s+(?:file|page|document|readme|module|folder|app)\b.{0,40}?\b)?"
+    r"(?:was\s+|is\s+)?(?:written|created|made|scaffolded|bootstrapped|generated)\b",
+    re.IGNORECASE,
+)
+
+
+def _kept(before: str, now: str) -> bool:
+    """Is more than half of what stood in a file still there?"""
+    old = [x.strip() for x in before.splitlines() if x.strip()]
+    left = {x.strip() for x in now.splitlines()}
+    return 2 * sum(x in left for x in old) > len(old)
+
+
+def without_headers(
+    root: Path, base: str, name: str, before: str = "", *, prose: bool = False
+) -> tuple[str, list[str]]:
     """The text of the file ``name``, which an agent wrote, without the comment lines at its top
     that say who wrote it and cannot be true: *written by hand*, and *created by* some tool when
     another file of the commit ``base`` has the same line, from which it was copied. And these
     lines.
-    ``before``: the file as it was; what it said already may be true."""
+    ``before``: the file as it was; what it said already may be true. ``prose``: it is a document.
+    One that the agent wrote anew, with at most half of the old lines left, keeps no such line
+    of the old one either, and there a sentence about the file itself counts like a comment."""
+    return _headers(root, base, name, before, prose)[:2]
+
+
+def _headers(
+    root: Path, base: str, name: str, before: str, prose: bool
+) -> tuple[str, list[str], list[str]]:
+    """:func:`without_headers`, and the lines that may be as wrong but are left: they say
+    something else too, or are not in the comment at the very top."""
     pattern = _COMMENTS.get(PurePosixPath(name).suffix)
     if pattern is None:
-        return "", []
+        return "", [], []
     try:
         text = plainfile.read_bytes(root, name).decode("utf-8")
     except (OSError, UnicodeDecodeError):
-        return "", []
-    lines, gone = text.splitlines(keepends=True), list[str]()
-    for i, line in reversed(list(enumerate(lines[:_TOP]))):
-        bare = line.strip()
+        return "", [], []
+    anew = prose and bool(before.strip()) and not _kept(before, text)
+    lines, gone, left = text.splitlines(keepends=True), list[str](), list[str]()
+    top = _comment_at_top(lines, pattern)
+    fence = next((i for i, x in enumerate(lines) if x.lstrip().startswith(("```", "~~~"))), _TOP)
+    for i in reversed(range(min(_TOP, len(lines)))):
+        bare = lines[i].strip()
         m = pattern.fullmatch(bare)
+        own = anew and i < fence
+        said = m[1] if m else bare if own and _OF_ITSELF.match(bare) else ""
+        if not said or (said in before and not own):
+            continue
+        tool = _BY_TOOL.search(said)
+        if not (_BY_HAND.search(said) or (tool and (own or _known(root, base, said)))):
+            continue
         # The first line of a longer comment opens it, and the last one closes it.
-        if m is None or m[1] in before or bare.startswith("/*") != bare.endswith("*/"):
+        edge = bare.startswith("/*") != bare.endswith("*/")
+        if _STAYS.search(said) or not (own or i in top) or edge:
+            left.insert(0, said)
             continue
-        if not (_BY_HAND.search(m[1]) or (_BY_TOOL.search(m[1]) and _known(root, base, m[1]))):
-            continue
-        gone.insert(0, m[1])
+        gone.insert(0, said)
         del lines[i]
-        if i == 0:
-            while lines and not lines[0].strip():
-                del lines[0]
-    return "".join(lines), gone
+        while i == 0 and lines and not lines[0].strip():
+            del lines[0]
+    return "".join(lines), gone, left
+
+
+def _comment_at_top(lines: Sequence[str], pattern: re.Pattern[str]) -> set[int]:
+    """The lines of the unbroken comment that a file begins with, before any code. A first line
+    `#!…` may stand above it. What is not surely a comment ends it."""
+    out: set[int] = set()
+    inside = False  # of a /* … */ with several lines
+    for i, line in enumerate(lines[:_TOP]):
+        bare = line.strip()
+        if i == 0 and bare.startswith("#!"):
+            continue
+        if inside:
+            if "*/" in bare.removesuffix("*/"):
+                break  # code after its end
+            inside = not bare.endswith("*/")
+        elif pattern is _SLASH and bare.startswith("/*"):
+            if "*/" in bare[2:].removesuffix("*/"):
+                break
+            inside = not bare[2:].endswith("*/")
+        elif not pattern.fullmatch(bare) or bare.startswith("*") or "-->" in bare[:-3]:
+            break
+        out.add(i)
+    return out
+
+
+def headers_said(name: str, gone: Sequence[str]) -> str:
+    return (
+        f"{name}: an agent wrote this file, so llm-gate took out what its top said of "
+        f"who did: {one_line('; '.join(gone), 300)}"
+    )
+
+
+def headers_left(name: str, left: Sequence[str]) -> str:
+    return (
+        f"{name}: an agent wrote this file, and its first lines may say something else of who did; "
+        f"llm-gate left them, look at them: {one_line('; '.join(left), 300)}"
+    )
+
+
+def clean_file(
+    root: Path, base: str, name: str, before: str = "", *, prose: bool = False
+) -> list[str]:
+    """:func:`without_headers` in place; what the person is told."""
+    text, gone, left = _headers(root, base, name, before, prose)
+    if gone:
+        (root / name).write_bytes(text.encode("utf-8"))
+    return [
+        *([headers_said(name, gone)] if gone else []),
+        *([headers_left(name, left)] if left else []),
+    ]
+
+
+def clean_new_files(root: Path, base: str, files: Iterable[Mapping[str, str]]) -> list[str]:
+    """:func:`clean_file` for the files that a run has created. ``files``: as
+    :func:`.workspace.tree_diff` lists them."""
+    new = [f["path"] for f in files if f["change"] == "added"]
+    return [said for n in new for said in clean_file(root, base, n)]
 
 
 def _known(root: Path, base: str, said: str) -> bool:
@@ -208,6 +312,8 @@ def _known(root: Path, base: str, said: str) -> bool:
 
 __all__ = [
     "Install",
+    "clean_file",
+    "clean_new_files",
     "has_readme",
     "install_steps",
     "make_section",

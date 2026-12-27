@@ -92,6 +92,8 @@ PROJECT = {
     "apps/web/package.json": json.dumps({"dependencies": {"react": "19", "vite": "7"}}),
     "apps/web/src/api.ts": "export const base = import.meta.env.VITE_API_URL\n",
     "contracts/api.yaml": CONTRACT,
+    # the generators of the tests: code that the person has
+    **dict.fromkeys(("tools/gen.py", "tools/other.py", "tools/new.py", "tools/bridge.py"), "# x\n"),
 }
 
 
@@ -339,7 +341,7 @@ def test_plan_only_writes_nothing(tmp_path: Path) -> None:
         code, r = add(fake, root, tmp_path, "--plan-only", spec=SPEC)
     assert (code, r["status"], r["kind"]) == (0, "plan", "add")
     assert "apps/mobile/" in r["new"] and r["branch"] == {"name": "add/mobile", "written": False}
-    assert [(p["id"], p["status"]) for p in r["patches"]] == [("p1", "refused")]
+    assert [(p["id"], p["status"]) for p in r["patches"]] == [("p1", "not approved")]
     assert r["map"]["services"] and r["plan"]["module"]["id"] == "mobile"
     assert outside(root) == before and git(root, "for-each-ref") == refs
     assert len(git(root, "worktree", "list").splitlines()) == 1
@@ -530,8 +532,9 @@ def test_a_module_from_start_to_end_on_a_branch(tmp_path: Path) -> None:
     tracked = git(root, "ls-tree", "-r", "--name-only", "add/mobile").splitlines()
     assert not any(".venv" in t or t.endswith(".env") for t in tracked)
     assert ".llm-gate/modules/mobile.yaml" in tracked
-    assert [(p["id"], p["status"]) for p in r["patches"]] == [("p1", "refused")]
-    assert "The owner refused these changes" in told and SECRET not in told
+    assert [(p["id"], p["status"]) for p in r["patches"]] == [("p1", "not approved")]
+    assert "These changes are not approved (nobody was asked)" in told
+    assert "The owner refused" not in told and SECRET not in told
     assert SECRET not in json.dumps(r)
 
 

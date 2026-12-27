@@ -254,6 +254,15 @@ def test_worktree_leaves_the_working_tree_alone(proj: Path, tmp_path: Path) -> N
     assert p.returncode == 0
 
 
+def test_a_new_file_does_not_say_that_a_person_wrote_it(proj: Path) -> None:
+    git_repo(proj)
+    new = {"path": "new.py", "content": "# Written by hand\nx = 1\n"}
+    with FakeModel([tools(("write", new)), text("done")]) as fake:
+        code, res = headless(fake, proj, worktree=True)
+    assert code == 0 and "+x = 1" in res["diff"] and "Written by hand" not in res["diff"]
+    assert res["notices"][0].startswith("new.py: an agent wrote this file")
+
+
 def test_worktree_can_be_kept_and_writes_stay_inside(proj: Path) -> None:
     git_repo(proj)
     outside = proj / "calc.py"

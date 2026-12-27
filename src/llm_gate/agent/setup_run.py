@@ -17,6 +17,7 @@ other deny holds, and so does what the policy cannot read with confidence.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -538,6 +539,11 @@ def interpreter_problem(root: Path, cfg: SetupConfig) -> str:
 Runner = Callable[[SetupStep, Path, SetupConfig, float], SetupResult]
 
 
+def step_key(step: SetupStep) -> str:
+    """How an approval names a step: the same command in another folder is another one."""
+    return json.dumps([step.cwd, step.command])
+
+
 def run_setup(
     steps: list[SetupStep],
     root: Path,
@@ -551,11 +557,11 @@ def run_setup(
     done: Callable[[SetupStep], None] = lambda _s: None,
 ) -> list[SetupResult]:
     """Run the steps in order and stop at the first that is not ``ok``. Only a
-    command in ``approved`` runs, and only if the policy does not refuse it.
+    step whose :func:`step_key` is in ``approved`` runs, and only if the policy does not refuse it.
     ``done`` hears of every step that succeeded."""
     out: list[SetupResult] = []
     for step in steps:
-        why = "" if step.command in approved else "nobody approved this command"
+        why = "" if step_key(step) in approved else "nobody approved this command"
         why = why or sandbox_problem(cfg) or refusal(step.command, root, base, user_file, step.cwd)
         if why:
             out.append(SetupResult(step.command, step.cwd, "refused", output=why))
@@ -677,5 +683,6 @@ __all__ = [
     "sandbox_problem",
     "shipped_install_denies",
     "stale_sources",
+    "step_key",
     "worktree_links",
 ]

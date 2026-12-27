@@ -5,20 +5,24 @@ docs/NEW-PROJECT.md §9): what one may say, and which folders one may own.
 A framework with a code generator rewrites whole folders outside the new module. No model
 may write there, and the names of the files are not known in advance, so a patch is the
 wrong tool: the person approves the *command* and its folders. llm-gate then checks where
-the command wrote (:meth:`.addmodule.AddGenerator.run_tree`), not what.
+the command wrote (:meth:`.addmodule.AddGenerator.run_tree`), not what. A generated file that lies
+among the project's own files is owned alone (``owns_files``), not with its folder.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
-import posixpath
 import re
-from collections.abc import Iterable, Mapping, Sequence
+import unicodedata
+from collections.abc import Container, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from llm_gate.agent import shellparse
+from llm_gate.agent import plainfile, shellparse, starts
+from llm_gate.agent.judgekit import _RUNNER_NAMES
 from llm_gate.agent.permissions import KEPT, Policy
 from llm_gate.agent.spec import SetupStep, SpecError, _id, _items, _path, _text, _texts, _unique
 from llm_gate.agent.webtext import one_line, visible
@@ -35,11 +39,44 @@ _SHARED = frozenset({"makefile", "gnumakefile", "readme.md", "agents.md"})
 _INSTALLED = frozenset({".venv", "node_modules", ".dart_tool", "__pycache__"})
 #: Folders whose files run on this machine or on a server without anybody calling them, and
 #: folders of installed packages.
-_NEVER = frozenset({".venv", "venv", "node_modules", ".github", ".husky", ".githooks"})
+_NEVER = frozenset({".venv", "venv", "node_modules", ".github", ".circleci", ".husky", ".githooks"})
 _HOOKS = frozenset({".husky", ".githooks"})
 _TESTS = re.compile(
     r"(?:^|/)(?:tests?|__tests__|specs?)/|(?:^|/)(?:test_[^/]*|conftest)\.py$|"
     r"(?:_test|_spec|\.test|\.spec)\.\w+$",
+    re.IGNORECASE,
+)
+#: Files that decide what is checked, or what git sees: no command owns one of them alone.
+_STEERS = re.compile(
+    r"\.git\w+|(?:gnu)?makefile|.*\.mk|\.?justfile|taskfile\.ya?ml|pyproject\.toml|setup\.(?:cfg|py)"
+    r"|tox\.ini|\.?pytest\.ini|conftest\.py|\.?mypy\.ini|\.?ruff\.toml|package\.json|cargo\.toml"
+    r"|go\.mod|pubspec\.yaml|(?:package-lock|npm-shrinkwrap)\.json|pnpm-lock\.yaml|bun\.lockb?"
+    r"|go\.sum|[\w-]+\.lock"
+    # tests, types and lint
+    r"|.*\.config\.[\w.]+|vitest\.workspace\.\w+|[tj]sconfig[\w.-]*\.json"
+    r"|(?:jest|vitest)[.-]setup\..*|setuptests\..*|jest\.preset\..*|(?:karma|wdio|protractor)\.conf\..*"
+    r"|cypress\.json|mocha\.opts|phpunit\.xml(?:\.dist)?|phpstan\.neon(?:\.dist)?|oxlint(?:rc)?\.json"
+    r"|pylintrc|dprint\.json"
+    r"|pytest\.toml|noxfile\.py|pyrightconfig\.json|biome\.jsonc?|deno\.jsonc?|(?:turbo|nx)\.json"
+    r"|(?:clippy|rustfmt)\.toml|analysis_options\.yaml"
+    # loaded before the program that was asked for
+    r"|.*\.pth|build\.rs|manage\.py|hatch_build\.py"
+    # CI and hooks
+    r"|(?:bitbucket-pipelines|buildspec|cloudbuild|appveyor)\.ya?ml|jenkinsfile.*|azure-pipelines.*\.ya?ml|lefthook.*\.(?:ya?ml|toml|json)"
+    # builds and what is installed
+    r"|makefile\..*|cmakelists\.txt|.*\.cmake|.*\.gradle(?:\.kts)?|gradle\.properties"
+    r"|gradlew(?:\.bat)?|gradle-wrapper\..*|pom\.xml|go\.work|gemfile|rakefile|pnpm-workspace\.yaml"
+    r"|rust-toolchain(?:\.toml)?|mise\.toml|(?:[\w.-]*[_-])?(?:requirements|constraints)[\w.-]*\.(?:txt|in)"
+    r"|(?:.*\.)?(?:docker|container)file.*|(?:docker-)?compose[\w.-]*\.ya?ml"
+    r"|taskfile\.dist\.ya?ml|gulpfile\..*|gruntfile\..*|meson\.build|build(?:\.bazel)?"
+    r"|workspace(?:\.bazel)?|module\.bazel|configure|podfile|fastfile|artisan|procfile"
+    r"|(?:angular|lerna|rush)\.json|(?:bunfig|uv|hatch)\.toml|pipfile|.*\.versions\.toml"
+    # what agents are told
+    r"|(?:agents|claude|gemini)(?:\.\w+)?\.md|copilot-instructions\.md"
+)
+#: Scripts that somebody may start, by their name or their folder.
+_SCRIPTS = re.compile(
+    r"\.(?:sh|bash|zsh|fish|ps1|bat|cmd|py|rb|pl|mjs|cjs)$|(?:^|/)(?:bin|scripts?|tools?)/",
     re.IGNORECASE,
 )
 _WHY = 600  # characters of a reason that are shown
@@ -61,6 +98,7 @@ class TreeGenerator:
     network: bool = False  # also after the build, and for the check
     why: str = ""
     approved: bool | None = None
+    owns_files: list[str] = field(default_factory=list)  # single files, beside the folders
 
     def step(self) -> SetupStep:
         return SetupStep(self.command, self.cwd, self.why)
@@ -73,19 +111,35 @@ class TreeGenerator:
         return replace(self, approved=None) == replace(other, approved=None)
 
     def owner_of(self, path: str) -> bool:
-        return any(path.startswith(f"{o}/") for o in self.owns)
+        return path in self.owns_files or any(path.startswith(f"{o}/") for o in self.owns)
+
+    @property
+    def everything(self) -> list[str]:
+        return [*self.owns, *self.owns_files]
+
+    @property
+    def is_script(self) -> bool:
+        """Do its lines have the form of :mod:`.starts`?"""
+        return all(script_of(s.command) for s in self.steps())
 
     @property
     def folders(self) -> str:
-        return ", ".join(f"{o}/" for o in self.owns)
+        """All that it owns; a folder ends with a slash."""
+        return ", ".join([*(f"{o}/" for o in self.owns), *self.owns_files])
 
     @property
     def status(self) -> str:
         return {True: "approved", False: "refused", None: "not approved"}[self.approved]
 
+    def mark(self) -> str:
+        """Another one for each other definition."""
+        said = json.dumps(self.row(), sort_keys=True)
+        return hashlib.sha256(said.encode("utf-8", "surrogatepass")).hexdigest()
+
     def row(self) -> dict[str, Any]:
         """How a plan and a result name it."""
-        return {k: v for k, v in asdict(self).items() if k != "approved"}
+        row = {k: v for k, v in asdict(self).items() if k != "approved"}
+        return row if self.owns_files else {k: v for k, v in row.items() if k != "owns_files"}
 
 
 def _plain(text: str, where: str) -> str:
@@ -112,8 +166,18 @@ def _command(v: Any, where: str) -> str:
 
 def _folder(v: str, where: str) -> str:
     raw = v.strip()
+    if not raw:
+        raise SpecError(f"{where}: an empty name")
     out = _path(raw.removesuffix("**") if raw.endswith("/**") else raw, where, dot=False)
     return _plain(out, where)
+
+
+def _file(v: str, where: str) -> str:
+    if not v.strip():
+        raise SpecError(f"{where}: an empty name")
+    if v.strip().endswith("/"):
+        raise SpecError(f"{where}: {v.strip()!r} is a folder; folders go under `owns`")
+    return _plain(_path(v.strip(), where, dot=False), where)
 
 
 def parse(rows: Any, where: str = "generators") -> list[TreeGenerator]:
@@ -133,7 +197,13 @@ def parse(rows: Any, where: str = "generators") -> list[TreeGenerator]:
         network = r.get("network", False)
         if not isinstance(network, bool):
             raise SpecError(f"{at}.network must be true or false")
+        single = r.get("owns_files")
+        for key, said in (("owns", owns), ("owns_files", single)):
+            each = said if isinstance(said, list) else [said]
+            if any(isinstance(x, str) and not x.strip() for x in each):
+                raise SpecError(f"{at}.{key}: an empty name")
         folders = _texts([owns] if isinstance(owns, str) else owns, f"{at}.owns")
+        files = _texts([single] if isinstance(single, str) else single, f"{at}.owns_files")
         out.append(
             TreeGenerator(
                 _id(r.get("id") or f"g{i}", f"{at}.id"),
@@ -144,6 +214,7 @@ def parse(rows: Any, where: str = "generators") -> list[TreeGenerator]:
                 [w for w in WHEN if w in words] or list(_DEFAULT_WHEN),
                 network,
                 _text(r.get("why"), f"{at}.why"),
+                owns_files=list(dict.fromkeys(_file(f, f"{at}.owns_files") for f in files)),
             )
         )
     _unique([g.id for g in out], where)
@@ -152,142 +223,119 @@ def parse(rows: Any, where: str = "generators") -> list[TreeGenerator]:
 
 # -- what a command line starts --------------------------------------------------------------
 
-#: They start the program that is named after them …
-_WRAPPERS = ("env", "nice", "time", "timeout", "xargs", "npx", "pnpx", "bunx", "uvx")
-#: … these behind a word such as `run`, …
-_MANAGERS = ("uv", "poetry", "pdm", "pipenv", "hatch", "bundle")
-#: … and these run a script.
-_SCRIPTED = re.compile(
-    r"(?:python|pypy)[\d.]*|node|nodejs|deno|bun|tsx|ts-node|ruby|perl|php|lua|Rscript|dart|go|"
-    r"(?:ba|da|z|k)?sh"
-)
-#: Task runners → the file with the tasks.
-_TASKS = {
-    **dict.fromkeys(("make", "gmake"), ("Makefile", "makefile", "GNUmakefile")),
-    **dict.fromkeys(("npm", "pnpm", "yarn"), ("package.json",)),
-    "just": ("justfile", "Justfile", ".justfile"),
-    "task": ("Taskfile.yml", "Taskfile.yaml"),
-}
-#: Options that name another file or folder with tasks.
-_ELSEWHERE = {
-    **dict.fromkeys(("make", "gmake"), ("-f", "--file", "--makefile", "-C", "--directory")),
-    **dict.fromkeys(("npm", "pnpm", "yarn"), ("-C", "--prefix", "--dir", "--cwd")),
-    **dict.fromkeys(("just", "task"), ("-f", "-d", "--justfile", "--taskfile", "--dir")),
-}
-_VERBS = frozenset({"run", "exec", "tool", "generate", "x"})
-_FLAG = re.compile(r"-[uBEIsSOvbq]+")  # of Python: no value comes after it
-_NUMBER = re.compile(r"\d+(?:\.\d+)?[smhd]?")
+_HAD = "A generator must be code that you have already"
 
 
-def _words(command: str) -> list[str]:
+def advice(command: str) -> str:
+    """What the person does with a line that has another form."""
+    return (
+        "Put the command in a script, commit it, and name the script: sh tools/gen.sh. The "
+        f"script's line: {command}"
+    )
+
+
+def script_of(command: str) -> str:
+    """The file that the line runs; ``""`` = it does not have the form of :mod:`.starts`."""
     try:
-        parts = shellparse.parse(command)
-    except shellparse.ParseError:
-        return command.split()
-    return [w.value for p in parts for w in p.words]
+        return starts.read(command).file
+    except starts.NoScript:
+        return ""
 
 
-def entry_points(command: str, cwd: str = ".") -> list[str]:
-    """The files and folders, relative to the project, that this line runs as far as the
-    line itself tells: its program, the script given to an interpreter, the file of a task
-    runner. What those read or import is not known here."""
-    out: list[str] = []
-
-    def add(word: str, base: str = cwd) -> None:
-        word = word.removesuffix("/...")  # all packages of Go below it
-        if word and not word.startswith(("/", "~")):
-            out.append(posixpath.normpath(posixpath.join(base, word)))
-
-    words = [w for w in _words(command) if not re.fullmatch(r"[A-Za-z_]\w*=.*", w)]
-    while words:
-        first, *words = words
-        name = posixpath.basename(first)
-        if "/" in first:
-            add(first)
-        if name in _WRAPPERS or name in _MANAGERS:
-            words = _behind(name, words)
-            continue
-        if name in _TASKS:
-            _tasks(name, words, cwd, add)
-        elif _SCRIPTED.fullmatch(name):
-            _script(name, words, add)
-        break
-    return list(dict.fromkeys(out))
+def agents_code(step: SetupStep, places: Mapping[str, str]) -> str:
+    """Why this line is no script that the person has already, by its words alone; ``""`` =
+    nothing says so. ``places``: what the agents of this run may write, and how to call it."""
+    try:
+        file = starts.read(step.command).file
+    except starts.NoScript as exc:
+        return f"is not of the form `sh FILE …` or `./FILE …` ({exc}). {advice(step.command)}"
+    for place, whose in places.items():
+        if within(file, place):
+            return f"runs {file}, a file that {whose}. {_HAD}"
+    return ""
 
 
-def _behind(name: str, words: list[str]) -> list[str]:
-    """What comes after a wrapper's own options. A word after an option may be its value: it
-    is one when it is no program that is known here and no path."""
-    option = False
-    while words:
-        w = words[0]
-        known = posixpath.basename(w) in (*_WRAPPERS, *_MANAGERS, *_TASKS)
-        known = known or "/" in w or bool(_SCRIPTED.fullmatch(w))
-        plain = _NUMBER.fullmatch(w) or (name in _MANAGERS and w in _VERBS)
-        if not w.startswith("-") and not plain and (known or not option or len(words) == 1):
-            break
-        option = w.startswith("-") and "=" not in w
-        words = words[1:]
-    return words
+def link_in(root: Path, path: str) -> str:
+    """The first part of ``path`` that is a link in ``root``; ``""`` = none. What is written
+    through one may land anywhere."""
+    at = root
+    for part in PurePosixPath(path).parts:
+        at = at / part
+        if at.is_symlink():
+            return at.relative_to(root).as_posix()
+    return ""
 
 
-def _tasks(name: str, words: list[str], cwd: str, add: Any) -> None:
-    for x in _TASKS[name]:
-        add(x)
-    for i, w in enumerate(words):
-        option, eq, value = w.partition("=")
-        if option in _ELSEWHERE[name]:
-            value = value if eq else "".join(words[i + 1 : i + 2])
-        elif w[:2] in _ELSEWHERE[name] and not w.startswith("--"):  # `-Cfolder`
-            value = w[2:]
-        else:
-            continue
-        add(value)
-        for x in _TASKS[name]:
-            add(x, posixpath.join(cwd, value))
+class Tracked:
+    """The files of one commit: the code that the person has."""
 
+    def __init__(self, root: Path, commit: str) -> None:
+        self.root = root
+        self.files: dict[str, tuple[str, str]] = {}  # plain ones: mode and blob
+        self.links: set[str] = set()
+        for row in git(root, "ls-tree", "-r", "-z", commit).stdout.split("\0"):
+            meta, _, name = row.partition("\t")
+            if name:
+                mode, kind, blob = meta.split()
+                if mode == "120000":
+                    self.links.add(name)
+                elif kind == "blob":
+                    self.files[name] = (mode, blob)
 
-def _script(name: str, words: list[str], add: Any) -> None:
-    option = False  # is the word before an option that may have a value?
-    for i, w in enumerate(words):
-        if name.startswith(("python", "pypy")) and w == "-m":
-            module = "".join(words[i + 1 : i + 2]).replace(".", "/")
-            add(module)
-            add(f"{module}.py")
-            return
-        if w.startswith("-"):
-            option = "=" not in w and not _FLAG.fullmatch(w)
-            continue
-        if "/" in w or w == "." or re.search(r"\.[A-Za-z]\w*$", w):
-            add(w)
-            if not option:
-                return
-        option = False
+    def missing(self, step: SetupStep) -> str:
+        """Why the script of this line is none that the person has; ``""`` = it is one, or the
+        line has another form (:func:`agents_code` says so)."""
+        try:
+            script = starts.read(step.command)
+        except starts.NoScript:
+            return ""
+        file = script.file
+        if file not in self.files:
+            return (
+                f"runs {file}, which git does not track as a plain file at the commit that the run "
+                f"begins with. {_HAD}: commit it and start a new run"
+            )
+        if not script.program and self.files[file][0] != "100755":
+            return f"runs {file}, which is not executable in git: use `sh {file}`, or commit it so"
+        if link := link_in(self.root, file):
+            return f"runs {file}, which goes through a link ({link})"
+        here = PurePosixPath(step.cwd or ".")
+        tracked = next(
+            (f.as_posix() for f in (here, *here.parents) if f.as_posix() in self.links), ""
+        )
+        if link := tracked or link_in(self.root, here.as_posix()):
+            return f"runs in {here}, which goes through a link ({link})"
+        return ""
 
-
-def _same_job(command: str, cwd: str) -> tuple[str, ...]:
-    """Program and script of a line, however it is spelled."""
-    words = [w for w in _words(command) if not w.startswith("-")]
-    first = re.sub(r"[\d.]+$", "", posixpath.basename(words[0])) if words else ""
-    if first in _TASKS:  # `make a` is not `make b`
-        return (first, *words[1:])
-    if first in _MANAGERS or _SCRIPTED.fullmatch(first):
-        words = [w for w in words if w not in _VERBS]
-    scripts = [e for e in entry_points(command, cwd) if "bin/" not in e]
-    return ("", scripts[-1]) if scripts else (first, *words[1:2])
+    def changed(self, file: str) -> bool:
+        """Is this file of the commit another one in the folder now?"""
+        blob = self.files[file][1]
+        try:
+            data = plainfile.read_bytes(self.root, file)
+        except OSError:
+            return True
+        made = hashlib.new("sha256" if len(blob) == 64 else "sha1", usedforsecurity=False)
+        made.update(b"blob %d\0" % len(data) + data)  # as git names it
+        return made.hexdigest() != blob
 
 
 def similar(a: TreeGenerator, b: TreeGenerator) -> bool:
-    """Is one perhaps the other in other words? The same program and script, or a folder
-    that both would own."""
-    if _same_job(a.command, a.cwd) == _same_job(b.command, b.cwd):
+    """Is one perhaps the other in other words? The same script or line, or a folder that both
+    would own."""
+    if (script_of(a.command) or a.command) == (script_of(b.command) or b.command):
         return True
-    return any(overlap(x, y) for x in a.owns for y in b.owns)
+    return any(overlap(x, y) for x in a.everything for y in b.everything)
+
+
+def _plain_name(path: str) -> str:
+    """``path`` without case and without letters that only look different: a fullwidth M is
+    an M."""
+    return unicodedata.normalize("NFKC", path).casefold()
 
 
 def within(a: str, b: str) -> bool:
     """Is the path ``a`` the path ``b``, or in it? As a disk that ignores case sees it."""
-    a, b = a.casefold(), b.casefold()
+    a, b = _plain_name(a), _plain_name(b)
     return a == b or a.startswith(f"{b}/")
 
 
@@ -313,7 +361,7 @@ def new_secret(path: str) -> bool:
 
 def name_problem(path: str) -> str:
     """Why no command may own the folder ``path``, by its name alone; ``""`` = it may."""
-    parts = [p.casefold() for p in PurePosixPath(path).parts]
+    parts = list(PurePosixPath(_plain_name(path)).parts)
     if KEPT.intersection(parts):
         return "is in a .git or .llm-gate folder"
     if found := _NEVER.intersection(parts):
@@ -322,8 +370,47 @@ def name_problem(path: str) -> str:
         return "holds the acceptance tests"
     if len(parts) == 1 and parts[0] in _SHARED:
         return "is a file that llm-gate writes a section in"
-    if secret_place(path):
+    if secret_place(path) or secret_place(_plain_name(path)):
         return "is a place for secrets"
+    return ""
+
+
+def file_name_problem(path: str) -> str:
+    """Why no command may own the single file ``path``, by its name alone; ``""`` = it may."""
+    if why := name_problem(path):
+        return why
+    plain = PurePosixPath(_plain_name(path))
+    if any(p.startswith(".") for p in plain.parts):
+        return "is hidden, or in a hidden folder: such files steer tools"
+    if _STEERS.fullmatch(plain.name):
+        return "decides what is built, checked, installed or told to agents"
+    if {plain.name, "/".join(plain.parts[-2:])}.intersection(_RUNNER_NAMES):
+        return "would be loaded by Python instead of a package, or before any program"
+    return ""
+
+
+def file_problem(root: Path, path: str, rules: Policy | None = None) -> str:
+    """The same by what is there now, and by the rules of the project: a file that they close
+    to every write is not opened by a generator."""
+    if why := file_name_problem(path):
+        return why
+    at = root
+    for part in PurePosixPath(path).parts:
+        if at != root and os.path.lexists(at / ".git"):
+            return f"is in another repository ({at.relative_to(root).as_posix()}/)"
+        at = at / part
+        if at.is_symlink():
+            return f"goes through a link ({at.relative_to(root).as_posix()})"
+    if (hooks := hooks_folder(root)) and within(path, hooks):
+        return f"is in the folder of git hooks ({hooks}, core.hooksPath)"
+    if rules is not None:
+        seen = rules.root / path
+        if "deny" in (rules.check_read(seen).verdict, rules.check_write(seen).verdict):
+            return "is closed by your permission rules"
+    if at.is_dir():
+        return "is a folder, not a file: folders go under `owns`"
+    if os.path.lexists(at) and not at.is_file():
+        return "is no plain file"
     return ""
 
 
@@ -349,7 +436,7 @@ def place_problem(root: Path, path: str, rules: Policy | None = None) -> str:
     if not at.exists():
         return ""
     if not at.is_dir():
-        return "is a file, not a folder"
+        return "is a file, not a folder: single files go under `owns_files`"
     for folder, dirs, files in os.walk(at):
         here = Path(folder).relative_to(root)
         for name in sorted([*dirs, *files]):
@@ -377,12 +464,10 @@ def hooks_folder(root: Path) -> str:
     return "" if rel == "." or rel.startswith("..") else rel
 
 
-def _marked(p: Path) -> bool:
+def marked(root: Path, name: str) -> bool:
+    """Do the first lines of this file say that it is generated?"""
     try:
-        if p.is_symlink():
-            return False
-        with p.open("rb") as f:
-            text = f.read(_HEAD).decode("utf-8", errors="replace")
+        text = plainfile.read_bytes(root, name)[:_HEAD].decode("utf-8", errors="replace")
     except OSError:
         return False
     head = "\n".join(text.splitlines()[:3]).lower()
@@ -404,7 +489,21 @@ def unmarked(root: Path, folders: Sequence[str]) -> list[str]:
     said = {
         n for n, v in zip(cells[::3], cells[2::3], strict=False) if v.lower() in ("set", "true")
     }
-    return [n for n in dict.fromkeys(names) if n not in said and not _marked(root / n)]
+    return [n for n in dict.fromkeys(names) if n not in said and not marked(root, n)]
+
+
+def looks_like_test(name: str) -> bool:
+    return bool(_TESTS.search(name))
+
+
+def steering(files: Sequence[str]) -> str:
+    """A warning about single files that look like tests or scripts, there or not."""
+    if not (found := [f for f in files if _TESTS.search(f) or _SCRIPTS.search(f)]):
+        return ""
+    return (
+        f"it would own what looks like a test or a script ({', '.join(found[:_SHOWN])}): this "
+        "command could change what judges the work, or what somebody runs later"
+    )
 
 
 def tests_in(root: Path, folders: Sequence[str]) -> str:
@@ -434,36 +533,56 @@ def warning(files: Sequence[str]) -> str:
 # -- for people and models -------------------------------------------------------------------
 
 
-def _escaped(label: str, text: str) -> list[str]:
+def escaped(label: str, text: str) -> list[str]:
     """A letter of another alphabet can look like one of ours."""
     if text.isascii():
         return []
     return [f"  ! {label} has letters beyond ASCII: {text.encode('unicode_escape').decode()}"]
 
 
-def runs_agents_code(g: TreeGenerator, module: str, patches: Iterable[str] = ()) -> str:
-    """The line that says so when it can; ``patches``: ids of the approved ones."""
-    if "after_build" not in g.when and not g.check:
-        return ""
-    ids = ", ".join(patches)
-    more = f" (and in the files of patch {ids})" if ids else ""
-    what = "this command" if "after_build" in g.when else "its check"
-    return f"After the build {what} may run code that the agents wrote in {module}/{more}"
+def runs_agents_code(
+    g: TreeGenerator, module: str, patches: Iterable[str] = (), places: Iterable[str] = ()
+) -> str:
+    """The line that says so when it can; ``patches``: ids of the approved ones; ``places``:
+    all that agents may write, for a line that names one of them."""
+    if "after_build" in g.when or g.check:
+        ids = ", ".join(patches)
+        more = f" (and in the files of patch {ids})" if ids else ""
+        what = "this command" if "after_build" in g.when else "its check"
+        return f"After the build {what} may run code that the agents wrote in {module}/{more}"
+    said = _plain_name(f"{g.cwd} {g.command}")
+    if named := [p for p in places if _plain_name(p) in said]:
+        return f"This command may run what is in {named[0]}, which agents write"
+    return ""
 
 
 def shown(
-    g: TreeGenerator, module: str, *, sandbox: bool, patches: Iterable[str] = ()
+    g: TreeGenerator,
+    module: str,
+    *,
+    sandbox: bool,
+    patches: Iterable[str] = (),
+    places: Iterable[str] = (),
 ) -> list[str]:
     """What the person says yes or no to. Command, check and folders are whole and as they
     run (:func:`parse` lets nothing invisible through); the reason is a model's, one line."""
     out = [f"Generator {g.id}: [{g.cwd}] {g.command}"]
-    out += _escaped("the command", g.command) + _escaped("its folder", g.cwd)
-    out.append(
-        f"  This command may rewrite everything in: {g.folders}"
-        + (f" (and in the new module's folder {module}/)" if module else "")
-    )
+    out += escaped("the command", g.command) + escaped("its folder", g.cwd)
+    folders = ", ".join(f"{o}/" for o in g.owns)
+    more = f"the new module's folder {module}/" if module else ""
+    if folders:
+        folders = f": {folders}" + (f" (and in {more})" if more else "")
+    elif more:
+        folders = f" {more}"
+    if folders:
+        out.append(f"  This command may rewrite everything in{folders}")
+    if g.owns_files:
+        files = ", ".join(g.owns_files)
+        out.append(f"  This command may replace each of these single files as a whole: {files}")
     for o in g.owns:
-        out += _escaped("a folder", o)
+        out += escaped("a folder", o)
+    for o in g.owns_files:
+        out += escaped("a file", o)
     online = ", with the network"
     offline = online if g.network else ", without the network"
     if not sandbox:  # then nothing keeps it from the network
@@ -478,8 +597,8 @@ def shown(
     out.append(f"  it runs: {'; '.join(runs)}")
     if g.check:
         out.append(f"  its check{offline}: {g.check}")
-        out += _escaped("its check", g.check)
-    if line := runs_agents_code(g, module, patches):
+        out += escaped("its check", g.check)
+    if line := runs_agents_code(g, module, patches, places):
         out.append(f"  {line}")
     if not sandbox:
         out.append("  new.setup.sandbox is false: it has all of your rights, and the network")
@@ -488,8 +607,10 @@ def shown(
     return out
 
 
-def for_agents(generators: Iterable[TreeGenerator]) -> str:
-    """What judge and builders are told of the approved and the refused ones."""
+def for_agents(generators: Iterable[TreeGenerator], cannot_run: Container[str] = ()) -> str:
+    """What judge and builders are told of the approved and the refused ones, and of those
+    that ``cannot_run`` (their marks)."""
+    generators = list(generators)
     yes = [g for g in generators if g.approved]
     no = [g for g in generators if g.approved is False]
     out = []
@@ -498,44 +619,73 @@ def for_agents(generators: Iterable[TreeGenerator]) -> str:
             f"- {g.folders}: written by `{g.command}`" + (f" ({g.why})" if g.why else "")
             for g in yes
         )
+        what = "Folders and files" if any(g.owns_files for g in yes) else "Folders"
         out.append(
-            "Folders that a command writes, and nobody else. Read them; never change, add or "
+            f"{what} that a command writes, and nobody else. Read them; never change, add or "
             f"delete a file there, also not through a command:\n{listed}\nllm-gate runs these "
             "commands itself after your work. When something is missing there that follows from "
             "a change of yours, finish the change and stop: it is generated then."
         )
-    if no:
-        listed = "\n".join(f"- `{g.command}` (it would write {g.folders})" for g in no)
-        out.append(f"The owner refused these commands; do not run or need them:\n{listed}")
+    for left_out, head in (
+        (False, "The owner refused these commands"),
+        (True, "These commands cannot run here"),
+    ):
+        rows = [g for g in no if (g.mark() in cannot_run) is left_out]
+        listed = "\n".join(f"- `{g.command}` (it would write {g.folders})" for g in rows)
+        if rows:
+            out.append(f"{head}; do not run or need them:\n{listed}")
     return "\n\n".join(out)
 
 
 def owners(generators: Iterable[TreeGenerator]) -> Mapping[str, str]:
     """glob → who writes there, of the approved ones."""
     return {
-        f"{o}/**": f"{o}/ is written by the generator {g.id} (`{g.command}`) alone, and llm-gate "
+        glob: f"{shown} is written by the generator {g.id} (`{g.command}`) alone, and llm-gate "
         "runs it after your work: change what it reads, not what it writes"
         for g in generators
         if g.approved
-        for o in g.owns
+        for glob, shown in (
+            *((f"{o}/**", f"{o}/") for o in g.owns),
+            *((f, f) for f in g.owns_files),
+        )
     }
+
+
+def note_of(name: str, owned: Mapping[str, str]) -> str:
+    """Who writes the file ``name``, by what :func:`owners` said; ``""`` = no generator."""
+    for glob, note in owned.items():
+        folder = glob.removesuffix("**")
+        if name == glob or (folder != glob and name.startswith(folder)):
+            return note
+    return ""
 
 
 __all__ = [
     "WHEN",
+    "Tracked",
     "TreeGenerator",
-    "entry_points",
+    "advice",
+    "agents_code",
+    "escaped",
+    "file_name_problem",
+    "file_problem",
     "for_agents",
     "hooks_folder",
+    "link_in",
+    "looks_like_test",
+    "marked",
     "name_problem",
     "new_secret",
+    "note_of",
     "overlap",
     "owners",
     "parse",
     "place_problem",
+    "script_of",
     "secret_place",
     "shown",
     "similar",
+    "steering",
     "tests_in",
     "unmarked",
     "warning",

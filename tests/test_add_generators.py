@@ -86,7 +86,8 @@ class Tree:
         ro: Any,
         after_agents: bool,
     ) -> sr.SetupResult:
-        self.calls.append((step.command, network))
+        # A script is started by its place in the worktree.
+        self.calls.append((step.command.replace(f"{root.resolve()}/", ""), network))
         self.after.append(after_agents)
         self.ro = list(ro)
         if "--check" in step.command:
@@ -289,7 +290,7 @@ def test_each_generator_is_asked_for_apart_from_patches_and_setup(
     assert r["error"] == "enough", r
     ((spec, approved),) = built
     assert [g.approved for g in spec.generators] == [True, False]
-    assert approved == ["git init apps/mobile"] and not spec.patches[0].approved
+    assert approved == ['[".", "git init apps/mobile"]'] and not spec.patches[0].approved
     said = capsys.readouterr().err
     assert "may rewrite everything in: front/generated/, contract/rust/" in said
     assert "[.] python3 tools/gen.py" in said and "after every build round" in said
@@ -322,7 +323,7 @@ def test_one_for_after_the_build_stops_the_build(tmp_path: Path) -> None:
         assert not any("Build the features" in str(b["messages"]) for b in fake.bodies)
         # The word may come later.
         code, r = add(
-            fake, root, tmp_path, "--resume", "--allow-generators", "all", tree_runner=tree
+            fake, root, tmp_path, "--resume", "--allow-generators", "codegen", tree_runner=tree
         )
     assert r["error"] == "" and r["generators"][0]["status"] == "approved", r
 

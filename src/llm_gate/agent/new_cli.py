@@ -15,7 +15,9 @@ import sys
 import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
+from difflib import SequenceMatcher
 from functools import partial
+from itertools import accumulate
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -41,6 +43,8 @@ from llm_gate.agent.generate import (
     NewConfig,
     read_state,
     stages_done,
+    state_file,
+    write_state,
 )
 from llm_gate.agent.headless import ResultParser, SetupError, load_settings, wants_json
 from llm_gate.agent.interview import NO_PREFERENCE, Interview, InterviewError
@@ -49,7 +53,7 @@ from llm_gate.agent.newjudge import NewGenerator
 from llm_gate.agent.procgroup import orderly_stop
 from llm_gate.agent.repl import TermEvents
 from llm_gate.agent.settings import Settings, user_permissions_file
-from llm_gate.agent.setup_run import PROBED, missing_programs, refusal, sandbox_problem
+from llm_gate.agent.setup_run import PROBED, missing_programs, refusal, sandbox_problem, step_key
 from llm_gate.agent.spec import (
     PRIVACY,
     SPEC_FILE,
@@ -97,7 +101,7 @@ class Terminal:
         self.out.flush()
 
     def read(self, prompt: str) -> str:
-        self.out.write(prompt)
+        self.out.write(printable(prompt))
         self.out.flush()
         return self.reader("").strip()
 
@@ -183,6 +187,48 @@ def parser() -> ResultParser:
     return p
 
 
+_SHOWN = 600  # characters of a value that was changed
+_ANSWER = "Answer the question in a terminal (--resume with a keyboard)"
+
+
+def _apart(old: Any, new: Any) -> tuple[str, str, int]:
+    """Two values as a person can compare them: long ones from a little before the first
+    difference on, with their lengths. And how many differences go on after what is shown."""
+    a, b = json.dumps(old), json.dumps(new)
+    if max(len(a), len(b)) <= _SHOWN:
+        return a, b, 0
+    first = next((i for i, (x, y) in enumerate(zip(a, b, strict=False)) if x != y), None)
+    at = max(0, (min(len(a), len(b)) if first is None else first) - _SHOWN // 4)
+
+    def part(x: str) -> str:
+        cut = x[at : at + _SHOWN]
+        dots = ("… " if at else "", " …" if at + _SHOWN < len(x) else "")
+        return f"{dots[0]}{cut}{dots[1]} ({len(x)} characters, from {at + 1})"
+
+    # By words: letter by letter takes too long for a long text.
+    words = [re.findall(r"\w{1,20}|\W", x) for x in (a, b)]
+    ends = [[0, *accumulate(len(w) for w in x)] for x in words]
+    changes = SequenceMatcher(None, words[0], words[1], autojunk=False).get_opcodes()
+    until = at + _SHOWN
+    more = sum(
+        tag != "equal" and max(ends[0][i], ends[1][j]) > until for tag, _, i, _, j in changes
+    )
+    return part(a), part(b), more
+
+
+def setup_line(cwd: str, command: str) -> str:
+    return f"[{cwd}] {command}"
+
+
+def approved_lines(keys: list[str]) -> list[str] | None:
+    """The approved setup commands (:func:`.step_key`) for a person; ``None`` when an older
+    llm-gate kept one without its folder."""
+    try:
+        return [setup_line(cwd, command) for cwd, command in map(json.loads, keys)]
+    except (TypeError, ValueError):
+        return None
+
+
 @dataclass
 class NewCommand:
     args: argparse.Namespace
@@ -211,6 +257,8 @@ class NewCommand:
         self.confirmed = bool(a.privacy)
         self.interview: Interview | None = None
         self.said: list[str] = []  # of the specification: the result has it among its notices
+        self.whole = ""  # where the whole texts of what was changed are, old and new
+        self.where: Path | None = None  # the folder of a run that goes on
 
     # -- the way through -----------------------------------------------------------------
     def run(self) -> GenerateResult | ProjectSpec:
@@ -250,7 +298,10 @@ class NewCommand:
         state = read_state(self.root)
         approved = state["approved"]
         if "setup" not in stages_done(self.root):
-            spec, approved = self.approve(spec, approved)
+            if (self.root / ".git").exists():
+                self.where = self.root
+            self.whole = f"{self.root / SPEC_FILE} and, as approved, {state_file(self.root)}"
+            spec, approved = self.approve_again(spec, approved, approved_lines(approved))
         if spec != before:  # the class in the file counts too (cascade.file_class)
             (self.root / SPEC_FILE).write_text(spec.to_yaml(), encoding="utf-8")
         return self.generate(spec, approved)
@@ -431,7 +482,7 @@ class NewCommand:
     def approve(self, spec: ProjectSpec, already: list[str]) -> tuple[ProjectSpec, list[str]]:
         """The setup commands, shown in full; only what the person approves runs."""
         while True:
-            new = [s for s in spec.setup if s.command not in already]
+            new = [s for s in spec.setup if step_key(s) not in already]
             problems = self.setup_problems(new)
             if new:
                 self.term.say("\nSetup commands (they run code from the network):")
@@ -447,7 +498,7 @@ class NewCommand:
             if not new:
                 return spec, already
             if self.args.allow_setup and not problems:
-                return spec, [*already, *(s.command for s in new)]
+                return spec, self.approved([*already, *map(step_key, new)])
             if not self.interactive:
                 raise Usage("the setup commands need your approval: --allow-setup")
             options = "edit | quit" if problems else "all | one (by one) | edit | quit"
@@ -457,18 +508,59 @@ class NewCommand:
             if word in ("e", "edit"):
                 spec = self.edit_setup(spec)
             elif word in ("a", "all") and not problems:
-                return spec, [*already, *(s.command for s in new)]
+                return spec, self.approved([*already, *map(step_key, new)])
             elif word in ("o", "one") and not problems:
                 return self.one_by_one(spec, already)
+
+    def approve_again(
+        self, spec: ProjectSpec, approved: list[str], had: list[str] | None
+    ) -> tuple[ProjectSpec, list[str]]:
+        """The setup commands of a run that goes on. A yes holds for the same command in the same
+        folder, and --allow-setup gives none to another one. ``had``: those of the last run, as
+        :func:`setup_line` has them; ``None`` = an older llm-gate kept no folders."""
+        # What an older llm-gate kept has no folder, so it is no key and asked again.
+        approved = [k for k in approved if k in {step_key(s) for s in spec.setup}]
+        self.args.allow_setup = False
+        if fresh := [s for s in spec.setup if step_key(s) not in approved]:
+            now = [setup_line(s.cwd, s.command) for s in spec.setup]
+            said = "" if had is None else self.compared({"commands": had}, {"commands": now})
+            if not self.interactive:
+                new = ", ".join(setup_line(s.cwd, s.command) for s in fresh)
+                said = said or "No approval of these commands in these folders is kept."
+                raise Usage(
+                    f"the setup commands need your approval, and --allow-setup gives none to what "
+                    f"was not approved before: {new}. {said} {_ANSWER}"
+                )
+            if said:
+                self.term.say("\nThe setup commands were changed since you were asked.")
+                self.term.say(said)
+        return self.approve(spec, approved)
+
+    def compared(self, old: Mapping[str, Any], new: Mapping[str, Any]) -> str:
+        """What is another one, old and new."""
+        out, more = [], 0
+        for k in (k for k in new if old.get(k) != new[k]):
+            was, now, rest = _apart(old.get(k), new[k])
+            out.append(f"{k} was: {was}. {k} is: {now}.")
+            more += rest
+        if more:
+            out.append(f"{more} more difference(s) follow. The whole texts: {self.whole}.")
+        return " ".join(out)
+
+    def approved(self, keys: list[str]) -> list[str]:
+        """Hears of every yes to a setup command; a run that goes on keeps it at once."""
+        if self.where:
+            write_state(self.where, {**read_state(self.where), "approved": keys})
+        return keys
 
     def one_by_one(self, spec: ProjectSpec, already: list[str]) -> tuple[ProjectSpec, list[str]]:
         kept, approved = [], list(already)
         for s in spec.setup:
-            if s.command not in approved:
+            if step_key(s) not in approved:
                 word = self.term.choose(f"  [{s.cwd}] {s.command}\n  [yes | no = leave it out] > ")
                 if word.lower() not in ("y", "yes"):
                     continue
-                approved.append(s.command)
+                approved = self.approved([*approved, step_key(s)])
             kept.append(s)
         return replace(spec, setup=kept), approved
 
@@ -599,17 +691,22 @@ def main(
     if isinstance(got, ProjectSpec):
         if args.output == "json":
             data = {**got.as_dict(), **({"warnings": command.said} if command.said else {})}
-            out.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+            _put(out, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
         else:
-            out.write(got.to_yaml())
+            _put(out, got.to_yaml())
         return 0
     got.data["resume"] = resume if got.data["error"] else ""
     if args.output == "json":
-        out.write(json.dumps(got.data, ensure_ascii=False, indent=2) + "\n")
+        _put(out, json.dumps(got.data, ensure_ascii=False, indent=2) + "\n")
     else:
         summary(got.data, term.say, command.cascade_cfg)
     out.flush()
     return got.exit_code
+
+
+def _put(out: TextIO, text: str) -> None:
+    """A result as it is, for a file or a program; what a terminal shows may not steer it."""
+    out.write(printable(text) if out.isatty() else text)
 
 
 def _usage(
@@ -635,7 +732,7 @@ def _usage(
         }
         out.write(json.dumps(row) + "\n")
     else:
-        print(f"llm-gate {kind}: {message}", file=sys.stderr)
+        print(printable(f"llm-gate {kind}: {message}"), file=sys.stderr)
     return code
 
 

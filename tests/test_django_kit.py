@@ -720,10 +720,10 @@ def test_a_yes_that_is_taken_back(tmp_path: Path, old: str, new: str) -> None:
         else:
             (state,) = (root / ".git/worktrees").glob("*/llm-gate/add.json")
             said = json.loads(state.read_text())
-            said["patches"][0]["approved"] = False
+            said["patches"][0]["approved"] = said["words"][0]["approved"] = False
             state.write_text(json.dumps(said))
         fake.script = script(one(F1, TEST), **RED)
-        _, r = add(fake, root, tmp_path, "--resume")
+        _, r = add(fake, root, tmp_path, "--resume", answers=["no"] if old else None)
         assert r["error"].startswith("build:") and settings.read_text() == SETTINGS, r
 
 
@@ -759,7 +759,7 @@ def test_after_the_judge_only_the_patch_of_the_line_is_fixed(
         _, r = add(fake, root, tmp_path, "--allow-patches", "p1,p2", spec=plan)
         assert r["error"].startswith("build:"), r
         edit_plan(Path(r["branch"]["worktree"]), old, new)
-        code, r = add(fake, root, tmp_path, "--resume")
+        code, r = add(fake, root, tmp_path, "--resume", answers=None if refused else ["no"])
     if refused:
         assert code == 2 and f"the approved patch {refused} was changed" in r["error"], r
     else:
@@ -962,7 +962,8 @@ def test_the_way_on_has_the_rules_of_the_person(tmp_path: Path) -> None:
     flags = [x for r in rules_given for x in ("--allow", r)]
     with FakeModel(script(one(F1, "x = 1\n"))) as fake:
         _, r = add(fake, root, tmp_path, "--allow-patches", "p1", *flags, spec=SPEC)
-    head = f"llm-gate add {root} --resume --branch add/reviews --allow 'bash:make it'"
+    head = f"llm-gate add {root} --resume --branch add/reviews --spec {tmp_path / 'spec.yaml'}"
+    head += " --allow 'bash:make it'"
     assert r["resume"] == f"{head}  # and the --allow with a secret in it", r
 
 
