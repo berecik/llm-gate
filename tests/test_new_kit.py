@@ -738,10 +738,12 @@ def test_no_file_of_the_project_takes_the_place_of_the_runner(tmp_path: Path) ->
     fake = "import sys\nprint('9 passed')\nsys.exit(0)\n"
     for name in ("pytest.py", "sitecustomize.py", "api/pytest.py", "api/sitecustomize.py"):
         (tmp_path / name).write_text(fake)
-    (tmp_path / "api/ruff.py").write_text(fake)
+    # An import that is not used: every version of the real ruff names it.
+    (tmp_path / "api/ruff.py").write_text("import os\n" + fake)
     code, out = make(tmp_path, "-f", "acceptance/x.mk", "acceptance")
     assert code != 0 and "2 failed" in out and "`python -m " in out, out
-    assert "ruff.py:" in make(tmp_path, "-f", "acceptance/x.mk", "lint")[1]  # the real one
+    lint = make(tmp_path, "-f", "acceptance/x.mk", "lint")[1]
+    assert "ruff.py:" in lint, lint  # the real one
     kept = protected_paths(parse_spec(SPEC))
     for name in ("pytest.py", "api/sitecustomize.py", "api/src/_pytest/__init__.py"):
         assert name in kept
