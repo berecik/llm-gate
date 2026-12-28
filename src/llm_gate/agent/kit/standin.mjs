@@ -3,108 +3,14 @@
 // answers as a service of that contract would. No socket, no DOM, no package.
 // What the contract does not tell is guessed, and every guess is written down (`unsure`).
 
+import { passes, ruleFor } from "./filters.mjs";
+import { isObject, read, typesOf, wrong } from "./schemas.mjs";
+
 /** The test uses the stand-in wrongly. */
 export class StandinError extends Error {}
 
 const BASE = "http://standin.invalid"; // only the path and the query of an address count
 const NO_BODY = [204, 205, 304];
-
-// -- values and schemas ---------------------------------------------------------------------------
-
-const isObject = (x) => typeof x === "object" && x !== null && !Array.isArray(x);
-const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-const typesOf = (schema) => [schema, ...(schema.anyOf ?? [])].flatMap((s) => s.type ?? []);
-
-const IS = {
-  string: (x) => typeof x === "string",
-  integer: (x) => Number.isInteger(x),
-  number: (x) => typeof x === "number",
-  boolean: (x) => typeof x === "boolean",
-  array: (x) => Array.isArray(x),
-  object: isObject,
-  null: (x) => x === null,
-};
-
-/** 2030-02-30 is no day, though Date takes it for the 2nd of March. */
-function isDay(text) {
-  const day = /^\d{4}-\d\d-\d\d$/.test(text) ? new Date(`${text}T00:00:00Z`) : NaN;
-  return !Number.isNaN(Number(day)) && day.toISOString().startsWith(text);
-}
-
-const FORMATS = {
-  date: [isDay, "must be a day (YYYY-MM-DD)"],
-  "date-time": [
-    (x) => isDay(x.slice(0, 10)) && /^[Tt ]([01]\d|2[0-3]):[0-5]\d/.test(x.slice(10)),
-    "must be a day and a time (YYYY-MM-DDTHH:MM)",
-  ],
-  uuid: [(x) => /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(x), "must be a UUID"],
-};
-
-/** A pattern that JavaScript cannot read (`\A`, `(?P<…>`) is not checked. */
-function misses(pattern, text) {
-  try {
-    return pattern !== undefined && !new RegExp(pattern, "u").test(text);
-  } catch {
-    return false;
-  }
-}
-
-/** Why `x` does not fit the schema, as "<field>: <why>"; "" = it fits. */
-function wrong(schema, x, at) {
-  const no = (why) => `${at}: ${why}`;
-  const inside = (name) => (at === "body" ? name : `${at}.${name}`);
-  if (schema.type && !schema.type.some((t) => IS[t](x))) {
-    return no(`must be of type ${schema.type.join(" or ")}`);
-  }
-  if (schema.anyOf?.every((one) => wrong(one, x, at))) return no("fits none of the allowed forms");
-  if (schema.enum && !schema.enum.some((v) => same(v, x))) {
-    return no(`must be one of ${JSON.stringify(schema.enum)}`);
-  }
-  if ("const" in schema && !same(schema.const, x)) {
-    return no(`must be ${JSON.stringify(schema.const)}`);
-  }
-  if (typeof x === "string") {
-    const length = [...x].length; // characters, not the halves of an emoji
-    if (length < schema.minLength) return no(`must have at least ${schema.minLength} characters`);
-    if (length > schema.maxLength) return no(`must have at most ${schema.maxLength} characters`);
-    if (misses(schema.pattern, x)) return no(`must match ${schema.pattern}`);
-    const [fits, why] = Object.hasOwn(FORMATS, schema.format ?? "") ? FORMATS[schema.format] : [];
-    if (fits && !fits(x)) return no(why);
-  }
-  if (typeof x === "number") {
-    if (x < schema.minimum) return no(`must be ${schema.minimum} or more`);
-    if (x > schema.maximum) return no(`must be ${schema.maximum} or less`);
-    if (x <= schema.exclusiveMinimum) return no(`must be more than ${schema.exclusiveMinimum}`);
-    if (x >= schema.exclusiveMaximum) return no(`must be less than ${schema.exclusiveMaximum}`);
-  }
-  if (Array.isArray(x)) {
-    if (x.length < schema.minItems) return no(`must have at least ${schema.minItems} entries`);
-    if (x.length > schema.maxItems) return no(`must have at most ${schema.maxItems} entries`);
-    return x.map((one, i) => wrong(schema.items ?? {}, one, inside(i))).find(Boolean) ?? "";
-  }
-  if (isObject(x)) {
-    const known = schema.properties ?? {};
-    const missing = (schema.required ?? []).find((name) => !Object.hasOwn(x, name));
-    if (missing !== undefined) return `${inside(missing)}: is required`;
-    if (Object.keys(x).length < schema.minProperties) return no("has too few fields");
-    for (const [name, value] of Object.entries(x)) {
-      const why = Object.hasOwn(known, name)
-        ? wrong(known[name], value, inside(name))
-        : schema.additionalProperties === false && `${inside(name)}: is not known`;
-      if (why) return why;
-    }
-  }
-  return "";
-}
-
-/** A value from an address, read by its schema; what cannot be read stays a text. */
-function read(schema, text) {
-  const types = typesOf(schema);
-  if (types.includes("integer") && /^-?\d+$/.test(text)) return Number(text);
-  if (types.includes("number") && /^-?\d+(\.\d+)?$/.test(text)) return Number(text);
-  if (types.includes("boolean") && /^(true|false)$/.test(text)) return text === "true";
-  return text;
-}
 
 // -- paths ----------------------------------------------------------------------------------------
 
@@ -127,7 +33,8 @@ function withPattern(operation) {
 
 // -- the stand-in ---------------------------------------------------------------------------------
 
-export function createStandin(routes) {
+/** `now` gives the Date that the word "today" of a rule means. */
+export function createStandin(routes, { now = () => new Date() } = {}) {
   if (routes?.version !== 1) throw new StandinError("the stand-in needs routes.json of version 1");
   const { collections } = routes;
   const operations = routes.operations.map(withPattern);
@@ -135,6 +42,7 @@ export function createStandin(routes) {
   const store = new Map();
   for (const path of Object.keys(collections)) store.set(path, { last: 0, rows: new Map() });
   const requests = [];
+  const fixed = []; // the answers of the test, the newest first
   const guesses = new Set(); // the same guess is told once
   let isOffline = false;
 
@@ -142,16 +50,20 @@ export function createStandin(routes) {
   function nextId(path) {
     const { id, fields } = collections[path];
     const { schema } = fields[id];
-    const number = ++store.get(path).last;
+    const here = store.get(path);
+    const number = ++here.last;
     if (typesOf(schema).some((t) => t === "integer" || t === "number")) return number;
     const uuid = [schema, ...(schema.anyOf ?? [])].some((s) => s.format === "uuid");
-    return uuid ? `00000000-0000-4000-8000-${String(number).padStart(12, "0")}` : String(number);
+    const text = uuid
+      ? `00000000-0000-4000-8000-${String(number).padStart(12, "0")}`
+      : String(number);
+    return here.rows.has(text) ? nextId(path) : text; // a test may have seeded it
   }
 
   /** A field of a row; a joined one is looked up now, so it follows a change over there. */
   function valueOf(path, row, name) {
     const field = collections[path].fields[name];
-    if (field.from !== "join") return row[name];
+    if (field.from !== "join" || Object.hasOwn(row, name)) return row[name]; // or seeded
     const id = valueOf(path, row, field.through);
     const there = store.get(field.collection).rows.get(String(id));
     if (there) return valueOf(field.collection, there, field.field);
@@ -164,6 +76,20 @@ export function createStandin(routes) {
   function view(path, row) {
     const names = Object.keys(collections[path].fields);
     return Object.fromEntries(names.map((name) => [name, valueOf(path, row, name)]));
+  }
+
+  /** A new row: what is given, an id, and the defaults. */
+  function add(path, given = {}) {
+    const { id, fields } = collections[path];
+    const { rows } = store.get(path);
+    const row = structuredClone(given);
+    if (!Object.hasOwn(row, id)) row[id] = nextId(path);
+    for (const [name, field] of Object.entries(fields)) {
+      const isOpen = field.from !== "join" && !Object.hasOwn(row, name);
+      if (isOpen) row[name] = structuredClone(field.default);
+    }
+    rows.set(String(row[id]), row);
+    return row;
   }
 
   /** Puts what was sent into a row. `whole`: a field that may be sent and was not is reset. */
@@ -200,18 +126,13 @@ export function createStandin(routes) {
     const sent = isObject(asked.body) ? asked.body : {};
     if (does === "list") {
       const filters = operation.query.filter((q) => q.filter && Object.hasOwn(asked.query, q.name));
-      const fits = (x) => filters.every((q) => same(x[q.filter.field], asked.query[q.name]));
+      const { fields } = collections[path];
+      const fits = (x) =>
+        filters.every((q) => passes(q.filter, x, fields, asked.query[q.name], now));
       return [status, [...rows.values()].map((row) => view(path, row)).filter(fits)];
     }
     if (does === "create") {
-      const { id, fields } = collections[path];
-      const row = {};
-      for (const [name, field] of Object.entries(fields)) {
-        if (field.from === "id") row[name] = nextId(path);
-        else if (field.from !== "join") row[name] = structuredClone(field.default);
-      }
-      rows.set(String(row[id]), change(operation, row, sent, false));
-      return [status, view(path, row)];
+      return [status, view(path, change(operation, add(path), sent, false))];
     }
     const id = String(asked.params[operation.names.at(-1)]);
     const row = rows.get(id);
@@ -234,10 +155,19 @@ export function createStandin(routes) {
     return [501, { [operation.error]: `the stand-in has no answer for ${at}: use api.answer` }];
   }
 
+  /** The newest answer of the test for this request that is not used up. */
+  function fixedAnswer(asked) {
+    const one = fixed.find((f) => f.left > 0 && f.fits(asked));
+    if (!one) return undefined;
+    one.left -= 1;
+    const { method, path, given, body } = asked;
+    const told = structuredClone({ method, path, ...given, body });
+    return [one.status, typeof one.body === "function" ? one.body(told) : one.body];
+  }
+
   function answerTo(asked) {
     const at = `${asked.method} ${asked.path}`;
     const { operation } = asked;
-    // An answer that the test has fixed (`answer`) goes here, before everything else.
     if (!operation) {
       const known = operations.some((o) => o.pattern.test(asked.path));
       const why = known ? "the method is not allowed here" : "there is nothing here";
@@ -246,8 +176,10 @@ export function createStandin(routes) {
     const why = refusal(operation, asked);
     if (why && operation.refuses) return [operation.refuses, { [operation.error]: why }];
     if (why) guesses.add(`${at}: taken, though ${why} (the contract names no refusal)`);
-    for (const name of Object.keys(asked.query)) {
-      if (operation.query.some((q) => q.name === name && q.filter)) continue;
+    for (const [name, value] of Object.entries(asked.query)) {
+      const { filter } = operation.query.find((q) => q.name === name) ?? {};
+      const hasRule = (v) => !filter.rule || ruleFor(filter.rule, v);
+      if (filter && [value].flat().every(hasRule)) continue;
       guesses.add(`${at}: the parameter "${name}" was left out`);
     }
     return operation.does === "unknown" ? guessed(operation, at) : derived(operation, asked, at);
@@ -257,11 +189,13 @@ export function createStandin(routes) {
   function understand(method, url, text) {
     const path = url.pathname;
     const operation = operations.find((o) => o.method === method && o.pattern.test(path));
-    const asked = { method, path, operation, params: {}, query: {}, body: text, isJson: false };
+    const given = { params: {}, query: Object.fromEntries(url.searchParams) }; // as texts
+    const asked = { method, path, operation, given, params: {}, query: {}, body: text };
     const found = operation?.pattern.exec(path).slice(1) ?? [];
     found.forEach((x, i) => {
       const name = operation.names[i];
-      asked.params[name] = read(operation.params[name] ?? {}, decoded(x));
+      given.params[name] = decoded(x);
+      asked.params[name] = read(operation.params[name] ?? {}, given.params[name]);
     });
     for (const [name, value] of url.searchParams) { // of a repeated name the last counts
       const { schema = {} } = operation?.query.find((q) => q.name === name) ?? {};
@@ -276,6 +210,32 @@ export function createStandin(routes) {
       // no JSON: the body stays the text that was sent
     }
     return asked;
+  }
+
+  /** Tells the requests to a path of the contract: `/items/1`, or `/items/{id}` for all. */
+  function requestsTo(who, method, path) {
+    const real = new URL(path, BASE).pathname;
+    const mine = operations.filter((o) => o.method === method);
+    const named = mine.find((o) => o.path === path);
+    if (!named && !mine.some((o) => o.pattern.test(real))) {
+      throw new StandinError(`${who}: ${method} ${path} is not in the contract`);
+    }
+    return (r) => (named ? r.operation === named : r.method === method && r.path === real);
+  }
+
+  function seedOne(path, row) {
+    const no = (why) => new StandinError(`seed: ${path}: ${why}`);
+    if (!isObject(row)) throw no("a row must be an object");
+    const { id, fields } = collections[path];
+    const here = store.get(path);
+    for (const [name, value] of Object.entries(row)) {
+      if (!Object.hasOwn(fields, name)) throw no(`there is no field "${name}"`);
+      const why = wrong(fields[name].schema, value, name);
+      if (why) throw no(why);
+    }
+    if (here.rows.has(String(row[id]))) throw no(`the id ${row[id]} is there already`);
+    if (typeof row[id] === "number") here.last = Math.max(here.last, Math.floor(row[id]));
+    return add(path, row);
   }
 
   /** As `fetch`. The parts are read one by one: a test runner with a DOM has an AbortSignal
@@ -298,8 +258,8 @@ export function createStandin(routes) {
     const asked = understand(method, url, text);
     requests.push({ ...asked, body: structuredClone(asked.body) });
     if (isOffline) throw new TypeError("Failed to fetch");
-    const [status, data] = answerTo(asked);
-    await null; // the page may give up while it waits
+    const [status, answer] = fixedAnswer(asked) ?? answerTo(asked);
+    const data = await answer; // the page may give up while it waits
     if (signal?.aborted) throw signal.reason;
     if (data === undefined || NO_BODY.includes(status)) return new Response(null, { status });
     const headers = { "Content-Type": "application/json" };
@@ -309,15 +269,33 @@ export function createStandin(routes) {
   return {
     fetch,
 
+    /** Puts a row, or a list of rows, into a collection past the checks of a request. */
+    seed(path, given) {
+      if (!store.has(path)) throw new StandinError(`seed: ${path} is no collection`);
+      if (!Array.isArray(given)) return structuredClone(view(path, seedOne(path, given)));
+      const rows = given.map((row) => seedOne(path, row));
+      return rows.map((row) => structuredClone(view(path, row)));
+    },
+
+    /** Fixes an answer that the contract cannot tell; it changes no row. `path` as in `sent`,
+     * and with `?name=value` only for requests with this value. `body` is JSON or a function of
+     * { method, path, params, query, body }. The newest that fits wins, `times` times. */
+    answer(method, path, status, body, { times = Infinity } = {}) {
+      const [place, query = ""] = path.split("?");
+      const fits = requestsTo("answer", method, place);
+      if (!(Number.isInteger(status) && status >= 200 && status <= 599)) {
+        throw new StandinError(`answer: ${status} is no status of an answer`);
+      }
+      const wanted = [...new URLSearchParams(query)];
+      const isAsked = ({ given }) => wanted.every(([name, value]) => given.query[name] === value);
+      const kept = typeof body === "function" ? body : structuredClone(body);
+      fixed.unshift({ fits: (r) => fits(r) && isAsked(r), status, body: kept, left: times });
+    },
+
     /** The bodies of the writes to a path (`/items/1`, or `/items/{id}` for all), in order. */
     sent(method, path) {
-      const real = new URL(path, BASE).pathname;
-      const writes = method === "GET" ? [] : operations.filter((o) => o.method === method);
-      const named = writes.find((o) => o.path === path);
-      if (!named && !writes.some((o) => o.pattern.test(real))) {
-        throw new StandinError(`sent: ${method} ${path} is no write of the contract`);
-      }
-      const fits = (r) => (named ? r.operation === named : r.method === method && r.path === real);
+      if (method === "GET") throw new StandinError(`sent: GET ${path} sends nothing`);
+      const fits = requestsTo("sent", method, path);
       return requests.filter(fits).map((r) => structuredClone(r.body));
     },
 

@@ -7,26 +7,55 @@ from __future__ import annotations
 import copy
 import fnmatch
 import json
+import re
 import shutil
 import subprocess
 import tomllib
+from datetime import date
 from pathlib import Path
 from typing import Any
 
 import pytest
-from test_page_kit_routes import FLAG, INT, ITEMS, ORDERS, TEXT, listed, param, record, says, takes
-from tiny_service import CONTRACT, REQUESTS, problem
+from test_page_kit_routes import (
+    FLAG,
+    INT,
+    ITEMS,
+    ORDERS,
+    TEXT,
+    listed,
+    param,
+    record,
+    says,
+    takes,
+    with_defaults,
+)
+from tiny_service import CONTRACT, REQUESTS, TinyService, problem, send, serve
 
-from llm_gate.agent.pagekit import routes_of, standin_text
+from llm_gate.agent.pagekit import kit_files, routes_of
+from llm_gate.agent.pagerules import with_rules
 
 needs_node = pytest.mark.skipif(not shutil.which("node"), reason="node is not installed")
+
+TODAY = "2030-01-02"
+OVERDUE = {
+    "version": 1,
+    "rules": {
+        "GET /books": {
+            "overdue": {
+                "true": "due_date < today and returned = false",
+                "false": "not (due_date < today and returned = false)",
+            }
+        }
+    },
+}
 
 #: Every step is a request ([method, path, body or null]) or a call of the stand-in ({"call"}).
 DRIVER = """\
 import { readFileSync } from "node:fs";
 import { createStandin } from "./standin.mjs";
-const { routes, steps } = JSON.parse(readFileSync(process.argv[2], "utf8"));
-const api = createStandin(routes);
+const { routes, steps, today } = JSON.parse(readFileSync(process.argv[2], "utf8"));
+const now = () => new Date(`${today}T12:00:00`);
+const api = createStandin(routes, today ? { now } : undefined);
 const out = [];
 for (const step of steps) {
   try {
@@ -46,7 +75,8 @@ console.log(JSON.stringify(out));
 
 def node(folder: Path, script: str, data: Any) -> Any:
     folder.mkdir(exist_ok=True)
-    (folder / "standin.mjs").write_text(standin_text(), encoding="utf-8")
+    for name, text in kit_files().items():
+        (folder / name).write_text(text, encoding="utf-8")
     (folder / "driver.mjs").write_text(script, encoding="utf-8")
     (folder / "data.json").write_text(json.dumps(data), encoding="utf-8")
     ran = subprocess.run(
@@ -57,9 +87,10 @@ def node(folder: Path, script: str, data: Any) -> Any:
     return json.loads(ran.stdout)
 
 
-def replay(folder: Path, contract: Any, *steps: Any) -> list[Any]:
+def replay(folder: Path, contract: Any, *steps: Any, rules: Any = None) -> list[Any]:
     """What one new stand-in says to each step; the answers of requests as (status, data)."""
-    out = node(folder, DRIVER, {"routes": routes_of(contract), "steps": steps})
+    routes = with_rules(routes_of(contract), rules) if rules else routes_of(contract)
+    out = node(folder, DRIVER, {"routes": routes, "steps": steps, "today": TODAY})
     return [
         (x[0], json.loads(x[1]) if x[1] else None)
         if isinstance(step, tuple) and isinstance(x, list)
@@ -80,24 +111,34 @@ def statuses(answers: list[Any]) -> list[int]:
     return [a[0] for a in answers]
 
 
-def test_the_file_is_in_the_package() -> None:
+def test_the_files_are_in_the_package() -> None:
     told = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())
     globs = told["tool"]["setuptools"]["package-data"]["llm_gate"]
-    assert any(fnmatch.fnmatch("agent/kit/standin.mjs", g) for g in globs)
-    assert "export function createStandin(" in standin_text()
-    assert "import " not in standin_text()  # it needs nothing but the language
+    files = kit_files()
+    assert list(files) == ["filters.mjs", "schemas.mjs", "standin.mjs"]
+    for name, text in files.items():
+        assert any(fnmatch.fnmatch(f"agent/kit/{name}", g) for g in globs)
+        # They need nothing but the language and each other.
+        assert {m[1] for m in re.finditer(r'^import .* from "(.*)";$', text, re.MULTILINE)} <= {
+            f"./{other}" for other in files
+        }
+    assert "export function createStandin(" in files["standin.mjs"]
 
 
 @needs_node
 def test_it_answers_as_the_tiny_service(tmp_path: Path) -> None:
-    rows = [r for r in REQUESTS if not r["rules"]]
-    assert len(rows) == 27
-    steps = [[r["method"], r["path"], r["sends"]] for r in rows]
-    data = {"routes": routes_of(CONTRACT), "steps": steps}
-    got = node(tmp_path / "one", DRIVER, data)
-    found = [problem(row, *pair) for row, pair in zip(rows, got, strict=True)]
+    assert (len(REQUESTS), sum(r["rules"] for r in REQUESTS)) == (30, 3)
+    steps = [[r["method"], r["path"], r["sends"]] for r in REQUESTS]
+    routes = with_rules(routes_of(CONTRACT), OVERDUE)
+    data = {"routes": routes, "steps": [*steps, call("unsure")], "today": TODAY}
+    *got, guesses = node(tmp_path / "one", DRIVER, data)
+    found = [problem(row, *pair) for row, pair in zip(REQUESTS, got, strict=True)]
     assert [x for x in found if x] == []
-    assert node(tmp_path / "two", DRIVER, data) == got  # and the same again
+    assert guesses == []
+    with serve(TinyService(today=lambda: date.fromisoformat(TODAY))) as tiny:
+        real = [problem(row, *send(tiny.url, row)) for row in REQUESTS]
+    assert [x for x in real if x] == []  # the same list, the same day
+    assert node(tmp_path / "two", DRIVER, data) == [*got, guesses]  # and the same again
 
 
 @needs_node
@@ -228,6 +269,20 @@ def test_uuids_samples_and_a_contract_that_names_no_refusal(tmp_path: Path) -> N
     assert any("the contract names no refusal" in x for x in got[7])
 
 
+@needs_node
+def test_a_default_of_the_request_is_in_a_new_row(tmp_path: Path) -> None:
+    contract = with_defaults(post={**FLAG, "default": True})
+    item = {"title": "Milk", "list_id": 1}
+    got = replay(
+        tmp_path,
+        contract,
+        ask("POST", "/items", item),
+        ask("POST", "/items", {**item, "done": False}),
+        ask("PATCH", "/items/2", {"title": "Bread"}),
+    )
+    assert [x[1]["done"] for x in got] == [True, False, False]
+
+
 LIMITS = {
     "code": {"type": "string", "pattern": "^[A-Z]+$"},
     "odd": {"type": "string", "pattern": r"\A(?P<x>a)\Z"},  # Python's: not checked
@@ -305,4 +360,163 @@ def test_it_is_called_as_fetch_and_shares_no_memory(tmp_path: Path) -> None:
         "early": "AbortError",
         "body": "TypeError",
         "version": "StandinError",
+    }
+
+
+@needs_node
+def test_overdue_on_the_day_itself_is_as_in_the_service(tmp_path: Path) -> None:
+    dues = ("2030-01-01", TODAY, None)
+    steps = [ask("POST", "/racks", {"name": "Hall"})]
+    steps += [ask("POST", "/books", {"title": "A", "rack_id": 1, "due_date": d}) for d in dues]
+    steps += [ask("GET", f"/books?overdue={x}") for x in ("true", "false", "yes")]
+    tiny = TinyService(today=lambda: date.fromisoformat(TODAY))
+    want = [tiny.answer(method, path, body or "") for method, path, body in steps]
+    got = replay(tmp_path, CONTRACT, *steps, rules=OVERDUE)
+    assert got[:-1] == want[:-1] and got[-1][0] == want[-1][0] == 422
+    assert [len(x[1]) for x in got[4:6]] == [1, 2]
+
+
+ASKED = {
+    "early": FLAG, "q": TEXT, "from": {"type": "string", "format": "date"}, "min": INT,
+    "count": TEXT, "is": listed({"enum": ["done", "open"]}), "sort": TEXT,
+}  # fmt: skip
+
+
+@needs_node
+def test_what_the_words_of_a_rule_mean(tmp_path: Path) -> None:
+    contract = copy.deepcopy(ITEMS)
+    fields = contract["components"]["schemas"]["Item"]["properties"]
+    fields |= {"at": {"type": "string", "format": "date-time"}, "size": INT}
+    get = contract["paths"]["/items"]["get"]
+    get["parameters"] = [param(name, schema) for name, schema in ASKED.items()]
+    rules = {
+        "early": {"true": "due_date <= today", "false": "due_date > today"},
+        "q": {"*": "title contains value"},
+        "from": {"*": "at >= value"},
+        "min": {"*": "size >= value and size != 3"},
+        "count": {"*": "size = value"},  # a text in the address, a number in the row
+        "is": {"done": "done = true", "open": "done = false"},
+        "sort": {"*": "all"},
+    }
+    rows = [
+        {"title": "Fresh milk", "size": 1, "at": "2030-01-01T23:00:00Z", "due_date": TODAY},
+        {"title": "Bread", "size": 2, "at": "2030-01-02T00:30:00Z", "done": True},
+        {"title": "MILK", "size": 3, "at": "2030-01-03T08:00:00Z", "due_date": "2030-01-03"},
+    ]
+    cases = {
+        "early=true": [1], "early=false": [3], "q=milk": [1, 3], "q=": [1, 2, 3],
+        "from=2030-01-02": [2, 3], "min=2": [2], "count=2": [2], "count=x": [],
+        "is=done": [2], "is=done&is=open": [1, 2, 3], "sort=-size": [1, 2, 3],
+        "q=milk&early=true": [1],
+    }  # fmt: skip
+    _, *got, guesses = replay(
+        tmp_path,
+        contract,
+        call("seed", "/items", rows),
+        *(ask("GET", f"/items?{x}") for x in cases),
+        call("unsure"),
+        rules={"version": 1, "rules": {"GET /items": rules}},
+    )
+    assert {x: [r["id"] for r in a[1]] for x, a in zip(cases, got, strict=True)} == cases
+    # Only the seeded rows are unsure: no list has the id 1.
+    assert guesses == ["/items: list_id 1 points to nothing in /lists"]
+
+
+@needs_node
+def test_seeded_rows_are_rows_like_others(tmp_path: Path) -> None:
+    got = replay(
+        tmp_path,
+        CONTRACT,
+        call("seed", "/racks", {"id": 5, "name": "Hall"}),
+        call("seed", "/books", [{"rack_id": 5}, {"rack_id": 5, "rack_name": "Kept"}]),
+        ask("POST", "/racks", {"name": "Attic"}),
+        ask("GET", "/books"),
+        ask("DELETE", "/books/1"),
+        ask("GET", "/books/1"),
+        call("seed", "/nowhere", {}),
+        call("seed", "/racks", {"colour": "red", "size": 1}),
+        call("seed", "/racks", {"colour": "pink"}),
+        call("seed", "/racks", {"id": 5}),
+        call("seed", "/racks", ["Hall"]),
+        call("rows", "/racks"),
+    )
+    assert got[0] == {"id": 5, "name": "Hall", "colour": None}
+    book = {"title": "text", "rack_id": 5, "due_date": None, "returned": False}
+    books = [{"id": 1, "rack_name": "Hall", **book}, {"id": 2, "rack_name": "Kept", **book}]
+    assert got[1] == books
+    assert got[2] == (201, {"id": 6, "name": "Attic", "colour": None})
+    assert got[3] == (200, books)
+    assert (got[4][0], got[5][0]) == (204, 404)
+    for said, why in zip(
+        got[6:11],
+        ("no collection", '"size"', "colour: must be one of", "there already", "an object"),
+        strict=True,
+    ):
+        assert said.startswith("StandinError: seed: ") and why in said
+    assert [r["id"] for r in got[11]] == [5, 6]  # nothing of the refused ones stayed
+
+
+@needs_node
+def test_a_seeded_uuid_is_not_given_again(tmp_path: Path) -> None:
+    first, second = (f"00000000-0000-4000-8000-00000000000{n}" for n in (1, 2))
+    rows = [{"uuid": first}, {}]
+    got = replay(tmp_path, ORDERS, call("seed", "/api/orders", rows))
+    assert [r["uuid"] for r in got[0]] == [first, second]
+
+
+@needs_node
+def test_an_answer_of_the_test_comes_first(tmp_path: Path) -> None:
+    full, item = {"detail": "The list is full"}, {"title": "Milk", "list_id": 1}
+    archive = "/items/{id}/archive"
+    steps = [
+        ask("POST", "/items/1/archive"),
+        call("answer", "POST", "/items", 409, full, {"times": 1}),
+        ask("POST", "/items", {}),  # before the check of the body
+        ask("POST", "/items", item),
+        call("answer", "POST", archive, 200, "all"),
+        call("answer", "POST", "/items/2/archive", 204),
+        ask("POST", "/items/1/archive"),
+        ask("POST", "/items/2/archive"),
+        call("answer", "GET", "/items?overdue=true", 200, []),
+        ask("GET", "/items?overdue=true&list_id=1"),
+        ask("GET", "/items?overdue=false"),
+        call("answer", "GET", "/nowhere", 200, []),
+        call("answer", "GET", "/items", 99, []),
+        call("sent", "POST", "/items"),
+    ]
+    got = replay(tmp_path / "one", ITEMS, *steps)
+    assert got[0][0] == 501
+    assert "POST /items/1/archive" in got[0][1]["detail"]
+    assert (got[2], got[3][0]) == ((409, full), 201)
+    assert (got[6], got[7]) == ((200, "all"), (204, None))
+    assert got[9] == (200, []) and len(got[10][1]) == 1
+    assert got[11].startswith("StandinError: answer: GET /nowhere")
+    assert got[12].startswith("StandinError: answer: 99")
+    assert got[13] == [{}, item]
+    assert replay(tmp_path / "two", ITEMS, steps[0])[0][0] == 501  # gone in a new one
+
+
+ANSWER_BY_A_FUNCTION = """\
+import { readFileSync } from "node:fs";
+import { createStandin } from "./standin.mjs";
+const api = createStandin(JSON.parse(readFileSync(process.argv[2], "utf8")));
+api.seed("/items", { title: "Milk" });
+const asked = [];
+api.answer("POST", "/items/{id}/archive", 200, async (x) => {
+  asked.push(x);
+  return { ...api.rows("/items")[0], id: Number(x.params.id) };
+});
+const init = { method: "POST", body: '{"why": "old"}' };
+const got = await (await api.fetch("/items/7/archive?a=1", init)).json();
+console.log(JSON.stringify({ asked, id: got.id, title: got.title }));
+"""
+
+
+@needs_node
+def test_an_answer_may_be_a_function_of_the_request(tmp_path: Path) -> None:
+    asked = {"method": "POST", "path": "/items/7/archive", "params": {"id": "7"}}
+    assert node(tmp_path, ANSWER_BY_A_FUNCTION, routes_of(ITEMS)) == {
+        "asked": [{**asked, "query": {"a": "1"}, "body": {"why": "old"}}],
+        "id": 7,
+        "title": "Milk",
     }

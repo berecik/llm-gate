@@ -171,6 +171,36 @@ def test_two_collections_and_a_foreign_id() -> None:
     assert before == ITEMS
 
 
+def with_defaults(**verbs: Any) -> dict[str, Any]:
+    """ITEMS with this ``done`` in the body of a verb; a PUT is added to the contract."""
+    data = copy.deepcopy(ITEMS)
+    data["components"]["schemas"]["NewItem"]["properties"]["done"] = verbs.get("post", FLAG)
+    one = data["paths"]["/items/{id}"]
+    one["patch"]["requestBody"] = takes(record("", title=TITLE, done=verbs.get("patch", FLAG)))
+    if "put" in verbs:
+        body = takes(record("title", title=TITLE, done=verbs["put"]))
+        one["put"] = {"requestBody": body, "responses": {"200": says(ref("Item")), **NO}}
+    data["components"]["schemas"]["Item"]["properties"]["done"] = verbs.get("answer", FLAG)
+    return data
+
+
+def test_a_default_that_only_the_request_names() -> None:
+    yes, no = {**FLAG, "default": True}, {**FLAG, "default": False}
+    want = routes_of(with_defaults())
+    assert want["collections"]["/items"]["fields"]["done"]["default"] is False
+    want["collections"]["/items"]["fields"]["done"]["default"] = True
+    assert routes_of(with_defaults(post=yes)) == want  # and nothing else changes
+
+    def start(**verbs: Any) -> Any:
+        return routes_of(with_defaults(**verbs))["collections"]["/items"]["fields"]["done"]
+
+    assert start(post=yes, answer=no)["default"] is True  # the request wins
+    assert start(post=yes, put=no)["default"] is True  # the POST before the PUT
+    assert start(put=yes, answer=no)["default"] is True
+    assert start(patch=yes)["default"] is False  # left out of a PATCH means unchanged
+    assert start(answer=yes)["default"] is True
+
+
 ORDER = record(
     "uuid state dishId dishName total_count placed_at",
     uuid={**UUID, "readOnly": True},
