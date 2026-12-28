@@ -568,6 +568,30 @@ def test_what_needs_a_feature_without_a_test_waits(tmp_path: Path) -> None:
         assert asked(fake)[0].startswith(one(F2)) and "f2 has no acceptance test" in r["error"]
 
 
+def test_a_feature_whose_writer_answers_nothing_waits(tmp_path: Path) -> None:
+    more = {"id": "f4", "text": "x", "acceptance": ["DELETE /notes answers 204"]}
+    spec = api_only(features=[*SPEC["features"][1:], more])
+    script = rules(
+        ("Your last reply was empty", Reply()),
+        (one(F2), Reply()),
+        *JUDGE[2:],
+        (one(F4), files(**{F4: http_test("f4", "DELETE", 204)})),
+        (feature("f4"), files(**{"api/api/__main__.py": server("DELETE")})),
+        *BUILD,
+    )
+    with FakeModel(script) as fake:
+        g = generator(fake, tmp_path, spec)
+        r = g.run().data
+        got = asked(fake)
+    assert sum(t.startswith(one(F2)) for t in got) == 2
+    judge = next(s for s in r["stages"] if s["name"] == "judge")
+    assert judge["status"] != "failed" and "no test for f2" in judge["detail"], judge
+    assert [t for t in got if t.startswith("Build ONE")], got
+    assert r["error"].startswith("build:"), r["error"]
+    assert "feature f2 has no acceptance test" in r["error"]
+    assert "its writer answered nothing, twice" in r["error"]
+
+
 def test_no_feature_with_a_test_fails_the_judge(tmp_path: Path) -> None:
     bad = [(one(f), files(**{f: GREEN.format(i)})) for f, i in ((F2, "f2"), (F3, "f3"))]
     with FakeModel(rules(*bad, *BUILD)) as fake:

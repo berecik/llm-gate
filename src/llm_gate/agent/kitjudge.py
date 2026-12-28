@@ -62,6 +62,10 @@ _CONTRACT_CHARS = 20_000
 _SPARE = 1.25
 
 
+class NoReply(StageError):
+    """The writer of a test answered nothing, also when it was asked once more."""
+
+
 def closed_paths(names: Iterable[str], opened: Iterable[str]) -> tuple[str, ...]:
     """Globs for everything but ``opened`` (files, and folders with a ``/`` at the end), as
     few as they can be. They are the early refusal; what a new folder beside them holds is
@@ -290,7 +294,8 @@ class KitJudge(Generator):
         return "\n\n".join(out)
 
     def hold_to_spec(self, part: TestPart, stage: Stage) -> None:
-        """A second look at a new test. What it finds goes back to the writer once; what is
+        """A second look at a new test. What it finds goes back to the writer once, and once
+        more when a contradiction is still there: no program could pass that test. What is
         found then too is said to the person, and the test stays: the reviewer may be wrong."""
         if part.live or not self.cfg.judge_review:
             return
@@ -298,21 +303,24 @@ class KitJudge(Generator):
         found = self.review(part, stage, deadline)
         if not found:
             return
-        self.say(f"      judge: {part.name} … goes back: {in_short(found.lines()[0])}")
-        p = self.root / part.file
-        before, red_by = plainfile.read_bytes(self.root, part.file), self.red_by[part.file]
-        spent = time.monotonic()
-        why = self.mended(part, stage, found)
-        deadline += time.monotonic() - spent  # the writer's time is not the reviewer's
-        if why:
-            if p.is_symlink():  # nothing is written through a link
-                p.unlink()
-            p.write_bytes(before)
-            self.red_by[part.file] = red_by
-        elif plainfile.read_bytes(self.root, part.file) != before:
-            found = self.review(part, stage, deadline)
-            if not found:
-                return
+        p, why = self.root / part.file, ""
+        for again in (False, True):
+            if again and not found.against:
+                break
+            self.say(f"      judge: {part.name} … goes back: {in_short(found.lines()[0])}")
+            before, red_by = plainfile.read_bytes(self.root, part.file), self.red_by[part.file]
+            spent = time.monotonic()
+            why = self.mended(part, stage, found, again=again)
+            deadline += time.monotonic() - spent  # the writer's time is not the reviewer's
+            if why:
+                if p.is_symlink():  # nothing is written through a link
+                    p.unlink()
+                p.write_bytes(before)
+                self.red_by[part.file] = red_by
+            elif plainfile.read_bytes(self.root, part.file) != before:
+                found = self.review(part, stage, deadline)
+                if not found:
+                    return
         left = "\n".join(f"- {x}" for x in self.clean(found.lines()))
         self.notices.append(
             f"{part.file} may ask for more than the specification says; read it. "
@@ -320,8 +328,9 @@ class KitJudge(Generator):
             + f"A second model found:\n{left}"
         )
 
-    def mended(self, part: TestPart, stage: Stage, found: Findings) -> str:
-        """Let the writer correct its test. Why the new one is not taken; ``""`` = it is."""
+    def mended(self, part: TestPart, stage: Stage, found: Findings, *, again: bool) -> str:
+        """Let the writer correct its test. Why the new one is not taken; ``""`` = it is.
+        ``again``: a contradiction was there after the first time too."""
         if min(self.stage_deadline, self.deadline) <= time.monotonic():
             return "the time of the judge stage is used up"
         listed = "\n".join(f"- {x}" for x in found.lines())
@@ -331,18 +340,15 @@ class KitJudge(Generator):
             "contradicts itself, and keep every other assertion as it is. Where the reviewer is "
             "wrong, change nothing."
         )
+        if again:
+            problem += (
+                " It was asked for once already, and a contradiction is still there: write the "
+                "tests on those lines anew, from what the specification says."
+            )
         had = assertions(plainfile.text(self.root, part.file))
         try:
-            res = self.cascade(
-                self.test_job(part, problem),
-                stage,
-                judged=False,
-                task=part.name,
-                deny=self.only(part.file),
-                local_only=self.review_private,
-                limit_s=self.cfg.judge_feature_s,
-            )
-            self.take_test(res, part, stage)
+            job = self.test_job(part, problem)
+            self.ask_writer(job, part, stage, local_only=self.review_private)
         except StageError as exc:
             return str(exc)
         if why := self.test_problem(part):
@@ -379,7 +385,6 @@ class KitJudge(Generator):
     def write_test(self, part: TestPart, stage: Stage, problem: str, left: str) -> None:
         """One small task; what is wrong with its file goes back once. Then the file is
         dropped, and the gate finds the feature without a test."""
-        deny = self.only(part.file)
         for first in (True, False):
             if part.live and self.stage_deadline <= time.monotonic() < self.deadline:
                 problem = f"the time of the judge stage is used up\n{problem}".strip()
@@ -387,15 +392,12 @@ class KitJudge(Generator):
             self.need_judge_time(left)
             # What recipes say is about building; only the live test starts something real.
             advice = self.advice() if part.live else ""
-            res = self.cascade(
-                self.test_job(part, problem) + advice,
-                stage,
-                judged=False,
-                task=part.name,
-                deny=deny,
-                limit_s=self.cfg.judge_feature_s,
-            )
-            self.take_test(res, part, stage)
+            job = self.test_job(part, problem) + advice
+            try:
+                self.ask_writer(job, part, stage, left="" if part.live else left)
+            except NoReply as exc:
+                problem = f"{exc}\n{problem}".strip()
+                break
             problem = self.test_problem(part, strict=first)
             if not problem:
                 self.say(f"      judge: {part.name} … test written, {self.fails(part)}")
@@ -405,6 +407,48 @@ class KitJudge(Generator):
         self.drop_test(part.file, problem)
         if part.live:
             self.live_dropped(f"{in_short(problem)} (the feature has its own test, which counts)")
+
+    def ask_writer(
+        self, job: str, part: TestPart, stage: Stage, *, left: str = "", local_only: bool = False
+    ) -> None:
+        """One job for the file of ``part``, and what it made is taken. A worker that ends
+        with an empty reply is no word about the test: the same job is given once more, and
+        :class:`NoReply` says that this one ended so too. ``left``: what is not written yet,
+        for the error when there is no time for that; without it the first one counts."""
+        deny = self.only(part.file)
+        for again in (False, True):
+            if again:
+                if left:
+                    self.need_judge_time(left)
+                elif min(self.stage_deadline, self.deadline) <= time.monotonic():
+                    raise NoReply(
+                        f"{part.file}: its writer answered nothing, and the time of the judge "
+                        "stage is used up"
+                    )
+                self.say(f"      judge: {part.name} … its writer answered nothing; asked once more")
+            res = self.cascade(
+                job,
+                stage,
+                judged=False,
+                task=part.name,
+                deny=deny,
+                local_only=local_only,
+                limit_s=self.cfg.judge_feature_s,
+            )
+            if not self.no_reply(res):
+                self.take_test(res, part, stage)
+                return
+        raise NoReply(f"{part.file}: its writer answered nothing, twice")
+
+    @staticmethod
+    def no_reply(res: Mapping[str, Any]) -> bool:
+        """Did this cascade fail because its last worker ended with an empty reply? Not when
+        something else stopped it after that."""
+        status = res["rules_changed"].get("status", res["status"])
+        cut = res["chain_end"]["cut"] or {}
+        last = next((h["verdict"] for h in reversed(res["levels"]) if h["role"] == "worker"), "")
+        stopped = cut.get("kind") in ("slot", "workspace")
+        return status == "failed" and last == "empty_reply" and not stopped
 
     def fails(self, part: TestPart) -> str:
         return f"fails as it should ({self.red_by[part.file]})"

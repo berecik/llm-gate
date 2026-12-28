@@ -325,8 +325,13 @@ def task(name: str) -> str:
     return f"Write ONE file, {name}:"
 
 
+#: A worker that answered nothing is asked once more in the same job, and says nothing again.
+SILENT = ("Your last reply was empty", Reply())
+
+
 def script(f1: Any, f2: Any) -> Any:
     return rules(
+        SILENT,
         ("You split a job into tasks", reply()),
         (task(F1), f1),
         (task(F2), f2),
@@ -456,6 +461,36 @@ def test_a_file_that_is_mended_is_taken(tmp_path: Path) -> None:
     with FakeModel(script(f1, one(F2, test_of("f2")))) as fake:
         _, r = run(fake, root, tmp_path)
     assert r["error"] == "" and len(r["stages"][2]["runs"]) == 3, r
+
+
+def test_a_worker_that_answers_nothing_is_asked_once_more(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = make_project(tmp_path / "p")
+    f1 = in_turn(Reply(), one(F1, test_of("f1")))
+    with FakeModel(script(f1, one(F2, test_of("f2")))) as fake:
+        _, r = run(fake, root, tmp_path)
+        asked = tasks(fake)
+    assert r["error"] == "" and git(root, "show", f"add/table:{F1}") == test_of("f1"), r
+    assert asked[0] == asked[1] and len(asked) == 3
+    assert len(r["stages"][2]["runs"]) == 3  # both jobs for f1 are counted
+    assert "its writer answered nothing; asked once more" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("draft", [False, True])
+def test_a_worker_that_answers_nothing_twice_loses_its_file_and_not_the_stage(
+    tmp_path: Path, draft: bool
+) -> None:
+    root = make_project(tmp_path / "p")
+    long = [one(F1, test_of("f1") + "# more\n" * 160)] if draft else []
+    with FakeModel(script(in_turn(*long, Reply(), Reply()), one(F2, test_of("f2")))) as fake:
+        code, r = run(fake, root, tmp_path)
+        asked = tasks(fake)
+    assert code == 1 and "its writer answered nothing, twice" in r["error"], r
+    assert "feature f1 has no acceptance test" in r["error"] and "feature f2" not in r["error"]
+    assert len(asked) == 3 + draft
+    tree = Path(r["branch"]["worktree"])
+    assert not (tree / F1).exists() and (tree / F2).read_text() == test_of("f2")
 
 
 def test_a_worker_changes_its_one_file_only(tmp_path: Path) -> None:

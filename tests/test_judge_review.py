@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 import test_judge_kit as kit
-from agent_fake import FakeModel, text
+from agent_fake import FakeModel, Reply, text
 from test_add_module import add, make_project
 from test_cascade import _env  # noqa: F401 — autouse fixture
 from test_ladder import rules
@@ -19,7 +19,7 @@ from test_new_project import git, reply, settings_for
 
 from llm_gate.agent.cascade import LocalWorker
 from llm_gate.agent.generate import NewConfig
-from llm_gate.agent.judgereview import assertions, read_review
+from llm_gate.agent.judgereview import Findings, assertions, read_review, review_text
 
 SPEC = (
     "The feature f1: greets\nIt must be so:\n- it prints hello and the name\n- it ends with code 0"
@@ -70,6 +70,12 @@ def test_contradictions_need_lines_and_a_reason() -> None:
     assert found.against == ["lines 3, 4: one line cannot be three"] and found.may_go == 2
 
 
+def test_contradictions_come_first() -> None:
+    found = Findings(unbacked=["a", "b"], against=["c"])
+    assert [x.rpartition(": ")[2] for x in found.lines()] == ["c", "a", "b"]
+    assert "a step that cannot happen" in " ".join(review_text("t.py", TEST, SPEC).split())
+
+
 @pytest.mark.parametrize(
     "answer", ["Nothing to do.", "{}", '{"assertions": []}', '{"assertions": 3}']
 )
@@ -104,8 +110,9 @@ def lines_of(test: str) -> list[str]:
     return [x.strip() for x in test.splitlines() if x.strip().startswith("assert")]
 
 
-def verdict(test: str, *bad: str) -> Any:
-    """Every assertion is backed by the feature's own words, but for ``bad``."""
+def verdict(test: str, *bad: str, against: str = "") -> Any:
+    """Every assertion is backed by the feature's own words, but for ``bad``. ``against``: a
+    contradiction on the first line."""
     feature = kit.SPEC["features"]["f2" in test]
     rows = [
         {
@@ -116,7 +123,8 @@ def verdict(test: str, *bad: str) -> Any:
         }
         for code in lines_of(test)
     ]
-    return text(json.dumps({"assertions": rows, "contradictions": []}))
+    two = [{"lines": [1], "why": against}] if against else []
+    return text(json.dumps({"assertions": rows, "contradictions": two}))
 
 
 def with_extra(test: str) -> str:
@@ -131,6 +139,7 @@ def build(
         ("You split a job into tasks", reply()),
         (f"{REVIEW}", lambda: reviews.pop(0) if reviews else text("no idea")),
         ("That is not usable", text("still no idea")),
+        kit.SILENT,
         (kit.task(kit.F1), writer),
         (kit.task(kit.F2), kit.one(kit.F2, kit.test_of("f2"))),
         ("Build the features of a new module", kit.files(**kit.BUILT)),
@@ -255,3 +264,71 @@ def test_only_a_worker_that_may_do_nothing_is_cut_in_an_answer(tmp_path: Path) -
             wr = worker.run(tmp_path, "x", "gate-code", resume=None, max_steps=2, max_time=0.3)
             assert (wr.stop_reason, wr.final) == (reason, final), wr
             assert (time.monotonic() - began < 1.1) is (reason == "time_limit")
+
+
+# -- a contradiction, and a writer that answers nothing --------------------------------------------
+
+CLASH = "hello cannot be both there and gone"
+OTHER = kit.test_of("f2")
+
+
+def compared(asked: list[str]) -> list[str]:
+    return [a for a in asked if "A reviewer compared" in a]
+
+
+def in_question(r: dict[str, Any]) -> list[str]:
+    return [n for n in r["notices"] if "may ask for more" in n]
+
+
+def test_a_contradiction_that_stays_gets_one_more_rewrite(tmp_path: Path) -> None:
+    drafts = [CHECKED + f"# draft {n}\n" for n in range(4)]
+    writer = kit.in_turn(*(kit.one(kit.F1, d) for d in drafts))
+    reviews = [verdict(d, "returncode", against=CLASH) for d in drafts[:3]] + [verdict(OTHER)]
+    r, asked, _, root = build(tmp_path, writer, reviews)
+    assert r["error"] == "", r
+    first, second = compared(asked)
+    assert first.index(CLASH) < first.index("nobody asked for it")
+    assert "asked for once already" in second and "asked for once already" not in first
+    assert git(root, "show", f"add/table:{kit.F1}") == drafts[2]
+    (n,) = in_question(r)
+    assert n.index(CLASH) < n.index("nobody asked for it")
+    assert len(judge(r)["runs"]) == 4 and not reviews  # three for f1, one for f2
+
+
+def test_a_contradiction_that_the_second_rewrite_mends(tmp_path: Path) -> None:
+    drafts = [CHECKED + f"# draft {n}\n" for n in range(3)]
+    writer = kit.in_turn(*(kit.one(kit.F1, d) for d in drafts))
+    reviews = [*(verdict(d, against=CLASH) for d in drafts[:2]), verdict(CHECKED), verdict(OTHER)]
+    r, asked, _, _ = build(tmp_path, writer, reviews)
+    assert r["error"] == "" and len(compared(asked)) == 2 and not in_question(r), r
+
+
+def test_what_is_only_not_asked_for_gets_no_second_rewrite(tmp_path: Path) -> None:
+    drafts = [with_extra(CHECKED) + f"# draft {n}\n" for n in range(3)]
+    writer = kit.in_turn(*(kit.one(kit.F1, d) for d in drafts))
+    # The contradiction is gone, the other finding is not.
+    first, second = verdict(drafts[0], "colour", against=CLASH), verdict(drafts[1], "colour")
+    r, asked, _, _ = build(tmp_path, writer, [first, second, verdict(OTHER)])
+    assert len(compared(asked)) == 1 and len(in_question(r)) == 1, r["notices"]
+
+
+def test_a_rewrite_that_is_empty_is_asked_for_once_more(tmp_path: Path) -> None:
+    bad = with_extra(CHECKED)
+    writer = kit.in_turn(kit.one(kit.F1, bad), Reply(), kit.one(kit.F1, CHECKED))
+    reviews = [verdict(bad, "colour"), verdict(CHECKED), verdict(OTHER)]
+    r, asked, _, root = build(tmp_path, writer, reviews)
+    assert r["error"] == "" and not in_question(r), r
+    first, second = compared(asked)
+    assert first == second
+    assert git(root, "show", f"add/table:{kit.F1}") == CHECKED
+    assert len(judge(r)["runs"]) == 4
+
+
+def test_a_rewrite_that_is_empty_twice_leaves_the_test(tmp_path: Path) -> None:
+    bad = with_extra(CHECKED)
+    writer = kit.in_turn(kit.one(kit.F1, bad), Reply(), Reply())
+    r, asked, _, root = build(tmp_path, writer, [verdict(bad, "colour"), verdict(OTHER)])
+    assert judge(r)["status"] != "failed" and len(compared(asked)) == 2, r
+    assert git(root, "show", f"add/table:{kit.F1}") == bad
+    (n,) = in_question(r)
+    assert "its writer answered nothing, twice" in n

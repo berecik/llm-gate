@@ -288,6 +288,14 @@ the judge, and no builder and no correction of a test may change it. A page whos
 **For now the tests of a page are written as before**: they do not use the kit yet, except that `kit/setup.ts` runs before
 each of them, in place of the matchers of jest-dom.
 
+**A writer that answers nothing.** When the worker that writes or corrects the test of one feature ends with an empty reply, the same job is
+given once more; `runs` lists both. After a second empty reply that test counts as one that could not be written: a new one is dropped, so
+its feature waits (below), and a correction asked for by the second look (§9) is not taken. The time of the stage does not grow for it.
+
+**What the second look finds first.** What contradicts itself in a test, or cannot happen, comes before what the specification does not ask
+for (§9). When the corrected test still has such a contradiction, its writer is asked once more. What is left then is a notice, and the
+test stays: the reviewer may be wrong.
+
 **A test that hangs** does not use up the stage. In Python each file is stopped after 120 seconds by `timeout`, and the next one
 runs (not where the system has no `timeout`); with `pytest-timeout` in the environment each test has 60 seconds instead. vitest
 has 30 seconds for a test (`testTimeout`), which cannot stop a loop that never waits. `node --test` has 120 seconds
@@ -1036,7 +1044,7 @@ written, fails as it should (reviews.models is not built yet)`), and a dropped f
 call of a local model (the deep one when it is served, else the fast one) gets the specification of this one feature, the contracts and
 the test, and no tools. For each assertion it must quote the sentence that demands it, or say that there is none, and it lists what in the test
 contradicts itself. llm-gate checks that the quoted sentence is in the specification and the assertion in the test. What is
-found goes back to the writer once. The new test must hold all the rules above, and may not lose more assertions than were in question;
+found goes back to the writer once, and once more when a contradiction is still there (§4). The new test must hold all the rules above, and may not lose more assertions than were in question;
 else the first one stays. What is still found then is a notice (*… may ask for more than the specification says; read it*), and the test
 stays, because the reviewer can be wrong too. It never changes a test itself. An answer that is no review, or that is not there when its time is over, is a notice and stops nothing. `new.judge_review: false`
 turns this off; `new.judge_review_s` is its time for each test. The live test is not reviewed, nor the tests of a module without a template.
