@@ -712,6 +712,7 @@ def test_refusals(
     monkeypatch.setenv("LLM_GATE_EVAL_DIR", str(tmp_path / "eval"))
     monkeypatch.setenv("LLM_GATE_URL", "http://127.0.0.1:9")
     monkeypatch.setattr(generate, "run_new", lambda *_a: pytest.fail("started"))
+    monkeypatch.setattr(cli, "START_WAIT_S", 1.0)
 
     def refused(*argv: str) -> str:
         assert cli.main(["generate", *argv]) == 2

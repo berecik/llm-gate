@@ -165,16 +165,15 @@ def test_options_end_at_the_first_word(
     assert split_line(argv) == (options, words)
 
 
-def test_the_words_are_the_task(folder: Path) -> None:
+def test_the_words_or_the_standard_input_are_the_task(
+    folder: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     got = do([text("Three files.")], "what", "is", "here", "--verbose", "?")
     assert (got.code, got.out) == (0, "Three files.\n")
     system, user = got.bodies[0]["messages"]
     assert user["content"] == "what is here --verbose ?"
     assert "small job from the shell" in system["content"] and str(folder) in system["content"]
     assert "nothing was changed" in got.err and "[done] 1 steps" in got.err
-
-
-def test_the_task_from_standard_input(folder: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("sys.stdin", io.StringIO("list\nthe files\n"))
     got = do([text("ok")], "-")
     assert got.bodies[0]["messages"][1]["content"] == "list\nthe files\n"
@@ -190,18 +189,16 @@ def test_without_a_task(folder: Path) -> None:
     assert do([], answers=["^C"]).code == 130
 
 
-def test_help_needs_no_token(monkeypatch: pytest.MonkeyPatch, capsys: Capture) -> None:
+def test_a_job_needs_a_token_and_the_help_does_not(
+    folder: Path, monkeypatch: pytest.MonkeyPatch, capsys: Capture
+) -> None:
     monkeypatch.delenv("LLM_GATE_TOKEN")
+    got = do([], "look")
+    assert got.code == 2 and "LLM_GATE_TOKEN" in got.err
     with pytest.raises(SystemExit) as stop:
         llm_gate_main(["do", "--help"])
     said = capsys.readouterr().out
     assert stop.value.code == 0 and "llm-gate do" in said and "--undo" in said
-
-
-def test_no_token(folder: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("LLM_GATE_TOKEN")
-    got = do([], "look")
-    assert got.code == 2 and "LLM_GATE_TOKEN" in got.err
 
 
 @pytest.mark.parametrize(

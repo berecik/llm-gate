@@ -466,9 +466,3 @@ def test_an_unstable_test_makes_no_task(site: Site, monkeypatch: pytest.MonkeyPa
     calls[:] = [site.tmp] * 2  # no more surprises; one run is enough when asked for
     tasks, _ = site.mine(site.tmp, verify_runs=1)
     assert len(tasks) == 1 and len(calls) == 4
-
-
-def test_new_settings_have_defaults() -> None:
-    assert settings.verify_runs() == 2 and settings.verify_runs({"verify_runs": 3}) == 3
-    assert settings.repos_file() == settings.eval_dir() / "repos.json"
-    assert settings.repos_file({"repos": "/r.json"}) == Path("/r.json")

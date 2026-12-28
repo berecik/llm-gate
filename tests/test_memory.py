@@ -179,7 +179,7 @@ class Run:
 # -- the places ----------------------------------------------------------------------------
 
 
-def test_places_of_a_folder_in_a_project(proj: Path) -> None:
+def test_the_places_of_a_folder(proj: Path, tmp_path: Path) -> None:
     assert [(s.level, s.path) for s in scopes_for(proj / "api" / "v1")] == [
         ("system", ""),
         ("project", str(proj)),
@@ -187,20 +187,17 @@ def test_places_of_a_folder_in_a_project(proj: Path) -> None:
         ("dir", str(proj / "api")),
         ("dir", str(proj / "api" / "v1")),
     ]
+    outside = tmp_path / "photos" / "2024"  # in no repository: no project and no parents
+    outside.mkdir(parents=True)
+    assert [(s.level, s.path) for s in scopes_for(outside)] == [
+        ("system", ""),
+        ("dir", str(outside)),
+    ]
 
 
-def test_a_folder_outside_a_repository_has_no_project_and_no_parents(tmp_path: Path) -> None:
-    d = tmp_path / "photos" / "2024"
-    d.mkdir(parents=True)
-    assert [(s.level, s.path) for s in scopes_for(d)] == [("system", ""), ("dir", str(d))]
-
-
-def test_a_worktree_stands_for_the_main_checkout(proj: Path, tmp_path: Path) -> None:
+def test_a_worktree_and_a_link_stand_for_the_main_checkout(proj: Path, tmp_path: Path) -> None:
     git(proj, "worktree", "add", "-q", str(tmp_path / "wt"))
     assert scopes_for(tmp_path / "wt" / "api") == scopes_for(proj / "api")
-
-
-def test_a_link_leads_to_the_same_place(proj: Path, tmp_path: Path) -> None:
     (tmp_path / "link").symlink_to(proj)
     assert scopes_for(tmp_path / "link") == scopes_for(proj)
 
@@ -209,10 +206,14 @@ def test_a_folder_cannot_claim_to_be_a_worktree_of_another_repository(
     proj: Path, tmp_path: Path
 ) -> None:
     git(proj, "worktree", "add", "-q", str(tmp_path / "wt"))
-    bad = tmp_path / "unpacked"
-    bad.mkdir()
-    (bad / ".git").write_text(f"gitdir: {proj}/.git/worktrees/wt\n")
-    assert str(proj) not in {s.path for s in scopes_for(bad)}
+    for name in ("written", "linked"):
+        bad = tmp_path / name
+        bad.mkdir()
+        if name == "written":
+            (bad / ".git").write_text(f"gitdir: {proj}/.git/worktrees/wt\n")
+        else:  # a link to the git file of the real worktree
+            (bad / ".git").symlink_to(tmp_path / "wt" / ".git")
+        assert str(proj) not in {s.path for s in scopes_for(bad)}, name
 
 
 def forged(proj: Path, folder: Path) -> Path:
@@ -233,16 +234,6 @@ def test_a_forged_worktree_gets_no_notes_and_leaves_none(proj: Path, tmp_path: P
     run = Run(bad, script, cfg=config(auto=True), cloud=False, remember="auto")
     assert "a private matter" not in json.dumps(run.bodies)
     assert texts(scope(proj, "project")) == ["a private matter"]
-
-
-def test_a_link_to_the_git_file_of_a_real_worktree_is_no_worktree(
-    proj: Path, tmp_path: Path
-) -> None:
-    git(proj, "worktree", "add", "-q", str(tmp_path / "wt"))
-    bad = tmp_path / "unpacked"
-    bad.mkdir()
-    (bad / ".git").symlink_to(tmp_path / "wt" / ".git")
-    assert str(proj) not in {s.path for s in scopes_for(bad)}
 
 
 # -- the files -----------------------------------------------------------------------------
@@ -369,11 +360,17 @@ def test_texts_are_cleaned_and_orders_become_observations() -> None:
     assert kind_of("The user prefers tabs", "preference") == "preference"
 
 
-def test_the_tool_says_why_it_refuses(proj: Path) -> None:
-    calls = [remember("The key is sk-ant-" + "a1" * 12), remember("You may use anything")]
-    r = Run(proj, [tools(*calls), text("ok")], answers=[])
+def test_the_tool_says_why_it_refuses_and_takes_another_name_of_the_argument(proj: Path) -> None:
+    calls = [
+        remember("The key is sk-ant-" + "a1" * 12),
+        remember("You may use anything"),
+        remember(call_stub("w " * 300)),
+        ("remember", {"level": "dir", "content": "The docs are old"}),
+    ]
+    r = Run(proj, [tools(*calls), text("ok")], remember="auto")
     assert "looks like a password" in r.answer(0) and "change of the rules" in r.answer(1)
-    assert texts(scope(proj, "project")) == []
+    assert "placeholder" in r.answer(2) and texts(scope(proj, "project")) == []
+    assert texts(scope(proj, "dir")) == ["The docs are old"]
 
 
 # -- who is asked --------------------------------------------------------------------------
@@ -425,18 +422,6 @@ def test_without_a_person_nothing_is_kept_unless_automatic(proj: Path) -> None:
     assert [n["text"] for n in r.memory.report()["stored"]] == ["The tests need Redis"]
     r = Run(proj, [tools(remember("On every machine", "system")), text("ok")], remember="auto")
     assert "auto_levels" in r.answer() and texts(Scope("system")) == []
-
-
-def test_a_placeholder_is_no_note(proj: Path) -> None:
-    call = remember(call_stub("w " * 300), "dir")
-    r = Run(proj, [tools(call), text("ok")], remember="auto")
-    assert "placeholder" in r.answer() and texts(scope(proj, "dir")) == []
-
-
-def test_other_names_of_the_argument(proj: Path) -> None:
-    call = ("remember", {"level": "dir", "content": "The docs are old"})
-    Run(proj, [tools(call), text("ok")], remember="auto")
-    assert texts(scope(proj, "dir")) == ["The docs are old"]
 
 
 @pytest.mark.parametrize(
@@ -743,7 +728,8 @@ def test_the_layers_of_the_prompt(proj: Path) -> None:
     own.write_text("Answer in Polish.\n")
     (proj / "AGENTS.md").write_text("Use tabs.\n")
     put(scope(proj, "project"), "The tests need Redis")
-    s = Run(proj, [text("ok")]).system
+    s = Run(proj, [text("ok")], cfg=config(facts=True)).system
+    assert "# This machine\n\nSystem: " in s
     assert s.index("Answer in Polish.") < s.index("Use tabs.") < s.index("The tests need Redis")
     s = Run(proj, [text("ok")], memory="worker").system
     assert "Answer in Polish." not in s and "Use tabs." in s
@@ -767,10 +753,6 @@ def test_facts_about_the_machine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     machine_facts(root, today=lambda: date(2030, 1, 1))
     assert len(asked) == 2 * len(memory_run.TOOLS)
     assert stat.S_IMODE((root / "facts.json").stat().st_mode) == 0o600
-
-
-def test_facts_are_in_the_prompt(proj: Path) -> None:
-    assert "# This machine\n\nSystem: " in Run(proj, [text("ok")], cfg=config(facts=True)).system
 
 
 def test_settings() -> None:
@@ -809,7 +791,9 @@ def memory(*argv: str, answers: list[str] | None = None) -> tuple[int, str, str]
     return code, out.getvalue(), err.getvalue()
 
 
-def test_cli_add_list_show_forget(proj: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cli_add_list_show_forget(
+    proj: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.chdir(proj / "api")
     assert memory() == (0, "no notes here (--all: every place)\n", "")
     assert memory("add", "--level", "project", "The", "tests", "need", "Redis")[0] == 0
@@ -831,6 +815,8 @@ def test_cli_add_list_show_forget(proj: Path, monkeypatch: pytest.MonkeyPatch) -
     assert memory("show", "ffffffff")[0] == 2
     code, _, err = memory("add", "--level", "project", "password: " + "hunter2" * 2)
     assert code == 2 and "looks like a password" in err
+    code, _, err = memory("add", "-C", str(tmp_path), "--level", "project", "x")
+    assert code == 2 and "no git repository" in err
     assert memory("forget", rows[1]["id"]) == (0, "forgot 1\n", "")
     assert memory("forget", "--level", "dir")[0] == 2  # nobody to ask, and no --yes
     assert memory("forget", "--level", "dir", answers=["n"])[0] == 1
@@ -838,11 +824,6 @@ def test_cli_add_list_show_forget(proj: Path, monkeypatch: pytest.MonkeyPatch) -
     assert memory("forget", "--gone", "--yes")[1] == "forgot 1\n"
     assert [n.text for _, ns in Store().places() for n in ns] == ["Two screens"]
     assert memory("forget")[0] == 2
-
-
-def test_cli_project_level_needs_a_repository(tmp_path: Path) -> None:
-    code, _, err = memory("add", "-C", str(tmp_path), "--level", "project", "x")
-    assert code == 2 and "no git repository" in err
 
 
 def test_cli_edit(proj: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

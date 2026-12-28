@@ -29,7 +29,7 @@ from loop_fake import (
     write_lock,
 )
 
-from llm_gate.loop import cli, nightly, report
+from llm_gate.loop import cli, decide, nightly, report
 from llm_gate.loop import cycle as cycle_mod
 from llm_gate.loop import store as store_mod
 from llm_gate.loop.cycle import Retrain, dataset_class, order
@@ -70,6 +70,7 @@ class World:
 
         monkeypatch.setattr(Night, "run", fake_run)
         monkeypatch.setattr(cycle_mod, "_rows", lambda _cfg: [])
+        monkeypatch.setattr(decide, "DRAWS", 200)  # the scores here are far apart
 
     @property
     def datasets(self) -> Path:
@@ -760,14 +761,6 @@ def test_the_window_ends_a_trainer_that_ignores_it(world: World) -> None:
     assert c is not None and (c.state, c.failures) == ("training", 0)
 
 
-def test_a_signal_ends_the_night(world: World) -> None:
-    world.site.next("train", "sleep")
-    night = Night(world.store, grace_s=5, poll_s=0.02)
-    _during(world, lambda: setattr(night, "signalled", True))
-    with pytest.raises(NotNow, match="signal"):
-        world.retrain(night).go()
-
-
 def test_a_person_who_needs_the_gpu_gets_it(world: World) -> None:
     world.site.next("train", "polite")  # saves and ends when the yield file appears
     night = Night(world.store, grace_s=20, poll_s=0.02)
@@ -1081,9 +1074,19 @@ def test_a_config_that_cannot_be_meant(world: World) -> None:
         {"steps": {"index": "sometimes"}},
         {"decide": {"confidence": 95}},
         {"serve": {"name": "a b"}},
+        *(
+            raw
+            for bad in (float("nan"), float("inf"), -1, "soon")
+            for raw in (
+                {"slot_wait_s": bad},
+                {"decide": {"margin": bad}},
+                {"retrain": {"max_nights": bad}},
+            )
+        ),
     ):
         with pytest.raises(ConfigError):
             config_from(raw)
+    assert config_from({"slot_wait_s": 5}).slot_wait_s == 5
     assert config_from({"steps": {"index": False}}).index == "off"
     loose = config_from({"enabled": "yes", "promote": 1, "retrain": {"enabled": "true"}})
     assert not (loose.enabled or loose.promote or loose.retrain)

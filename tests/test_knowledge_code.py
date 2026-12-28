@@ -706,7 +706,7 @@ def test_code_eval_builds_docstring_questions_and_scores_them(tmp_path):
     assert len((tmp_path / "eval" / "code-questions.jsonl").read_text().splitlines()) == len(qs)
 
 
-def test_migration_tolerates_a_concurrent_migrator(tmp_path, monkeypatch):
+def test_migration_tolerates_a_concurrent_migrator(tmp_path):
     from llm_gate.knowledge import store as store_mod
 
     root = tmp_path / "rag"
@@ -716,9 +716,7 @@ def test_migration_tolerates_a_concurrent_migrator(tmp_path, monkeypatch):
     db.commit()
     stale = sqlite3.connect(root / "rag.db")
     # Another process adds the columns between our PRAGMA and our ALTER.
-    real = store_mod._V2_COLUMNS
-    monkeypatch.setattr(store_mod, "_V2_COLUMNS", real)
-    for col, decl in real[:2]:
+    for col, decl in store_mod._V2_COLUMNS[:2]:
         db.execute(f"ALTER TABLE chunks ADD COLUMN {col} {decl}")
     db.commit()
 

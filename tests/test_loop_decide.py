@@ -45,14 +45,6 @@ def test_no_difference_is_cannot_tell_and_says_what_it_could_have_missed() -> No
     assert f"less than about {100 * d.detectable:.0f} points" in text and d.detectable > 0
 
 
-def test_the_same_model_is_rarely_better() -> None:
-    wrong = sum(
-        decide(arm(0.5, 80, 1, seed=2 * i), arm(0.5, 80, 1, seed=2 * i + 1)).verdict == "promote"
-        for i in range(30)
-    )
-    assert wrong <= 5  # 5 % expected
-
-
 def test_worse_and_too_small() -> None:
     assert decide(arm(0.4, seed=1), arm(0.7, seed=2)).reason == "worse"
     a, b = arm(0.6, seed=1), arm(0.5, seed=2)

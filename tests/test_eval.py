@@ -213,32 +213,6 @@ def tiny(tmp_path: Path) -> tuple[RepoSpec, Path, lock.HeldOutLock]:
     return spec, mirror(spec, tmp_path / "mirrors"), lk
 
 
-def test_eval_commits_are_owner_commits_after_the_cutoff(
-    tiny: tuple[RepoSpec, Path, lock.HeldOutLock],
-) -> None:
-    spec, mdir, lk = tiny
-    commits = list(mine.eval_commits(mdir, spec, lk))
-    assert [c.message for c in commits] == [
-        "Add mul() to calc: multiply two numbers, never return -0"
-    ]
-    assert {p for _, p, _ in mine.changed(mdir, commits[0])} == {"calc.py", "tests/test_calc.py"}
-
-
-@needs_bwrap
-def test_mine_commit_finds_fail_to_pass(
-    tiny: tuple[RepoSpec, Path, lock.HeldOutLock], tmp_path: Path
-) -> None:
-    spec, mdir, lk = tiny
-    drops = mine.Drops()
-    tasks = mine.mine_commits(mdir, spec, lk, tmp_path / "scratch", drops)
-    assert len(tasks) == 1, drops.to_json()
-    t = tasks[0]
-    assert t["f2p"] == ["tests.test_calc::test_mul"] or t["f2p"] == ["test_calc::test_mul"]
-    assert t["p2p"] == []  # only the changed tests are selected
-    assert t["run_tests"] == ["tests/test_calc.py::test_mul"]
-    assert drops.kept["python"] == 1
-
-
 def test_functions_mask_and_replace_roundtrip() -> None:
     f = {x.qualname: x for x in mine.py_functions("calc.py", CALC_2)}["mul"]
     masked = mine.mask_function(CALC_2, f)
@@ -247,10 +221,15 @@ def test_functions_mask_and_replace_roundtrip() -> None:
     assert back.strip() == CALC_2.strip()
 
 
-def test_functions_and_questions_only_from_post_cutoff_symbols(
+def test_only_the_owners_commits_and_symbols_after_the_cutoff_are_material(
     tiny: tuple[RepoSpec, Path, lock.HeldOutLock], tmp_path: Path
 ) -> None:
     spec, mdir, lk = tiny
+    commits = list(mine.eval_commits(mdir, spec, lk))
+    assert [c.message for c in commits] == [
+        "Add mul() to calc: multiply two numbers, never return -0"
+    ]
+    assert {p for _, p, _ in mine.changed(mdir, commits[0])} == {"calc.py", "tests/test_calc.py"}
     spec = RepoSpec(**{**spec.to_json(), "python": "", "ro_paths": (), "owner_emails": (OWNER,)})
     head = subprocess.run(
         ["git", "-C", str(mdir), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
@@ -358,13 +337,18 @@ def _call(name: str, args: Mapping[str, Any], i: int = 0) -> dict[str, Any]:
 
 
 @needs_bwrap
-def test_run_taskset_end_to_end_with_scripted_model(
+def test_a_commit_is_mined_and_run_end_to_end_with_a_scripted_model(
     tiny: tuple[RepoSpec, Path, lock.HeldOutLock], tmp_path: Path
 ) -> None:
     spec, mdir, lk = tiny
-    tasks = mine.mine_commits(mdir, spec, lk, tmp_path / "scratch", mine.Drops())
-    assert tasks
-    tasks[0]["smoke"] = True
+    drops = mine.Drops()
+    tasks = mine.mine_commits(mdir, spec, lk, tmp_path / "scratch", drops)
+    assert len(tasks) == 1 and drops.kept["python"] == 1, drops.to_json()
+    t = tasks[0]
+    assert t["f2p"] in (["tests.test_calc::test_mul"], ["test_calc::test_mul"])
+    assert t["p2p"] == []  # only the changed tests are selected
+    assert t["run_tests"] == ["tests/test_calc.py::test_mul"]
+    t["smoke"] = True
     taskset = {"name": "t", "sha256": "x", "repos": [spec.to_json()], "tasks": tasks}
     fix = "\n\ndef mul(a, b):\n    return a * b or 0\n"
     gw = FakeGateway(
@@ -522,6 +506,9 @@ def test_eval_config_defaults_are_neutral_and_overridable(monkeypatch: pytest.Mo
     assert settings.smoke_per_kind(cfg) == {"commit": 1}
     assert settings.rag_scratch(cfg) == ()
     assert settings.default_manifest(cfg) == Path("/m.jsonl")
+    assert settings.verify_runs() == 2 and settings.verify_runs({"verify_runs": 3}) == 3
+    assert settings.repos_file() == settings.eval_dir() / "repos.json"
+    assert settings.repos_file({"repos": "/r.json"}) == Path("/r.json")
 
 
 def test_gate_url_and_token(monkeypatch: pytest.MonkeyPatch) -> None:

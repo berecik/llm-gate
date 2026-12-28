@@ -71,13 +71,6 @@ def test_size_skips_are_counted_and_warned_once(tmp_path, caplog):
     assert len(warns) == 1 and "bigger.md" in warns[0].getMessage()
 
 
-def test_transcripts_default_fits_a_days_file():
-    cfg = yaml.safe_load((CONFIGS / "rag.yaml").read_text(encoding="utf-8"))
-    src = cfg["sources"]["transcripts"]
-    assert src["private"] is True and src["format"] == "transcripts"
-    assert src["max_kb"] * 1024 >= 2 * 1024 * 1024  # a day is ~1.2 MB
-
-
 def test_transcripts_become_timed_passages_with_speakers(tmp_path):
     rows = [
         _row("08:15:02", "włącz radio trójka"),
@@ -127,11 +120,13 @@ def test_a_big_transcript_day_is_indexed_privately(tmp_path):
         for h in range(8, 20)
         for m in range(0, 60, 2)
     ]
-    p = _segments(tmp_path / "transcripts" / "2026-12-22", rows * 2)
-    assert p.stat().st_size > 512 * 1024 / 8  # over the old limit scaled below
-    cfg = yaml.safe_load((CONFIGS / "rag.yaml").read_text(encoding="utf-8"))
+    _segments(tmp_path / "transcripts" / "2026-12-22", rows * 2)
+    shipped = yaml.safe_load((CONFIGS / "rag.yaml").read_text(encoding="utf-8"))
+    source = shipped["sources"]["transcripts"]
+    assert source["private"] is True and source["format"] == "transcripts"
+    assert source["max_kb"] * 1024 >= 2 * 1024 * 1024  # a day is ~1.2 MB
     tsrc = dict(
-        cfg["sources"]["transcripts"],
+        source,
         paths=[str(tmp_path / "transcripts")],
         enabled=True,
         max_age_days=0,

@@ -326,22 +326,18 @@ def test_personal_data_gets_a_stand_in_or_is_reported() -> None:
 
 # -- commits ---------------------------------------------------------------------
 def test_edits_replay_to_the_new_text() -> None:
-    before = "".join(f"line {i}\n" for i in range(60)) + "same\nsame\n"
-    after = before.replace("line 5\n", "line five\nand more\n").replace("line 40\n", "")
-    steps = commits.edits(before, after)
-    assert steps and len(steps) == 2
-    text = before
-    for old, new in steps:
-        assert text.count(old) == 1
-        text = text.replace(old, new, 1)
-    assert text == after
-
-
-def test_a_change_between_repeated_lines_gets_enough_context() -> None:
-    before = "a\nx\nb\nx\nc\n"
-    after = "a\nx\nb\ny\nc\n"
-    steps = commits.edits(before, after)
-    assert steps and before.replace(*steps[0], 1) == after
+    long = "".join(f"line {i}\n" for i in range(60)) + "same\nsame\n"
+    for before, after, count in (
+        (long, long.replace("line 5\n", "line five\nand more\n").replace("line 40\n", ""), 2),
+        ("a\nx\nb\nx\nc\n", "a\nx\nb\ny\nc\n", 1),  # between repeated lines: more context
+    ):
+        steps = commits.edits(before, after)
+        assert steps and len(steps) == count
+        text = before
+        for old, new in steps:
+            assert text.count(old) == 1
+            text = text.replace(old, new, 1)
+        assert text == after
 
 
 def test_long_files_are_shown_around_the_change_within_the_view_limits() -> None:
@@ -352,9 +348,11 @@ def test_long_files_are_shown_around_the_change_within_the_view_limits() -> None
     assert all(len(commits.view(before, s, e)) <= agent.TOOL_OUTPUT_LIMIT for s, e in shown)
 
 
-def test_a_commit_example_works_in_the_harness_tools(world: World, tmp_path: Path) -> None:
-    path = build.build(world.cfg, "v1")
-    ex = next(e for e in all_examples(path) if e.kind == "commit")
+def test_a_commit_example_works_in_the_harness_tools_and_a_completion_hides_the_body(
+    world: World, tmp_path: Path
+) -> None:
+    examples = all_examples(build.build(world.cfg, "v1"))
+    ex = next(e for e in examples if e.kind == "commit")
     assert ex.origin["commit"] == world.edit and ex.origin["ai_coauthored"] is True
     assert "Co-Authored-By" not in ex.text()
     root = tmp_path / "work"
@@ -374,6 +372,13 @@ def test_a_commit_example_works_in_the_harness_tools(world: World, tmp_path: Pat
     # looking is context, changing is the target
     weights = [m["weight"] for m in ex.messages if m["role"] == "assistant"]
     assert weights == [0, 1, 1]
+
+    scale = next(e for e in examples if e.origin.get("symbol") == "scale")
+    ask = scale.messages[0]["content"]
+    assert scale.kind == "completion"
+    assert "<MASKED: implement this body>" in ask and "out.append(" not in ask
+    assert "helpers.py: def clamp_value(value):" in ask
+    assert "out.append(clamp_value(v * factor))" in scale.target()
 
 
 def test_run_tests_is_described_for_the_commits_language(world: World) -> None:
@@ -401,15 +406,6 @@ def test_messages_lose_their_trailers() -> None:
 
 
 # -- completions ---------------------------------------------------------------------
-def test_completion_hides_the_body_and_names_foreign_signatures(world: World) -> None:
-    path = build.build(world.cfg, "v1")
-    found = {e.origin["symbol"]: e for e in all_examples(path) if e.kind == "completion"}
-    ask = found["scale"].messages[0]["content"]
-    assert "<MASKED: implement this body>" in ask and "out.append(" not in ask
-    assert "helpers.py: def clamp_value(value):" in ask
-    assert "out.append(clamp_value(v * factor))" in found["scale"].target()
-
-
 RUST = """use std::fmt;
 
 /// Adds.
@@ -453,18 +449,20 @@ def test_no_held_out_commit_or_content_is_in_a_dataset(world: World) -> None:
     assert gates["passed"] and gates["held_out"]["commits_indexed"] == 2
 
 
-def test_a_held_out_file_copied_into_another_project_is_caught(world: World) -> None:
+def test_a_copied_held_out_file_and_the_name_of_a_client_project_are_caught(world: World) -> None:
     copied = SECRET_SAUCE.replace("    ", "  ")  # another indentation, the same lines
-    commit(
-        world.app,
-        {"borrowed.py": copied},
-        "Borrow the merge from the other project",
-        "2025-06-10T12:00:00+00:00",
-    )
+    named = HELPERS + "\n# copied for BigClient_api\n"
+    for name, content, message, day in (
+        ("borrowed.py", copied, "Borrow the merge from the other project", 10),
+        ("helpers.py", named, "Prepare the helper for the other job", 11),
+    ):
+        commit(world.app, {name: content}, message, f"2025-06-{day}T12:00:00+00:00")
     path = build.build(world.cfg, "v1")
-    assert "ripple_merge" not in "".join(e.text() for e in all_examples(path))
-    dropped = json.loads((path / "version.json").read_text())["candidates"]["dropped"]
-    assert dropped["commit"]["held-out material (content)"] == 1
+    text = "".join(e.text() for e in all_examples(path))
+    assert text and "ripple_merge" not in text and "bigclient" not in text.lower()
+    dropped = json.loads((path / "version.json").read_text())["candidates"]["dropped"]["commit"]
+    assert dropped["held-out material (content)"] == 1
+    assert dropped["names a project that is not trained on"] == 1
 
 
 @pytest.mark.parametrize("leak", ["content", "commit", "secret"])
@@ -509,17 +507,6 @@ def test_an_unreadable_held_out_repository_stops_the_build(world: World) -> None
 def test_windows_ignore_the_viewers_line_numbers() -> None:
     numbered = commits.view(SECRET_SAUCE, 1, 99)
     assert heldout.windows(SECRET_SAUCE) <= heldout.windows(numbered)
-
-
-def test_names_of_client_projects_may_not_appear(world: World) -> None:
-    commit(
-        world.app,
-        {"helpers.py": HELPERS + "\n# copied for BigClient_api\n"},
-        "Prepare the helper for the other job",
-        "2025-06-11T12:00:00+00:00",
-    )
-    path = build.build(world.cfg, "v1")
-    assert "bigclient" not in "".join(e.text() for e in all_examples(path)).lower()
 
 
 # -- questions -----------------------------------------------------------------------

@@ -156,12 +156,9 @@ def test_a_false_claim_goes_back_and_then_to_the_person(tmp_path: Path) -> None:
     assert any("names what does not exist" in n and "src/gone.py" in n for n in r["notices"])
 
 
-def test_a_doubtful_number_is_a_question_for_the_person(tmp_path: Path) -> None:
-    r, asked = build(tmp_path, f"{CHECK} It has two fields: `a`, `b`, `c`.\n")
+def test_a_doubtful_number_is_a_question_and_a_true_claim_no_notice(tmp_path: Path) -> None:
+    doc = f"{CHECK} `apps/table/table/__main__.py` It has two fields: `a`, `b`, `c`.\n"
+    r, asked = build(tmp_path, doc)
     assert len(asked) == 1 and any("is this number right?" in n for n in r["notices"]), r
+    assert not any("does not exist" in n for n in r["notices"]), r["notices"]
     assert next(s for s in r["stages"] if s["name"] == "docs")["status"] == "ok"
-
-
-def test_a_true_document_is_no_notice(tmp_path: Path) -> None:
-    r, asked = build(tmp_path, f"{CHECK} `apps/table/table/__main__.py`\n")
-    assert len(asked) == 1 and not any("does not exist" in n for n in r["notices"]), r["notices"]

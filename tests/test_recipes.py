@@ -54,14 +54,10 @@ def test_the_first_place_wins(tmp_path: Path) -> None:
         assert got is not None and got.source == source
         assert got.untrusted == (source != "user")
         f.unlink()
-    got = rec.load(tmp_path / "p").get("fastapi")
-    assert got is not None and got.source == "shipped"
-
-
-def test_a_package_of_npm_can_ship_one(tmp_path: Path) -> None:
     put(tmp_path / "p/web/node_modules/@a/b/llm-gate/recipes/x.md", "b")
-    got = rec.load(tmp_path / "p").get("b")
-    assert got is not None and got.source == "dependency"
+    for name, source in (("fastapi", "shipped"), ("b", "dependency")):  # b: a package of npm
+        got = rec.load(tmp_path / "p").get(name)
+        assert got is not None and got.source == source
 
 
 def test_the_shipped_ones_are_good() -> None:

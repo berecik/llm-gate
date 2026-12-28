@@ -69,20 +69,20 @@ def log(world: World, cwd: Path | None, ask: str = ASK) -> Any:
     return world.config(sessions=[str(world.tmp / "logs")])
 
 
-def test_a_request_typed_elsewhere_is_not_used(world: World) -> None:
+@pytest.mark.parametrize(
+    ("where", "why"),
+    [
+        ("client", "working directory in no project with usable commits"),
+        ("", "no working directory recorded"),
+    ],
+)
+def test_a_request_typed_elsewhere_is_not_used(world: World, where: str, why: str) -> None:
     said: list[str] = []
-    path = build.build(log(world, world.client), "v1", say=said.append)
+    path = build.build(log(world, world.client if where else None), "v1", say=said.append)
     assert not transcripts_of(path)
-    why = "working directory in no project with usable commits"
     assert dropped(path)["session"] == {why: 2}
     assert f"session records dropped: 2 — {why}" in said
     assert f"* 2 — {why}" in (path / "DATA-CARD.md").read_text()
-
-
-def test_a_session_without_a_working_directory_is_not_used(world: World) -> None:
-    path = build.build(log(world, None), "v1")
-    assert not transcripts_of(path)
-    assert dropped(path)["session"] == {"no working directory recorded": 2}
 
 
 def test_links_are_followed_and_a_similar_name_is_not_inside(world: World) -> None:

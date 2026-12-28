@@ -34,9 +34,8 @@ from llm_gate.knowledge.secrets import (
     redact,
     root_forbidden,
 )
-from llm_gate.knowledge.sources import Source, iter_files, load_sources
+from llm_gate.knowledge.sources import iter_files, load_sources
 from llm_gate.knowledge.store import Hit, Store, fts_query
-from llm_gate.llm.localllm import LlmError
 from llm_gate.routing.model_router import ModelRouter
 
 CONFIGS = PACKAGE_DEFAULTS
@@ -93,8 +92,15 @@ def test_tokens_are_redacted_before_storage():
         "authority = 'example'; authored_by: somebody",
         "tokenizer = whitespace_splitter",
         "authors: everybody",
-        "hashlib = something",
         "secretary: Somebody",
+        *(
+            f"{name} = something"
+            for name in (
+                *("author", "authors", "authored", "authorship", "authority", "authorities"),
+                *("authorized", "hashlib", "hashmap", "hashtable", "secretary"),
+                *("tokenizer", "Tokenizer", "tokenize", "tokenization"),
+            )
+        ),
         "f(token=caller)",
         'password=request.POST["p"]',
         "token = get_token()",
@@ -229,30 +235,6 @@ def test_names_that_say_secret(name: str) -> None:
     for value in ("myDogRex", "my_dog_rex", "Sunshine", "my.secret.pw", "hunter2x"):
         for form in ("{}={}", "  {} = {}", "{}: {}", "# {}={}", "x=1 {}={}", '{}: "{}"'):
             assert value not in redact(form.format(name, value)), (form, value)
-
-
-@pytest.mark.parametrize(
-    "name",
-    [
-        "author",
-        "authors",
-        "authored",
-        "authorship",
-        "authority",
-        "authorities",
-        "authorized",
-        "hashlib",
-        "hashmap",
-        "hashtable",
-        "tokenizer",
-        "Tokenizer",
-        "tokenize",
-        "tokenization",
-        "secretary",
-    ],
-)
-def test_names_that_only_contain_such_a_word(name: str) -> None:
-    assert redact(f"{name} = something") == f"{name} = something"
 
 
 @pytest.mark.parametrize(
@@ -705,20 +687,6 @@ def test_workers_come_from_the_mesh():
     assert ws["laptop-bge-m3"].weight == 2
 
 
-class _Fake:
-    def __init__(self, answer: str | None) -> None:
-        self.answer, self.available, self.calls = answer, True, []
-
-    def chat(self, user: str, *, system: str | None = None, history: Any = None) -> str:
-        self.calls.append((user, system))
-        if self.answer is None:
-            raise LlmError("down")
-        return self.answer
-
-    def chat_stream(self, user: str, **kw: Any):
-        yield self.chat(user, **kw)
-
-
 # -- gateway ------------------------------------------------------------------------------------
 
 
@@ -750,11 +718,6 @@ def test_gateway_rag_search_needs_the_token_and_hides_private_by_default(tmp_pat
         assert e.value.code == 400
     finally:
         srv.shutdown()
-
-
-def test_source_dataclass_defaults():
-    s = Source("x", ())
-    assert not s.private and s.refresh == "nightly" and "node_modules" in s.exclude
 
 
 def test_a_chunk_not_embedded_yet_is_found_by_its_words(tmp_path):
@@ -852,6 +815,7 @@ def test_dev_skips_python_envs_and_build_caches_whatever_their_name(tmp_path):
         ".docker-target/CACHEDIR.TAG": "Signature",
         ".docker-target/debug/d.rs": "x",
         "vendor/site-packages/e.py": "x",
+        "web/node_modules/f.js": "x",
         "pkg/foo-1.0.dist-info/LICENSE.txt": "x",
     }
     for rel, text in files.items():

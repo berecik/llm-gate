@@ -77,9 +77,16 @@ def test_thorough_goes_on_without_the_offer(tmp_path: Path) -> None:
     assert any(a.startswith("Not discussed: ") for a in spec.assumptions)
 
 
-def test_brief_asks_only_what_is_missing(tmp_path: Path) -> None:
-    _, asked, told = talk(tmp_path, [reply(**READY)], [], mode="brief")
+def test_brief_asks_only_what_is_missing_and_says_which_program_is_not_there(
+    tmp_path: Path,
+) -> None:
+    said: list[str] = []
+    lacking = ["install the SDK"]
+    _, asked, told = talk(
+        tmp_path, [reply(**READY)], [], mode="brief", say=said.append, lacking=lambda _s: lacking
+    )
     assert not asked and len(told) == 1 and "llm-gate keeps the list" not in told[0]
+    assert said == ["Before this can be built: install the SDK"]
 
 
 def test_done_ends_it_and_open_questions_become_assumptions(tmp_path: Path) -> None:
@@ -114,19 +121,6 @@ def test_suggestions_are_few_and_optional(tmp_path: Path) -> None:
     spec, asked, _ = talk(tmp_path, turns, ["none of them", "no"], mode="adaptive")
     assert asked[0][0].count("idea") == MAX_SUGGESTIONS and "Optional" in asked[0][0]
     assert "idea" not in spec.to_yaml()
-
-
-def test_a_missing_program_is_said_while_they_talk(tmp_path: Path) -> None:
-    said: list[str] = []
-    talk(
-        tmp_path,
-        [reply(**READY)],
-        [],
-        mode="brief",
-        say=said.append,
-        lacking=lambda _s: ["install the SDK"],
-    )
-    assert said == ["Before this can be built: install the SDK"]
 
 
 def test_the_setting() -> None:

@@ -170,6 +170,9 @@ def test_a_job_returns_at_once_and_leaves_a_branch(
             assert fields[4] == "0" and fields[1] != str(os.getpid())
         code, out, _ = cli("wait", job.id, "--timeout", "0")
         assert code == 75 and "has not ended: running" in out
+        code, _, err = cli("drop", job.id)
+        assert code == 2 and "stop it first" in err
+        assert jobs.prune(JobsConfig(keep=0)) == [] and job.dir.exists()
         held.go.set()
         job = ended(job)
 
@@ -263,11 +266,17 @@ def test_a_ladder_as_a_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     assert git(repo, "log", "--format=%s", f"main..{name}") == "Write b\nMend add"
 
 
-def test_apply_when_green(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_apply_when_green_and_the_notice_of_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, site: Site
+) -> None:
+    site.notices()
+    site.agent(tmp_path / "clean")
     how = {**LOCAL, "apply_when_green": True}
 
     def run(name: str, disturb: Callable[[Path], object] | None = None) -> tuple[Path, Job]:
         repo, held = make_repo(tmp_path / name), Held()
+        # An untracked file counts, whatever the repository says.
+        git(repo, "config", "status.showUntrackedFiles", "no")
         with model(held, monkeypatch):
             job = jobs.start(repo, "fix add", how)
             assert held.asked.wait(LONG_S)
@@ -279,6 +288,9 @@ def test_apply_when_green(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     repo, job = run("clean")
     assert job.data["applied"] and job.data["branch"]["written"] and job.result()["applied"]
     assert (repo / "calc.py").read_text() == GOOD and git(repo, "diff", "--cached") == ""
+    assert job.data["notice"] == {"status": "queued", "via": "local"}
+    (said,) = spoken(tmp_path)
+    assert said["source"] == "job" and job.data["branch"]["name"] in said["text"]
 
     repo, job = run("dirty", lambda r: (r / "notes.txt").write_text("mine\n"))
     assert job.status == "done" and not job.data["applied"] and job.data["branch"]["written"]
@@ -663,20 +675,6 @@ def test_a_notice_goes_by_the_class_of_now(
     assert not told(4, "shareable", "shareable")
 
 
-def test_untracked_files_count_whatever_the_repository_says(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repo, held = make_repo(tmp_path / "proj"), Held()
-    git(repo, "config", "status.showUntrackedFiles", "no")
-    with model(held, monkeypatch):
-        job = jobs.start(repo, "fix add", {**LOCAL, "apply_when_green": True})
-        assert held.asked.wait(LONG_S)
-        (repo / "notes.txt").write_text("mine\n")
-        held.go.set()
-        job = ended(job)
-    assert job.data["not_applied"] == "the working tree is not clean"
-
-
 def test_what_a_model_wrote_does_not_steer_the_terminal(tmp_path: Path) -> None:
     nasty = "ok\x1b]0;title\x07 \x1b[2J\x9b1m\u202e zażółć\n"
     job = fake_job(tmp_path, status="failed", reason=nasty, task=nasty)
@@ -691,25 +689,10 @@ def test_what_a_model_wrote_does_not_steer_the_terminal(tmp_path: Path) -> None:
 
 def test_every_notice_has_both_languages() -> None:
     words = {"project": "P", "task": "T", "branch": "B", "reason": "R"}
-    for key in ("done", "done_branch", "done_unreviewed", "no_change", "failed"):
-        assert msg(f"job.{key}", "pl", **words) != msg(f"job.{key}", "en", **words)
-    assert msg("job.private_ok", "en", **words) == "A background job in P finished: ok."
-    assert "nie udało się" in msg("job.private_failed", "pl", **words)
-    for key in ("job.away_ok", "job.away_failed"):
-        assert msg(key, "pl") != msg(key, "en") != key
-
-
-def test_the_notice_of_a_real_job(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, site: Site
-) -> None:
-    repo = make_repo(tmp_path / "proj")
-    site.notices()
-    site.agent(repo)
-    with model(fixes, monkeypatch):
-        job = ended(jobs.start(repo, "fix add", LOCAL))
-    assert job.data["notice"] == {"status": "queued", "via": "local"}
-    (said,) = spoken(tmp_path)
-    assert said["source"] == "job" and job.data["branch"]["name"] in said["text"]
+    keys = "done done_branch done_unreviewed no_change failed private_ok private_failed"
+    for key in (*keys.split(), "away_ok", "away_failed"):
+        pl, en = (msg(f"job.{key}", lang, **words) for lang in ("pl", "en"))
+        assert pl != en != f"job.{key}"
 
 
 # -- the notice through the gate --------------------------------------------------------------
@@ -946,18 +929,6 @@ def test_drop_and_its_branch(tmp_path: Path) -> None:
     job = with_branch(4, "job/four")
     git(repo, "merge", "-q", "job/four")
     assert jobs.branch_state(job) == "merged"
-
-
-def test_drop_refuses_a_job_that_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    held = Held()
-    with model(held, monkeypatch):
-        job = jobs.start(make_repo(tmp_path / "proj"), "fix add", LOCAL)
-        assert held.asked.wait(LONG_S)
-        code, _, err = cli("drop", job.id)
-        assert code == 2 and "stop it first" in err
-        assert jobs.prune(JobsConfig(keep=0)) == [] and job.dir.exists()
-        held.go.set()
-        ended(job)
 
 
 def test_prune(tmp_path: Path) -> None:
