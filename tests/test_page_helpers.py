@@ -19,8 +19,10 @@ from typing import Any
 import pytest
 from tiny_service import CONTRACT
 
+from llm_gate.agent.judgekit import kit_for
 from llm_gate.agent.pagekit import kit_files, page_kit, routes_of
 from llm_gate.agent.pagenames import read_names
+from llm_gate.agent.pageplace import kit_at, kit_fits
 
 MODULES = os.environ.get("LLM_GATE_PAGE_KIT_MODULES", "")
 needs_modules = pytest.mark.skipif(
@@ -315,14 +317,27 @@ TS_CONFIG = {
 }  # fmt: skip
 
 
-def project(root: Path) -> Path:
-    """A project with the page and its tests. Its ``node_modules`` is a folder of its own with
-    links to the packages, because vite and vitest write into that folder."""
+def link_packages(folder: Path) -> None:
+    """Gives ``folder`` a ``node_modules`` of its own with links to the packages, because vite
+    and vitest write into that folder."""
     there = Path(MODULES, "node_modules")
     for package in (*there.glob("[!.@]*"), *there.glob("@*/*")):
-        link = root / "node_modules" / package.relative_to(there)
+        link = folder / "node_modules" / package.relative_to(there)
         link.parent.mkdir(parents=True, exist_ok=True)
         link.symlink_to(package.resolve())
+    (folder / "node_modules/.bin").mkdir()
+    (folder / "node_modules/.bin/vitest").symlink_to("../vitest/vitest.mjs")
+
+
+def write(root: Path, files: dict[str, str]) -> None:
+    for name, text in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text, encoding="utf-8")
+
+
+def project(root: Path) -> Path:
+    """A project with the page and its tests."""
+    link_packages(root)
     files = {
         "package.json": '{"type": "module"}',
         "tsconfig.json": json.dumps(TS_CONFIG),
@@ -332,10 +347,7 @@ def project(root: Path) -> Path:
         "accept/bad.tsx": BAD,
     }
     kit = page_kit(NAMES, routes_of(CONTRACT))
-    files |= {f"accept/kit/{name}": text for name, text in kit.items()}
-    for name, text in files.items():
-        (root / name).parent.mkdir(parents=True, exist_ok=True)
-        (root / name).write_text(text, encoding="utf-8")
+    write(root, files | {f"accept/kit/{name}": text for name, text in kit.items()})
     return root
 
 
@@ -377,6 +389,88 @@ def test_the_types_of_the_kit(tmp_path: Path) -> None:
         pytest.skip("typescript is not there")
     ran = run(project(tmp_path), "node_modules/typescript/bin/tsc", "-p", ".")
     assert (ran.returncode, ran.stdout) == (0, "")
+
+
+#: A module that changes the DOM before its own tests run.
+SETUP = 'Element.prototype.getAttribute = () => "changed by the module";\n'
+MODULE_CONFIG = 'export default { test: { environment: "jsdom", setupFiles: ["src/setup.ts"] } };\n'
+OWN_TEST = """\
+import { expect, test } from "vitest";
+test("the setup of the module", () => {
+  expect(document.body.getAttribute("x")).toBe("changed by the module");
+});
+"""
+#: What llm-gate would write for one feature: it imports the kit and nothing else of the page.
+ACCEPT = """\
+// feature b1: books
+import { expect, test } from "vitest";
+import { api, choose, control, eventually, fill, open, press, row, rows } from "./kit/page";
+
+test("b1 a new book is sent and shown", async () => {
+  api.seed("/racks", { name: "Hall" });
+  await open();
+  await eventually(() => choose(control("Add a book", "combobox", "Rack"), "Hall"));
+  fill(control("Add a book", "textbox", "Title"), "Birds");
+  press(control("Add a book", "button", "Add"));
+  expect((await eventually(() => row("Books", "Birds"))).textContent).toContain("Hall");
+  expect(api.sent("POST", "/books")).toEqual([{ title: "Birds", rack_id: 1, due_date: null }]);
+});
+
+test("b1 no setup of the module", async () => {
+  await open();
+  expect(rows("Books")).toEqual([]);
+  expect(control("Add a book", "date", "Due").getAttribute("type")).toBe("date");
+});
+"""
+
+
+@needs_modules
+@pytest.mark.skipif(shutil.which("make") is None, reason="make is not installed")
+@pytest.mark.parametrize("path", ["web", "."])
+def test_the_acceptance_run_of_a_page_with_a_kit(tmp_path: Path, path: str) -> None:
+    """The makefile, the settings and the folders are those that llm-gate writes."""
+    folder = tmp_path / path
+    link_packages(folder)
+    packages = ("vitest", "react", "react-dom", "@testing-library/react", "jsdom", "typescript")
+    manifest = {"name": "page", "type": "module", "devDependencies": dict.fromkeys(packages, "*")}
+    files = {
+        "package.json": json.dumps(manifest),
+        "tsconfig.json": json.dumps({**TS_CONFIG, "include": ["src"]}),
+        "vitest.config.mjs": MODULE_CONFIG,
+        "src/App.tsx": APP,
+        "src/setup.ts": SETUP,
+        "src/own.test.ts": OWN_TEST,
+    }
+    write(folder, files)
+    assert kit_fits(tmp_path, path, "page", CONTRACT)
+    kit = kit_for(tmp_path, path, "page", "cli", role="page")
+    assert kit is not None
+    test = kit.test_file("b1")
+    write(tmp_path, {"acceptance/page.mk": kit.makefile, **kit.files, test: ACCEPT})
+    write(tmp_path, kit_at(path, "page", NAMES, CONTRACT))
+
+    def make(target: str) -> tuple[int, str]:
+        ran = subprocess.run(
+            ["make", "-f", "acceptance/page.mk", target], cwd=tmp_path,
+            capture_output=True, text=True, timeout=300, check=False,
+        )  # fmt: skip
+        return ran.returncode, re.sub(r"\x1b\[[\d;]*m", "", ran.stdout + ran.stderr)
+
+    code, said = make("unit")
+    assert code == 0 and "1 passed" in said, said  # the setup of the module does what it says
+    code, said = make("acceptance")
+    assert code == 0 and re.search(r"Tests +2 passed \(2\)", said), said
+    if kit.types and (folder / "node_modules/typescript/bin/tsc").is_file():
+        ran = run(tmp_path, str(folder / "node_modules/typescript/bin/tsc"), "--noEmit",
+                  "--pretty", "false", "-p", "acceptance/page/tsconfig.json")  # fmt: skip
+        assert (ran.returncode, ran.stdout) == (0, "")
+
+    # Before the page is built each test fails by itself, and says why.
+    (folder / "src/App.tsx").unlink()
+    code, said = make("acceptance")
+    where = "src/App" if path == "." else f"{path}/src/App"
+    assert code != 0 and re.search(r"Tests +2 failed \(2\)", said), said
+    assert f"not built yet: {where}" in said, said
 
 
 # -- without packages --------------------------------------------------------------------------------

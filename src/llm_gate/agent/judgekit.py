@@ -1157,8 +1157,9 @@ kept.environmentOptions = Object.fromEntries(doms.map((d) => [d, pick(its.enviro
 kept.env = Object.fromEntries(Object.entries(its.env ?? {{}}).filter(([k]) => !/^(NODE_OPTIONS$|VITEST|RTL_)/.test(k)));
 if (its.server?.deps?.inline) kept.server = {{ deps: pick(its.server.deps, ["inline"]) }};
 const matchers = `${{installed("@testing-library/jest-dom")}}/dist/vitest.mjs`;
+const kit = `${{tests}}/kit/setup.ts`; // the stand-in for the service, where llm-gate wrote one
 const FIXED = {{
-  setupFiles: existsSync(matchers) ? [matchers] : [],
+  setupFiles: [kit, matchers].filter((f) => existsSync(f)).slice(0, 1),
   globalSetup: [],
   snapshotSerializers: [],
   execArgv: [],
@@ -1386,6 +1387,11 @@ def _node_scripts(root: Path, path: str) -> dict[str, str]:
     return out if shutil.which("npm") else {}
 
 
+#: A project with one of these has its tests in a runner that we do not know.
+OTHER_RUNNERS = ("jest", "mocha", "@playwright/test")
+#: What a page is rendered in, and with what.
+DOMS = ("jsdom", "happy-dom")
+RENDERED_BY = frozenset({"react", "@testing-library/react"})
 _JS_APART = " --ignore-pattern 'acceptance/**'"
 #: A page (``llm-gate new``): its tests need a browser's names, and nothing a test put in the
 #: place of `fetch` is there in the next one.
@@ -1562,8 +1568,8 @@ def _node(
         return None
     have, tests = _node_packages(root, path), f"acceptance/{module}"
     here = {n for n, v in have.items() if v != "not installed"}
-    if any((folder / "node_modules" / n).is_dir() for n in ("jest", "mocha", "@playwright/test")):
-        return None  # its tests belong into the runner that is there, and we do not know that one
+    if any((folder / "node_modules" / n).is_dir() for n in OTHER_RUNNERS):
+        return None  # its tests belong into the runner that is there
     vitest = "vitest" in here
     kinds = (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".vue", ".svelte")
     sources = _outside(_sources(folder, kinds), path)
@@ -1620,11 +1626,11 @@ def _node(
         use += "    " + equal.replace('hello("Ada")', "await hello(url)")
         example = _JS_IMPORT.format(head=head, path=path, suffix=ending, equal=equal)
     files = {f"{tests}/smoke.mjs": _JS_SMOKE.format(path=path)}
-    dom = next((d for d in ("jsdom", "happy-dom") if d in here), "") if role == "page" else ""
+    dom = next((d for d in DOMS if d in here), "") if role == "page" else ""
     if vitest:
         page = _JS_PAGE.replace("@DOM@", dom) if dom else ""
         files[f"{tests}/vitest.config.mjs"] = _JS_VITEST.format(path=path, tests=tests, page=page)
-    if dom and {"react", "@testing-library/react"} <= here and vitest:
+    if dom and here >= RENDERED_BY and vitest:
         suffix, app = "tsx", next((a for a in _APPS if (folder / a).is_file()), _APPS[0])
         example = _JS_SCREEN.replace("@APP@", f"../../{path}/{app}")
         start = (
