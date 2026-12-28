@@ -153,6 +153,28 @@ Else it is `failed` with `the change is not proved: <status>`.
   a source file. A change with only these is `no_new_tests`.
 * A test that fails for a function that the old code does not have (not at its import) counts as `proved`.
 
+**When an existing test stands in the way.** A project may protect its tests (§10), and one of
+them may be written so widely that every right change breaks it. The worker of a task is told that existing tests are
+protected, and to stop and say so with a line `WRONG TEST: <file>::<name of the test> — <why>` when the task cannot
+be done without changing one. After a round with red checks that claim is looked at: the file was there before the
+task, it is a test file that the rules close to the task, and the test is among those that the red checks name as failing.
+When it holds, the task ends at once, without another round, level or Claude call: `failed`, `no_change_class`
+`blocked_by_test`, `chain_end.cut.kind` `blocked_by_test`, nothing of it taken, and `blocked_by` names the tests, so that you can decide.
+
+* `blocked_by` is a list of `{file, test, why, seen_failing}`. `seen_failing` is `true`, or `null` when it could not be seen: the
+  runner names no tests, its output was shortened, or the worker had altered the test itself, so that the checks were green and the
+  change was refused.
+* A claim that does not hold changes nothing: the task goes on. It is still in `wrong_tests`. So is one of a round with green checks,
+  whose change is taken as always, also when the worker took its own work back and so left nothing (`no_change`).
+* Nobody judges whether the test is really wrong: the worker's change may be at fault. Read `why` and the `diff`
+  of the task before you allow anything.
+* With `may_change_tests: true` in a task (§8) `append_only` does not hold for test files in that task; `never` does, and so does
+  `append_only` for all other files. The worker is told to change as little as possible. `tests_changed` in the task's result lists the
+  existing test files that its last change touched. Nothing judges yet whether a test was weakened: look at these files yourself.
+  A planner cannot give this leave.
+* Test files are told by their names and folders, as for the proof above. `llm-gate new` and `add` do not use this: they have a
+  judge for such a claim ([NEW-PROJECT.md](NEW-PROJECT.md) §4).
+
 Tasks are not reviewed one by one: a risky line would be paid for twice.
 
 **Review triggers** are the cascade's ([CASCADE.md](CASCADE.md) §2), applied to
@@ -249,9 +271,10 @@ shows the ladder, then its cascades (`--json`: the ladder's records only).
   `final_from` (the worker's last reply and the round it is from,
   [CASCADE.md](CASCADE.md) §7), `wrong_tests` (the `WRONG TEST` lines of all its rounds), `checks` (as they last ran in the task's own worktree,
   in the shape of `baseline`; the ladder's `checks` do not see a failed task's
-  change), for a failed or dropped task its `diff`, and `proof` (§3: `status`, `new_tests` (files), `tests`
+  change), for a failed or dropped task its `diff`, `proof` (§3: `status`, `new_tests` (files), `tests`
   (`file::name`, those that failed on the old code), `red_before`, `error`, `seconds`; of the last change that was looked at, so not
-  there without `reproduce` or without a change);
+  there without `reproduce` or without a change), `blocked_by` (§3; only there when existing tests ended the task) and
+  `tests_changed` (§3; only there with `may_change_tests`);
 * `levels` (the ladder's own hops), `by_level`, `cost` and `cost_by_route`
   ([CASCADE.md](CASCADE.md) §7), all with every task's; `purpose`;
 * `chain_end`, `privacy`, `checks`, `checks_before`, `checks_source`,
@@ -265,7 +288,7 @@ shows the ladder, then its cascades (`--json`: the ladder's records only).
   read it after the first night to choose your `--allow` options.
 
 `no_change_class` is `""` when the task left a change or no worker answered, else one of these. A `failed` task has one too
-when nothing was changed or its change was not proved. All levels and rounds of the task count, not only the last. More values may come.
+when nothing was changed, its change was not proved or an existing test stood in the way. All levels and rounds of the task count, not only the last. More values may come.
 `no_change_reason` stays `said_done` when the second look (§3) was cut: level 1 did say it.
 
 | `no_change_class` | |
@@ -274,6 +297,7 @@ when nothing was changed or its change was not proved. All levels and rounds of 
 | `reverted` | files were changed and all of it was taken back. An edit that a shell command made and undid within one round is not seen (`no_edit`) |
 | `tests_red` | the checks failed with the change, and it was taken back, or the ladder did not take it beside the other tasks' and the next try changed nothing |
 | `not_reproduced` | with `reproduce` (§3): no new test failed on the code as it was, so the change was not taken; or the next try then changed nothing |
+| `blocked_by_test` | the task needs an existing test changed that the project protects (§3); `blocked_by` names it, and `diff` has what the worker did |
 | `out_of_steps` | the last worker was cut before it changed anything: steps, time, context, no progress, or a model server that broke off; `worker_end` says which |
 | `other` | none of these: Claude approved without an edit, or a change was not taken for another reason (a protected file, a conflict) and the next try changed nothing |
 
@@ -324,6 +348,7 @@ of tasks in the planner's shape (§2):
 | `size` | `small`, `medium` (default), `large` | `large` starts at level 1b |
 | `risk` | `low` (default), `medium`, `high` | `high` makes the review certain |
 | `reproduce` | `true`, `false`; default: `ladder.reproduce` or `--reproduce` | `true`: the change is taken only with a new test that fails on the code as it was (§3) |
+| `may_change_tests` | `true`, `false` (default) | `true`: the task may change existing tests that `append_only` protects (§3, §10) |
 
 No other names are accepted. An empty list, more than `ladder.max_tasks` tasks,
 an unknown field or value, a cycle or an unknown dependency is a usage error
@@ -418,7 +443,8 @@ Changing a binary file counts as altering it.
 
 Every task's change is compared as trees, so a change through a command is found
 too. A task that breaks a rule is done again with the rule quoted
-(`ladder.max_repairs`), then it fails. `never` adds to what
+(`ladder.max_repairs`), then it fails; at once when the worker says that an existing test has to change (§3).
+`may_change_tests` in a task of yours (§8) lifts `append_only` for its test files. `never` adds to what
 [`llm-gate new`](NEW-PROJECT.md) protects. The file is read once, from the state
 the ladder starts from, and `.llm-gate/` stays closed to every task. A malformed
 file, or one that git ignores, is a usage error before any work.

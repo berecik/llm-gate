@@ -408,20 +408,27 @@ _USES: dict[str, Callable[[str, str, str], bool]] = {
 
 _DASH = r"\s+(?:—|–|--?)\s+"
 _WRONG = re.compile(rf"^\W*WRONG TEST:\s*`?(.+?)::(.+?)`?{_DASH}(.+)$", re.MULTILINE)
+_NAMED = "WRONG TEST: <file>::<name of the test> — "
 #: What a worker is asked to say; :func:`wrong_tests` reads it.
-WRONG_TEST_FORM = (
-    "WRONG TEST: <file>::<name of the test> — <why, with the sentence of the specification>"
-)
+WRONG_TEST_FORM = f"{_NAMED}<why, with the sentence of the specification>"
+#: The same where there is no specification.
+WRONG_TEST_LINE = f"{_NAMED}<why>"
 _VERDICT = re.compile(
     rf"^\W*TEST:?\s+`?(.+?)::(.+?)`?{_DASH}\W*(kept|corrected)\b\W*(.*)$",
     re.MULTILINE | re.IGNORECASE,
 )
 
 
-def wrong_tests(final: str) -> list[str]:
-    """The lines ``WRONG TEST: file::name — why`` of a worker's last reply."""
-    rows = (f"{f.strip()}::{n.strip()} — {w.strip()}" for f, n, w in _WRONG.findall(final))
+def wrong_test_rows(final: str) -> list[tuple[str, str, str]]:
+    """File, test and why of the lines ``WRONG TEST: file::name — why`` of a worker's last
+    reply."""
+    rows = ((f.strip(), n.strip(), w.strip()) for f, n, w in _WRONG.findall(final))
     return list(dict.fromkeys(rows))
+
+
+def wrong_tests(final: str) -> list[str]:
+    """The same as lines: ``file::name — why``."""
+    return [f"{f}::{n} — {w}" for f, n, w in wrong_test_rows(final)]
 
 
 def verdicts(final: str) -> dict[tuple[str, str], str]:
@@ -435,11 +442,13 @@ def verdicts(final: str) -> dict[tuple[str, str], str]:
 
 __all__ = [
     "WRONG_TEST_FORM",
+    "WRONG_TEST_LINE",
     "Change",
     "failing_tests",
     "read_tests",
     "used_by",
     "verdicts",
     "weakened",
+    "wrong_test_rows",
     "wrong_tests",
 ]

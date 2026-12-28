@@ -44,6 +44,7 @@ from typing import Any
 
 import yaml
 
+from llm_gate.agent import blocked as blocking
 from llm_gate.agent import branches, contained
 from llm_gate.agent import trace as traces
 from llm_gate.agent.allowance import NOT_A_CALL, purpose_refusal, routes
@@ -104,6 +105,7 @@ from llm_gate.agent.supervisor import (
     verdict_from,
 )
 from llm_gate.agent.trace import LEVELS, Trace, read, subscription_calls_today
+from llm_gate.agent.webtools import known_values, without_values
 from llm_gate.agent.workspace import (
     Diff,
     WorkspaceError,
@@ -114,6 +116,7 @@ from llm_gate.agent.workspace import (
     snapshot,
     tree_diff,
 )
+from llm_gate.knowledge.secrets import redact
 from llm_gate.limits import amount, count
 from llm_gate.slots import Held, SlotBusy
 
@@ -215,15 +218,20 @@ class Task:
     checks: list[Check] = field(default_factory=list)
     #: Take its change only with a new test that fails without it; None = ``ladder.reproduce``.
     reproduce: bool | None = None
+    #: Only by the caller's word: ``append_only`` does not hold for test files.
+    may_change_tests: bool = False
 
 
 def _texts(v: Any) -> list[str]:
     return [str(x).strip() for x in v if str(x).strip()] if isinstance(v, list) else []
 
 
-def parse_tasks(raw: list[dict[str, Any]], max_tasks: int) -> list[Task]:
+def parse_tasks(
+    raw: list[dict[str, Any]], max_tasks: int, *, by_caller: bool = False
+) -> list[Task]:
     """A planner's task list, checked and in dependency order (else in the
-    planner's order); :class:`ValueError` says what is wrong with it."""
+    planner's order); :class:`ValueError` says what is wrong with it. ``by_caller``: it is a
+    caller's, who may also allow a change of the tests."""
     if not raw:
         raise ValueError("no tasks")
     if len(raw) > max_tasks:
@@ -244,6 +252,7 @@ def parse_tasks(raw: list[dict[str, Any]], max_tasks: int) -> list[Task]:
                 size=size if size in ("small", "medium", "large") else "medium",
                 risk=risk if risk in ("low", "medium", "high") else "low",
                 reproduce=r["reproduce"] if isinstance(r.get("reproduce"), bool) else None,
+                may_change_tests=by_caller and r.get("may_change_tests") is True,
             )
         )
     ids = [t.id for t in tasks]
@@ -343,7 +352,17 @@ def _free(tid: str, taken: Collection[str]) -> str:
     return tid if tid not in taken else _free(f"{tid}-more", taken)
 
 
-_TASK_KEYS = ("id", "title", "instruction", "files", "depends_on", "size", "risk", "reproduce")
+_TASK_KEYS = (
+    "id",
+    "title",
+    "instruction",
+    "files",
+    "depends_on",
+    "size",
+    "risk",
+    "reproduce",
+    "may_change_tests",
+)
 
 
 def read_tasks(raw: Any, max_tasks: int) -> list[Task]:
@@ -362,8 +381,9 @@ def read_tasks(raw: Any, max_tasks: int) -> list[Task]:
         for k in ("id", "title", "instruction", "size", "risk"):
             if not isinstance(r.get(k, ""), str):
                 raise ValueError(f"task {i}: {k} must be a string")  # noqa: TRY004
-        if not isinstance(r.get("reproduce", False), bool):
-            raise ValueError(f"task {i}: reproduce must be true or false")  # noqa: TRY004
+        for k in ("reproduce", "may_change_tests"):
+            if not isinstance(r.get(k, False), bool):
+                raise ValueError(f"task {i}: {k} must be true or false")  # noqa: TRY004
         for k in ("files", "depends_on"):
             v = r.get(k, [])
             if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
@@ -382,7 +402,7 @@ def read_tasks(raw: Any, max_tasks: int) -> list[Task]:
             )
     if len(raw) > max_tasks:
         raise ValueError(f"{len(raw)} tasks; at most {max_tasks} are allowed (ladder.max_tasks)")
-    return parse_tasks(raw, max_tasks)
+    return parse_tasks(raw, max_tasks, by_caller=True)
 
 
 def single_task(job: str, planned: Task | None = None) -> Task:
@@ -819,7 +839,7 @@ class Ladder:
 
 
 #: Of a task, not shown in the result.
-_OWN_FIELDS = ("start_level", "checks", "reproduce")
+_OWN_FIELDS = ("start_level", "checks", "reproduce", "may_change_tests")
 
 
 @dataclass
@@ -836,6 +856,7 @@ class _Outcome:
     refused: str = ""  # an earlier attempt's change was not taken: its no_change_class
     proof: Proof | None = None  # of the last change that was looked at
     unproved: bool = False  # it ended for want of a proof
+    blocked_by: list[dict[str, Any]] = field(default_factory=list)  # it ended for these tests
 
     def as_dict(self) -> dict[str, Any]:
         last = self.results[-1] if self.results else {}
@@ -869,10 +890,19 @@ class _Outcome:
             # a change that is part of the result is in the ladder's own diff
             "diff": self.diff if self.status in ("failed", "dropped") else "",
             **({"proof": self.proof.to_dict()} if self.proof else {}),
+            **({"blocked_by": self.blocked_by} if self.blocked_by else {}),
+            **({"tests_changed": self.tests_changed()} if self.task.may_change_tests else {}),
         }
+
+    def tests_changed(self) -> list[str]:
+        """The test files of the last change that were there before it."""
+        names = [_plain(f["path"]) for f in self.files if f["change"] != "added"]
+        return [n for n in names if is_test_file(n)]
 
     def no_change_class(self, last: Mapping[str, Any]) -> str:
         """The last cascade's; when a change was there and was not taken, that counts."""
+        if self.blocked_by:
+            return "blocked_by_test"
         if self.unproved:
             return "not_reproduced"
         said = str(last.get("no_change_class", ""))
@@ -886,6 +916,7 @@ class _Attempt:
     result: dict[str, Any] | None
     error: str
     late: bool  # the ladder's time limit ended it
+    blocked_by: list[dict[str, Any]] = field(default_factory=list)  # existing tests ended it
 
 
 class _Run:
@@ -1359,9 +1390,16 @@ class _Run:
             note = f"{red}\n\n{note}" if note else red
         if self.wants_proof(task):
             note = f"{_REPRODUCE}\n\n{note}" if note else _REPRODUCE
+        if task.may_change_tests:
+            note = f"{blocking.MAY_CHANGE}\n\n{note}" if note else blocking.MAY_CHANGE
+        elif self.guards_tests(task):
+            note = f"{blocking.GUARDED}\n\n{note}" if note else blocking.GUARDED
         if grow := self.rules.append_only:
+            these = (
+                "To these files, except to tests," if task.may_change_tests else "To these files"
+            )
             keep = (
-                "To these files you may only add: new files and new lines. Do not delete one, and "
+                f"{these} you may only add: new files and new lines. Do not delete one, and "
                 f"do not remove or alter a line that is there: {', '.join(grow)}."
             )
             note = f"{keep}\n\n{note}" if note else keep
@@ -1370,6 +1408,15 @@ class _Run:
             worker = replace(worker, deny=(*worker.deny, *(f"write:{p}" for p in protected)))
             keep = f"Do not change, add or delete these files: {', '.join(protected)}."
             note = f"{keep}\n\n{note}" if note else keep
+        found: list[dict[str, Any]] = []
+
+        def blocked(wt: Worktree, final: str, results: list[CheckResult]) -> str:
+            final = redact(without_values(final, [self.s.token, *known_values()]))
+            found[:] = blocking.blocked_by(
+                wt.path, wt.base_tree, final, results, lambda n: self.closed_test(n, task)
+            )
+            return blocking.in_words(found) if found else ""
+
         cascade = Cascade(
             self.wt.path,
             replace(
@@ -1402,6 +1449,7 @@ class _Run:
             climb_no_change=self.cfg.climb_no_change and not task.checks,
             tidy=self.ladder.tidy,
             gives_up=self.ladder.gives_up,
+            blocked=blocked if self.hears_claims() else None,
             say=self.ladder.say,
         )
         res: dict[str, Any] | None = None
@@ -1410,7 +1458,40 @@ class _Run:
             res = cascade.run(task_prompt(task, self.tasks, self.job, done, note)).data
         except (SetupError, OSError, ValueError, WorkspaceError, subprocess.SubprocessError) as exc:
             error = f"{type(exc).__name__}: {exc}"[:400]
-        return _Attempt(res, error, self.out_of_time(res))
+        return _Attempt(res, error, self.out_of_time(res), found)
+
+    # -- existing tests that stand in the way --------------------------------------------
+    def hears_claims(self) -> bool:
+        """``llm-gate new`` and ``add``, which protect files of their own, have a judge for what
+        a worker says about a test."""
+        return not self.ladder.protected and self.ladder.gives_up is None
+
+    def closed_test(self, name: str, task: Task) -> bool:
+        """Do the project's rules keep ``task`` from changing this test file?"""
+        root = self.wt.path
+        globs = self.rules.never
+        if not task.may_change_tests:
+            globs = (*globs, *self.rules.append_only)
+        return is_test_file(name) and any(path_matches(g, root / name, root) for g in globs)
+
+    def guards_tests(self, task: Task) -> bool:
+        if not self.hears_claims() or self.rules == Rules():
+            return False
+        return any(self.closed_test(n, task) for n in blocking.files_now(self.wt.path))
+
+    def refused_for_tests(self, o: _Outcome) -> list[dict[str, Any]]:
+        """The existing tests that a change which breaks the rules did alter, and that its
+        worker calls wrong. The checks ran on the altered ones, so nobody saw them fail."""
+        if not self.hears_claims():
+            return []
+        added = {_plain(f["path"]) for f in o.files if f["change"] == "added"}
+
+        def altered(name: str) -> bool:
+            own = [f for f in o.files if _plain(f["path"]) == name]
+            return bool(own and self.broken_rules(own, o.diff, o.task))
+
+        before = set(blocking.files_now(self.wt.path))
+        return blocking.claims(o.results[-1]["final"], before, added, altered)
 
     def out_of_time(self, res: dict[str, Any] | None) -> bool:
         """Did the time limit end this cascade, rather than the work itself?"""
@@ -1443,6 +1524,7 @@ class _Run:
                 return o
             if res["status"] not in DONE:
                 o.status, o.error = "failed", res["error"] or res["stop_reason"]
+                o.blocked_by = a.blocked_by
                 return o
             if res.get("no_change_reason") == "ran_out":
                 # Nobody said that nothing has to change: what needs this task has to wait.
@@ -1452,7 +1534,10 @@ class _Run:
                 o.status = "failed"
                 o.error = "the change touches .llm-gate/ (the project's checks and permissions)"
                 return o
-            touched = self.broken_rules(o.files, o.diff)
+            touched = self.broken_rules(o.files, o.diff, task)
+            if touched and (tests := self.refused_for_tests(o)):
+                o.status, o.error, o.blocked_by = "failed", blocking.in_words(tests), tests
+                return o
             unproved = "" if touched else self.unproved(o)
             problem = touched or unproved or self.take(o.diff, moved)
             if not problem:
@@ -1536,8 +1621,8 @@ class _Run:
             o.status, o.diff, o.files = "no_change", "", []
             o.error = "nothing was reproduced: only tests were written, and they show no fault"
 
-    def broken_rules(self, files: list[dict[str, str]], diff: str) -> str:
-        """The rules about files that a change breaks, however it was made;
+    def broken_rules(self, files: list[dict[str, str]], diff: str, task: Task) -> str:
+        """The rules about files that a change of ``task`` breaks, however it was made;
         ``""`` when it keeps them all."""
         root = self.wt.path
 
@@ -1555,6 +1640,8 @@ class _Run:
             quoted += "".join(f"; {who}" for g, who in self.ladder.owners.items() if matching([g]))
             out.append(f"it changes protected files: {', '.join(hit)}{quoted}")
         grown = matching(self.rules.append_only)
+        if task.may_change_tests:
+            grown = [n for n in grown if not is_test_file(n)]
         if bad := self.not_only_added(set(grown), diff) if grown else []:
             quoted = "".join(
                 f'; {PROTECTED_FILE} says append_only: "{g}"'

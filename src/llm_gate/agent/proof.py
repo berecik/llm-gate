@@ -134,7 +134,8 @@ def _said(results: Sequence[CheckResult]) -> str:
     return ", ".join(f"{r.name} ({r.status})" for r in results)
 
 
-def _no_test_ran(r: CheckResult) -> bool:
+def no_test_ran(r: CheckResult) -> bool:
+    """Was a red check a linter or a type checker?"""
     return bool(_NO_TESTS.search(f"{r.name} {r.command}") or _DIAGNOSED.search(r.output))
 
 
@@ -197,7 +198,7 @@ def _judge(
     named = failing(ours)
     if any(f in new for f, _ in named) or any(_NOT_RUN.search(r.output) for r in ours):
         return "cannot_run"
-    if named or all(map(_no_test_ran, ours)):
+    if named or all(map(no_test_ran, ours)):
         return "red_elsewhere"
     return "proved"  # by a runner that does not name its tests
 
@@ -230,4 +231,4 @@ def prove(
     return proof
 
 
-__all__ = ["Proof", "Status", "is_test_file", "prove"]
+__all__ = ["Proof", "Status", "is_test_file", "no_test_ran", "prove"]

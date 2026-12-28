@@ -156,6 +156,7 @@ NO_CHANGE_CLASS = {
     "reverted": "it was changed and all of it was taken back",
     "tests_red": "the checks failed with the change, and it was taken back or not taken",
     "not_reproduced": "no new test fails on the code as it was, so the change was not taken",
+    "blocked_by_test": "the task needs an existing test changed that the project protects",
     "out_of_steps": "the worker was cut (steps, time, context, no progress) without a change",
     "other": "something else; see the error and the trail",
 }
@@ -1018,6 +1019,10 @@ class Cascade:
     #: Asked about the last reply of each round: why more rounds would be of no use, as the
     #: worker says; ``""`` = go on. It ends the chain, but for a change whose checks pass.
     gives_up: Callable[[str], str] | None = None
+    #: Asked after each round whose checks are red, with the worktree, the round's last reply and
+    #: the results: does an existing test stand in the way? What it says ends the chain at once,
+    #: before another round, level or supervisor; ``""`` = go on.
+    blocked: Callable[[Worktree, str, list[CheckResult]], str] | None = None
     say: Callable[[str], None] | None = None  # gets each hop as one line
     #: Told the id of the run and its worktree, before any work.
     on_start: Callable[[str, Worktree], None] | None = None
@@ -1479,6 +1484,9 @@ class Cascade:
                     why_not = self.gives_up(wr.final) if self.gives_up and wr.final else ""
                     if why_not and (not passed or now == wt.base_tree):
                         raise _End(level, why_not, {"kind": "not_open", "why": why_not})
+                    in_the_way = self.blocked if wr.final and not all_pass(results) else None
+                    if in_the_way and (why_not := in_the_way(wt, wr.final, results)):
+                        raise _End(level, why_not, {"kind": "blocked_by_test", "why": why_not})
                     if passed:
                         diff, files = wt.diff()
                         if (
