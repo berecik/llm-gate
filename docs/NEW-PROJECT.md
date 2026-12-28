@@ -1023,7 +1023,9 @@ Then it must run and fail, by itself. An import of what is not built yet (`from 
 is a good reason to fail *inside* a test. At the top of a Python file it stops the whole file and no test runs, so
 the file goes back with exactly that reason, and so it does from `setUpTestData` or `setUpClass`. This is the same for pytest and Django. A file that cannot be loaded, one whose tests all pass, and in Python a
 test that fails by a mistake of its own (`NameError`, an attribute that a `str` or a `CompletedProcess` does not have)
-are not taken. What is wrong goes back **once** (wrong types alone: twice), with the exact reason. When it is then still too long, by a quarter
+are not taken. With vitest such a mistake is a test file that cannot be read, or a `TypeError`, `ReferenceError` or `SyntaxError` thrown by a line of the
+test file itself (`x.map is not a function` on a list of the DOM). An error that begins in the module's code is none, nor is a function
+that the module does not have yet, or an answer that is no JSON. What is wrong goes back **once** (wrong types alone: twice), with the exact reason. When it is then still too long, by a quarter
 of `new.judge_test_lines` at most, and all else is good, it is taken with a notice (*… has 123 lines; 120 asked*). Else the file is dropped, with a notice
 that says where a copy is. The gate (§4) decides about all of it as before, and a feature without a
 test fails it (in `new` only after the others are built, §4). There is no further round here: `--resume` keeps each file that is good and

@@ -30,7 +30,7 @@ from llm_gate.agent import plainfile
 from llm_gate.agent.checks import _MAKE_TARGET
 from llm_gate.agent.fetchstub import fetch_problem
 from llm_gate.agent.stubs import new_stub
-from llm_gate.agent.testguard import _LEX, _blank, read_tests, readable
+from llm_gate.agent.testguard import _ANSI, _LEX, _blank, read_tests, readable
 from llm_gate.agent.webtext import one_line
 from llm_gate.agent.workspace import git
 
@@ -2165,6 +2165,32 @@ _OWN_MISTAKE = re.compile(rf"^E\s+{_MISTAKE}", re.MULTILINE)  # as pytest prints
 _OWN_MISTAKE_BARE = re.compile(rf"^{_MISTAKE}", re.MULTILINE)  # … and unittest
 _UNITTEST = re.compile(r"^Ran \d+ tests? in ", re.MULTILINE)
 _CLASS_FAILS = re.compile(r"^ERROR: setUp(?:Class|Module) \(", re.MULTILINE)
+#: How vitest prints a failure: a line for each test or file that has it, or a heading for an
+#: error outside of them all, then the error, and its frames up to the next rule.
+_JS_FAILURE = re.compile(
+    r"^(?: FAIL  .*\n+)+(?P<test>(?:(?!⎯{3}).*(?:\n|\Z))+)"
+    r"|^⎯+ (?:Uncaught Exception|Unhandled (?:Rejection|Error)) ⎯+\n+(?P<other>(?:(?!⎯{3}).*(?:\n|\Z))+)",
+    re.MULTILINE,
+)
+_JS_ERROR = re.compile(r"(\w*Error): (.*)")
+_JS_FRAME = re.compile(r"^ ❯ (?:.* )?(\S+?):\d+:\d+$", re.MULTILINE)
+#: The file that vite could not read; the import that it did not find is told in the same way.
+_JS_FILE = re.compile(r"^  File: (.+?)(?::\d+:\d+)?$", re.MULTILINE)
+_JS_UNREAD = re.compile(r"Transform failed|Parse failure|\[PARSE_ERROR\]")
+_JS_TEST = re.compile(r"(?:^|/)accept_[^/]*\.tsx?$")
+#: No mistake, though the test's own line throws: what the program gave is no JSON, or the module
+#: has not yet what is imported from it. Only a method that JavaScript itself has tells that
+#: the value is the wrong one: `items.map` of a list of the DOM, and not `prices.total`.
+_JS_NOT_YET = re.compile(r"\bJSON\b|does not provide an export named")
+_JS_NO_CALL = re.compile(r"(.+) is not a (?:function|constructor)\b")
+_JS_METHOD = re.compile(
+    r"undefined|null|.*\.(?:at|concat|endsWith|entries|every|filter|find|findIndex|findLast|flat"
+    r"|flatMap|forEach|includes|indexOf|join|keys|map|match|matchAll|pop|push|reduce|replace"
+    r"|replaceAll|reverse|shift|slice|some|sort|splice|split|startsWith|toLowerCase|toSorted"
+    r"|toUpperCase|trim|values)"
+)
+#: The stand-in for the service names the helper that was called wrongly (`kit/standin.mjs`).
+_JS_STANDIN = re.compile(r"(?:seed|answer|sent|rows): ")
 #: As the settings of vitest say it (:data:`_JS_VITEST`).
 _JS_ABSENT = re.compile(r"^\W*(?:Error: )?not built yet: (\S+)$", re.MULTILINE)
 _ABSENT = re.compile(
@@ -2194,6 +2220,32 @@ def how_it_fails(output: str, package: str) -> str:
     return f"{part} is not built yet" if part else "what they ask for is not there"
 
 
+def _js_mistake(output: str) -> str:
+    """The first error in what vitest printed that is the test's own: its file cannot be read,
+    its own line throws, or it uses the page kit wrongly. An assertion that fails, a `PageError`
+    and an error that begins in the module's code are none."""
+    for m in _JS_FAILURE.finditer(_ANSI.sub("", output)):
+        text = m["test"] or m["other"]
+        if not (error := _JS_ERROR.match(text)):
+            continue
+        (name, said), frame, file = error.groups(), _JS_FRAME.search(text), _JS_FILE.search(text)
+        at = frame[1] if frame else ""
+        if file and (name == "SyntaxError" or _JS_UNREAD.match(said)):
+            own = bool(_JS_TEST.search(file[1]))
+            why = re.search(r"^.*(?:\[PARSE_ERROR\]|ERROR:).*$", text, re.MULTILINE)
+            said = f"{said} {why[0].strip()}" if why and why[0] not in error[0] else said
+        elif name in ("TypeError", "ReferenceError", "SyntaxError"):
+            call = _JS_NO_CALL.match(said)
+            not_yet = _JS_NOT_YET.search(said) or (call and not _JS_METHOD.fullmatch(call[1]))
+            own = bool(_JS_TEST.search(at)) and not not_yet
+        else:
+            wrong_use = at.endswith("/standin.mjs") and _JS_STANDIN.match(said)
+            own = name == "KitError" or (name in ("Error", "StandinError") and bool(wrong_use))
+        if own:
+            return f"{name}: {said.strip()}"
+    return ""
+
+
 def run_problem(output: str, passed: int, failed: int, package: str = "") -> str:
     """What is wrong with one test file by its run, while nothing is built yet. An import of
     what is not built (:func:`not_built`) is a good failure inside a test. At the top of the
@@ -2205,6 +2257,8 @@ def run_problem(output: str, passed: int, failed: int, package: str = "") -> str
         return "the service does not start as the test starts it"
     if m := mistake.search(output):
         return f"a test fails by a mistake of its own: {m[1].strip()}"
+    if said := _js_mistake(output):
+        return f"a test fails by a mistake of its own: {said}"
     if not passed + failed and _CLASS_FAILS.search(output):
         part = not_built(output, package)
         what = f"needs {part}, which is not built yet" if part else "fails"
