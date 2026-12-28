@@ -3,7 +3,7 @@
 
 The tests of the service ``web`` are in ``acceptance/web/`` and its kit is in the folder ``kit``
 there. The settings of vitest that :mod:`judgekit` writes beside it load ``kit/setup.ts`` before
-the tests as soon as that file is there. Nothing in llm-gate calls this yet.
+the tests as soon as that file is there. :mod:`.newjudge` writes it (``new.page_kit``).
 """
 
 from __future__ import annotations

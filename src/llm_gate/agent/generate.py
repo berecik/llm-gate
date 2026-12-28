@@ -133,6 +133,8 @@ _FOUND_CHARS = 1500
 #: Who may correct a wrong acceptance test (``new.repair_tests``).
 REPAIRS = ("off", "local", "supervised")
 _DISPUTE = "the disputed tests"
+#: Does a page get a list of its names and a test kit (``new.page_kit``, :mod:`.pagejobs`)?
+PAGE_KITS = ("off", "auto")
 #: Changed lines of one correction, added and removed.
 _REPAIR_LINES = 60
 #: In the commit of a correction: who allowed it.
@@ -186,6 +188,14 @@ def repair_mode(value: Any) -> str:
     return str(mode)
 
 
+def page_kit_mode(value: Any) -> str:
+    """``off`` without quotes is ``false`` in YAML."""
+    mode = "off" if value is False else value
+    if mode not in PAGE_KITS:
+        raise ValueError(f"new.page_kit: {value!r} is not one of {', '.join(PAGE_KITS)}")
+    return str(mode)
+
+
 def interview_mode(value: Any) -> str:
     if value not in INTERVIEWS:
         raise ValueError(f"new.interview: {value!r} is not one of {', '.join(INTERVIEWS)}")
@@ -214,6 +224,7 @@ class NewConfig:
     service_repair_s: float = 900.0
     repair_tests: str = "off"
     repair_max_tests: int = 3
+    page_kit: str = "off"
     interview: str = "adaptive"
     setup: SetupConfig = field(default_factory=SetupConfig)
 
@@ -247,6 +258,7 @@ class NewConfig:
             repair_max_tests=count(
                 c.get("repair_max_tests", cls.repair_max_tests), "new.repair_max_tests"
             ),
+            page_kit=page_kit_mode(c.get("page_kit", cls.page_kit)),
             interview=interview_mode(c.get("interview", cls.interview)),
             setup=SetupConfig.from_config(c.get("setup")),
         )

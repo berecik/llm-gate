@@ -30,6 +30,7 @@ from llm_gate.agent.fixedtests import (
     REQUESTS,
     TOGETHER,
     FixedTest,
+    _read,
     requests_test,
     together_test,
 )
@@ -63,6 +64,18 @@ from llm_gate.agent.judgekit import (
 )
 from llm_gate.agent.kitjudge import _ONE_TEST_S, KitJudge, TestPart, in_short
 from llm_gate.agent.ladder import Task, in_order
+from llm_gate.agent.pagejobs import (
+    TRIES,
+    FileJob,
+    PageKit,
+    listed,
+    names_job,
+    needs_rules,
+    read_rules,
+    rules_job,
+)
+from llm_gate.agent.pagenames import NAMES_FILE
+from llm_gate.agent.pageplace import kit_at, kit_fits, kit_folder
 from llm_gate.agent.spec import Contract, Feature, ProjectSpec, Service, decided, needs_all
 from llm_gate.agent.specwords import for_a_test, make_names
 from llm_gate.agent.startcheck import START_FILE, STARTS, script, start_check
@@ -76,6 +89,8 @@ _JUDGE_TARGETS = ("check", "smoke", "unit", "acceptance")
 _LAYOUT_TARGETS = ("format", "format-check")
 #: Lines of a contract; a longer one goes back once.
 _CONTRACT_LINES = 200
+#: Stands for a contract that is not written yet.
+_SOME_CONTRACT: dict[str, Any] = {"paths": {"/": {"get": {}}}}
 #: The commit of one piece of the build: the stage, the piece, and what came of its review.
 _PART_TRAILER = "llm-gate-part"
 _PIECE_TRAILER = "llm-gate-piece"
@@ -381,6 +396,11 @@ class NewGenerator(KitJudge):
         rows = [f"What is tested: {s.id} ({s.stack}) in {s.path}/: {one_line(s.role, 500)}"]
         rows += [f"- {c}" for c in self.spec.constraints if for_a_test(c)]
         rows += [f"- the interface of {c.provider}: read {c.path}" for c in self.contracts_of(s)]
+        if plainfile.is_file(self.root, f"{kit_folder(s.id)}/setup.ts"):
+            rows.append(
+                "- the matchers of jest-dom (toBeInTheDocument, toBeVisible, …) are not loaded: use "
+                "those of vitest alone"
+            )
         return rows
 
     def contracts_of(self, s: Service) -> list[Contract]:
@@ -417,7 +437,8 @@ class NewGenerator(KitJudge):
         if self.old:
             return super().judge_parts()
         models = sum(len(self.jobs_for(s)) for s in self.without_kit())
-        return len(self.all_parts()) + bool(self.spec.contracts) + models
+        kits = sum(1 + needs_rules(k.contract) for k in self.page_kits())
+        return len(self.all_parts()) + bool(self.spec.contracts) + kits + models
 
     def judge_reviews(self) -> int:
         return 0 if self.old or not self.cfg.judge_review else len(self.all_parts())
@@ -436,8 +457,8 @@ class NewGenerator(KitJudge):
         p.write_text(text, encoding="utf-8")
 
     def write_judge(self, stage: Stage, problems: list[str]) -> None:
-        """The makefiles and what belongs to them by code, then the contracts, then one small
-        task for each feature."""
+        """The makefiles and what belongs to them by code, then the contracts and the kits of
+        the pages, then one small task for each feature."""
         if self.old:
             super().write_judge(stage, problems)
             return
@@ -456,7 +477,11 @@ class NewGenerator(KitJudge):
         if self.by_feature() and any(t in STARTS for t in wanted_targets(self.spec)):
             self.write_missing({START_FILE: script()})
         self.tell_services()
+        time_before = self.judge_time()
         self.provide_contracts(stage)
+        # Only now it is known which jobs a page has: the stage gets the time of those.
+        self.stage_deadline += self.judge_time() - time_before
+        self.write_page_kits(stage)
         self.write_fixed()
         self.write_root()  # again: it runs the tests of those services that have some
         parts = self.all_parts()
@@ -550,9 +575,11 @@ class NewGenerator(KitJudge):
         super().drop_extra(kit, place, parts)
 
     def acceptance_files(self) -> dict[str, str]:
-        """No model corrects a test that llm-gate wrote."""
-        own = {n for t in self.fixed_tests() for n in t.files}
-        return {n: x for n, x in super().acceptance_files().items() if n not in own}
+        """No model corrects a test that llm-gate wrote, or the kit of a page."""
+        own, files = {n for t in self.fixed_tests() for n in t.files}, super().acceptance_files()
+        kits = [f"{kit_folder(s.id)}/" for s in self.spec.services]
+        closed = tuple(k for k in kits if f"{k}{NAMES_FILE}" in files)
+        return {n: x for n, x in files.items() if n not in own and not n.startswith(closed)}
 
     def gate(self) -> list[str]:
         if self.old or not (gone := self.parts_missing()):
@@ -662,6 +689,92 @@ than a line. Write the file in parts when it is long. Add nothing that is not as
 {features}
 
 When the files are written, stop."""
+
+    # -- the names and the test kit of a page (`new.page_kit`)
+    def page_kits(self) -> list[PageKit]:
+        """The pages that get one. While its contract is not written, a page counts whose
+        packages fit."""
+        out: list[PageKit] = []
+        if self.old or self.cfg.page_kit == "off":
+            return out
+        for s in self.spec.services:
+            shown = [f for f in self.spec.features if self.shown_by[f.id] == s.id]
+            behind = self.behind(s)
+            if role_of(s) != "page" or self.kits[s.id] is None or not shown or not behind:
+                continue
+            if len(behind) > 1:  # the kit has one stand-in, for one contract
+                note = f"{s.id} uses more than one interface, so it gets no test kit"
+                self.notices += [note] if note not in self.notices else []
+                continue
+            at = behind[0].path
+            contract = _read(self.root, at) or _SOME_CONTRACT
+            if kit_fits(self.root, s.path, s.id, contract):
+                out.append(PageKit(s, shown, at, contract))
+        return out
+
+    def behind(self, page: Service) -> list[Contract]:
+        """The interfaces over HTTP that a page uses."""
+        return [
+            c
+            for c in self.spec.contracts
+            if c.provider != page.id
+            and (page.id in c.consumers or c.provider in page.depends_on)
+            and c.path.endswith((".yaml", ".yml", ".json"))
+        ]
+
+    def write_page_kits(self, stage: Stage) -> None:
+        """A model writes the names and the rules, llm-gate the rest of the kit. There is none
+        with names that somebody guessed: the stage stops when no list is good."""
+        for kit in self.page_kits():
+            page = kit.page
+            names = json.loads(self.checked_file(names_job(kit, self.spec), stage))
+            rules = None
+            if needs_rules(kit.contract):
+                rules = read_rules(self.checked_file(rules_job(kit, self.spec), stage))
+            for name, text in kit_at(page.path, page.id, names, kit.contract, rules).items():
+                p = self.own_file(name)
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(text, encoding="utf-8")
+            self.say(f"      judge: {kit_folder(page.id)}/ is written by llm-gate")
+
+    def checked_file(self, job: FileJob, stage: Stage) -> str:
+        """The text of the file of ``job``, once nothing is wrong with it. One that is there
+        and good stays; else a model gets :data:`TRIES` tries, each with what was wrong."""
+
+        def look(failed: str = "") -> list[str]:
+            if plainfile.is_file(self.root, job.file):
+                found = job.problems(plainfile.text(self.root, job.file))
+                return [str(self.clean(x)) for x in found]
+            return [failed or f"{job.file} was not written"]
+
+        there = plainfile.is_file(self.root, job.file)
+        wrong = look() if there else []
+        if there and not wrong:
+            self.say(f"      judge: {job.name} … there already")
+            return plainfile.text(self.root, job.file)
+        for _ in range(TRIES):
+            self.need_judge_time(f"{job.name}, and the tests")
+            failed = ""
+            try:
+                res = self.cascade(
+                    job.text(wrong),
+                    stage,
+                    judged=False,
+                    task=job.name,
+                    deny=self.only(job.file),
+                    limit_s=self.cfg.judge_feature_s,
+                )
+                self.take_only(res, [job.file], job.name, stage, job.name)
+            except StageError as exc:
+                failed = self.clean(str(exc))
+            if not (wrong := look(failed)):
+                self.say(f"      judge: {job.name} … written")
+                return plainfile.text(self.root, job.file)
+            self.say(f"      judge: {job.name} … not good yet: {in_short(wrong[0])}")
+        raise StageError(
+            f"{job.name}: no usable {job.file} after {TRIES} tries. It is left uncommitted; mend it, "
+            f"or let --resume ask again:\n{listed(wrong)}"
+        )
 
     # -- a service without a template
     def jobs_for(self, s: Service) -> list[tuple[str, str]]:

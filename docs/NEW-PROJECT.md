@@ -273,6 +273,21 @@ does not fail as it should before anything is built is left out with a notice.
 read or is longer goes back once. When there is still none that can be read, llm-gate puts down the requests and statuses that the specification
 names, and a notice says so.
 
+**The names on a page** (`new.page_kit`) are **experimental and off by default**. With `auto`, a page with vitest, React,
+Testing Library and a DOM, whose features are tested there and that uses exactly one service with an OpenAPI contract, gets the folder
+`acceptance/<page>/kit/` after the contracts and before its tests:
+
+* `names.json`: the regions of the page, the controls in each, which feature builds them, and what each quoted word of the
+  acceptance lines is. A model writes it, and llm-gate holds it against the specification and the contract.
+* `rules.json`: only where the contract has a filter that it tells in words (`overdue=true`). A model writes which rows it keeps.
+* the rest: a stand-in for the service that is made from the contract, and helpers for tests. llm-gate writes it.
+
+What is wrong with one of the two files goes back to the model, three tries in all. Then the stage stops with the list; mend the
+file or use `--resume`, which keeps what is good. Each file counts as a part in the time of the stage. The kit is committed with
+the judge, and no builder and no correction of a test may change it. A page whose tests were there before keeps them and gets no kit.
+**For now the tests of a page are written as before**: they do not use the kit yet, except that `kit/setup.ts` runs before
+each of them, in place of the matchers of jest-dom.
+
 **A test that hangs** does not use up the stage. In Python each file is stopped after 120 seconds by `timeout`, and the next one
 runs (not where the system has no `timeout`); with `pytest-timeout` in the environment each test has 60 seconds instead. vitest
 has 30 seconds for a test (`testTimeout`), which cannot stop a loop that never waits. `node --test` has 120 seconds
@@ -707,6 +722,7 @@ agent.
 | `service_repair_s` | 900 | `add`: the time of such a ladder when only the project's own try or tests of another service are red (§9) |
 | `repair_tests` | `"off"` | who may correct a wrong acceptance test: `off`, `local`, `supervised` (§4) |
 | `repair_max_tests` | 3 | tests and helpers that one correction may change |
+| `page_kit` | `"off"` | experimental: `auto` fixes the names on a page and writes a test kit for it before its tests; `off` (§4, *The names on a page*) |
 | `interview` | `adaptive` | how far the conversation goes: `adaptive`, `thorough`, `brief` (§1) |
 | `setup.timeout_s` | 900 | each setup command |
 | `setup.sandbox` | true | false = with all of your own rights |
