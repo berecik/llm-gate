@@ -13,7 +13,17 @@ import test_judge_kit as kit
 import yaml
 from agent_fake import FakeModel, text, tools
 from test_add_generators import Tree, spec_with
-from test_add_module import ACCEPT, BUILT, JUDGE, MODULE_README, SERVER, SPEC, add, make_project
+from test_add_module import (
+    ACCEPT,
+    BUILT,
+    JUDGE,
+    MODULE_README,
+    SERVER,
+    SPEC,
+    _quick_git,  # noqa: F401 — autouse fixture
+    add,
+    make_project,
+)
 from test_cascade import _env, settings_for  # noqa: F401 — autouse fixture
 from test_ladder import rules
 from test_new_project import files, git, reply
@@ -74,25 +84,6 @@ def stage(r: dict[str, Any], name: str) -> dict[str, Any]:
 # -- a wrong acceptance test ----------------------------------------------------------------------
 
 
-def test_a_builders_word_starts_the_dispute_of_a_module(tmp_path: Path) -> None:
-    root = make_project(tmp_path / "p")
-    with FakeModel(script()) as fake:
-        _, r = add(
-            fake, root, tmp_path, "--allow-setup", "--local-only", "--repair-tests", "local",
-            spec=SPEC,
-        )  # fmt: skip
-        jobs, ladders = asked(fake, DISPUTE), asked(fake, MEND)
-    assert r["error"] == "" and r["status"] == "unreviewed", r
-    (job,) = jobs
-    assert not ladders  # the test was corrected before anybody bent the module to it
-    assert "an added note is listed" in job and "the features of the new module" in job.lower()
-    assert SAID.removeprefix("WRONG TEST: ") in job and "Milk" in job
-    (row,) = stage(r, "accept")["repairs"]
-    assert (row["test"], row["file"], row["verdict"]) == (NAME, TEST, "corrected")
-    assert git(root, "show", f"add/mobile:{TEST}") == ACCEPT
-    assert any(NAME in n and "was corrected by a local model" in n for n in r["notices"])
-
-
 def test_a_test_that_is_kept_goes_to_the_builders_once(tmp_path: Path) -> None:
     root = make_project(tmp_path / "p")
     kept = WHY.replace("corrected", "kept")
@@ -105,29 +96,28 @@ def test_a_test_that_is_kept_goes_to_the_builders_once(tmp_path: Path) -> None:
     assert any("a builder calls these acceptance tests wrong" in n for n in r["notices"])
 
 
-def test_nobody_is_asked_when_repairs_are_off(tmp_path: Path) -> None:
+def test_a_builders_word_is_kept_until_somebody_may_judge_it(tmp_path: Path) -> None:
     root = make_project(tmp_path / "p")
     with FakeModel(script()) as fake:
         code, r = add(fake, root, tmp_path, "--allow-setup", spec=SPEC)
-        assert not asked(fake, DISPUTE)
         assert code == 1 and "says an acceptance test is wrong" in r["error"], r
         assert "see --repair-tests" in r["error"]
-        # The word of the builders is kept for the run that goes on.
-        fake.bodies.clear()
-        _, r = add(fake, root, tmp_path, "--resume", "--repair-tests", "local")
-        assert len(asked(fake, DISPUTE)) == 1 and not asked(fake, MEND)
-    assert r["error"] == "", r
-
-
-def test_supervised_without_claude_says_why(tmp_path: Path) -> None:
-    root = make_project(tmp_path / "p")
-    with FakeModel(script()) as fake:
-        code, r = add(
-            fake, root, tmp_path, "--allow-setup", "--local-only", "--repair-tests", "supervised",
-            spec=SPEC,
-        )  # fmt: skip
+        argv = ("--resume", "--local-only", "--repair-tests")
+        code, r = add(fake, root, tmp_path, *argv, "supervised")
+        assert code == 1 and "Claude may not be asked (--local-only)" in r["error"], r
         assert not asked(fake, DISPUTE)
-    assert code == 1 and "Claude may not be asked (--local-only)" in r["error"], r
+        fake.bodies.clear()
+        _, r = add(fake, root, tmp_path, *argv, "local")
+        jobs, ladders = asked(fake, DISPUTE), asked(fake, MEND)
+    assert r["error"] == "" and r["status"] == "unreviewed", r
+    (job,) = jobs
+    assert not ladders  # the test was corrected before anybody bent the module to it
+    assert "an added note is listed" in job and "the features of the new module" in job.lower()
+    assert SAID.removeprefix("WRONG TEST: ") in job and "Milk" in job
+    (row,) = stage(r, "accept")["repairs"]
+    assert (row["test"], row["file"], row["verdict"]) == (NAME, TEST, "corrected")
+    assert git(root, "show", f"add/mobile:{TEST}") == ACCEPT
+    assert any(NAME in n and "was corrected by a local model" in n for n in r["notices"])
 
 
 def test_a_build_that_stops_at_a_wrong_test_is_done_again(tmp_path: Path) -> None:
@@ -173,22 +163,40 @@ class Broken(Tree):
         return super().__call__(step, root, *a, **kw)
 
 
-def test_only_the_generator_runs_again_when_the_features_are_built(tmp_path: Path) -> None:
+def test_the_features_are_built_again_only_when_they_are_not_built(tmp_path: Path) -> None:
     root = make_project(tmp_path / "p")
     tree = Broken('connection to server on socket "/run/.s.PGSQL.5432" failed')
     with FakeModel(script(**GOOD)) as fake:
+
+        def again(*argv: str) -> dict[str, Any]:
+            fake.bodies.clear()
+            return dict(add(fake, root, tmp_path, "--resume", *argv, tree_runner=tree)[1])
+
         code, r = add(fake, root, tmp_path, *GENERATED, spec=spec_with(), tree_runner=tree)
         assert code == 1 and r["error"].startswith("build: the generator codegen"), r
         assert "The features are built" in r["error"]
         assert "--resume runs only the generator and the checks again" in r["error"]
         # Still down: said again, and no model is asked.
-        fake.bodies.clear()
-        code, r = add(fake, root, tmp_path, "--resume", tree_runner=tree)
-        assert code == 1 and "The features are built" in r["error"] and not fake.bodies, r
+        r = again()
+        assert r["exit_code"] == 1 and "The features are built" in r["error"], r
+        assert not fake.bodies
+        # The files are gone.
+        git(Path(r["branch"]["worktree"]), "checkout", "-q", "HEAD", "--", "apps/mobile")
+        assert "The features are built" in again()["error"] and asked(fake, BUILD)
+        # A patch is new.
+        patched = {
+            "apps/mobile/client.py": BUILT,
+            "apps/api/server.py": SERVER.replace('""', '"app"'),
+        }
+        fake.script = script(**GOOD, build=files(**patched))
+        spec = tmp_path / "spec.yaml"
+        spec.write_text(yaml.safe_dump({**spec_with(), "patches": SPEC["patches"]}))
+        r = again("--spec", str(spec), "--allow-patches", "p1")
+        assert "The features are built" in r["error"] and asked(fake, BUILD), r
         tree.down = False
-        _, r = add(fake, root, tmp_path, "--resume", tree_runner=tree)
+        r = again()
         assert not asked(fake, BUILD) and not asked(fake, MEND)
-    assert r["error"] == "", r
+    assert r["error"] == "" and r["patches"][0]["status"] == "applied", r
     assert "built by the run before" in stage(r, "build")["detail"]
     assert git(root, "show", "add/mobile:apps/mobile/client.py").strip() == BUILT.strip()
 
@@ -211,27 +219,6 @@ def test_what_the_code_did_to_the_generator_goes_to_the_agents(tmp_path: Path) -
         _, r = add(fake, root, tmp_path, "--resume", tree_runner=tree)
         (job,) = asked(fake, MEND)
         assert not asked(fake, BUILD) and "a field has no type" in job
-    assert r["error"] == "", r
-
-
-@pytest.mark.parametrize("how", ["a patch", "the files"])
-def test_what_is_not_built_any_more_is_built(tmp_path: Path, how: str) -> None:
-    root, tree = make_project(tmp_path / "p"), Broken("connection refused")
-    with FakeModel(script(**GOOD)) as fake:
-        _, r = add(fake, root, tmp_path, *GENERATED, spec=spec_with(), tree_runner=tree)
-        at, word = Path(r["branch"]["worktree"]), tuple[str, ...]()
-        if how == "the files":
-            git(at, "checkout", "-q", "HEAD", "--", "apps/mobile")
-        else:
-            more = files(**{"apps/api/server.py": SERVER.replace('""', '"app"')})
-            fake.script = script(**GOOD, build=more)
-            spec = {**spec_with(), "patches": SPEC["patches"]}
-            word = ("--spec", str(tmp_path / "spec.yaml"), "--allow-patches", "p1")
-            (tmp_path / "spec.yaml").write_text(yaml.safe_dump(spec))
-        tree.down = False
-        fake.bodies.clear()
-        _, r = add(fake, root, tmp_path, "--resume", *word, tree_runner=tree)
-        assert asked(fake, BUILD)
     assert r["error"] == "", r
 
 
@@ -259,8 +246,15 @@ def with_a_module(tmp_path: Path, **more: str) -> tuple[Path, dict[str, Any]]:
     return root, r
 
 
+RULES = ".llm-gate/permissions.yaml"
+MINE = "# mine\nallow:\n  bash:\n    - make deploy  # by hand\ndeny:\n  read: [x]\n"
+
+
 def test_the_checks_of_a_module_run_in_later_runs(tmp_path: Path) -> None:
-    root, r = with_a_module(tmp_path)
+    root, r = with_a_module(tmp_path, **{RULES: MINE})
+    now = (root / RULES).read_text()
+    assert [x for x in now.splitlines() if x in MINE.splitlines()] == MINE.splitlines()
+    assert "the checks of the module table" in now
     kept = r["permissions"]
     commands = [f"{MAKE} {t}" for t in ("check", "smoke", "acceptance")]
     assert kept["written"] and kept["rules"] == {
@@ -302,23 +296,19 @@ def test_the_checks_of_a_module_run_in_later_runs(tmp_path: Path) -> None:
     assert [stage(r, x)["status"] for x in ("init", "setup")] == ["ok", "ok"], r
 
 
-@pytest.mark.parametrize("own", ["plain", "flow", "ignored"])
-def test_the_owners_rules_stay_as_they_are(tmp_path: Path, own: str) -> None:
-    text_ = "# mine\nallow:\n  bash:\n    - make deploy  # by hand\ndeny:\n  read: [x]\n"
-    if own == "flow":
-        text_ = "allow: {bash: [make deploy]}\n"
-    name = ".llm-gate/permissions.yaml"
-    more = {name: text_}
+@pytest.mark.parametrize("own", ["flow", "ignored"])
+def test_rules_that_cannot_be_added_are_for_the_owner(tmp_path: Path, own: str) -> None:
+    text_ = "allow: {bash: [make deploy]}\n" if own == "flow" else MINE
+    more = {RULES: text_}
     if own == "ignored":
-        more[".gitignore"] = f"{name}\n.env\n.venv/\n__pycache__/\n"
-    root, r = with_a_module(tmp_path, **more)
-    now = (root / name).read_text()
-    if own != "plain":
-        assert now == text_ and not r["permissions"]["written"]
-        assert any("add them yourself" in n and MAKE in n for n in r["notices"]), r["notices"]
-        return
-    assert [x for x in now.splitlines() if x in text_.splitlines()] == text_.splitlines()
-    assert "the checks of the module table" in now
+        more[".gitignore"] = f"{RULES}\n.env\n.venv/\n__pycache__/\n"
+    root = make_project(tmp_path / "p", **more)
+    with FakeModel(script(**GOOD)) as fake:
+        _, r = add(fake, root, tmp_path, "--allow-setup", "--apply", spec=SPEC)
+    assert r["error"] == "" and r["applied"], r
+    assert (root / RULES).read_text() == text_ and not r["permissions"]["written"]
+    said = "make -f acceptance/mobile.mk check"
+    assert any("add them yourself" in n and said in n for n in r["notices"]), r["notices"]
 
 
 @pytest.mark.parametrize(

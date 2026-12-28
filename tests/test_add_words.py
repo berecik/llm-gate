@@ -15,7 +15,7 @@ import pytest
 import yaml
 from agent_fake import FakeModel, text
 from test_add_generators import Tree, spec_with
-from test_add_module import SPEC
+from test_add_module import SPEC, _quick_git  # noqa: F401 — autouse fixture
 from test_add_openings import GEN
 from test_add_resume import commit, failing, go, in_setup
 from test_cascade import _env  # noqa: F401 — autouse fixture
@@ -60,7 +60,7 @@ def words(kept: Path) -> list[tuple[str, Any]]:
 
 #: (the last word, the entry now, the option) -> (at a keyboard, with nobody to ask).
 #: runs = approved, without = the run goes on and the entry stays refused or undecided,
-#: asked = the person is, stops = exit 2 with the entry shown, error = exit 2 about the option.
+#: asked = the person is, stops = exit 2 with the entry shown. (`all`: test_add_resume.py)
 TABLE = {
     ("yes", "same", "nothing"): ("runs", "runs"),
     ("yes", "same", "name"): ("runs", "runs"),
@@ -114,20 +114,18 @@ def test_the_table(
     shutil.copytree(folder, tmp_path / "state-was")
     got = {}
     for entry in ("same", "changed", "new"):
-        for option in ("nothing", "name", "all"):
+        for option in ("nothing", "name"):
             for keyboard in (True, False):
                 git(at, "reset", "-q", "--hard", head)
                 shutil.rmtree(folder)
                 shutil.copytree(tmp_path / "state-was", folder)
                 before = state(kept)
                 e = entries[entry]
-                value = {"nothing": "", "name": e["id"], "all": "all"}[option]
-                argv = (flag, value) if value else ()
+                argv = (flag, e["id"]) if option == "name" else ()
                 tree, kw = Tree(lambda *_: None), dict[str, Any]()
                 case = (stored, entry, option)
-                want = TABLE[case][0] if option != "all" else "error"
                 if keyboard:
-                    kw["answers"] = ["yes"] if want == "asked" else []
+                    kw["answers"] = ["yes"] if TABLE[case][0] == "asked" else []
                 capsys.readouterr()
                 code, r, _ = go(
                     root,
@@ -141,9 +139,9 @@ def test_the_table(
                 said = capsys.readouterr().err
                 asked = prompt in said
                 if code == 2:
-                    outcome = "error" if "name the ids" in r["error"] else "stops"
+                    outcome = "stops"
                     assert tree.calls == [] and state(kept) == before, (case, r)
-                    assert outcome == "error" or f"{kind} {e['id']}" in r["error"], (case, r)
+                    assert f"{kind} {e['id']}" in r["error"], (case, r)
                     said = r["error"]
                 else:
                     assert r["error"].startswith("setup:"), (case, r)
@@ -159,9 +157,6 @@ def test_the_table(
     for case, pair in TABLE.items():
         for keyboard, outcome in zip((True, False), pair, strict=True):
             expected[(*case, keyboard)] = outcome
-    for entry in ("same", "changed", "new"):
-        for keyboard in (True, False):
-            expected[(stored, entry, "all", keyboard)] = "error"
     if not is_patch:
         expected[("none", "same", "nothing", False)] = "stops"
     assert got == {k: v for k, v in expected.items() if k[0] == stored}
@@ -202,11 +197,8 @@ def test_an_answer_is_kept_when_the_person_leaves_at_the_next_question(tmp_path:
     assert code == 2 and "You said no to the patch p1" in r["error"], r
 
 
-@pytest.mark.parametrize("new", [spec(GENS["same"], PATCHES["changed"]), EVIL, "setup"])
-def test_nobody_to_ask_and_no_option(tmp_path: Path, new: Any) -> None:
+def test_nobody_to_ask_and_no_option(tmp_path: Path) -> None:
     root, kept = in_setup(tmp_path, spec(GENS["same"], P1), *YES)
-    if new == "setup":
-        new = spec(GENS["same"], P1, setup=[{**SETUP[0], "command": "git init --bare x"}])
     head, before = git(kept.parents[2], "rev-parse", "HEAD"), words(kept)
     ran: list[str] = []
 
@@ -215,10 +207,15 @@ def test_nobody_to_ask_and_no_option(tmp_path: Path, new: Any) -> None:
         return sr.SetupResult(step.command, step.cwd, "failed", 1)
 
     tree = Tree(lambda *_: None)
-    code, r, _ = go(root, tmp_path, spec=new, tree_runner=tree, setup_runner=setup)
-    assert code == 2 and " was: " in r["error"] and " is: " in r["error"], r
-    assert ran == [] and tree.calls == [] and words(kept) == before
-    assert git(kept.parents[2], "rev-parse", "HEAD") == head
+    for new in (
+        spec(GENS["same"], PATCHES["changed"]),
+        EVIL,
+        spec(GENS["same"], P1, setup=[{**SETUP[0], "command": "git init --bare x"}]),
+    ):
+        code, r, _ = go(root, tmp_path, spec=new, tree_runner=tree, setup_runner=setup)
+        assert code == 2 and " was: " in r["error"] and " is: " in r["error"], r
+        assert ran == [] and tree.calls == [] and words(kept) == before
+        assert git(kept.parents[2], "rev-parse", "HEAD") == head
 
 
 def test_a_no_holds_under_another_id_and_after_an_edit_there_and_back(tmp_path: Path) -> None:
@@ -416,18 +413,22 @@ def test_the_same_setup_command_needs_no_new_word_and_an_older_one_does(tmp_path
     assert r["error"].startswith("setup:"), r
 
 
-@pytest.mark.parametrize("saved", ["", "[]"])
-def test_what_the_setup_was_comes_from_the_first_commit(tmp_path: Path, saved: str) -> None:
+@pytest.mark.parametrize("saved", ["as it was", "not", "empty"])
+def test_a_committed_setup_command_is_not_approved(tmp_path: Path, saved: str) -> None:
+    """What the commands were is in the state, or, without that, in the first commit."""
     root, kept = in_setup(tmp_path, spec())
     at = state_file(kept.parents[2]).with_name("add.json")
     rows = state(kept)
-    del rows["setup"]
-    at.write_text(json.dumps({**rows, "setup": []} if saved else rows))
+    if saved != "as it was":
+        del rows["setup"]
+        at.write_text(json.dumps({**rows, "setup": []} if saved == "empty" else rows))
     kept.write_text(kept.read_text().replace("git init apps/mobile", "git init --bare apps/mobile"))
     commit(kept)
     code, r, _ = go(root, tmp_path, "--allow-setup", setup_runner=failing)
-    was = "commands was: []" if saved else 'commands was: ["[.] git init apps/mobile"]'
-    assert code == 2 and was in r["error"], r
+    was = 'commands was: ["[.] git init apps/mobile"]'
+    if saved == "empty":
+        was = "commands was: []"
+    assert code == 2 and was in r["error"] and "--bare" in r["error"], r
 
 
 # -- what the question shows --------------------------------------------------------------------------
@@ -451,21 +452,20 @@ def test_every_file_and_the_whole_text_are_in_the_question(
     assert all(f"{o}/" in said for o in owns) and all(f in said for f in single)
 
 
-@pytest.mark.parametrize(
-    ("key", "value", "says"),
-    [
+def test_what_cannot_be_seen_is_refused(tmp_path: Path) -> None:
+    root, _ = in_setup(tmp_path, spec())
+    char = "has the invisible character"
+    rows: list[tuple[str, Any, str]] = [
         ("files", ["apps/api/a\u200bb.py"], "patches[1].files"),
         ("files", ["apps/api/a\x1b[31m.py"], "patches[1].files"),
-        ("change", "ok \u200bhid", "patches[1].change has the invisible character U+200B at position 4"),
-        ("reason", "one\ntwo \u202eowt", "patches[1].reason has the invisible character U+202E at position 9 (line 2)"),
-        ("without", "a\x1b[2J", "patches[1].without has the invisible character U+001B at position 2"),
-    ],
-)  # fmt: skip
-def test_what_cannot_be_seen_is_refused(tmp_path: Path, key: str, value: Any, says: str) -> None:
-    root, _ = in_setup(tmp_path, spec())
-    new = spec(patch={**PATCHES["new"], key: value})
-    code, r, _ = go(root, tmp_path, "--allow-patches", "p2", spec=new, setup_runner=failing)
-    assert code == 2 and says in r["error"], r
+        ("change", "ok \u200bhid", f"patches[1].change {char} U+200B at position 4"),
+        ("reason", "one\ntwo \u202eowt", f"patches[1].reason {char} U+202E at position 9 (line 2)"),
+        ("without", "a\x1b[2J", f"patches[1].without {char} U+001B at position 2"),
+    ]
+    for key, value, says in rows:
+        new = spec(patch={**PATCHES["new"], key: value})
+        code, r, _ = go(root, tmp_path, "--allow-patches", "p2", spec=new, setup_runner=failing)
+        assert code == 2 and says in r["error"], (key, r)
 
 
 def test_further_differences_are_counted(tmp_path: Path) -> None:

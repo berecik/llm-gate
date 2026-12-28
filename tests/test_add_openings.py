@@ -13,9 +13,19 @@ from typing import Any
 import pytest
 import yaml
 from agent_fake import FakeModel, text, tools
-from test_add_generators import MARK, Tree, names, script, spec_with
+from test_add_generators import MARK, Tree, script, spec_with
 from test_add_lost_runs import stage
-from test_add_module import BUILT, JUDGE, MODULE_README, PROJECT, SERVER, SPEC, add, make_project
+from test_add_module import (
+    BUILT,
+    JUDGE,
+    MODULE_README,
+    PROJECT,
+    SERVER,
+    SPEC,
+    _quick_git,  # noqa: F401 — autouse fixture
+    add,
+    make_project,
+)
 from test_cascade import _env  # noqa: F401 — autouse fixture
 from test_ladder import rules
 from test_new_project import files, git, reply
@@ -36,6 +46,10 @@ FITS = (
     "test:\n\t@cmp -s generated/a.txt src/bridge.rs || (echo 'error[E0063]: missing field'; "
     "echo '  --> src/bridge.rs:42:16'; exit 1)\n"
 )
+
+
+def untested(r: dict[str, Any]) -> list[str]:
+    return [n for n in r["notices"] if "which belongs to the service web" in n]
 
 
 def asked(fake: FakeModel, what: str) -> int:
@@ -172,7 +186,7 @@ def test_a_second_generator_in_the_same_service_keeps_it_whole(tmp_path: Path) -
         (root / (f"{WEB}/a.txt" if n % 2 else BRIDGE)).write_text(f"{MARK}new\n")
 
     root, r, _ = run(tmp_path, write, GEN, SECOND, **START)
-    assert r["error"] == "", r
+    assert r["error"] == "" and untested(r) == [], r  # its tests ran, and are green
     assert git(root, "show", f"add/mobile:{BRIDGE}").endswith("new\n")
     assert [g["id"] for g in r["generators"]] == ["codegen", "bridge"]
 
@@ -296,7 +310,8 @@ def test_a_generator_that_is_added_after_the_stop_runs(tmp_path: Path) -> None:
         argv = ("--resume", "--allow-generators", "bridge")
         _, r = add(fake, root, tmp_path, *argv, spec=spec_with(GEN, late), tree_runner=tree)
         assert not asked(fake, MEND)
-    assert r["error"] == "", r
+    # What did not change keeps its word, and the new id is approved by its flag.
+    assert r["error"] == "" and [g["status"] for g in r["generators"]] == ["approved"] * 2, r
     assert git(root, "show", f"add/mobile:{BRIDGE}") == "new\n"
 
 
@@ -349,9 +364,9 @@ def test_the_word_of_a_worker_ends_the_mending(tmp_path: Path) -> None:
     assert "the files of the approved changes: apps/api/server.py" in prompt
 
 
-@pytest.mark.parametrize("file", ["apps/api/server.py", "apps/api/gone.py", "acceptance/mobile.mk"])
-def test_a_word_about_an_open_or_missing_file_ends_nothing(tmp_path: Path, file: str) -> None:
-    r, _ = with_patch(tmp_path, "404", text(f"NOT OPEN: {file} — no"))
+def test_a_word_about_an_open_or_missing_file_ends_nothing(tmp_path: Path) -> None:
+    named = ("apps/api/server.py", "apps/api/gone.py", "acceptance/mobile.mk")
+    r, _ = with_patch(tmp_path, "404", text("\n".join(f"NOT OPEN: {f} — no" for f in named)))
     assert "The cause is in" not in r["error"] and r["error"], r
     assert "entry under `patches` in" in r["error"]  # it is said that one may be missing
 
@@ -411,15 +426,6 @@ def test_a_patch_the_planner_leaves_out_is_a_task(tmp_path: Path) -> None:
     assert any("the plan left out the approved change p1" in n for n in r["notices"])
 
 
-def test_the_tests_of_a_patched_service_are_commands_of_the_builders(tmp_path: Path) -> None:
-    root = make_project(tmp_path / "p", **{"apps/api/Makefile": "test:\n\ttrue\n"})
-    with FakeModel(script()) as fake:
-        argv = ("--allow-setup", "--allow-patches", "p1")
-        add(fake, root, tmp_path, *argv, spec=SPEC)
-        jobs = [str(b["messages"]) for b in fake.bodies if "Build the features" in str(b)]
-    assert jobs and any("cd apps/api && make test" in j for j in jobs)
-
-
 # -- afterwards ----------------------------------------------------------------------------------
 
 
@@ -427,6 +433,8 @@ def test_what_is_left_in_another_service_is_a_command(tmp_path: Path) -> None:
     more = {"Makefile": "check:\n\ttrue\ntest-web:\n\ttrue\n"}
     root, r, _ = run(tmp_path, later(), **{**START, "apps/web/Makefile": "", **more})
     assert r["error"] == "", r
+    (n,) = untested(r)
+    assert "--allow 'bash:make test-web'" in n and "were not run" in n
     (row,) = r["follow_ups"]
     argv = shlex.split(row["command"])
     assert argv[:4] == ["llm-gate", "code", "-C", str(root)] and row["service"] == "web"
@@ -475,30 +483,33 @@ def test_the_command_to_go_on_is_whole(tmp_path: Path) -> None:
 
 def test_the_file_takes_the_place_of_the_kept_one(tmp_path: Path) -> None:
     root = make_project(tmp_path / "p")
-    at = Path(stopped(tmp_path, root)["branch"]["worktree"])
-    new = {**SPEC, "summary": "another summary"}
-    with FakeModel(script()) as fake:
-        _, r = add(fake, root, tmp_path, "--resume", spec=new)
-    assert r["error"] == "", r
-    assert "another summary" in git(root, "show", "add/mobile:.llm-gate/modules/mobile.yaml")
-    assert at and names(root)
-
-
-@pytest.mark.parametrize("what", ["both", "another module"])
-def test_a_file_that_cannot_take_its_place(tmp_path: Path, what: str) -> None:
-    root = make_project(tmp_path / "p")
-    at = Path(stopped(tmp_path, root)["branch"]["worktree"])
-    new = {**SPEC, "summary": "another summary"}
-    if what == "both":
-        p = at / ".llm-gate/modules/mobile.yaml"
-        p.write_text(p.read_text().replace("notes on the phone", "edited here"))
-    else:
-        new["module"] = {**SPEC["module"], "id": "other"}
+    stopped(tmp_path, root)
     with FakeModel([]) as fake:
-        code, r = add(fake, root, tmp_path, "--resume", spec=new)
-        assert not fake.bodies
-    said = {"both": "two specifications differ", "another module": "cannot change"}
-    assert code == 2 and said[what] in r["error"], r
+        _, r = add(fake, root, tmp_path, "--resume", spec={**SPEC, "summary": "another summary"})
+    assert r["error"].startswith("judge:"), r
+    assert "another summary" in git(root, "show", "add/mobile:.llm-gate/modules/mobile.yaml")
+
+
+def test_a_file_that_cannot_take_the_place_of_the_kept_one(tmp_path: Path) -> None:
+    root = make_project(tmp_path / "p")
+    p = Path(stopped(tmp_path, root)["branch"]["worktree"]) / ".llm-gate/modules/mobile.yaml"
+    new = {**SPEC, "summary": "another summary"}
+
+    def refused(spec: dict[str, Any], said: str) -> str:
+        with FakeModel([]) as fake:
+            code, r = add(fake, root, tmp_path, "--resume", spec=spec)
+            assert not fake.bodies
+        assert code == 2 and said in r["error"], r
+        return str(r["error"])
+
+    refused({**new, "module": {**SPEC["module"], "id": "other"}}, "cannot change")
+    p.write_text(p.read_text().replace("notes on the phone", "edited on the branch"))
+    refused(new, "two specifications differ")
+    with FakeModel([]) as fake:
+        add(fake, root, tmp_path, "--resume")  # commits the edit
+    error = refused(SPEC, "without --spec")
+    assert "edited on the branch" in p.read_text()
+    assert str(p) in error and str(tmp_path / "spec.yaml") in error and "copy it over" in error
 
 
 def test_a_change_that_does_not_help_keeps_the_word(tmp_path: Path) -> None:

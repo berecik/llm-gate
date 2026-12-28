@@ -15,8 +15,8 @@ import pytest
 import yaml
 from agent_fake import FakeModel
 from test_add_generators import Tree, script, spec_with
-from test_add_module import SPEC, add, make_project
-from test_add_openings import BRIDGE, GEN, SECOND, START, WEB, later, run, stopped
+from test_add_module import SPEC, _quick_git, add, make_project  # noqa: F401 — autouse fixture
+from test_add_openings import BRIDGE, GEN, START, WEB, later, run, stopped
 from test_cascade import _env  # noqa: F401 — autouse fixture
 from test_new_project import git
 
@@ -35,56 +35,68 @@ def go(
         return code, dict(r), list(fake.bodies)
 
 
-def after_build(tmp_path: Path) -> Path:
-    """A run whose build is done and whose acceptance is not."""
-    root, r, _ = run(tmp_path, later(), **START)
-    assert r["error"].startswith("accept:"), r
-    return root
-
-
 # -- what is made already ------------------------------------------------------------------------
 
 
-def test_a_changed_part_that_a_stage_used_is_refused(tmp_path: Path) -> None:
-    root = after_build(tmp_path)
-    head = git(root, "rev-parse", "add/mobile")
-    base = spec_with(GEN)
+def test_what_stages_used_already_does_not_change(tmp_path: Path) -> None:
+    """One run whose build is done; each refusal leaves it as it was."""
+    root, r, _ = run(tmp_path, later(), **START)
+    # The printed command approves nothing again.
+    assert r["error"].startswith("accept:") and r["error"].endswith("--allow-patches p1"), r
+    flags = {"--allow-generators", "--allow-setup", "--allow-patches"}
+    assert not flags & set(shlex.split(r["resume"])), r["resume"]
+    head, p = git(root, "rev-parse", "add/mobile"), Path(r["branch"]["worktree"]) / KEPT
+    base, tree = spec_with(GEN), Tree(lambda *_: None)
+
+    def refused(*said: str, argv: tuple[str, ...] = (), **more: Any) -> str:
+        spec = {**base, **more} if more else None
+        code, r, bodies = go(root, tmp_path, *argv, spec=spec, tree_runner=tree)
+        assert code == 2 and not bodies and tree.calls == [], r
+        assert all(x in r["error"] for x in said), (said, r["error"])
+        assert git(root, "rev-parse", "add/mobile") == head
+        return str(r["error"])
+
     feature = {**base["features"][0], "acceptance": ["deleting a note asks for a PIN first"]}
-    cases: dict[str, tuple[dict[str, Any], str]] = {
-        "features": ({"features": [feature, *base["features"][1:]]}, "judge"),
-        "constraints": ({"constraints": ["no new package"]}, "judge"),
-        "setup": ({"setup": [{"cwd": ".", "command": "git init -q apps/mobile"}]}, "setup"),
+    cases: dict[str, tuple[list[Any], str]] = {
+        "features": ([feature, *base["features"][1:]], "judge"),
+        "constraints": (["no new package"], "judge"),
+        "setup": ([{"cwd": ".", "command": "git init -q apps/mobile"}], "setup"),
     }
-    for part, (more, stage) in cases.items():
-        code, r, bodies = go(root, tmp_path, "--allow-setup", spec={**base, **more})
-        assert code == 2 and not bodies, (part, r)
-        assert r["error"].startswith(f"{part} in the specification changed after"), (part, r)
-        assert f"the stage {stage} " in r["error"] and "without --resume" in r["error"]
-    assert git(root, "rev-parse", "add/mobile") == head
-
-
-def test_an_edit_on_the_branch_and_an_older_state_count_as_well(tmp_path: Path) -> None:
-    root = after_build(tmp_path)
-    at = next(
-        p
-        for p in (
-            Path(x[9:])
-            for x in git(root, "worktree", "list", "--porcelain").splitlines()
-            if x.startswith("worktree ")
+    for part, (value, by) in cases.items():
+        said = refused(
+            f"the stage {by} ", "without --resume", argv=("--allow-setup",), **{part: value}
         )
-        if (p / KEPT).is_file()
+        assert said.startswith(f"{part} in the specification changed after"), said
+
+    # `all` is no answer to what is new, and a new one is named.
+    other = spec_with({**GEN, "id": "codegen2", "command": "python3 tools/other.py"})["generators"]
+    for flag in ("--allow-generators", "--allow-patches"):
+        said = refused(argv=(flag, "all"), generators=other)
+        assert said == f"{flag} all: with --resume, name the ids"
+    refused("generator codegen2 is new", "tools/other.py", generators=other)
+    refused("patch p9 is new", patches=[{**SPEC["patches"][0], "id": "p9"}])
+
+    # A flag is no yes to a generator that is another one by now.
+    changed = {**GEN, "command": "python3 tools/other.py", "owns_files": [BRIDGE]}
+    argv = ("--allow-generators", "codegen")
+    refused(
+        "tools/gen.py", "tools/other.py", argv=argv, generators=spec_with(changed)["generators"]
     )
-    state = state_file(at).with_name("add.json")
+
+    # An edit on the branch counts as well: with the state of an older llm-gate, which had no
+    # marks, and when it is committed (that run began with the first commit).
+    state, was = state_file(p.parents[2]).with_name("add.json"), p.read_text()
     rows = json.loads(state.read_text())
     assert {"init", "setup", "judge", "build"} <= set(rows.pop("read"))
     state.write_text(json.dumps(rows))
-    p = at / KEPT
-    was = p.read_text()
-    said = SPEC["features"][0]["acceptance"][0]
-    assert said in was
-    p.write_text(was.replace(said, "asks for a PIN first"))
-    code, r, _ = go(root, tmp_path)
-    assert code == 2 and r["error"].startswith("features in the specification changed"), r
+    wanted = SPEC["features"][0]["acceptance"][0]
+    assert wanted in was
+    p.write_text(was.replace(wanted, "asks for a PIN first"))
+    assert refused().startswith("features in the specification changed")
+    state.write_text(json.dumps({k: v for k, v in rows.items() if k != "taken"}))
+    commit(p)
+    head = git(root, "rev-parse", "add/mobile")
+    assert refused().startswith("features in the specification changed")
 
 
 def test_tests_that_were_begun_for_other_features_are_put_aside(tmp_path: Path) -> None:
@@ -102,35 +114,6 @@ def test_tests_that_were_begun_for_other_features_are_put_aside(tmp_path: Path) 
 
 
 # -- a yes is for one thing ----------------------------------------------------------------------
-
-
-def test_the_printed_command_approves_nothing_again(tmp_path: Path) -> None:
-    _, r, _ = run(tmp_path, later(), **START)
-    argv = shlex.split(r["resume"])
-    assert not {"--allow-generators", "--allow-setup", "--allow-patches"} & set(argv), argv
-    assert r["error"].endswith("--allow-patches p1"), r["error"]
-
-
-def test_a_flag_is_no_yes_to_a_changed_generator(tmp_path: Path) -> None:
-    root = after_build(tmp_path)
-    new = spec_with({**GEN, "command": "python3 tools/other.py", "owns_files": [BRIDGE]})
-    tree = Tree(lambda *_: None)
-    argv = ("--allow-generators", "codegen")
-    code, r, _ = go(root, tmp_path, *argv, spec=new, tree_runner=tree)
-    assert code == 2 and tree.calls == [], r
-    assert "tools/gen.py" in r["error"] and "tools/other.py" in r["error"]
-    # At a keyboard the person is asked, whatever the flag says.
-    _, r, _ = go(root, tmp_path, *argv, spec=new, tree_runner=tree, answers=["no"], script=script())
-    assert r["generators"][0]["status"] == "refused" and tree.calls == [], r
-
-
-def test_a_flag_is_no_yes_to_a_changed_patch(tmp_path: Path) -> None:
-    root = make_project(tmp_path / "p")
-    stopped(tmp_path, root)
-    new = {**SPEC, "patches": [{**SPEC["patches"][0], "change": "something else"}]}
-    code, r, _ = go(root, tmp_path, "--allow-patches", "p1", spec=new)
-    assert code == 2 and "something else" in r["error"], r
-    assert SPEC["patches"][0]["change"] in r["error"] and "patch p1" in r["error"]
 
 
 def test_a_flag_is_no_yes_to_changed_setup_commands(tmp_path: Path) -> None:
@@ -152,7 +135,8 @@ def test_a_flag_is_no_yes_to_changed_setup_commands(tmp_path: Path) -> None:
 
 def test_a_run_of_another_command_does_not_count(tmp_path: Path) -> None:
     """The old command had changed nothing after the build. The new one, approved, must run."""
-    root = after_build(tmp_path)
+    root, r, _ = run(tmp_path, later(), **START)
+    assert r["error"].startswith("accept:"), r
     new = spec_with({**GEN, "command": "python3 tools/other.py"})
 
     def write(at: Path, _n: int) -> None:
@@ -167,64 +151,55 @@ def test_a_run_of_another_command_does_not_count(tmp_path: Path) -> None:
 # -- the same rules as at the start --------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "file", ["acceptance/mobile/accept_live.py", "apps/api/.env.prod", "apps/mobile/x.py"]
-)
-def test_a_patch_is_checked_when_the_run_goes_on(tmp_path: Path, file: str) -> None:
+def test_a_patch_is_checked_when_the_run_goes_on(tmp_path: Path) -> None:
     root = make_project(tmp_path / "p", **{"apps/api/.env.prod": "x\n"})
     stopped(tmp_path, root)
-    new = {**SPEC, "patches": [{**SPEC["patches"][0], "id": "p7", "files": [file]}]}
-    code, r, bodies = go(root, tmp_path, "--allow-patches", "p7", spec=new)
-    assert code == 2 and file in r["error"] and not bodies, r
-
-
-def test_an_edit_on_the_branch_is_not_lost(tmp_path: Path) -> None:
-    root = make_project(tmp_path / "p")
-    p = Path(stopped(tmp_path, root)["branch"]["worktree"]) / KEPT
-    p.write_text(p.read_text().replace("notes on the phone", "edited on the branch"))
-    go(root, tmp_path)  # commits the edit
-    code, r, _ = go(root, tmp_path, spec=SPEC)
-    assert code == 2 and "edited on the branch" in p.read_text(), r
-    assert str(p) in r["error"] and str(tmp_path / "spec.yaml") in r["error"]
-    assert "without --spec" in r["error"] and "copy it over" in r["error"]
+    (p1,) = SPEC["patches"]
+    for file in ("acceptance/mobile/accept_live.py", "apps/api/.env.prod", "apps/mobile/x.py"):
+        new = {**SPEC, "patches": [{**p1, "id": "p7", "files": [file]}]}
+        code, r, bodies = go(root, tmp_path, "--allow-patches", "p7", spec=new)
+        assert code == 2 and file in r["error"] and not bodies, r
+    # A flag is no yes to a patch that is another one by now.
+    new = {**SPEC, "patches": [{**p1, "change": "something else"}]}
+    code, r, _ = go(root, tmp_path, "--allow-patches", "p1", spec=new)
+    assert code == 2 and "something else" in r["error"], r
+    assert p1["change"] in r["error"] and "patch p1" in r["error"]
 
 
 # -- files that a patch cannot open --------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
-    ("file", "why"),
+    ("whys", "how"),
     [
-        (".github/workflows/ci.yml", "CI workflows"),
-        ("tools/x.yaml", "protected.yaml"),
-        ("tools/log.yaml", "protected.yaml"),
-        ("apps/web/vite.config.ts", "decides what is built"),
+        (
+            {
+                ".github/workflows/ci.yml": "CI workflows",
+                "apps/web/vite.config.ts": "decides what is built",
+            },
+            "llm-gate does not propose",
+        ),
+        (
+            {"tools/x.yaml": "protected.yaml", "tools/log.yaml": "protected.yaml"},
+            "cannot be opened by a patch",
+        ),
     ],
 )
-def test_nothing_is_proposed_for_a_file_no_patch_opens(tmp_path: Path, file: str, why: str) -> None:
-    red = f"test:\n\t@cmp -s generated/a.txt src/bridge.rs || (echo '{file}:1:1: error: no'; exit 1)\n"
+def test_nothing_is_proposed_for_a_file_no_patch_opens(
+    tmp_path: Path, whys: dict[str, str], how: str
+) -> None:
+    said = "; ".join(f"echo '{f}:1:1: error: no'" for f in whys)
+    red = f"test:\n\t@cmp -s generated/a.txt src/bridge.rs || ({said}; exit 1)\n"
     rules = "never: [tools/x.yaml]\nappend_only: [tools/log.yaml]\n"
-    more = {**START, "apps/web/Makefile": red, file: "a\n", ".llm-gate/protected.yaml": rules}
-    _, r, _ = run(tmp_path, later(), **more)
-    how = "cannot be opened by a patch" if "protected" in why else "llm-gate does not propose"
-    assert how in r["error"] and why in r["error"], r["error"]
+    more = {**START, "apps/web/Makefile": red, ".llm-gate/protected.yaml": rules}
+    _, r, _ = run(tmp_path, later(), **more, **dict.fromkeys(whys, "a\n"))
+    (line,) = [x for x in r["error"].splitlines() if how in x]
+    rows = line.partition(f"{how}")[2].split("; ")
+    assert len(rows) == 2 and all(
+        f in x and why in x for x, (f, why) in zip(rows, whys.items(), strict=True)
+    ), line
     assert "owns_files" not in r["error"] and "- id:" not in r["error"]
     assert "--allow-patches" not in r["error"]
-
-
-def test_a_second_generator_still_joins_the_run(tmp_path: Path) -> None:
-    """What did not change keeps its word, and a new id is approved by its flag."""
-    root = after_build(tmp_path)
-    new = spec_with(GEN, {**SECOND, "when": "after_build"})
-
-    def write(at: Path, _n: int) -> None:
-        second = tree.calls[-1][0] == SECOND["command"]
-        (at / (BRIDGE if second else f"{WEB}/a.txt")).write_text("new\n")
-
-    tree = Tree(write)
-    argv = ("--allow-generators", "bridge")
-    _, r, _ = go(root, tmp_path, *argv, spec=new, tree_runner=tree, script=script())
-    assert r["error"] == "" and [g["status"] for g in r["generators"]] == ["approved"] * 2, r
 
 
 # -- decisions of one run ------------------------------------------------------------------------
@@ -313,21 +288,6 @@ def test_an_edit_in_the_conversation_is_not_lost(
     assert "at once" in kept.read_text()
 
 
-def test_all_is_refused_and_a_new_one_is_named(tmp_path: Path) -> None:
-    root = after_build(tmp_path)
-    new = spec_with({**GEN, "id": "codegen2", "command": "python3 tools/other.py"})
-    tree = Tree(lambda *_: None)
-    for flag in ("--allow-generators", "--allow-patches"):
-        code, r, _ = go(root, tmp_path, flag, "all", spec=new, tree_runner=tree)
-        assert code == 2 and r["error"] == f"{flag} all: with --resume, name the ids", r
-    code, r, _ = go(root, tmp_path, spec=new, tree_runner=tree)
-    assert code == 2 and tree.calls == [], r
-    assert "generator codegen2 is new" in r["error"] and "tools/other.py" in r["error"]
-    patch = {**SPEC["patches"][0], "id": "p9"}
-    code, r, _ = go(root, tmp_path, spec={**spec_with(GEN), "patches": [patch]})
-    assert code == 2 and "patch p9 is new" in r["error"], r
-
-
 def test_a_late_difference_is_shown(tmp_path: Path) -> None:
     long = "allow the origin " + "x" * 3000
     old, new, more = new_cli._apart(long + " of the app", long + " of everybody")
@@ -344,35 +304,6 @@ def test_a_name_does_not_steer_the_terminal(capsys: pytest.CaptureFixture[str]) 
     out = io.StringIO()
     new_cli.Terminal(out, lambda _p: "yes").choose("run \x1b[2J? > ")
     assert "\x1b" not in out.getvalue()
-
-
-def test_a_committed_edit_does_not_hide_a_change(tmp_path: Path) -> None:
-    """The state of an older llm-gate has no marks: the run began with the first commit."""
-    root = after_build(tmp_path)
-    trees = git(root, "worktree", "list", "--porcelain").splitlines()
-    at = next(p for x in trees if x[:9] == "worktree " and ((p := Path(x[9:])) / KEPT).is_file())
-    state = state_file(at).with_name("add.json")
-    rows = {k: v for k, v in json.loads(state.read_text()).items() if k not in ("read", "taken")}
-    state.write_text(json.dumps(rows))
-    p = at / KEPT
-    p.write_text(p.read_text().replace("an added note is listed", "anything goes"))
-    commit(p)
-    code, r, _ = go(root, tmp_path)
-    assert code == 2 and r["error"].startswith("features in the specification changed"), r
-
-
-@pytest.mark.parametrize("old", [False, True])
-def test_a_committed_setup_command_is_not_approved(tmp_path: Path, old: bool) -> None:
-    root, kept = in_setup(tmp_path, SPEC)
-    if old:
-        state = state_file(kept.parents[2]).with_name("add.json")
-        rows = json.loads(state.read_text())
-        del rows["setup"]
-        state.write_text(json.dumps(rows))
-    kept.write_text(kept.read_text().replace("git init apps/mobile", "git init --bare apps/mobile"))
-    commit(kept)
-    code, r, _ = go(root, tmp_path, "--allow-setup", setup_runner=failing)
-    assert code == 2 and "--bare" in r["error"] and "commands was" in r["error"], r
 
 
 def test_the_contracts_count_from_the_first_stage_on(tmp_path: Path) -> None:

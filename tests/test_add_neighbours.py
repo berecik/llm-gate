@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""A generator that writes in the folder of another service: do the tests of that service still
-pass? Its own test target says so, when it has one and a rule allows it."""
+"""The services beside a new module. A generator writes in the folder of one: do its tests still
+pass? The module changes another one: does it still run? Their own make targets say so (`test`;
+`e2e` or `smoke`), when they have one and a rule allows it."""
 
 from __future__ import annotations
 
@@ -11,70 +12,113 @@ import pytest
 from agent_fake import FakeModel
 from test_add_generators import Tree, script, spec_with
 from test_add_lost_runs import stage
-from test_add_module import add, make_project
+from test_add_module import (
+    BUILT,
+    SERVER,
+    SPEC,
+    _quick_git,  # noqa: F401 — autouse fixture
+    add,
+    make_project,
+)
+from test_add_openings import untested
 from test_cascade import _env  # noqa: F401 — autouse fixture
+from test_new_project import files
 
 GEN = {"id": "codegen", "command": "python3 tools/gen.py", "owns": ["apps/web/generated"]}
 FILE = "apps/web/generated/a.txt"
-MAKE = "test:\n\t{command}\n"
 #: Red as soon as the file says something else than the first commit.
-SAME = MAKE.format(command="grep -q old generated/a.txt")
+SAME = "test:\n\tgrep -q old generated/a.txt\n"
+E2E = "e2e:\n\tgrep -q {word} server.py\n"
+ALLOW = ("--allow", "bash:make e2e")
+FINE = SERVER + "# the app may ask\n"
 
 
 def build(
-    tmp_path: Path, make: str, *texts: str, gen: dict[str, Any] = GEN, **more: str
-) -> tuple[dict[str, Any], Tree]:
+    tmp_path: Path, *argv: str, texts: tuple[str, ...] = ("old\n",), web: str = "", api: str = ""
+) -> tuple[dict[str, Any], Tree, FakeModel]:
+    """A module with a generator that writes ``texts`` into `web`, one after the other, and with a
+    change to `api`, which is made when it is approved. ``web``, ``api``: their makefiles."""
     left = list(texts)
 
     def write(root: Path, _n: int) -> None:
         (root / FILE).write_text(left.pop(0) if len(left) > 1 else left[0])
 
-    makes = {"apps/web/Makefile": make} if make else {}
-    root, tree = make_project(tmp_path / "p", **{FILE: "old\n", **makes, **more}), Tree(write)
-    argv = ("--allow-setup", "--allow-generators", "all")
-    with FakeModel(script()) as fake:
-        _, r = add(fake, root, tmp_path, *argv, spec=spec_with(gen), tree_runner=tree)
-    return r, tree
+    makes = {f"apps/{s}/Makefile": text for s, text in (("web", web), ("api", api)) if text}
+    root, tree = make_project(tmp_path / "p", **{FILE: "old\n", **makes}), Tree(write)
+    made = {"apps/mobile/client.py": BUILT}
+    if "--allow-patches" in argv:
+        made["apps/api/server.py"] = FINE
+    argv = ("--allow-setup", "--allow-generators", "all", *argv)
+    spec = spec_with(GEN, patches=SPEC["patches"])
+    with FakeModel(script(files(**made))) as fake:
+        _, r = add(fake, root, tmp_path, *argv, spec=spec, tree_runner=tree)
+    return r, tree, fake
 
 
-def untested(r: dict[str, Any]) -> list[str]:
-    return [n for n in r["notices"] if "which belongs to the service web" in n]
+PATCH = ("--allow-patches", "p1")
 
 
-def test_tests_that_stay_green_are_no_notice(tmp_path: Path) -> None:
-    r, _ = build(tmp_path, SAME, "old, and more\n")
-    assert r["error"] == "" and untested(r) == [], r
+def unproved(r: dict[str, Any]) -> list[str]:
+    return [n for n in r["notices"] if "nothing proves that the running service" in n]
+
+
+def test_nothing_is_said_of_services_that_did_not_change(tmp_path: Path) -> None:
+    """The change is not approved, and the generator writes what was there."""
+    r, _, _ = build(tmp_path)
+    assert r["error"] == "" and untested(r) == [] and unproved(r) == [], r
+
+
+def test_nothing_is_said_of_services_whose_checks_stay_green(tmp_path: Path) -> None:
+    api = E2E.format(word="ALLOWED") + "test:\n\ttrue\n"
+    r, _, fake = build(tmp_path, *PATCH, *ALLOW, texts=("old, and more\n",), web=SAME, api=api)
+    assert r["error"] == "" and untested(r) == [] and unproved(r) == [], r
+    # The builders may run the tests of the service that they change.
+    jobs = [str(b["messages"]) for b in fake.bodies if "Build the features" in str(b)]
+    assert jobs and any("cd apps/api && make test" in j for j in jobs)
+
+
+@pytest.mark.parametrize(
+    ("web", "why_web", "api", "argv", "why_api"),
+    [
+        ("", "llm-gate knows no command for them", "", ALLOW, "no make target"),
+        (
+            *("test:\n\tfalse\n", "was not green before the generator ran"),
+            *(E2E.format(word="ALLOWED"), (), "no rule allows"),
+        ),
+        (
+            *("", "llm-gate knows no command for them"),
+            *(E2E.format(word="nowhere"), ALLOW, "failed before anything was built"),
+        ),
+    ],
+)
+def test_what_was_not_run_or_proves_nothing_is_said(
+    tmp_path: Path, web: str, why_web: str, api: str, argv: tuple[str, ...], why_api: str
+) -> None:
+    r, _, _ = build(tmp_path, *PATCH, *argv, texts=("new\n",), web=web, api=api)
+    assert r["error"] == "", r
+    (n,) = untested(r)
+    assert why_web in n and "codegen rewrote apps/web/generated/" in n and "were not run" in n
+    (n,) = unproved(r)
+    assert why_api in n and "the module changes api" in n
 
 
 def test_red_after_green_fails_the_setup(tmp_path: Path) -> None:
-    r, tree = build(tmp_path, SAME, "new\n")
+    r, tree, _ = build(tmp_path, texts=("new\n",), web=SAME)
     assert stage(r, "setup")["status"] == "failed" and len(tree.calls) == 1, r
     assert "`make test (in apps/web/)` was green before the generator codegen" in r["error"]
 
 
 def test_red_after_the_build_fails_the_run(tmp_path: Path) -> None:
-    r, _ = build(tmp_path, SAME, "old, and more\n", "new\n")
+    r, _, _ = build(tmp_path, texts=("old, and more\n", "new\n"), web=SAME)
     assert stage(r, "accept")["status"] == "failed", r
     assert "a service in which a generator wrote fails its own tests" in r["error"]
 
 
-@pytest.mark.parametrize(
-    ("make", "more", "why"),
-    [
-        ("", {}, "llm-gate knows no command for them"),
-        (MAKE.format(command="false"), {}, "was not green before the generator ran"),
-        ("", {"Makefile": "check:\n\ttrue\ntest-web:\n\ttrue\n"}, "--allow 'bash:make test-web'"),
-    ],
-)
-def test_what_was_not_run_is_said(
-    tmp_path: Path, make: str, more: dict[str, str], why: str
-) -> None:
-    r, _ = build(tmp_path, make, "new\n", **more)
-    assert r["error"] == "", r
-    (n,) = untested(r)
-    assert why in n and "codegen rewrote apps/web/generated/" in n and "were not run" in n
-
-
-def test_a_generator_that_changes_nothing_is_no_notice(tmp_path: Path) -> None:
-    r, _ = build(tmp_path, "", "old\n")
-    assert r["error"] == "" and untested(r) == [], r
+def test_a_service_that_the_module_broke_stops_the_run(tmp_path: Path) -> None:
+    broken = E2E.format(word="ALLOWED").replace("grep", "! grep -q 'may ask' server.py && grep")
+    r, _, fake = build(tmp_path, *PATCH, *ALLOW, api=broken)
+    assert stage(r, "accept")["status"] == "failed", r
+    assert "was green before the module was built" in r["error"] and "make e2e" in r["error"]
+    # The repair is told what is wrong, not that generated files are old.
+    assert "a service that the module changes does not run" in r["error"]
+    assert "was green before" in "\n".join(str(b["messages"]) for b in fake.bodies)

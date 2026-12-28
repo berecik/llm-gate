@@ -12,7 +12,15 @@ import pytest
 import yaml
 from agent_fake import FakeModel
 from test_add_generators import GEN, Tree, names, script, spec_with
-from test_add_module import BUILT, JUDGE, MODULE_README, SPEC, add, make_project
+from test_add_module import (
+    BUILT,
+    JUDGE,
+    MODULE_README,
+    SPEC,
+    _quick_git,  # noqa: F401 — autouse fixture
+    add,
+    make_project,
+)
 from test_add_resume import editor, failing, go, in_setup
 from test_cascade import _env  # noqa: F401 — autouse fixture
 from test_ladder import rules
@@ -373,34 +381,54 @@ def test_the_folder_does_not_change_which_script_runs(tmp_path: Path) -> None:
     assert r["generators"][0]["command"] == line
 
 
-@pytest.mark.parametrize("how", ["written", "committed", "link", "check"])
-def test_a_script_that_was_changed_does_not_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str
-) -> None:
-    root, name = make_project(tmp_path / "p"), "not_current" if how == "check" else "after_build"
-    real = getattr(AddGenerator, name)
+def broken_script(monkeypatch: pytest.MonkeyPatch, stage: str, how: list[str]) -> None:
+    """Each time before ``stage``, `tools/gen.py` is changed as the one word in ``how`` says."""
+    real = getattr(AddGenerator, stage)
 
     def after(self: AddGenerator) -> Any:
         at = self.root / "tools/gen.py"
-        if how == "link":
+        if how == ["link"]:
             at.unlink()
             at.symlink_to("other.py")
         else:
             at.write_text(WRITES)
-        if how == "committed":  # as the commit of a patch
+        if how == ["committed"]:  # as the commit of a patch
             commit(self.root)
         return real(self)
 
-    monkeypatch.setattr(AddGenerator, name, after)
-    tree = Tree()
-    gen = {**GEN, "when": ["after_build"]}
-    if how == "check":
-        gen |= {"command": "python3 tools/other.py", "check": "python3 tools/gen.py --check"}
+    monkeypatch.setattr(AddGenerator, stage, after)
+
+
+def test_a_script_that_was_changed_does_not_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, tree = make_project(tmp_path / "p"), Tree()
+    now: list[str] = []
+    broken_script(monkeypatch, "after_build", now)
+    spec: dict[str, Any] = {"spec": spec_with({**GEN, "when": ["after_build"]})}
     with FakeModel(script()) as fake:
-        code, r = add(fake, root, tmp_path, *ALL, spec=spec_with(gen), tree_runner=tree)
+        for how in ("link", "written", "committed"):
+            now[:] = [how]
+            argv = ALL if how == "link" else ("--resume",)
+            code, r = add(fake, root, tmp_path, *argv, tree_runner=tree, **spec)
+            assert code == 1 and tree.calls == [], (how, r)
+            want = "goes through a link" if how == "link" else "the generator's script was changed"
+            assert want in r["error"], (how, r)
+            spec = {}
+            git(Path(r["branch"]["worktree"]), "checkout", "-q", "HEAD", "--", "tools/gen.py")
+
+
+def test_a_check_whose_script_was_changed_does_not_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, tree = make_project(tmp_path / "p"), Tree()
+    broken_script(monkeypatch, "not_current", ["written"])
+    gen = {**GEN, "command": "python3 tools/other.py", "check": "python3 tools/gen.py --check"}
+    with FakeModel(script()) as fake:
+        spec = spec_with({**gen, "when": ["after_build"]})
+        code, r = add(fake, root, tmp_path, *ALL, spec=spec, tree_runner=tree)
     assert code == 1 and [c for c, _ in tree.calls if "gen.py" in c] == [], r
-    want = "goes through a link" if how == "link" else "the generator's script was changed"
-    assert want in r["error"], r
+    assert "the generator's script was changed" in r["error"], r
 
 
 def test_a_generator_does_not_change_the_script_of_the_next(tmp_path: Path) -> None:

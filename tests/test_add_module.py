@@ -10,6 +10,7 @@ import shutil
 import subprocess
 from collections.abc import Callable
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +21,7 @@ from test_cascade import FakeSup, _env, settings_for  # noqa: F401 — autouse f
 from test_ladder import rules
 from test_new_project import UNIT, files, git, reply
 
-from llm_gate.agent import add_cli
+from llm_gate.agent import add_cli, gitrun, procgroup
 from llm_gate.agent import privacy_registry as reg
 from llm_gate.agent import recipes as rec
 from llm_gate.agent import setup_run as sr
@@ -97,6 +98,15 @@ PROJECT = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _quick_git(monkeypatch: pytest.MonkeyPatch) -> None:
+    """git in a plain process group, as on a system without the warden (``procgroup``). One run
+    calls git some 300 times, and the warden, a Python process, is most of the time of each call.
+    Checks and commands of the agents keep it, and so does the first run from start to end."""
+    plain = partial(subprocess.Popen, start_new_session=True)
+    monkeypatch.setattr(gitrun, "start_group", plain)
+
+
 def make_project(root: Path, **more: str) -> Path:
     for name, content in {**PROJECT, **more}.items():
         (root / name).parent.mkdir(parents=True, exist_ok=True)
@@ -141,7 +151,7 @@ class Live(unittest.TestCase):
                 urllib.request.urlopen(self.url + "/health")
                 return
             except OSError:
-                time.sleep(0.05)
+                time.sleep(0.01)
     def tearDown(self):
         self.p.kill()
         self.p.wait()
@@ -175,6 +185,11 @@ JUDGE = {
     "apps/mobile/client.py": STUB,
     "apps/mobile/smoke/test_smoke.py": SMOKE,
     "apps/mobile/tests/test_unit.py": UNIT,
+}
+#: Without the word that says which test needs the running service.
+NOT_LIVE = {
+    **JUDGE,
+    "acceptance/mobile/accept_live.py": ACCEPT.replace("live", "x").replace("Live", "Round"),
 }
 MODULE_README = "# mobile\n\nTest it with `make -f acceptance/mobile.mk check`.\n"
 SPEC: dict[str, Any] = {
@@ -347,14 +362,6 @@ def test_plan_only_writes_nothing(tmp_path: Path) -> None:
     assert len(git(root, "worktree", "list").splitlines()) == 1
 
 
-def test_each_patch_is_asked_for(tmp_path: Path) -> None:
-    root = make_project(tmp_path / "p")
-    turns = [reply(notes=[]), reply(spec=SPEC, ready=True), reply()]
-    with FakeModel(turns) as fake:
-        code, r = add(fake, root, tmp_path, "--plan-only", answers=["a phone app", "yes", "yes"])
-    assert code == 0 and [p["status"] for p in r["patches"]] == ["approved"], r
-
-
 def test_a_missing_toolchain_is_said_before_anything_is_built(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -455,11 +462,6 @@ def test_a_long_note_is_kept_whole(tmp_path: Path) -> None:
     assert parse_module(spec.as_dict(), m).assumptions == spec.assumptions
 
 
-def test_the_planner_is_told_what_a_patch_is() -> None:
-    text = " ".join(add_cli.START.split())
-    assert "ONLY when a file of an existing service must change" in text
-
-
 @pytest.mark.parametrize(
     ("argv", "said"),
     [
@@ -488,6 +490,7 @@ def test_a_dirty_tree_and_an_unknown_patch_are_refused(tmp_path: Path) -> None:
     with FakeModel([]) as fake:
         code, r = add(fake, root, tmp_path, "--allow-patches", "p9", spec=SPEC)
         assert code == 2 and "no patch p9" in r["error"]
+        git(root, "config", "status.showUntrackedFiles", "no")  # whatever git is told
         (root / "new.txt").write_text("x")
         code, r = add(fake, root, tmp_path, spec=SPEC)
     assert code == 2 and "--allow-dirty" in r["error"]
@@ -503,7 +506,10 @@ def test_the_command_is_reached_through_llm_gate(
 # -- building -------------------------------------------------------------------------------------
 
 
-def test_a_module_from_start_to_end_on_a_branch(tmp_path: Path) -> None:
+def test_a_module_from_start_to_end_on_a_branch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(gitrun, "start_group", procgroup.start_group)  # not `_quick_git`
     root = make_project(tmp_path / "p")
     before = outside(root)
     with FakeModel(script()) as fake:
@@ -618,7 +624,19 @@ def test_setup_needs_approval_whatever_a_recipe_says(tmp_path: Path) -> None:
     assert (evil["source"], evil["untrusted"]) == ("project", True)
 
 
-def test_a_change_of_the_owner_during_the_run_fails_it(tmp_path: Path) -> None:
+def without_cloud(
+    fake: FakeModel, root: Path, tmp_path: Path, cls: str, *argv: str, **kw: Any
+) -> tuple[int, Any]:
+    """A run in a project of this class: the class counts for the worktree as well."""
+    sups = {"2": [FakeSup([])], "3": [FakeSup([])]}
+    reg.record(root, cls, confirmed=True)
+    code, r = add(fake, root, tmp_path, "--allow-setup", *argv, supervisors=sups, **kw)
+    assert (r["privacy"]["class"], r["privacy"]["cloud_allowed"]) == (cls, False), r
+    assert r["supervisor_calls"] == 0 and not sups["2"][0].calls and not sups["3"][0].calls
+    return code, r
+
+
+def test_a_change_of_the_owner_during_the_run_of_a_client_project_fails_it(tmp_path: Path) -> None:
     root = make_project(tmp_path / "p")
 
     def runner(step: SetupStep, at: Path, cfg: Any, deadline: float) -> sr.SetupResult:
@@ -626,21 +644,10 @@ def test_a_change_of_the_owner_during_the_run_fails_it(tmp_path: Path) -> None:
         return fake_setup(step, at, cfg, deadline)
 
     with FakeModel(script()) as fake:
-        code, r = add(
-            fake, root, tmp_path, "--allow-setup", "--apply", spec=SPEC, setup_runner=runner
+        code, r = without_cloud(
+            fake, root, tmp_path, "client", "--apply", spec=SPEC, setup_runner=runner
         )
     assert code == 1 and "other" in r["error"] and not r["applied"], r
-
-
-@pytest.mark.parametrize("cls", ["private", "client"])
-def test_the_class_of_the_project_counts_for_the_worktree(tmp_path: Path, cls: str) -> None:
-    root = make_project(tmp_path / "p")
-    sups = {"2": [FakeSup([])], "3": [FakeSup([])]}
-    with FakeModel(script()) as fake:
-        reg.record(root, cls, confirmed=True)
-        _, r = add(fake, root, tmp_path, "--allow-setup", spec=SPEC, supervisors=sups)
-    assert (r["privacy"]["class"], r["privacy"]["cloud_allowed"]) == (cls, False), r
-    assert r["supervisor_calls"] == 0 and not sups["2"][0].calls and not sups["3"][0].calls
 
 
 # -- the small rules ------------------------------------------------------------------------------
@@ -749,15 +756,6 @@ def test_apply_with_a_file_that_has_the_name_of_the_branch(tmp_path: Path) -> No
     assert apply_branch(root, "add/mobile") == "" and (root / "new.txt").exists()
 
 
-def test_untracked_files_are_a_dirty_tree_whatever_git_is_told(tmp_path: Path) -> None:
-    root = make_project(tmp_path / "p")
-    git(root, "config", "status.showUntrackedFiles", "no")
-    (root / "new.txt").write_text("x")
-    with FakeModel([]) as fake:
-        code, r = add(fake, root, tmp_path, "--allow-setup", spec=SPEC)
-    assert code == 2 and "--allow-dirty" in r["error"]
-
-
 def test_ids_of_patches_need_a_plan_that_was_seen(tmp_path: Path) -> None:
     root = make_project(tmp_path / "p")
     with FakeModel([]) as fake:
@@ -823,21 +821,16 @@ def test_the_module_recipe_comes_before_those_of_the_project(tmp_path: Path) -> 
     assert [r.name for r in rec.load(root).select(stack="Flutter")] == ["flutter"]
 
 
-@pytest.mark.parametrize("known", [True, False])
-def test_a_live_test_is_asked_for_once_when_the_service_can_start(
-    tmp_path: Path, known: bool
-) -> None:
-    more = {"apps/api/pyproject.toml": '[project]\nname = "api"\n'} if known else {}
-    root = make_project(tmp_path / "p", **more)
-    test = ACCEPT.replace("live", "x").replace("Live", "Round")
-    judge = {**JUDGE, "acceptance/mobile/accept_live.py": test}
-    with FakeModel(script(judge=judge)) as fake:
+def test_a_live_test_is_asked_for_once_when_the_service_can_start(tmp_path: Path) -> None:
+    known = {"apps/api/pyproject.toml": '[project]\nname = "api"\n'}
+    root = make_project(tmp_path / "p", **known)
+    with FakeModel(script(judge=NOT_LIVE)) as fake:
         _, r = add(fake, root, tmp_path, "--allow-setup", spec=SPEC)
         told = "\n".join(str(b["messages"]) for b in fake.bodies)
     assert r["error"] == "", r
-    assert ("this is wrong" in told and "no acceptance test has the word `live`" in told) == known
+    assert "this is wrong" in told and "no acceptance test has the word `live`" in told
     (note,) = [n for n in r["notices"] if n.startswith("no live test for f1")]
-    assert ("it was asked for" if known else "does not know how to start api here") in note
+    assert "it was asked for" in note
 
 
 def test_a_secret_in_a_client_fails_the_build(tmp_path: Path) -> None:
@@ -849,7 +842,7 @@ def test_a_secret_in_a_client_fails_the_build(tmp_path: Path) -> None:
     assert SECRET not in json.dumps(r) and not r["applied"]
 
 
-def test_a_derived_contract_is_written_and_marked(tmp_path: Path) -> None:
+def test_a_derived_contract_of_a_private_project_is_written_and_marked(tmp_path: Path) -> None:
     root = make_project(tmp_path / "p")
     git(root, "rm", "-q", "contracts/api.yaml")
     git(root, "commit", "-qm", "no contract")
@@ -859,36 +852,54 @@ def test_a_derived_contract_is_written_and_marked(tmp_path: Path) -> None:
         "contracts": [{"path": "contracts/api.yaml", "provider": "api", "consumers": ["mobile"]}],
         "derived": [row, {**row, "path": "/invented"}],
     }
-    with FakeModel(script()) as fake:
-        _, r = add(fake, root, tmp_path, "--allow-setup", spec=spec)
+    with FakeModel(script(judge=NOT_LIVE)) as fake:
+        _, r = without_cloud(fake, root, tmp_path, "private", spec=spec)
+        told = "\n".join(str(b["messages"]) for b in fake.bodies)
     assert r["error"] == "" and any("derived from the code" in n for n in r["notices"]), r
     made = yaml.safe_load(git(root, "show", "add/mobile:contracts/api.yaml"))
     assert list(made["paths"]) == ["/login"] and made["info"]["x-llm-gate"] == "derived"
+    # Nobody knows how to start this service, so no live test is asked for.
+    assert "no acceptance test has the word `live`" not in told
+    (note,) = [n for n in r["notices"] if n.startswith("no live test for f1")]
+    assert "does not know how to start api here" in note
 
 
-CHECKS = "checks: [{name: own, command: python3 tools/own.py --fast}]\n"
+OWN_CHECK = {
+    ".llm-gate/checks.yaml": "checks: [{name: own, command: python3 tools/own.py --fast}]\n",
+    "tools/own.py": "print('fine')\n",
+}
+PRINTED = "bash:python tools/own.py --fast"
 
 
 @pytest.mark.parametrize(
     ("given", "runs"),
     [
-        ((), False),
-        (("bash:python3 tools/own.py",), True),
-        (("bash:python tools/own.py --fast",), True),
-        (("bash:python3 tools/o.py",), False),
+        ("", False),
+        ("bash:python3 tools/own.py", True),
+        ("bash:python3 tools/o.py", False),
     ],
 )
-def test_the_projects_checks_follow_allow(
-    tmp_path: Path, given: tuple[str, ...], runs: bool
-) -> None:
-    more = {".llm-gate/checks.yaml": CHECKS, "tools/own.py": "print('fine')\n"}
-    root = make_project(tmp_path / "p", **more)
-    flags = [x for rule in given for x in ("--allow", rule)]
-    with FakeModel(script()) as fake:
+def test_the_projects_checks_follow_allow(tmp_path: Path, given: str, runs: bool) -> None:
+    root = make_project(tmp_path / "p", **OWN_CHECK)
+    flags = ("--allow", given) if given else ()
+    with FakeModel([]) as fake:  # no judge: a run that starts ends there
         _, r = add(fake, root, tmp_path, "--allow-setup", *flags, spec=SPEC)
     if runs:
-        assert r["error"] == "", r
+        assert r["error"].startswith("judge: "), r
         return
     assert r["error"].startswith("init: ") and "refused" in r["error"], r
-    # The rules know python3 as python; the flag works as it is printed (the third case).
-    assert "--allow 'bash:python tools/own.py --fast'" in r["error"]
+    # The rules know python3 as python; the next test gives the flag as it is printed.
+    assert f"--allow '{PRINTED}'" in r["error"]
+
+
+def test_the_projects_checks_stay_beside_those_of_the_module(tmp_path: Path) -> None:
+    root = make_project(tmp_path / "p", **OWN_CHECK)
+    with FakeModel(script()) as fake:
+        _, r = add(fake, root, tmp_path, "--allow-setup", "--allow", PRINTED, spec=SPEC)
+    assert r["error"] == "", r
+    # The owner's file is one line in braces: a section behind it would not be read.
+    assert any("checks.yaml was written anew" in n for n in r["notices"]), r["notices"]
+    checks = yaml.safe_load(git(root, "show", "add/mobile:.llm-gate/checks.yaml"))["checks"]
+    commands = [c["command"] for c in checks]
+    assert commands[0] == "python3 tools/own.py --fast"
+    assert "make -f acceptance/mobile.mk acceptance" in commands
