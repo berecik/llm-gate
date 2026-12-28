@@ -110,7 +110,7 @@ def web() -> Iterator[str]:
         def log_message(self, *_a: Any) -> None: ...
 
     srv = HTTPServer(("127.0.0.1", 0), H)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, args=(0.02,), daemon=True).start()
     yield f"http://127.0.0.1:{srv.server_port}/"
     srv.shutdown()
     srv.server_close()
@@ -263,13 +263,6 @@ def test_it_reads_the_place_that_it_names_and_marks_the_job(make: Make, home: Pa
 
 
 @needs_bwrap
-def test_what_it_does_not_name_is_not_there(make: Make, home: Path) -> None:
-    ctx = make()
-    r = run(ctx, "python3 -c \"import os; print(os.listdir(os.environ['HOME']))\"")
-    assert "[]" in r.text and not ctx.private_seen
-
-
-@needs_bwrap
 def test_credential_stores_stay_closed(make: Make, home: Path) -> None:
     ctx = make()
     (ctx.root / "local.env").write_text("KEY=synthetic\n")
@@ -282,8 +275,10 @@ def test_credential_stores_stay_closed(make: Make, home: Path) -> None:
 
 
 @needs_bwrap
-def test_a_command_that_only_reads_has_no_network(make: Make, web: str) -> None:
+def test_a_command_sees_no_home_and_has_no_network(make: Make, web: str) -> None:
     ctx = make()
+    r = run(ctx, "python3 -c \"import os; print(os.listdir(os.environ['HOME']))\"")
+    assert "[]" in r.text and not ctx.private_seen  # what it does not name is not there
     r = run(ctx, f"python3 -c \"import urllib.request as u; print(u.urlopen('{web}').read())\"")
     assert "reached" not in r.text and "[exit code 0]" not in r.text
 
@@ -306,9 +301,8 @@ def test_a_command_that_fetches_sees_only_the_project(make: Make, home: Path, we
     assert box.fetched()
 
 
-@pytest.mark.parametrize(
-    ("command", "kind"),
-    [
+def test_which_commands_get_the_network() -> None:
+    for command, kind in (
         *((c, "packages") for c in ("npm ci", "npm install x", "pnpm i", "yarn", "uv sync")),
         *((c, "packages") for c in ("pip install x", "python3 -m pip install x", "go get x")),
         *(
@@ -321,15 +315,12 @@ def test_a_command_that_fetches_sees_only_the_project(make: Make, home: Path, we
         *((c, "") for c in ("cargo build --offline", "npm test", "npm run build", "pip list")),
         *((c, "") for c in ("git clone git@example.org:x.git", "git fetch", "go build ./...")),
         *((c, "") for c in ("python x.py", "yarn --version", "uv run pytest", "make")),
-    ],
-)
-def test_which_commands_get_the_network(command: str, kind: str) -> None:
-    assert ct.fetches(command.split()) == kind
+    ):
+        assert ct.fetches(command.split()) == kind, (command, kind)
 
 
+@needs_bwrap
 def test_only_install_rules_are_lifted(make: Make) -> None:
-    if not sandbox.available():
-        pytest.skip("bubblewrap is not installed")
     shipped = set(BASE["deny"]["bash"])
     for level in ("contained", "open"):
         box = make(level).policy.box
@@ -496,19 +487,19 @@ EVIL = (
 
 @needs_bwrap
 @pytest.mark.parametrize("level", ["contained", "open"])
-@pytest.mark.parametrize("at", ["sub", "node_modules/x", "shut/deep"])
-def test_a_command_leaves_no_repository(make: Make, tmp_path: Path, level: str, at: str) -> None:
+def test_a_command_leaves_no_repository(make: Make, tmp_path: Path, level: str) -> None:
     ctx, mark = make(level), tmp_path / "ran"
-    more = "chmod 0 .git/objects .git; chmod 555 . ..; " if at == "shut/deep" else ""
-    r = run(ctx, f"for i in 1; do {EVIL.format(at=at, mark=mark)}; {more}done")
-    assert f"pipe or socket stays: {at}/.git]" in r.text
-    assert (ctx.root / at / "a").read_text() == "a\n"
-    for d in (ctx.root / "shut", ctx.root / at):
-        if d.is_dir():
-            d.chmod(0o755)
-    for command in ("git add -A", "git status", "git diff"):
-        run(ctx, command)
-    assert not mark.exists()
+    for at in ("sub", "node_modules/x", "shut/deep"):
+        more = "chmod 0 .git/objects .git; chmod 555 . ..; " if at == "shut/deep" else ""
+        r = run(ctx, f"for i in 1; do {EVIL.format(at=at, mark=mark)}; {more}done")
+        assert f"pipe or socket stays: {at}/.git]" in r.text, at
+        assert (ctx.root / at / "a").read_text() == "a\n", at
+        for d in (ctx.root / "shut", ctx.root / at):
+            if d.is_dir():
+                d.chmod(0o755)
+        for command in ("git add -A", "git status", "git diff"):
+            run(ctx, command)
+        assert not mark.exists(), at
 
 
 @needs_bwrap
@@ -586,9 +577,11 @@ def test_in_a_private_project_no_command_has_the_network(
     assert plan is not None and not plan.network
 
 
-@pytest.mark.parametrize(
-    ("command", "network"),
-    [
+@needs_bwrap
+def test_only_a_line_that_fetches_and_nothing_else_has_it(make: Make) -> None:
+    box = make().policy.box
+    assert box is not None
+    for command, network in (
         ("mkdir -p v && cd v && curl -s http://127.0.0.1:9/ -o x", True),
         ("npm ci", True),
         ("npm ci && npm test", False),
@@ -598,16 +591,9 @@ def test_in_a_private_project_no_command_has_the_network(
         ("curl http://127.0.0.1:9/?$(cat calc.py)", False),
         ("for i in 1; do npm ci; done", False),
         ("npm ci <<X\nX", False),
-    ],
-)
-@needs_bwrap
-def test_only_a_line_that_fetches_and_nothing_else_has_it(
-    make: Make, command: str, network: bool
-) -> None:
-    box = make().policy.box
-    assert box is not None
-    plan = box.look(command)[1]
-    assert (plan is not None and plan.network) is network
+    ):
+        plan = box.look(command)[1]
+        assert (plan is not None and plan.network) is network, command
 
 
 def commit(box: ct.Box, at: Path, **files: str) -> None:
@@ -867,41 +853,51 @@ def test_a_long_line_in_such_a_file_costs_no_time() -> None:
     assert time.monotonic() - began < 5
 
 
-@needs_bwrap
-@pytest.mark.parametrize(
-    ("name", "line"),
-    [
-        (".cargo/config.toml", '[registries.my]\ntoken = "synthetic"'),
-        (".cargo/config.toml", '[registry]\ncredential-provider = "cargo:token"'),
-        (".cargo/config", '[http]\nproxy = "someone:synthetic@example.org:80"'),
-        (".cargo/config.toml", '[env]\nMY_API_KEY = "synthetic"'),
-        (".npmrc", "//example.org/:_authToken=synthetic"),
-        (".npmrc", "_auth=synthetic"),
-        ("web/.npmrc", "//example.org/:_password=synthetic"),
-        ("web/.npmrc", "registry=https://synthetic@example.org/"),
-    ],
+CREDENTIALS = (  # in two parts: a result names at most five files
+    {
+        ".cargo/config.toml": '[registries.my]\ntoken = "synthetic"',
+        ".cargo/config": '[http]\nproxy = "someone:synthetic@example.org:80"',
+        ".npmrc": "//example.org/:_authToken=synthetic",
+        "web/.npmrc": "//example.org/:_password=synthetic",
+    },
+    {
+        ".cargo/config.toml": '[registry]\ncredential-provider = "cargo:token"',
+        "web/.cargo/config.toml": '[env]\nMY_API_KEY = "synthetic"',
+        ".npmrc": "_auth=synthetic",
+        "web/.npmrc": "registry=https://synthetic@example.org/",
+    },
 )
-def test_settings_with_a_credential_stay_closed(make: Make, name: str, line: str) -> None:
+
+
+@needs_bwrap
+@pytest.mark.parametrize("files", CREDENTIALS)
+def test_settings_with_a_credential_stay_closed(make: Make, files: dict[str, str]) -> None:
     """In the file, in the commit or only in what is staged: none of them is shown."""
     ctx = make()
-    box, p = ctx.policy.box, ctx.root / name
+    box = ctx.policy.box
     assert box is not None
-    look = f"for f in {name}; do cat $f; git show HEAD:$f; git show :$f; done; true"
-    plain, said = "# plain\n", f"[no command can read {name}: "
+    look = f"for f in {' '.join(files)}; do cat $f; git show HEAD:$f; git show :$f; done; true"
+
+    def write(secret: bool) -> None:
+        for name, line in files.items():
+            put(ctx.root / name, line if secret else "# plain\n")
+
     for committed, staged, now in (
-        (line, line, line),
-        (line, plain, plain),
-        (plain, line, plain),
-        (plain, plain, line),
+        (True, True, True),
+        (True, False, False),
+        (False, True, False),
+        (False, False, True),
     ):
-        put(p, committed)
+        write(committed)
         commit(box, ctx.root)
-        put(p, staged)
+        write(staged)
         subprocess.run(["git", "add", "-A"], cwd=ctx.root, check=True)
-        put(p, now)
+        write(now)
         r = run(ctx, look)
         assert "synthetic" not in r.text and "cargo:token" not in r.text, r.text
-        assert said in r.text
+        (said,) = [ln for ln in r.text.splitlines() if ln.startswith("[no command can read ")]
+        named = said.removeprefix("[no command can read ").partition(": ")[0]
+        assert set(named.split(", ")) == set(files), said
 
 
 @needs_bwrap

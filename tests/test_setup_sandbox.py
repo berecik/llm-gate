@@ -233,9 +233,9 @@ def test_a_step_is_checked_in_its_own_folder(tmp_path: Path) -> None:
     assert out[0].status == "ok" and (root / "web" / "b.txt").read_text() == "a\n"
 
 
-@pytest.mark.parametrize(
-    "command",
-    [
+def test_a_sed_script_is_no_path(tmp_path: Path) -> None:
+    (tmp_path / "x.txt").write_text("a\n")
+    for command in (
         "sed -i 's/a/b/' x.txt",
         "sed -i 's|../old/|../../new/|g; s/x/y/2' x.txt",
         "sed -i '/etc/d' x.txt",
@@ -245,16 +245,13 @@ def test_a_step_is_checked_in_its_own_folder(tmp_path: Path) -> None:
         "sed -i.bak -E '/a/ s/(b)/\\1/g' x.txt",
         "sed --in-place --expression '/b/{s/a/b/;p}' x.txt",
         "sed -i '/x/a /opt/line' x.txt",
-    ],
-)
-def test_a_sed_script_is_no_path(tmp_path: Path, command: str) -> None:
+    ):
+        assert _refusal(command, tmp_path) == "", command
+
+
+def test_the_files_of_sed_are_still_checked(tmp_path: Path) -> None:
     (tmp_path / "x.txt").write_text("a\n")
-    assert _refusal(command, tmp_path) == ""
-
-
-@pytest.mark.parametrize(
-    "command",
-    [
+    for command in (
         "sed -i 's/a/b/' /etc/hosts",
         "sed 's/a/b/' ../x",
         "sed -e 's/a/b/' /etc/hosts",
@@ -271,11 +268,8 @@ def test_a_sed_script_is_no_path(tmp_path: Path, command: str) -> None:
         # Where a pattern with brackets ends is not certain.
         "sed '/x/s/[/]/p;s/w /etc/x;/b/p' x.txt",
         "sed -e '/x/s/[/]/p' -e '/etc/d' x.txt",
-    ],
-)
-def test_the_files_of_sed_are_still_checked(tmp_path: Path, command: str) -> None:
-    (tmp_path / "x.txt").write_text("a\n")
-    assert "outside the project" in _refusal(command, tmp_path)
+    ):
+        assert "outside the project" in _refusal(command, tmp_path), command
 
 
 def test_the_macos_profile_closes_what_a_worker_may_not_see_or_change() -> None:

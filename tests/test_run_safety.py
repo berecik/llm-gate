@@ -497,15 +497,23 @@ def test_a_fraction_of_a_call_is_not_no_cap() -> None:
         CascadeConfig.from_config({"supervisor": {"subscription_daily_calls": 0.5}})
 
 
-@pytest.mark.parametrize("option", ["--max-time", "--max-usd", "--slot-wait"])
-@pytest.mark.parametrize("mode", ["--cascade", "--ladder"])
-@pytest.mark.parametrize("value", ["nan", "inf", "-1"])
 def test_a_bad_limit_on_the_command_line_is_a_usage_error(
-    capsys: pytest.CaptureFixture[str], mode: str, option: str, value: str
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    assert code_main([mode, "-p", "x", "--output", "json", f"{option}={value}"]) == 2
-    res = json.loads(capsys.readouterr().out)
-    assert res["exit_code"] == 2 and res["stop_reason"] == "usage" and option in res["error"]
+    for option in ("--max-time", "--max-usd", "--slot-wait"):
+        for mode in ("--cascade", "--ladder"):
+            for value in ("nan", "inf", "-1"):
+                assert code_main([mode, "-p", "x", "--output", "json", f"{option}={value}"]) == 2, (
+                    option,
+                    mode,
+                    value,
+                )
+                res = json.loads(capsys.readouterr().out)
+                assert (
+                    res["exit_code"] == 2
+                    and res["stop_reason"] == "usage"
+                    and option in res["error"]
+                ), (option, mode, value)
 
 
 # -- the ledger and the estimate --------------------------------------------------------------------------
@@ -538,13 +546,13 @@ def test_a_torn_line_hides_no_other_row(
     assert b.reserve("day", 0.01) is None
 
 
-@pytest.mark.parametrize("sample", ["漢字仮名", "a1!}", "🙂", "zażółć", "\udc80"])
-def test_no_script_costs_more_than_the_estimate(tmp_path: Path, sample: str) -> None:
-    prompt = sample * 5000
+def test_no_script_costs_more_than_the_estimate(tmp_path: Path) -> None:
     b = budget(tmp_path / "l.jsonl")
-    # the worst a byte-level tokenizer can do: a token for every byte
-    most = b.cost("claude-opus-5-6", {"input_tokens": text_bytes(prompt), "output_tokens": 100})
-    assert b.estimate("claude-opus-5-6", text_bytes(prompt), 100) >= most
+    for sample in ("漢字仮名", "a1!}", "🙂", "zażółć", "\udc80"):
+        prompt = sample * 5000
+        # the worst a byte-level tokenizer can do: a token for every byte
+        most = b.cost("claude-opus-5-6", {"input_tokens": text_bytes(prompt), "output_tokens": 100})
+        assert b.estimate("claude-opus-5-6", text_bytes(prompt), 100) >= most, sample
 
 
 def test_a_run_limit_holds_for_dense_text(tmp_path: Path) -> None:

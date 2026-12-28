@@ -192,9 +192,11 @@ def test_flutter_is_told_by_the_environment_only(home: Path) -> None:
 # -- the line under a failed command -------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "line",
-    [
+def test_a_refused_write_names_the_folder_and_the_setting(home: Path) -> None:
+    sdk, root = _sdk(home), home / "p"
+    root.mkdir()
+    cache = sdk / "bin" / "cache"
+    for line in (
         "{sdk}/bin/internal/update.sh: line 71: {cache}/engine.stamp.tmp.39078: Operation not permitted",
         "{sdk}/bin/internal/update.sh: line 78: {cache}/engine.realm: Read-only file system",
         "touch: cannot touch '{cache}/x': Read-only file system",
@@ -203,19 +205,14 @@ def test_flutter_is_told_by_the_environment_only(home: Path) -> None:
         "Error: EROFS: read-only file system, open '{cache}/x'",
         "Cannot open file, path = '{cache}/x' (OS Error: Read-only file system, errno = 30)",
         "cp: {cache}/x: Operation not permitted",
-    ],
-)
-def test_a_refused_write_names_the_folder_and_the_setting(home: Path, line: str) -> None:
-    sdk, root = _sdk(home), home / "p"
-    root.mkdir()
-    cache = sdk / "bin" / "cache"
-    text = "Building …\n" + line.format(sdk=sdk, cache=cache) + "\nmore\n"
-    got = sw.hint(text, root, [])
-    assert got == (
-        f"the sandbox does not let setup write {cache}; if you trust that, add it to "
-        "new.setup.writable_dirs (docs/NEW-PROJECT.md)"
-    )
-    assert sw.hint(text, root, [cache]) == ""  # open already: something else is wrong
+    ):
+        text = "Building …\n" + line.format(sdk=sdk, cache=cache) + "\nmore\n"
+        got = sw.hint(text, root, [])
+        assert got == (
+            f"the sandbox does not let setup write {cache}; if you trust that, add it to "
+            "new.setup.writable_dirs (docs/NEW-PROJECT.md)"
+        ), line
+        assert sw.hint(text, root, [cache]) == "", line  # open already: something else is wrong
 
 
 def test_a_folder_with_a_space_is_named_whole(home: Path) -> None:
@@ -224,9 +221,11 @@ def test_a_folder_with_a_space_is_named_whole(home: Path) -> None:
     assert f"write {home}/my sdk;" in sw.hint(line, home / "p", [])
 
 
-@pytest.mark.parametrize(
-    "line",
-    [
+def test_no_line_when_the_setting_is_no_help(home: Path) -> None:
+    _sdk(home)
+    (home / "p" / ".git").mkdir(parents=True)
+    (home / ".ssh").mkdir()
+    for line in (
         "touch: cannot touch '{home}/p/.git/x': Read-only file system",  # in the project
         "touch: cannot touch 'api/x': Permission denied",
         "bash: {home}/x: Operation not permitted",  # the setting would refuse it
@@ -234,13 +233,8 @@ def test_a_folder_with_a_space_is_named_whole(home: Path) -> None:
         "touch: cannot touch '/proc/x': Permission denied",
         "touch: cannot touch '{home}/sdk/flutter/bin/cache/x': No such file or directory",
         "Permission denied",
-    ],
-)
-def test_no_line_when_the_setting_is_no_help(home: Path, line: str) -> None:
-    _sdk(home)
-    (home / "p" / ".git").mkdir(parents=True)
-    (home / ".ssh").mkdir()
-    assert sw.hint(line.format(home=home), home / "p", []) == ""
+    ):
+        assert sw.hint(line.format(home=home), home / "p", []) == "", line
 
 
 def test_a_path_is_made_harmless(home: Path) -> None:

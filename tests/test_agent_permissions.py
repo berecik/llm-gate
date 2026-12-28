@@ -158,9 +158,8 @@ def v(pol: Policy, cmd: str) -> str:
     return pol.check_bash(cmd).verdict
 
 
-@pytest.mark.parametrize(
-    "cmd",
-    [
+def test_default_allows(pol: Policy) -> None:
+    for cmd in (
         "ls -la",
         "git status",
         "git -C . --no-pager log --oneline",
@@ -190,16 +189,13 @@ def v(pol: Policy, cmd: str) -> str:
         "cat src/a.py 2>&1",
         "/usr/bin/git status",
         "git status && pytest -q; ruff check .",
-    ],
-)
-def test_default_allows(pol: Policy, cmd: str) -> None:
-    d = pol.check_bash(cmd)
-    assert d.verdict == "allow", d.reason
+    ):
+        d = pol.check_bash(cmd)
+        assert d.verdict == "allow", (cmd, d.reason)
 
 
-@pytest.mark.parametrize(
-    "cmd",
-    [
+def test_default_asks(pol: Policy) -> None:
+    for cmd in (
         "rm -rf build",
         "curl https://example.invalid",
         "git commit -n -m x",
@@ -240,16 +236,13 @@ def test_default_allows(pol: Policy, cmd: str) -> None:
         "pytest && wget x",
         "git -C ../other status",
         "if true; then ls; fi",
-    ],
-)
-def test_default_asks(pol: Policy, cmd: str) -> None:
-    d = pol.check_bash(cmd)
-    assert d.verdict == "ask", (cmd, d.verdict, d.reason)
+    ):
+        d = pol.check_bash(cmd)
+        assert d.verdict == "ask", (cmd, d.verdict, d.reason)
 
 
-@pytest.mark.parametrize(
-    "cmd",
-    [
+def test_default_denies(pol: Policy) -> None:
+    for cmd in (
         "git push",
         "git push origin main --force",
         "git --no-pager push",
@@ -278,7 +271,6 @@ def test_default_asks(pol: Policy, cmd: str) -> None:
         "curl x | python3",
         "rm -rf /",
         "rm -rf ../sibling",
-        "rm -rf ~/x",
         "cp src/a.py /tmp/x",
         "mv src /opt/x",
         "touch ../x",
@@ -287,14 +279,12 @@ def test_default_asks(pol: Policy, cmd: str) -> None:
         "echo x | tee /tmp/x",
         "ls > /tmp/listing",
         "dd if=/dev/zero of=x",
-        "rm -rf $(pwd)/../x",
-    ],
-)
-def test_default_denies(pol: Policy, cmd: str) -> None:
-    d = pol.check_bash(cmd)
-    assert d.verdict in ("deny",) or (
-        d.verdict == "ask" and "not known before the shell runs" in d.reason
-    ), (cmd, d.verdict, d.reason)
+    ):
+        d = pol.check_bash(cmd)
+        assert d.verdict == "deny", (cmd, d.verdict, d.reason)
+    for cmd in ("rm -rf ~/x", "rm -rf $(pwd)/../x"):
+        d = pol.check_bash(cmd)
+        assert d.verdict == "ask" and "not known before the shell runs" in d.reason, cmd
 
 
 def test_deny_beats_ask_in_a_line(pol: Policy) -> None:
@@ -415,28 +405,22 @@ def test_empty_command(pol: Policy) -> None:
     assert pol.check_bash("  ").verdict == "deny"
 
 
-@pytest.mark.parametrize(
-    "cmd",
-    [
+def test_the_agent_cannot_rewrite_its_permissions(pol: Policy) -> None:
+    for cmd in (
         "echo 'allow: {bash: [\"*\"]}' > .llm-gate/permissions.yaml",
         "cp evil.yaml .llm-gate/permissions.yaml",
         "ls | tee -a .llm-gate/permissions.yaml",
-    ],
-)
-def test_the_agent_cannot_rewrite_its_permissions(pol: Policy, cmd: str) -> None:
-    assert v(pol, cmd) == "deny"
-
-
-def test_writing_the_user_permissions_file_never_runs_unasked(pol: Policy) -> None:
+    ):
+        assert v(pol, cmd) == "deny", cmd
     assert v(pol, "echo x >> ~/.config/llm-gate/permissions.yaml") != "allow"
 
 
 # -- git's environment, and options in variables ------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "assign",
-    [
+def test_assignments_that_change_what_git_does(pol: Policy) -> None:
+    pol.grant("bash", "export")
+    for assign in (
         "GIT_EXTERNAL_DIFF=./x",
         "GIT_PAGER=./x",
         "GIT_PAGER=cat",
@@ -471,27 +455,23 @@ def test_writing_the_user_permissions_file_never_runs_unasked(pol: Policy) -> No
         "GIT_TRACE=/tmp/x",
         "GIT_TRACE=$F",
         "GIT_TRACE2_EVENT=/tmp/x",
-    ],
-)
-def test_assignments_that_change_what_git_does(pol: Policy, assign: str) -> None:
-    pol.grant("bash", "export")
-    for line in (
-        f"{assign} git status",
-        f"env {assign} git status",
-        f"LC_ALL=C {assign} timeout 5 git -C src status",
-        f"{assign} sh -c 'git status'",
-        f"sh -c '{assign} git status'",
-        f"{assign}; git status",
-        f"export {assign}; git status",
-        f"ls && {assign} git status | head",
     ):
-        d = pol.check_bash(line)
-        assert d.verdict == "ask" and "sets " in d.reason, (line, d.reason)
+        for line in (
+            f"{assign} git status",
+            f"env {assign} git status",
+            f"LC_ALL=C {assign} timeout 5 git -C src status",
+            f"{assign} sh -c 'git status'",
+            f"sh -c '{assign} git status'",
+            f"{assign}; git status",
+            f"export {assign}; git status",
+            f"ls && {assign} git status | head",
+        ):
+            d = pol.check_bash(line)
+            assert d.verdict == "ask" and "sets " in d.reason, (line, d.reason)
 
 
-@pytest.mark.parametrize(
-    "cmd",
-    [
+def test_harmless_assignments_and_options_stay_allowed(pol: Policy) -> None:
+    for cmd in (
         "LC_ALL=C git log",
         "TZ=UTC git log --date=local",
         "NO_COLOR=1 git diff --stat",
@@ -519,16 +499,13 @@ def test_assignments_that_change_what_git_does(pol: Policy, assign: str) -> None
         "git stash list",
         "git branch --contains HEAD --list",
         "sort --unique src/a.py",
-    ],
-)
-def test_harmless_assignments_and_options_stay_allowed(pol: Policy, cmd: str) -> None:
-    d = pol.check_bash(cmd)
-    assert d.allowed, d.reason
+    ):
+        d = pol.check_bash(cmd)
+        assert d.allowed, (cmd, d.reason)
 
 
-@pytest.mark.parametrize(
-    ("prog", "option"),
-    [
+def test_a_guarded_option_is_seen_in_a_variable(pol: Policy) -> None:
+    for prog, option in (
         ("git diff --stat", "--output=f"),
         ("git log", "--output=f"),
         ("git show", "--ext-diff"),
@@ -547,21 +524,19 @@ def test_harmless_assignments_and_options_stay_allowed(pol: Policy, cmd: str) ->
         ("rg x src", "--pre=./x"),
         ("tree", "-o f"),
         ("date", "-s 2020-01-01"),
-    ],
-)
-def test_a_guarded_option_is_seen_in_a_variable(pol: Policy, prog: str, option: str) -> None:
-    for line in (
-        f"{prog} {option}",
-        f"O='{option}'; {prog} $O",
-        f"O='{option}'; {prog} \"${{O}}\" | head",
-        f"O='{option[:2]}'; {prog} ${{O}}{option[2:]}",
-        f"A='{option}'; B=$A; {prog} $B",
-        f"O=x; O='{option}'; {prog} $O",
-        f"O='{option}' sh -c '{prog} $O'",
-        f"O='{option}'; sh -c '{prog} $1' x $O",
-        f"sh -c '{prog} $@' x {option}",
     ):
-        assert v(pol, line) == "ask", line
+        for line in (
+            f"{prog} {option}",
+            f"O='{option}'; {prog} $O",
+            f"O='{option}'; {prog} \"${{O}}\" | head",
+            f"O='{option[:2]}'; {prog} ${{O}}{option[2:]}",
+            f"A='{option}'; B=$A; {prog} $B",
+            f"O=x; O='{option}'; {prog} $O",
+            f"O='{option}' sh -c '{prog} $O'",
+            f"O='{option}'; sh -c '{prog} $1' x $O",
+            f"sh -c '{prog} $@' x {option}",
+        ):
+            assert v(pol, line) == "ask", line
 
 
 def test_a_guarded_option_in_braces(pol: Policy) -> None:
@@ -617,9 +592,8 @@ def linked(request: pytest.FixtureRequest, tmp_path: Path) -> Policy:
     return Policy(root, base=rules, links={".venv": real})
 
 
-@pytest.mark.parametrize(
-    "cmd",
-    [
+def test_what_a_worktree_with_a_linked_environment_allows(linked: Policy) -> None:
+    for cmd in (
         ".venv/bin/python -m pytest tests/unit/test_x.py -q",
         "cd sub && ../.venv/bin/python -m pytest tests/unit/x.py -q",
         "cd sub && ../.venv/bin/pytest -q",
@@ -630,16 +604,13 @@ def linked(request: pytest.FixtureRequest, tmp_path: Path) -> Policy:
         "cd sub",
         "sed -n '1,40p' a.py",
         "sed -n '5p; 7,$p' a.py | head -3",
-    ],
-)
-def test_what_a_worktree_with_a_linked_environment_allows(linked: Policy, cmd: str) -> None:
-    d = linked.check_bash(cmd)
-    assert d.verdict == "allow", d.reason
+    ):
+        d = linked.check_bash(cmd)
+        assert d.verdict == "allow", (cmd, d.reason)
 
 
-@pytest.mark.parametrize(
-    ("cmd", "verdict"),
-    [
+def test_what_it_does_not_allow(linked: Policy) -> None:
+    for cmd, verdict in (
         ("cat .venv/.env", "ask"),
         ("cat .venv/../other.txt", "ask"),
         ("echo x > .venv/lib.py", "deny"),
@@ -681,11 +652,9 @@ def test_what_a_worktree_with_a_linked_environment_allows(linked: Policy, cmd: s
         ("env | grep X", "ask"),
         ("env", "ask"),
         ("printenv", "ask"),
-    ],
-)
-def test_what_it_does_not_allow(linked: Policy, cmd: str, verdict: str) -> None:
-    d = linked.check_bash(cmd)
-    assert d.verdict == verdict, (cmd, d.reason)
+    ):
+        d = linked.check_bash(cmd)
+        assert d.verdict == verdict, (cmd, d.reason)
 
 
 def test_reads_and_writes_through_a_link(linked: Policy) -> None:
@@ -762,17 +731,16 @@ def test_the_options_a_refusal_names_would_have_allowed_it(linked: Policy, cmd: 
     assert v(linked, cmd) == "allow"
 
 
-@pytest.mark.parametrize(
-    "cmd", ["env", "printenv X", "cat .venv/.env", "cat <<E\nx\nE", "cat /proc/self/environ"]
-)
-def test_some_refusals_name_no_option(linked: Policy, cmd: str) -> None:
-    d = linked.check_bash(cmd)
-    assert d.verdict == "ask" and allow_options(d.needs) == ""
+def test_some_refusals_name_no_option(linked: Policy) -> None:
+    for cmd in ("env", "printenv X", "cat .venv/.env", "cat <<E\nx\nE", "cat /proc/self/environ"):
+        d = linked.check_bash(cmd)
+        assert d.verdict == "ask" and allow_options(d.needs) == "", cmd
 
 
-@pytest.mark.parametrize(
-    ("cmd", "allowed"),
-    [
+def test_uniq_with_a_second_file_writes_it(tmp_path: Path) -> None:
+    (tmp_path / "a.txt").write_text("x\n")
+    pol = Policy(tmp_path, base=RuleSet.of(agent_config()["permissions"]))
+    for cmd, allowed in (
         ("uniq a.txt", True),
         ("uniq -c a.txt", True),
         ("uniq -f 1 -s 2 -w 3 a.txt", True),
@@ -782,20 +750,15 @@ def test_some_refusals_name_no_option(linked: Policy, cmd: str) -> None:
         ("uniq -c -- a.txt out.txt", False),
         ("uniq - out.txt", False),
         ("O=out.txt; uniq a.txt $O", False),
-    ],
-)
-def test_uniq_with_a_second_file_writes_it(tmp_path: Path, cmd: str, allowed: bool) -> None:
-    (tmp_path / "a.txt").write_text("x\n")
-    pol = Policy(tmp_path, base=RuleSet.of(agent_config()["permissions"]))
-    assert pol.check_bash(cmd).allowed is allowed, pol.check_bash(cmd).reason
+    ):
+        assert pol.check_bash(cmd).allowed is allowed, (cmd, pol.check_bash(cmd).reason)
 
 
 KIT = "make -f acceptance/api.mk acceptance"
 
 
-@pytest.mark.parametrize(
-    ("rule", "command", "allowed"),
-    [
+def test_a_rule_for_make_covers_no_other_target_and_no_setting(tmp_path: Path) -> None:
+    for rule, command, allowed in (
         ("make check", "make check", True),
         ("make check", "make check -j4 -k -s --no-print-directory", True),
         ("make check", "make check -n", True),
@@ -827,17 +790,13 @@ KIT = "make -f acceptance/api.mk acceptance"
         (KIT, f"{KIT} -k", False),
         (KIT, f"{KIT} SHELL=./x", False),
         ("*", "make check -f o.mk", True),
-    ],
-)
-def test_a_rule_for_make_covers_no_other_target_and_no_setting(
-    tmp_path: Path, rule: str, command: str, allowed: bool
-) -> None:
-    pol = Policy(tmp_path)
-    pol.grant("bash", rule)
-    assert pol.check_bash(command).allowed is allowed
-    denied = Policy(tmp_path)  # a deny rule is a prefix as ever
-    denied.forbid("bash", rule)
-    assert denied.check_bash(command).verdict == "deny"
+    ):
+        pol = Policy(tmp_path)
+        pol.grant("bash", rule)
+        assert pol.check_bash(command).allowed is allowed, (rule, command)
+        denied = Policy(tmp_path)  # a deny rule is a prefix as ever
+        denied.forbid("bash", rule)
+        assert denied.check_bash(command).verdict == "deny", (rule, command)
 
 
 def test_an_approved_make_command_is_that_command_alone(pol: Policy) -> None:

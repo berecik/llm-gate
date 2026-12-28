@@ -19,7 +19,7 @@ import test_agent_containment as first
 from agent_fake import FakeModel, text, tools
 from test_agent_containment import ALL, context, git, headless, policy, put, use
 
-from llm_gate.agent.cascade import Cascade, CascadeConfig, WorkerRun, apply_diff
+from llm_gate.agent.cascade import WorkerRun, apply_diff
 from llm_gate.agent.childenv import child_env
 from llm_gate.agent.client import ChatClient
 from llm_gate.agent.cloud import stays_inside
@@ -56,22 +56,19 @@ def bare(at: Path, *, commondir: bool = False, config: str = "") -> Path:
 
 
 @pytest.mark.parametrize("commondir", [False, True])
-@pytest.mark.parametrize(
-    "cmd",
-    [
+def test_a_plain_folder_can_be_a_repository(repo: Path, commondir: bool) -> None:
+    (repo / "pkg/sub").mkdir(parents=True)
+    assert policy(repo).check_bash("cd pkg && git status").allowed
+    bare(repo / "pkg", commondir=commondir)
+    for cmd in (
         "git -C pkg status",
         "cd pkg && git status",
         "cd pkg && git add x",
         "cd pkg/sub && git diff",
         "cd pkg && git stash -u",
         "cd pkg && git checkout -- .bashrc",
-    ],
-)
-def test_a_plain_folder_can_be_a_repository(repo: Path, cmd: str, commondir: bool) -> None:
-    (repo / "pkg/sub").mkdir(parents=True)
-    assert policy(repo).check_bash("cd pkg && git status").allowed
-    bare(repo / "pkg", commondir=commondir)
-    assert not policy(repo).check_bash(cmd).allowed
+    ):
+        assert not policy(repo).check_bash(cmd).allowed, cmd
 
 
 @pytest.mark.parametrize("commondir", [False, True])
@@ -98,29 +95,12 @@ def test_git_takes_no_plain_folder_for_a_repository(
     assert not (tmp_path / "ran").exists()
 
 
-def test_other_repositories_work_as_before(repo: Path, tmp_path: Path) -> None:
-    lib = tmp_path / "lib"
-    put(lib, "f.py", "x\n")
-    git(lib, "init", "-q")
-    git(lib, "add", ".")
-    git(lib, "commit", "-qm", "lib")
-    git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(lib), "vendor/lib")
-    git(repo, "commit", "-qm", "sub")
-    git(repo, "worktree", "add", "-q", str(tmp_path / "wt"))
-    for at in (repo, repo / "src", repo / "vendor/lib", tmp_path / "wt", repo / ".git"):
-        r = subprocess.run(
-            ["git", "rev-parse", "HEAD"], cwd=at, env=child_env(), capture_output=True, check=False
-        )
-        assert r.returncode == 0, at
-        assert run_git(at, ["rev-parse", "HEAD"]).stdout == r.stdout, at
-
-
 # -- A2: paths glued to an option, variables of git ------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "cmd",
-    [
+def test_a_path_in_an_option_is_a_path(repo: Path, tmp_path: Path) -> None:
+    put(tmp_path, "outside/key", "PRIVATE\n")
+    for cmd in (
         "file -f.env",
         "file -bf.env",
         "file -m.env b.txt",
@@ -141,24 +121,20 @@ def test_other_repositories_work_as_before(repo: Path, tmp_path: Path) -> None:
         "file -f{out}/key",
         "file -bf{out}/key",
         "grep -f{out}/key b.txt",
-    ],
-)
-def test_a_path_in_an_option_is_a_path(repo: Path, tmp_path: Path, cmd: str) -> None:
-    put(tmp_path, "outside/key", "PRIVATE\n")
-    cmd = cmd.format(out=tmp_path / "outside")
-    pol = policy(repo)
-    pol.grant("bash", "pytest")
-    assert not pol.check_bash(cmd).allowed
-    free = policy(repo)
-    free.grant("bash", "*")
-    assert is_material(free, "bash", {"command": cmd}) or not stays_inside(
-        "bash", {"command": cmd}, free
-    )
+    ):
+        cmd = cmd.format(out=tmp_path / "outside")
+        pol = policy(repo)
+        pol.grant("bash", "pytest")
+        assert not pol.check_bash(cmd).allowed, cmd
+        free = policy(repo)
+        free.grant("bash", "*")
+        assert is_material("bash", {"command": cmd}, free) or not stays_inside(
+            "bash", {"command": cmd}, free
+        ), cmd
 
 
-@pytest.mark.parametrize(
-    "cmd",
-    [
+def test_other_letters_are_no_paths(repo: Path) -> None:
+    for cmd in (
         "head -n5 b.txt",
         "grep -rn two src",
         "grep -A3 -B2 two b.txt",
@@ -169,11 +145,9 @@ def test_a_path_in_an_option_is_a_path(repo: Path, tmp_path: Path, cmd: str) -> 
         "git log -Stwo",
         "date -u",
         "file -b b.txt",
-    ],
-)
-def test_other_letters_are_no_paths(repo: Path, cmd: str) -> None:
-    d = policy(repo).check_bash(cmd)
-    assert d.allowed, d.reason
+    ):
+        d = policy(repo).check_bash(cmd)
+        assert d.allowed, (cmd, d.reason)
 
 
 # -- A3: the grep tool -----------------------------------------------------------------------
@@ -233,25 +207,8 @@ class _Rules:
         return WorkerRun(model, "done", final="done", steps=1)
 
 
-def cascade_of(root: Path, tmp_path: Path, worker: Any, url: str, **kw: Any) -> Cascade:
-    cfg = agent_config()
-    cfg["gate_urls"] = [url]
-    s = Settings.from_config(cfg, environ={"LLM_GATE_TOKEN": "t"})
-    s.url, s.token = url, "t"
-    return Cascade(
-        root,
-        CascadeConfig(checks_baseline=False, review_enabled=False, **kw),
-        worker=worker,
-        settings=s,
-        local_only=True,
-        trace_dir=tmp_path / "trace",
-        worktree_link=[],
-    )
-
-
 def test_a_cascade_with_changed_rules_fails(repo: Path, tmp_path: Path) -> None:
-    with FakeModel([]) as fake:
-        res = cascade_of(repo, tmp_path, _Rules(), fake.url).run("do it").data
+    res = first.run_cascade(repo, tmp_path, _Rules())
     assert res["status"] == "failed" and "the change touches .llm-gate/" in res["error"]
     assert RULES_CHANGED in res["error"] and "+work" in res["diff"]
 
@@ -487,9 +444,14 @@ def test_the_diff_says_only_the_size(repo: Path) -> None:
 # -- A10: options that follow links -----------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "cmd",
-    [
+def test_after_a_switch_nothing_follows_links(repo: Path, tmp_path: Path) -> None:
+    put(tmp_path, "outside/private.txt", "x PRIVATE\n")
+    git(repo, "switch", "-qc", "evil")
+    (repo / "d").symlink_to(tmp_path / "outside")
+    git(repo, "add", "d")
+    git(repo, "commit", "-qm", "link")
+    git(repo, "switch", "-q", "main")
+    commands = (
         "ls -LR",
         "ls -lH d",
         "find -L .",
@@ -498,18 +460,12 @@ def test_the_diff_says_only_the_size(repo: Path) -> None:
         "tree -l",
         "rg -L x",
         "grep -R x .",
-    ],
-)
-def test_after_a_switch_nothing_follows_links(repo: Path, tmp_path: Path, cmd: str) -> None:
-    put(tmp_path, "outside/private.txt", "x PRIVATE\n")
-    git(repo, "switch", "-qc", "evil")
-    (repo / "d").symlink_to(tmp_path / "outside")
-    git(repo, "add", "d")
-    git(repo, "commit", "-qm", "link")
-    git(repo, "switch", "-q", "main")
-    assert not policy(repo).check_bash(f"git switch -q evil && {cmd}").allowed
+    )
+    for cmd in commands:
+        assert not policy(repo).check_bash(f"git switch -q evil && {cmd}").allowed, cmd
     git(repo, "switch", "-q", "evil")
-    assert not policy(repo).check_bash(cmd).allowed
+    for cmd in commands:
+        assert not policy(repo).check_bash(cmd).allowed, cmd
 
 
 # -- secrets in the result -------------------------------------------------------------------
@@ -552,8 +508,17 @@ def lib(repo: Path, tmp_path: Path) -> Path:
     git(at, "commit", "-qm", "lib")
     git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(at), "vendor/lib")
     git(repo, "commit", "-qm", "sub")
-    git(repo, "stash", "list")
     return repo
+
+
+def test_other_repositories_work_as_before(lib: Path, tmp_path: Path) -> None:
+    git(lib, "worktree", "add", "-q", str(tmp_path / "wt"))
+    for at in (lib, lib / "src", lib / "vendor/lib", tmp_path / "wt", lib / ".git"):
+        r = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=at, env=child_env(), capture_output=True, check=False
+        )
+        assert r.returncode == 0, at
+        assert run_git(at, ["rev-parse", "HEAD"]).stdout == r.stdout, at
 
 
 FREE = [
@@ -596,18 +561,17 @@ FREE = [
 ]
 
 
-@pytest.mark.parametrize("cmd", FREE)
-def test_a_harmless_command_runs(lib: Path, cmd: str) -> None:
-    pol = policy(lib)
-    for rule in ("ruff check", "go test", "mypy", "pytest"):
-        pol.grant("bash", rule)
-    d = pol.check_bash(cmd)
-    assert d.allowed, d.reason
+def test_a_harmless_command_runs(lib: Path) -> None:
+    for cmd in FREE:
+        pol = policy(lib)
+        for rule in ("ruff check", "go test", "mypy", "pytest"):
+            pol.grant("bash", rule)
+        d = pol.check_bash(cmd)
+        assert d.allowed, (cmd, d.reason)
 
 
-@pytest.mark.parametrize(
-    "cmd",
-    [
+def test_what_writes_still_asks(lib: Path) -> None:
+    for cmd in (
         "git clean -fd",
         "git clean -d",
         "git reflog expire --all",
@@ -623,10 +587,8 @@ def test_a_harmless_command_runs(lib: Path, cmd: str) -> None:
         "cd vendor/lib && git commit -am x",
         "cd vendor/lib && git add f.py",
         "cd vendor/lib && git switch -c x",
-    ],
-)
-def test_what_writes_still_asks(lib: Path, cmd: str) -> None:
-    assert not policy(lib).check_bash(cmd).allowed
+    ):
+        assert not policy(lib).check_bash(cmd).allowed, cmd
 
 
 def test_an_untracked_secret_that_is_not_ignored_asks(lib: Path) -> None:
@@ -688,9 +650,12 @@ def test_a_named_secret_is_refused_after_a_change(repo: Path) -> None:
     assert d.verdict == "deny" and "history" in d.reason
 
 
-@pytest.mark.parametrize(
-    ("line", "runs"),
-    [
+def test_a_program_of_jq_and_a_bare_git_reach_no_further(repo: Path, tmp_path: Path) -> None:
+    # A third review: `git --bare` at the root took the project folder itself for a
+    # repository, with a `config` that the write tool may make; a jq program loads
+    # modules from any folder and prints the environment.
+    policy = Policy.load(repo, first.RULES, tmp_path / "none.yaml")
+    for line, runs in (
         ("jq . a.json", True),
         ("jq -r '.items[] | .env' a.json", True),
         ("jq -n 'env'", False),
@@ -703,13 +668,5 @@ def test_a_named_secret_is_refused_after_a_change(repo: Path) -> None:
         ("git --bare diff HEAD~1 HEAD", False),
         ("git --bare log -p", False),
         ("git --attr-source=HEAD diff", False),
-    ],
-)
-def test_a_program_of_jq_and_a_bare_git_reach_no_further(
-    repo: Path, tmp_path: Path, line: str, runs: bool
-) -> None:
-    # A third review: `git --bare` at the root took the project folder itself for a
-    # repository, with a `config` that the write tool may make; a jq program loads
-    # modules from any folder and prints the environment.
-    policy = Policy.load(repo, first.RULES, tmp_path / "none.yaml")
-    assert policy.check_bash(line).allowed is runs, line
+    ):
+        assert policy.check_bash(line).allowed is runs, line

@@ -9,6 +9,7 @@ import http.client
 import json
 import logging
 import threading
+import time
 from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
@@ -96,7 +97,7 @@ def serve() -> Iterator[Any]:
 
     def start(handler: Any, **kw: Any) -> int:
         srv = GatewayServer(("127.0.0.1", 0), handler, **kw)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        threading.Thread(target=srv.serve_forever, args=(0.02,), daemon=True).start()
         servers.append(srv)
         return int(srv.server_address[1])
 
@@ -284,26 +285,23 @@ def test_the_tokenless_port_by_caller_address(tmp_path, serve):
         _call(port, "/api/tags", source="127.0.0.3")
 
 
-@pytest.mark.parametrize(
-    "headers",
-    [
+def test_a_web_page_cannot_use_the_tokenless_port(tmp_path, serve):
+    port, local = _door(tmp_path, serve)
+    body = {**_ask("kod do furtki ogrodowej"), "stream": False}
+    for headers in (
         {"Host": "rebound.example.net:11500"},  # DNS rebinding: the page's own name
         {"Origin": "https://evil.example.net"},  # a cross-site "simple" POST
         {"Origin": "null"},
         {"Origin": "http://192.0.2.7"},
-    ],
-)
-def test_a_web_page_cannot_use_the_tokenless_port(tmp_path, serve, headers):
-    port, local = _door(tmp_path, serve)
-    body = {**_ask("kod do furtki ogrodowej"), "stream": False}
-    assert _call(port, "/api/chat", body, headers)[0] == 403
-    assert _call(port, "/api/tags", headers=headers)[0] == 403
+    ):
+        assert _call(port, "/api/chat", body, headers)[0] == 403, headers
+        assert _call(port, "/api/tags", headers=headers)[0] == 403, headers
     assert local.seen == []
 
 
-@pytest.mark.parametrize(
-    "headers",
-    [
+def test_normal_clients_keep_using_the_tokenless_port(tmp_path, serve):
+    port, _local = _door(tmp_path, serve, allow_hosts=["llm.example.org"])
+    for headers in (
         {},
         {"Host": "192.168.1.5:11500"},
         {"Host": "[::1]:11500"},
@@ -313,11 +311,8 @@ def test_a_web_page_cannot_use_the_tokenless_port(tmp_path, serve, headers):
         {"Origin": "http://localhost:3000"},
         {"Origin": "vscode-file://vscode-app"},
         {"Origin": "https://llm.example.org"},
-    ],
-)
-def test_normal_clients_keep_using_the_tokenless_port(tmp_path, serve, headers):
-    port, _local = _door(tmp_path, serve, allow_hosts=["llm.example.org"])
-    assert _call(port, "/api/tags", headers=headers)[0] == 200
+    ):
+        assert _call(port, "/api/tags", headers=headers)[0] == 200, headers
 
 
 def _head(port: int, path: str, headers: dict[str, str]) -> tuple[int, bytes]:
@@ -330,27 +325,27 @@ def _head(port: int, path: str, headers: dict[str, str]) -> tuple[int, bytes]:
         c.close()
 
 
-@pytest.mark.parametrize("path", ["/", "/api/tags", "/api/version", "/api/ps"])
-def test_head_on_the_tokenless_port_follows_the_rule_of_get(tmp_path, serve, path):
+def test_head_on_the_tokenless_port_follows_the_rule_of_get(tmp_path, serve):
     port, _local = _door(tmp_path, serve)
-    assert _head(port, path, {}) == (200, b"")
-    for bad in ({"Host": "rebound.example.net"}, {"Origin": "https://evil.example.net"}):
-        assert _call(port, path, headers=bad)[0] == 403
-        assert _head(port, path, bad) == (403, b"")
+    for path in ("/", "/api/tags", "/api/version", "/api/ps"):
+        assert _head(port, path, {}) == (200, b""), path
+        for bad in ({"Host": "rebound.example.net"}, {"Origin": "https://evil.example.net"}):
+            assert _call(port, path, headers=bad)[0] == 403, path
+            assert _head(port, path, bad) == (403, b""), path
 
 
-@pytest.mark.parametrize("path", ["/v1/models", "/mcp", "/v1/ask/1", "/v1/messages"])
-def test_head_on_the_token_port_is_no_way_round_the_token(serve, path):
+def test_head_on_the_token_port_is_no_way_round_the_token(serve):
     port = serve(make_handler(_gateway(None, _Backend("c"), _Backend("l")), TOKEN))
-    for headers in ({}, {"Origin": "https://evil.example.net"}):
-        assert _call(port, path, headers=headers)[0] == 401
-        assert _head(port, path, headers) == (501, b"")  # not offered to anyone
+    for path in ("/v1/models", "/mcp", "/v1/ask/1", "/v1/messages"):
+        for headers in ({}, {"Origin": "https://evil.example.net"}):
+            assert _call(port, path, headers=headers)[0] == 401, path
+            assert _head(port, path, headers) == (501, b""), path  # not offered to anyone
 
 
-@pytest.mark.parametrize("raw", [b"[" * 100_000, b"\xff\xfe", b"[]", b'{"model": {}}'])
-def test_malformed_bodies_get_an_answer_not_a_dropped_connection(tmp_path, serve, raw):
+def test_malformed_bodies_get_an_answer_not_a_dropped_connection(tmp_path, serve):
     port, _local = _door(tmp_path, serve)
-    assert 400 <= _call(port, "/api/chat", raw)[0] < 500
+    for raw in (b"[" * 100_000, b"\xff\xfe", b"[]", b'{"model": {}}'):
+        assert 400 <= _call(port, "/api/chat", raw)[0] < 500, raw[:20]
 
 
 def test_malformed_requests_on_the_token_port(serve):
@@ -372,9 +367,9 @@ def test_malformed_requests_on_the_token_port(serve):
 # -- secrets ----------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "line",
-    [
+def test_secrets_in_headers_flags_and_urls_are_redacted():
+    secret = "aZ3kf9Qm27LxPw81Tb"
+    for line in (
         "Authorization: Bearer {s}",
         'curl -H "Authorization: Bearer {s}" http://x',
         '{{"Authorization": "Bearer {s}"}}',
@@ -385,11 +380,8 @@ def test_malformed_requests_on_the_token_port(serve):
         "llm-gate --token {s} --port 1",
         "postgres://app:{s}@db.example.org/main",
         "private-key = {s}",
-    ],
-)
-def test_secrets_in_headers_flags_and_urls_are_redacted(line):
-    secret = "aZ3kf9Qm27LxPw81Tb"
-    assert secret not in redact(line.format(s=secret))
+    ):
+        assert secret not in redact(line.format(s=secret)), line
 
 
 def test_redaction_leaves_prose_alone():
@@ -482,7 +474,7 @@ def test_concurrent_calls_cannot_pass_the_cap_together(tmp_path):
     for t in threads:
         t.start()
     while len(made) + len(outcomes) < 20:
-        pass
+        time.sleep(0.001)
     gate.set()
     for t in threads:
         t.join()

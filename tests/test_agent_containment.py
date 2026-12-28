@@ -133,9 +133,8 @@ def links(repo: Path, tmp_path: Path) -> Path:
     return repo
 
 
-@pytest.mark.parametrize(
-    "cmd",
-    [
+def test_no_path_after_git_changed_the_files(links: Path) -> None:
+    for cmd in (
         "git switch -q evil && cat l",
         "git switch -q evil && cat e; git switch -q main",
         "git switch -q evil && echo X > l",
@@ -154,21 +153,18 @@ def links(repo: Path, tmp_path: Path) -> Path:
         "git reset --hard evil && cat l",
         "cat l & git switch -q evil",
         "cat l | git switch -q evil",
-    ],
-)
-def test_no_path_after_git_changed_the_files(links: Path, cmd: str) -> None:
-    pol = policy(links)
-    pol.grant("bash", "git")  # no rule lifts it
-    pol.grant("bash", "cp")
-    d = pol.check_bash(cmd)
-    assert d.verdict == "ask", d
-    assert not stays_inside("bash", {"command": cmd}, pol)
-    assert is_material("bash", {"command": cmd}, pol)
+    ):
+        pol = policy(links)
+        pol.grant("bash", "git")  # no rule lifts it
+        pol.grant("bash", "cp")
+        d = pol.check_bash(cmd)
+        assert d.verdict == "ask", (cmd, d)
+        assert not stays_inside("bash", {"command": cmd}, pol), cmd
+        assert is_material("bash", {"command": cmd}, pol), cmd
 
 
-@pytest.mark.parametrize(
-    "cmd",
-    [
+def test_ordinary_lines_still_run(repo: Path) -> None:
+    for cmd in (
         "git switch topic && git status",
         "git switch topic && pytest -q",
         "git switch topic; python -m pytest -q | tail -n 5",
@@ -182,38 +178,36 @@ def test_no_path_after_git_changed_the_files(links: Path, cmd: str) -> None:
         "git restore -- src/a.py src/b.py && cat src/a.py",
         "git mv b.txt c.txt && cat c.txt",
         "git add -A && git commit -m x && cat b.txt",
-    ],
-)
-def test_ordinary_lines_still_run(repo: Path, cmd: str) -> None:
-    d = policy(repo).check_bash(cmd)
-    assert d.allowed, d.reason
+    ):
+        d = policy(repo).check_bash(cmd)
+        assert d.allowed, (cmd, d.reason)
 
 
 # -- H2: .git and .llm-gate anywhere -------------------------------------------------------
 
 
-@pytest.mark.parametrize("path", ["pkg/.git/config", "pkg/.GIT/config", "x/.llm-gate/p.yaml"])
-def test_nothing_is_written_into_a_nested_git_folder(repo: Path, path: str) -> None:
-    ctx = context(repo)
-    ctx.policy.grant("write", "**")  # no rule lifts it
-    ctx.policy.grant("bash", "*")
-    folder = path.rpartition("/")[0]
-    assert check(ctx, "write", path=path, content="x").verdict == "deny"
-    assert check(ctx, "mkdir", path=folder).verdict == "deny"
-    assert check(ctx, "move", source="b.txt", destination=path).verdict == "deny"
-    assert check(ctx, "copy", source="b.txt", destination=path).verdict == "deny"
-    put(repo, path, "x\n")
-    assert check(ctx, "edit", path=path, old_string="x", new_string="y").verdict == "deny"
-    assert check(ctx, "delete", path=path).verdict == "deny"
-    for cmd in (
-        f"echo x > {path}",
-        f"echo x >> {path}",
-        f"cp b.txt {path}",
-        f"mkdir -p {folder}",
-        f"echo x | tee {path}",
-        f"git mv b.txt {path}",
-    ):
-        assert ctx.policy.check_bash(cmd).verdict == "deny", cmd
+def test_nothing_is_written_into_a_nested_git_folder(repo: Path) -> None:
+    for path in ("pkg/.git/config", "pkg/.GIT/config", "x/.llm-gate/p.yaml"):
+        ctx = context(repo)
+        ctx.policy.grant("write", "**")  # no rule lifts it
+        ctx.policy.grant("bash", "*")
+        folder = path.rpartition("/")[0]
+        assert check(ctx, "write", path=path, content="x").verdict == "deny", path
+        assert check(ctx, "mkdir", path=folder).verdict == "deny", path
+        assert check(ctx, "move", source="b.txt", destination=path).verdict == "deny", path
+        assert check(ctx, "copy", source="b.txt", destination=path).verdict == "deny", path
+        put(repo, path, "x\n")
+        assert check(ctx, "edit", path=path, old_string="x", new_string="y").verdict == "deny", path
+        assert check(ctx, "delete", path=path).verdict == "deny", path
+        for cmd in (
+            f"echo x > {path}",
+            f"echo x >> {path}",
+            f"cp b.txt {path}",
+            f"mkdir -p {folder}",
+            f"echo x | tee {path}",
+            f"git mv b.txt {path}",
+        ):
+            assert ctx.policy.check_bash(cmd).verdict == "deny", (path, cmd)
 
 
 def test_the_projects_own_git_folder_keeps_its_rule(repo: Path) -> None:
@@ -315,9 +309,9 @@ def test_a_run_whose_changes_cannot_be_read_keeps_them(repo: Path) -> None:
 # -- H3: the owner's branches --------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "cmd",
-    [
+def test_no_branch_moves_from_a_worktree(repo: Path) -> None:
+    put(repo, "topic", "a file named like the branch\n")
+    for cmd in (
         "git branch --list --no-list made",
         "git branch -l --no-list made",
         "git branch --create-reflog made",
@@ -327,26 +321,28 @@ def test_a_run_whose_changes_cannot_be_read_keeps_them(repo: Path) -> None:
         "git reset -q main --",
         "git reset topic",
         "git reset b.txt",
-    ],
-)
-def test_no_branch_moves_from_a_worktree(repo: Path, cmd: str) -> None:
-    put(repo, "topic", "a file named like the branch\n")
-    pol = policy(repo, returns_diff=True)
-    pol.grant("bash", "git")
-    d = pol.check_bash(cmd)
-    assert d.verdict == "deny" and RETURNS_DIFF in d.reason
+    ):
+        pol = policy(repo, returns_diff=True)
+        pol.grant("bash", "git")
+        d = pol.check_bash(cmd)
+        assert d.verdict == "deny" and RETURNS_DIFF in d.reason, cmd
 
 
-@pytest.mark.parametrize(
-    "wrapper", ["env --", "env -i --", "command --", "nice --adjustment=5", "exec --", "nohup --"]
-)
-def test_an_option_of_a_wrapper_hides_nothing(repo: Path, wrapper: str) -> None:
-    pol = policy(repo, returns_diff=True)
-    pol.grant("bash", "*")
-    d = pol.check_bash(f"{wrapper} git commit -m x")
-    assert d.verdict == "deny" and RETURNS_DIFF in d.reason
-    assert policy(repo).check_bash(f"{wrapper} git status").verdict == "ask"
-    assert policy(repo).check_bash(f"{wrapper} git push").verdict == "deny"
+def test_an_option_of_a_wrapper_hides_nothing(repo: Path) -> None:
+    for wrapper in (
+        "env --",
+        "env -i --",
+        "command --",
+        "nice --adjustment=5",
+        "exec --",
+        "nohup --",
+    ):
+        pol = policy(repo, returns_diff=True)
+        pol.grant("bash", "*")
+        d = pol.check_bash(f"{wrapper} git commit -m x")
+        assert d.verdict == "deny" and RETURNS_DIFF in d.reason, wrapper
+        assert policy(repo).check_bash(f"{wrapper} git status").verdict == "ask", wrapper
+        assert policy(repo).check_bash(f"{wrapper} git push").verdict == "deny", wrapper
 
 
 def test_a_name_of_both_a_file_and_a_branch(repo: Path) -> None:
@@ -359,23 +355,22 @@ def test_a_name_of_both_a_file_and_a_branch(repo: Path) -> None:
         assert pol.check_bash(cmd).allowed, cmd
 
 
-@pytest.mark.parametrize(
-    "args",
-    [
+def test_a_run_that_moved_a_branch_fails(repo: Path) -> None:
+    git(repo, "branch", "gone")
+    moves = (
         ("branch", "made"),
         ("update-ref", "refs/heads/topic", "HEAD"),
-        ("branch", "-D", "topic"),
-    ],
-)
-def test_a_run_that_moved_a_branch_fails(repo: Path, args: tuple[str, ...]) -> None:
-    put(repo, "do.py", f"import subprocess\nsubprocess.run(['git', *{args!r}])\n")
+        ("branch", "-D", "gone"),
+    )
+    put(repo, "do.py", f"import subprocess\nfor a in {moves!r}:\n    subprocess.run(['git', *a])\n")
     calls = [
         ("write", {"path": "src/a.py", "content": "work\n"}),
         ("bash", {"command": "python3 do.py"}),
     ]
     code, res = headless(repo, calls, worktree=True, allow=("bash:python3",))
-    ref = {"branch": "refs/heads/", "update-ref": "refs/heads/topic"}
-    assert code == 1 and ref[args[0]] in res["error"] and "+work" in res["diff"]
+    assert code == 1 and "+work" in res["diff"]
+    for name in ("made", "topic", "gone"):
+        assert f"refs/heads/{name} " in res["error"], (name, res["error"])
 
 
 def test_the_owners_index_counts_and_a_fetch_does_not(repo: Path) -> None:
@@ -414,18 +409,18 @@ class _Moves:
 def test_a_cascade_that_moved_a_branch_fails(
     repo: Path, tmp_path: Path, args: tuple[str, ...], status: str, said: str
 ) -> None:
-    res = _cascade(repo, tmp_path, args)
+    res = run_cascade(repo, tmp_path, _Moves(*args))
     assert (res["status"], "+work" in res["diff"]) == (status, True) and said in res["error"]
 
 
 def test_a_cascade_whose_changes_cannot_be_read(repo: Path, tmp_path: Path) -> None:
-    res = _cascade(repo, tmp_path, ("init", "-q", "lib"))
+    res = run_cascade(repo, tmp_path, _Moves("init", "-q", "lib"))
     assert res["status"] == "failed" and res["worktree"]["kept"]
     assert res["chain_end"]["cut"]["kind"] == "workspace"
     assert (Path(res["worktree"]["path"]) / "src/a.py").read_text() == "work\n"
 
 
-def _cascade(repo: Path, tmp_path: Path, args: tuple[str, ...]) -> dict[str, Any]:
+def run_cascade(repo: Path, tmp_path: Path, worker: Any) -> dict[str, Any]:
     with FakeModel([]) as fake:
         cfg = agent_config()
         cfg["gate_urls"] = [fake.url]
@@ -434,7 +429,7 @@ def _cascade(repo: Path, tmp_path: Path, args: tuple[str, ...]) -> dict[str, Any
         cascade = Cascade(
             repo,
             CascadeConfig(checks_baseline=False, review_enabled=False),
-            worker=_Moves(*args),
+            worker=worker,
             settings=s,
             local_only=True,
             trace_dir=tmp_path / "trace",
@@ -457,22 +452,19 @@ def evil(repo: Path) -> Path:
     return repo
 
 
-@pytest.mark.parametrize("returns_diff", [False, True])
-@pytest.mark.parametrize(
-    "cmd",
-    [
-        "git checkout evil -- .llm-gate",
-        "git restore -s evil -- .llm-gate",
-        "git checkout evil -- contracts",
-        "git restore -s evil -- contracts",
-        "git checkout evil -- contracts/c.txt",
-    ],
-)
-def test_files_from_a_commit_are_looked_at(evil: Path, cmd: str, returns_diff: bool) -> None:
-    pol = policy(evil, returns_diff=returns_diff)
-    pol.forbid("write", "contracts/**")
+def test_files_from_a_commit_are_looked_at(evil: Path) -> None:
     assert not (evil / "contracts").exists()
-    assert pol.check_bash(cmd).verdict == "deny"
+    for returns_diff in (False, True):
+        for cmd in (
+            "git checkout evil -- .llm-gate",
+            "git restore -s evil -- .llm-gate",
+            "git checkout evil -- contracts",
+            "git restore -s evil -- contracts",
+            "git checkout evil -- contracts/c.txt",
+        ):
+            pol = policy(evil, returns_diff=returns_diff)
+            pol.forbid("write", "contracts/**")
+            assert pol.check_bash(cmd).verdict == "deny", (returns_diff, cmd)
 
 
 def test_files_from_the_index_are_looked_at(evil: Path) -> None:
@@ -655,9 +647,10 @@ def test_a_tag_does_not_show_a_file(repo: Path) -> None:
         assert not stays_inside("bash", {"command": cmd}, pol), cmd
 
 
-@pytest.mark.parametrize(
-    ("name", "verdict"),
-    [
+def test_configuration_is_read_by_a_list(repo: Path) -> None:
+    shipped = policy(repo)
+    own = Policy(repo, base=RuleSet.of({"allow": {"bash": ["git config get"]}}))
+    for name, verdict in (
         ("user.name", "allow"),
         ("core.autocrlf", "allow"),
         ("init.defaultBranch", "allow"),
@@ -672,12 +665,9 @@ def test_a_tag_does_not_show_a_file(repo: Path) -> None:
         ("user.name --list", "ask"),
         ("--get-regexp .", "ask"),
         ("-l", "ask"),
-    ],
-)
-def test_configuration_is_read_by_a_list(repo: Path, name: str, verdict: str) -> None:
-    assert policy(repo).check_bash(f"git config --get {name}").verdict == verdict
-    pol = Policy(repo, base=RuleSet.of({"allow": {"bash": ["git config get"]}}))
-    assert pol.check_bash(f"git config get {name}").verdict == verdict
+    ):
+        assert shipped.check_bash(f"git config --get {name}").verdict == verdict, name
+        assert own.check_bash(f"git config get {name}").verdict == verdict, name
 
 
 # -- M3: secret files in the result --------------------------------------------------------
@@ -751,23 +741,20 @@ def test_more_ignore_rules_are_free(repo: Path) -> None:
 # -- M4 ------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "cmd",
-    [
-        "git switch pub && git commit --amend --no-edit",
-        "git switch pub && git rebase --onto main HEAD~1",
-        "git reset --soft pub && git commit --amend -m x",
-        "git commit --amend -m x & git switch pub",
-    ],
-)
-def test_a_published_commit_that_the_line_goes_to(repo: Path, tmp_path: Path, cmd: str) -> None:
+def test_a_published_commit_that_the_line_goes_to(repo: Path, tmp_path: Path) -> None:
     git(tmp_path, "init", "-q", "--bare", "remote.git")
     git(repo, "remote", "add", "origin", str(tmp_path / "remote.git"))
     git(repo, "branch", "pub", "topic")
     git(repo, "push", "-q", "origin", "pub")
     pol = policy(repo)
     assert pol.check_bash("git commit --amend --no-edit").allowed
-    assert pol.check_bash(cmd).verdict == "ask"
+    for cmd in (
+        "git switch pub && git commit --amend --no-edit",
+        "git switch pub && git rebase --onto main HEAD~1",
+        "git reset --soft pub && git commit --amend -m x",
+        "git commit --amend -m x & git switch pub",
+    ):
+        assert pol.check_bash(cmd).verdict == "ask", cmd
 
 
 # -- L1 to L7 ------------------------------------------------------------------------------
@@ -844,9 +831,11 @@ def test_a_link_that_comes_after_the_check(repo: Path, tmp_path: Path) -> None:
     assert (outside / "x").read_text() == "OUTSIDE\n"
 
 
-@pytest.mark.parametrize(
-    "cmd",
-    [
+def test_no_rule_lets_a_fetch_write_the_owners_branches(repo: Path) -> None:
+    pol = policy(repo, returns_diff=True)
+    pol.grant("bash", "git fetch")
+    pol.grant("bash", "git push")
+    for cmd in (
         "git fetch . HEAD:refs/heads/x",
         "git fetch . +main:x",
         "git fetch --depth 1 . main:x",
@@ -854,14 +843,9 @@ def test_a_link_that_comes_after_the_check(repo: Path, tmp_path: Path) -> None:
         "git fetch --tags",
         "git push . HEAD:x",
         "git push ../proj HEAD:x",
-    ],
-)
-def test_no_rule_lets_a_fetch_write_the_owners_branches(repo: Path, cmd: str) -> None:
-    pol = policy(repo, returns_diff=True)
-    pol.grant("bash", "git fetch")
-    pol.grant("bash", "git push")
-    d = pol.check_bash(cmd)
-    assert d.verdict == "deny" and RETURNS_DIFF in d.reason
+    ):
+        d = pol.check_bash(cmd)
+        assert d.verdict == "deny" and RETURNS_DIFF in d.reason, cmd
     assert pol.check_bash("git fetch origin").allowed
     assert pol.check_bash("git fetch https://example.invalid/x main").allowed
 
@@ -966,18 +950,18 @@ OTHERS = [
 ]
 
 
-@pytest.mark.parametrize("cmd", OTHERS)
-def test_a_worker_does_not_see_other_attempts(tried: Path, cmd: str) -> None:
+def test_a_worker_does_not_see_other_attempts(tried: Path) -> None:
     pol = Policy(tried, base=RuleSet.of(RULES), returns_diff=True, own_history=True)
     pol.grant("bash", "*")
-    d = pol.check_bash(cmd)
-    assert d.verdict == "deny" and OWN_HISTORY in d.reason, d
+    for cmd in OTHERS:
+        d = pol.check_bash(cmd)
+        assert d.verdict == "deny" and OWN_HISTORY in d.reason, (cmd, d)
 
 
-@pytest.mark.parametrize("cmd", ["git log --all", "git show add/shop", "git stash list"])
-def test_whoever_owns_the_session_sees_all(tried: Path, cmd: str) -> None:
-    assert policy(tried).check_bash(cmd).allowed
-    assert policy(tried, returns_diff=True).check_bash(cmd).allowed
+def test_whoever_owns_the_session_sees_all(tried: Path) -> None:
+    for cmd in ("git log --all", "git show add/shop", "git stash list"):
+        assert policy(tried).check_bash(cmd).allowed, cmd
+        assert policy(tried, returns_diff=True).check_bash(cmd).allowed, cmd
 
 
 def test_a_worker_sees_its_own_history(tried: Path) -> None:

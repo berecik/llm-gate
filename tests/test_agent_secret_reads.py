@@ -44,9 +44,8 @@ def policy(root: Path, **kw: Path) -> Policy:
     return Policy(root, base=RuleSet.of(agent_config()["permissions"]), links=kw)
 
 
-@pytest.mark.parametrize(
-    "cmd",
-    [
+def test_it_would_print_a_secret_file(root: Path) -> None:
+    for cmd in (
         "git show HEAD:.env",
         "git show HEAD~2:conf/old.pem",  # not there now
         "git show :.env",
@@ -94,16 +93,13 @@ def policy(root: Path, **kw: Path) -> Policy:
         "rg -g '*' -g '!*.key' x",
         "rg -g '!*.key' -g '*.key' x",
         "RIPGREP_CONFIG_PATH=rc rg x clean",
-    ],
-)
-def test_it_would_print_a_secret_file(root: Path, cmd: str) -> None:
-    d = policy(root).check_bash(cmd)
-    assert d.verdict == "ask", cmd
+    ):
+        d = policy(root).check_bash(cmd)
+        assert d.verdict == "ask", cmd
 
 
-@pytest.mark.parametrize(
-    "cmd",
-    [
+def test_it_would_not(root: Path) -> None:
+    for cmd in (
         "git show HEAD:src/a.py",
         "git show HEAD -- src",
         "git diff main..topic -- src",
@@ -127,11 +123,9 @@ def test_it_would_print_a_secret_file(root: Path, cmd: str) -> None:
         "grep -r x lib",
         "find . -name '*.py'",
         "jq '{a,b}' clean/x.txt",
-    ],
-)
-def test_it_would_not(root: Path, cmd: str) -> None:
-    d = policy(root).check_bash(cmd)
-    assert d.verdict == "allow", (cmd, d.reason)
+    ):
+        d = policy(root).check_bash(cmd)
+        assert d.verdict == "allow", (cmd, d.reason)
 
 
 @pytest.mark.parametrize("cmd", ["grep -rn x .", "rg --hidden x", "grep -Rn x . sub"])
@@ -253,52 +247,61 @@ ASKED = ["git stash show -p", "git stash show -U1", "git format-patch --stdout H
 GREPS = ["git grep x", "git grep -n -e x", "git grep -l x", "git grep -c x HEAD", "git grep -- x"]
 
 
-@pytest.mark.parametrize("cmd", [*PATCHES, *ASKED, *GREPS])
-def test_git_prints_what_is_in_scope(root: Path, cmd: str) -> None:
+def test_git_prints_what_is_in_scope(root: Path) -> None:
     pol = policy(root)
     for rule in ("git stash show", "git format-patch"):  # not on the shipped list
         pol.grant("bash", rule)
-    d = pol.check_bash(cmd)
-    assert d.verdict == "ask" and ".env" in d.reason and "secret-looking" in d.reason, cmd
-    assert [a for _, a in d.needs] == [""]
-    assert "secret file" in d.needs[0][0]
+    for cmd in (*PATCHES, *ASKED, *GREPS):
+        d = pol.check_bash(cmd)
+        assert d.verdict == "ask" and ".env" in d.reason and "secret-looking" in d.reason, cmd
+        assert [a for _, a in d.needs] == [""], cmd
+        assert "secret file" in d.needs[0][0], cmd
     for name in (".env", "conf/server.key"):
         (root / name).unlink()
-    assert pol.check_bash(cmd).allowed, (cmd, pol.check_bash(cmd).reason)
+    for cmd in (*PATCHES, *ASKED, *GREPS):
+        assert pol.check_bash(cmd).allowed, (cmd, pol.check_bash(cmd).reason)
 
 
-@pytest.mark.parametrize(
-    "option",
-    [
-        *("--stat", "--name-only", "--name-status", "--shortstat", "--numstat", "--no-patch"),
-        *("-s", "--quiet", "--raw", "--summary", "--stat=100"),
-    ],
-)
-def test_git_without_the_content(root: Path, option: str) -> None:
+def test_git_without_the_content(root: Path) -> None:
     pol = policy(root)
     pol.grant("bash", "git stash show")
-    for cmd in ("diff", "diff --cached", "diff main..topic", "log", "show HEAD", "stash show"):
-        d = pol.check_bash(f"git {cmd} {option}")
-        assert d.allowed, (cmd, d.reason)
+    for option in (
+        *("--stat", "--name-only", "--name-status", "--shortstat", "--numstat", "--no-patch"),
+        *("-s", "--quiet", "--raw", "--summary", "--stat=100"),
+    ):
+        for cmd in ("diff", "diff --cached", "diff main..topic", "log", "show HEAD", "stash show"):
+            d = pol.check_bash(f"git {cmd} {option}")
+            assert d.allowed, (cmd, option, d.reason)
 
 
-@pytest.mark.parametrize("cmd", ["git diff", "git log -p", "git show HEAD", "git grep x"])
-def test_git_pathspecs(root: Path, cmd: str) -> None:
-    pol = policy(root)
-    clean = ["src", "src sub", "'*.py'", "src/a.py", "':/src'", "':(top)src'", "gone.py", "'s*'"]
+def test_git_pathspecs(root: Path) -> None:
+    clean = [
+        "src",
+        "src sub",
+        "'*.py'",
+        "src/a.py",
+        "':/src'",
+        "':(top)src'",
+        "gone.py",
+        "'s*'",
+    ]
     clean += [". ':!conf' ':!.e*'", "':(exclude)conf' ':^.e*'"]
-    for paths in clean:
-        d = pol.check_bash(f"{cmd} -- {paths}")
-        assert d.allowed, (paths, d.reason)
-    assert pol.check_bash(f"{cmd} src").allowed
     covers = [".", "conf", "src conf", "'c*'", "'con?/*'", "'[c]onf'", "':(icase)CONF'", "$X"]
     covers += ["':!conf'", "'*.pem'", "':(exclude,glob)*.key' ':!.e*'", "{src,conf}", "../proj"]
-    for paths in covers:
-        assert pol.check_bash(f"{cmd} -- {paths}").verdict == "ask", paths
-    # A word that is not surely a path does not make the scope smaller.
-    assert pol.check_bash(f"{cmd} main").verdict == "ask"
-    assert pol.check_bash(f"{cmd} $X src").verdict == "ask"
-    assert pol.check_bash(f"{cmd.replace('git', 'git --glob-pathspecs')} -- src").verdict == "ask"
+    pol = policy(root)
+    for cmd in ("git diff", "git log -p", "git show HEAD", "git grep x"):
+        for paths in clean:
+            d = pol.check_bash(f"{cmd} -- {paths}")
+            assert d.allowed, (cmd, paths, d.reason)
+        assert pol.check_bash(f"{cmd} src").allowed, cmd
+        for paths in covers:
+            assert pol.check_bash(f"{cmd} -- {paths}").verdict == "ask", (cmd, paths)
+        # A word that is not surely a path does not make the scope smaller.
+        assert pol.check_bash(f"{cmd} main").verdict == "ask", cmd
+        assert pol.check_bash(f"{cmd} $X src").verdict == "ask", cmd
+        assert (
+            pol.check_bash(f"{cmd.replace('git', 'git --glob-pathspecs')} -- src").verdict == "ask"
+        ), cmd
 
 
 def test_git_scope_is_the_repository_or_the_folder(root: Path) -> None:
@@ -369,9 +372,8 @@ def test_read_rules_and_the_bound_hold_for_git(root: Path, monkeypatch: pytest.M
 # -- a path in a variable of the same line -----------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "cmd",
-    [
+def test_a_path_in_a_variable(root: Path) -> None:
+    for cmd in (
         "F=.env; cat $F",
         'F=.env && cat "$F"',
         "F='.env'\ncat ${F}",
@@ -396,24 +398,21 @@ def test_read_rules_and_the_bound_hold_for_git(root: Path, monkeypatch: pytest.M
         "F=/etc/hostname; cat $F",
         "A=xx; " + "A=$A$A; " * 40 + "cat $A",  # and it takes no time
         "; ".join(f"F=f{i}" for i in range(70)) + "; cat $F",
-    ],
-)
-def test_a_path_in_a_variable(root: Path, cmd: str) -> None:
-    assert policy(root).check_bash(cmd).verdict == "ask", cmd
+    ):
+        assert policy(root).check_bash(cmd).verdict == "ask", cmd
 
 
-@pytest.mark.parametrize("how", ["export", "declare -x", "readonly"])
-def test_a_variable_set_by_a_command(root: Path, how: str) -> None:
-    pol = policy(root)
-    pol.grant("bash", how)
-    d = pol.check_bash(f"{how} F=.env; cat $F")
-    assert d.verdict == "ask" and "secret" in d.reason
-    assert pol.check_bash(f"{how} F=src/a.py; cat $F").allowed
+def test_a_variable_set_by_a_command(root: Path) -> None:
+    for how in ("export", "declare -x", "readonly"):
+        pol = policy(root)
+        pol.grant("bash", how)
+        d = pol.check_bash(f"{how} F=.env; cat $F")
+        assert d.verdict == "ask" and "secret" in d.reason, how
+        assert pol.check_bash(f"{how} F=src/a.py; cat $F").allowed, how
 
 
-@pytest.mark.parametrize(
-    "cmd",
-    [
+def test_other_variables_stay_as_they_were(root: Path) -> None:
+    for cmd in (
         "F=src/a.py; cat $F",
         'F=src/a.py && cat "$F" ${F}',
         "P='two words'; grep -n \"$P\" src/a.py",
@@ -422,11 +421,9 @@ def test_a_variable_set_by_a_command(root: Path, how: str) -> None:
         "cat $F; F=.env",
         "cat src/$NAME",
         "sh -c 'cat $1' _ src/a.py",
-    ],
-)
-def test_other_variables_stay_as_they_were(root: Path, cmd: str) -> None:
-    d = policy(root).check_bash(cmd)
-    assert d.allowed, (cmd, d.reason)
+    ):
+        d = policy(root).check_bash(cmd)
+        assert d.allowed, (cmd, d.reason)
 
 
 def test_a_known_value_allows_nothing(root: Path) -> None:
@@ -562,9 +559,8 @@ def test_only_tracked_files_count(repo: Path) -> None:
     assert pol.check_bash("git diff").verdict == "ask"
 
 
-@pytest.mark.parametrize(
-    "cmd",
-    [
+def test_when_the_index_does_not_tell(repo: Path) -> None:
+    for cmd in (
         "git grep --untracked x",
         "git grep --untr x",
         "git grep --no-index x",
@@ -589,14 +585,12 @@ def test_only_tracked_files_count(repo: Path) -> None:
         "sh -c 'git add -f .'; git diff --cached",
         "C=add; git $C -f . ; git diff --cached",
         "git diff --cached & git add -f .",
-    ],
-)
-def test_when_the_index_does_not_tell(repo: Path, cmd: str) -> None:
-    pol = policy(repo)
-    pol.grant("bash", "git")
-    pol.grant("bash", "export")
-    d = pol.check_bash(cmd)
-    assert d.verdict == "ask" and "server.key" in d.reason, d.reason
+    ):
+        pol = policy(repo)
+        pol.grant("bash", "git")
+        pol.grant("bash", "export")
+        d = pol.check_bash(cmd)
+        assert d.verdict == "ask" and "server.key" in d.reason, (cmd, d.reason)
 
 
 def test_a_bare_git_asks_whatever_is_granted(repo: Path) -> None:
@@ -624,18 +618,15 @@ def vendored(tmp_path: Path) -> Path:
     return r
 
 
-@pytest.mark.parametrize(
-    "cmd",
-    [
+def test_a_source_file_called_secrets_is_a_secret_file(vendored: Path) -> None:
+    for cmd in (
         *("grep -rn a .", "rg a", "cd vendor && grep -r a ."),
         *("cat vendor/secrets.rs", "grep -n a vendor/secrets.rs"),
-    ],
-)
-def test_a_source_file_called_secrets_is_a_secret_file(vendored: Path, cmd: str) -> None:
-    d = policy(vendored).check_bash(cmd)
-    assert d.verdict == "ask"
-    if cmd.startswith(("grep -r", "rg", "cd")):
-        assert "skips secret-looking files by name" in d.reason
+    ):
+        d = policy(vendored).check_bash(cmd)
+        assert d.verdict == "ask", cmd
+        if cmd.startswith(("grep -r", "rg", "cd")):
+            assert "skips secret-looking files by name" in d.reason, cmd
 
 
 def test_the_grep_tool_prints_nothing_of_it(vendored: Path) -> None:
