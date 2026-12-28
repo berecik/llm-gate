@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 import test_judge_kit as jk
-from agent_fake import FakeModel, text, tools
+from agent_fake import FakeModel, Reply, text, tools
 from test_add_module import add, make_project
 from test_cascade import _env  # noqa: F401 — autouse fixture
 from test_judge_kit import judge_only  # noqa: F401 — a fixture
@@ -451,6 +451,14 @@ def test_types_and_scripts_in_a_whole_run(tmp_path: Path) -> None:
     assert "hello" in git(root, "show", f"add/page:{app}")
 
 
+def typed_page(step: SetupStep, at: Path, cfg: Any, deadline: float) -> sr.SetupResult:
+    folder = page(at)
+    (folder / "package-lock.json").write_text("{}")
+    tool(folder, "vitest", VITEST)
+    tool(folder, "tsc", TSC)
+    return sr.SetupResult(step.command, step.cwd, "ok", 0)
+
+
 @pytest.mark.usefixtures("judge_only")
 def test_only_wrong_types_have_one_more_round(tmp_path: Path) -> None:
     name = {fid: f"acceptance/page/accept_{fid}.ts" for fid in ("f1", "f2", "f3", "f4")}
@@ -492,18 +500,11 @@ def test_only_wrong_types_have_one_more_round(tmp_path: Path) -> None:
             return next(turns, text("Done."))
         return script(body, idx)
 
-    def setup(step: SetupStep, at: Path, cfg: Any, deadline: float) -> sr.SetupResult:
-        folder = page(at)
-        (folder / "package-lock.json").write_text("{}")
-        tool(folder, "vitest", VITEST)
-        tool(folder, "tsc", TSC)
-        return sr.SetupResult(step.command, step.cwd, "ok", 0)
-
     root = make_project(tmp_path / "p")
     rows = [{"id": fid, "text": "greets", "acceptance": ["it says hello"]} for fid in name]
     spec = {**SPEC, "features": rows}
     with FakeModel(answer) as fake:
-        _, r = add(fake, root, tmp_path, "--allow-setup", spec=spec, setup_runner=setup)
+        _, r = add(fake, root, tmp_path, "--allow-setup", spec=spec, setup_runner=typed_page)
         asked = {fid: [t for t in jk.tasks(fake) if jk.task(n) in t] for fid, n in name.items()}
     tree = Path(r["branch"]["worktree"])
     assert len(asked["f1"]) == 3 and "TS2322" in asked["f1"][2], r
@@ -520,6 +521,34 @@ def test_only_wrong_types_have_one_more_round(tmp_path: Path) -> None:
     assert types in asked["f4"][0]
     assert any("the types were read" in s for s in seen), seen
     assert sum("not permitted" in s for s in seen) == 2, seen
+
+
+@pytest.mark.usefixtures("judge_only")
+def test_an_empty_reply_in_the_round_for_types_costs_one_test_at_most(tmp_path: Path) -> None:
+    name = {fid: f"acceptance/page/accept_{fid}.ts" for fid in ("f1", "f2", "f3")}
+    good = {fid: GOOD.replace("f1", fid) for fid in name}
+
+    def drafts(fid: str, *last: Reply) -> Any:
+        bad = good[fid].replace("expect(1)", "const x = { password: [] }; expect(1)")
+        two = (files(**{name[fid]: bad + f"// {n}\n"}) for n in range(2))
+        return jk.task(name[fid]), jk.in_turn(*two, *last)
+
+    script = rules(
+        jk.SILENT,
+        drafts("f1", Reply(), files(**{name["f1"]: good["f1"]})),
+        drafts("f2", Reply(), Reply()),
+        (jk.task(name["f3"]), files(**{name["f3"]: good["f3"]})),
+    )
+    root = make_project(tmp_path / "p")
+    rows = [{"id": fid, "text": "greets", "acceptance": ["it says hello"]} for fid in name]
+    spec = {**SPEC, "features": rows}
+    with FakeModel(script) as fake:
+        _, r = add(fake, root, tmp_path, "--allow-setup", spec=spec, setup_runner=typed_page)
+    tree = Path(r["branch"]["worktree"])
+    assert {fid for fid, n in name.items() if (tree / n).exists()} == {"f1", "f3"}, r["error"]
+    (dropped,) = [n for n in r["notices"] if n.startswith("dropped")]
+    assert "answered nothing, twice" in dropped and "does not fit the types" in dropped
+    assert "could not be written" not in r["error"]
 
 
 def test_what_is_read_of_a_package_json_stays_in_the_project(tmp_path: Path) -> None:

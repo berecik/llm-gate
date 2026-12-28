@@ -215,6 +215,51 @@ def test_a_contract_with_holes_stops_nothing(tmp_path: Path, data: Any) -> None:
     json.dumps(request_groups(operations(tmp_path, spec, spec.services[1], [])[0]))
 
 
+@pytest.mark.parametrize("value", ["2026-01-31", "2026-01-31T10:20:30Z"])
+def test_an_unquoted_date_in_a_contract_is_sent_as_it_is_written(
+    tmp_path: Path, value: str
+) -> None:
+    contract(
+        tmp_path, {"paths": {"/a": {"post": takes(due={"type": "string"}, n={"type": "integer"})}}}
+    )
+    file = tmp_path / "contracts/api.yaml"
+    media = "application/json:\n"
+    text = file.read_text()
+    indent = " " * (text.split(media)[1].index("schema"))
+    file.write_text(text.replace(media, f"{media}{indent}example: {{due: {value}}}\n"))
+    spec = parse_spec(SPEC)
+    groups = request_groups(operations(tmp_path, spec, spec.services[1], [])[0])
+    sent = json.loads(json.dumps(groups))
+    assert sent[0]["rows"][0]["body"] == {"due": value}
+
+
+@pytest.mark.parametrize(
+    ("schema", "want"),
+    [
+        ({"type": ["string", "null"]}, {"string", "null"}),
+        ({}, set()),
+        ({"properties": "x"}, set()),
+        ({"$ref": "#/nowhere"}, set()),
+        ({"$ref": 5}, set()),
+        (True, set()),
+        (False, set()),
+        ({"type": {"a": 1}}, set()),
+        ({"type": 5}, set()),
+        ({"type": ["string", {"a": 1}, None]}, {"string", "null"}),
+        ({"type": "string", "enum": 5}, {"string"}),
+        ({"type": "string", "enum": "abc"}, {"string"}),
+        ({"type": "string", "enum": ["a", None]}, {"string", "null"}),
+        ({"anyOf": "x"}, set()),
+        ({"anyOf": [True, {"type": "integer"}]}, {"null", "integer"}),
+        ({"$ref": "#/loop"}, {"string", "null"}),
+    ],
+    ids=str,
+)
+def test_the_kinds_of_an_odd_schema(schema: Any, want: set[str]) -> None:
+    c = _Contract({"loop": {"anyOf": [{"type": "string"}, {"$ref": "#/loop"}]}})
+    assert c.kinds(c.schema(schema)) == want
+
+
 def test_the_requests_come_from_the_acceptance_lines() -> None:
     ops = from_lines(
         [

@@ -155,15 +155,17 @@ class _Contract:
         found = s.get("anyOf") or s.get("oneOf")
         return [self.schema(x) for x in found] if isinstance(found, list) else []
 
-    def kinds(self, s: Mapping[str, Any]) -> set[str]:
+    def kinds(self, s: Mapping[str, Any], depth: int = 0) -> set[str]:
         """The JSON types a value may have; none = the schema does not say."""
-        said = s.get("type")
-        out = {str(x) for x in said} if isinstance(said, list) else {said} if said else set()
-        for c in self.choices(s):
-            out |= self.kinds(c) or {"null"}  # one that says nothing takes anything
-        if s.get("nullable") is True or None in (s.get("enum") or [0]):
+        said, enum = s.get("type"), s.get("enum")
+        out = {x for x in (said if isinstance(said, list) else [said]) if isinstance(x, str) and x}
+        if isinstance(said, list) and None in said:  # `[string, null]` without quotes in YAML
             out.add("null")
-        return {str(x) for x in out}
+        for c in self.choices(s) if depth < _DEPTH else ():  # a choice can lead back to itself
+            out |= self.kinds(c, depth + 1) or {"null"}  # one that says nothing takes anything
+        if s.get("nullable") is True or isinstance(enum, list) and None in enum:
+            out.add("null")
+        return out
 
     def sample(self, x: Any, depth: int = 0) -> Any:
         """A value that fits the schema, as far as that can be told."""
@@ -313,10 +315,20 @@ def _bare(word: str) -> str:
     return word
 
 
+class _Loader(yaml.SafeLoader):
+    """A date without quotes stays the text that it is in JSON, where all of this is sent."""
+
+
+_Loader.yaml_implicit_resolvers = {
+    first: [(tag, rx) for tag, rx in rows if tag != "tag:yaml.org,2002:timestamp"]
+    for first, rows in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+
+
 def _read(root: Path, name: str | Path) -> dict[str, Any]:
     try:
         text = plainfile.read_text(root, name)
-        data = json.loads(text) if Path(name).suffix == ".json" else yaml.safe_load(text)
+        data = json.loads(text) if Path(name).suffix == ".json" else yaml.load(text, _Loader)
     except (OSError, ValueError, yaml.YAMLError, RecursionError):
         return {}
     return data if isinstance(data, dict) else {}

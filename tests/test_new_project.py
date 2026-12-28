@@ -1000,6 +1000,22 @@ def test_judge_gate_says_where_acceptance_tests_belong(tmp_path: Path) -> None:
     [
         ("===== 2 failed, 3 passed in 0.1s =====", (3, 2)),
         (" Test Files  1 passed (1)\n      Tests  4 passed (4)", (4, 0)),
+        # vitest 3, 4 and 5: the line of a file with a red test has a count too
+        (
+            (
+                " ✓ b.test.js (1 test) 1ms\n ❯ a.test.js (3 tests | 1 failed) 7ms\n   × bad 5ms\n"
+                " Test Files  1 failed | 1 passed (2)\n      Tests  1 failed | 3 passed (4)"
+            ),
+            (3, 1),
+        ),
+        (
+            (
+                " \x1b[31m❯\x1b[39m a.test.js \x1b[2m(\x1b[22m\x1b[2m3 tests\x1b[22m\x1b[2m | \x1b[22m"
+                "\x1b[31m1 failed\x1b[39m\x1b[2m | \x1b[22m\x1b[33m1 skipped\x1b[39m\x1b[2m)\x1b[22m 7ms\n"
+                " Test Files  1 failed (1)\n      Tests  1 failed | 1 passed | 1 skipped (3)"
+            ),
+            (1, 1),
+        ),
         ("Test Suites: 1 failed, 1 total\nTests:       1 failed, 2 passed, 3 total", (2, 1)),
         ("test result: ok. 5 passed; 0 failed; 0 ignored", (5, 0)),
         ("--- PASS: TestA (0.00s)\n    --- FAIL: TestB/x (0.00s)", (1, 1)),

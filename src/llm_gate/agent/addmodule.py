@@ -101,7 +101,7 @@ from llm_gate.agent.judgekit import (
     runner_names,
     slug,
 )
-from llm_gate.agent.kitjudge import KitJudge, TestPart, closed_paths
+from llm_gate.agent.kitjudge import KitJudge, NoReply, TestPart, closed_paths
 from llm_gate.agent.ladder import Rules as Protected
 from llm_gate.agent.ladder import Task
 from llm_gate.agent.livestart import Start, find_start
@@ -1803,15 +1803,11 @@ class AddGenerator(KitJudge):
             return False
         self.say(f"      judge: {part.name} … once more, only its types are wrong")
         self.need_judge_time(left)
-        res = self.cascade(
-            self.test_job(part, problem),
-            stage,
-            judged=False,
-            task=part.name,
-            deny=self.only(part.file),
-            limit_s=self.cfg.judge_feature_s,
-        )
-        self.take_test(res, part, stage)
+        try:
+            self.ask_writer(self.test_job(part, problem), part, stage)
+        except NoReply as exc:
+            self.last_said = f"{exc}\n{problem}"
+            return False
         self.last_said = self.test_problem(part)
         if self.last_said:
             return False

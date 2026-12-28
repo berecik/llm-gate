@@ -276,6 +276,8 @@ _COUNT = re.compile(r"(\d+) (passed|failed)\b")
 # versions); to Unicode, and so to \w, that sign is a letter.
 _TAP = re.compile(r"^[\Wℹ]*(pass|fail) (\d+)$")
 _FILES = re.compile(r"^\W*(Test Files|Test Suites|Snapshots)\b")
+# vitest, for a file with a red test: "❯ a.test.ts (3 tests | 1 failed) 7ms". Its summary has them.
+_IN_FILE = re.compile(r"\(\d+ tests?(?: \| \d+ [^()|]+)+\)")
 _UNITTEST = re.compile(r"^Ran (\d+) tests? in", re.MULTILINE)
 _UNITTEST_BAD = re.compile(r"\b(?:failures|errors)=(\d+)")
 
@@ -289,7 +291,7 @@ def count_tests(output: str) -> tuple[int, int]:
     for line in text.splitlines():
         if _FILES.search(line):
             continue
-        for n, word in _COUNT.findall(line):
+        for n, word in _COUNT.findall(_IN_FILE.sub("", line)):
             passed += int(n) if word == "passed" else 0
             failed += int(n) if word == "failed" else 0
         if m := _TAP.match(line):
