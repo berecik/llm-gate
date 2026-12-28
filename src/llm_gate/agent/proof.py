@@ -71,6 +71,11 @@ class Proof:
         return asdict(self)
 
 
+def is_test_file(name: str) -> bool:
+    """Does the file belong to the tests: with tests in it, a helper or data?"""
+    return any(x.is_test(name) for x in LANGUAGES)
+
+
 def _added(root: Path, before: str, after: str) -> dict[str, str]:
     """The plain files of the tests that ``after`` has and ``before`` has not, helpers and
     data too, for a new test may need them: name → its line for ``git update-index``."""
@@ -79,7 +84,7 @@ def _added(root: Path, before: str, after: str) -> dict[str, str]:
     out = {}
     for meta, name in zip(raw[::2], raw[1::2], strict=False):
         _, mode, _, sha, status = meta.split()
-        if status == "A" and mode.startswith("100") and any(x.is_test(name) for x in LANGUAGES):
+        if status == "A" and mode.startswith("100") and is_test_file(name):
             out[name] = f"{mode} {sha}\t{name}\0"
     return out
 
@@ -225,4 +230,4 @@ def prove(
     return proof
 
 
-__all__ = ["Proof", "Status", "prove"]
+__all__ = ["Proof", "Status", "is_test_file", "prove"]

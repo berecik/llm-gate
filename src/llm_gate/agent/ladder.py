@@ -90,6 +90,7 @@ from llm_gate.agent.headless import (
 )
 from llm_gate.agent.permissions import path_matches, refused_by_rule
 from llm_gate.agent.procgroup import all_stopped, run_group
+from llm_gate.agent.proof import Proof, is_test_file, prove
 from llm_gate.agent.settings import NoGateError, Settings
 from llm_gate.agent.setup_run import Links, links_wanted, unlinked_hint, worktree_links
 from llm_gate.agent.supervisor import (
@@ -128,6 +129,28 @@ _JOB_CONTEXT_CHARS = 2000
 _PLANNER_NOTE_CHARS = 4000
 #: Why a change was not taken that is green alone (:meth:`_Run.take`).
 _RED_TOGETHER = "the checks fail with both changes"
+#: What the worker of a task with ``reproduce`` is told at the start.
+_REPRODUCE = (
+    "This task mends a fault, so show the fault first: write a test, in a new test file, that "
+    "fails on the code as it is now, and only then mend the code. The test is run on the old code "
+    "too: there it must get as far as its assertion and fail, so it may use only what is there "
+    "now. If you find that nothing is wrong, change nothing and say so."
+)
+#: Why a change is not taken, by the status of its proof, and what a test has to do instead.
+_UNPROVED = {
+    "not_red": "your new test ({files}) passes on the code as it was, so it does not show the "
+    "fault. Write a test that fails before your change and passes after it",
+    "no_new_tests": "it adds no new file with a test, so nothing shows the fault. Write a test, in "
+    "a new test file, that fails before your change and passes after it",
+    "cannot_run": "your new test ({files}) cannot run on the code as it was: it stops at an "
+    "import, a fixture or a build that needs your change, so it does not show the fault. Write a "
+    "test that uses only what was there before, fails at its assertion there and passes after "
+    "your change",
+    "red_elsewhere": "with your new test files on the code as it was, something else fails (an "
+    "old test, a linter or a type checker) and not your new test ({files}), so it does not show "
+    "the fault. Write a test that itself fails before your change and passes after it",
+}
+_OR_NOTHING = "; or, if you are sure that nothing is wrong, change nothing and say so."
 #: Files that decide what the checks check.
 _JUDGE = re.compile(
     r"(^|/)(Makefile|pyproject\.toml|package\.json|Cargo\.toml|go\.mod|setup\.cfg|tox\.ini|"
@@ -148,6 +171,7 @@ class LadderConfig:
     outline_files: int = 300
     large_starts_deep: bool = True
     climb_no_change: bool = True
+    reproduce: bool = False
 
     @classmethod
     def from_config(cls, cfg: Mapping[str, Any] | None) -> LadderConfig:
@@ -168,6 +192,7 @@ class LadderConfig:
             outline_files=int(c.get("outline_files", d.outline_files)),
             large_starts_deep=bool(c.get("large_starts_deep", d.large_starts_deep)),
             climb_no_change=bool(c.get("climb_no_change", d.climb_no_change)),
+            reproduce=bool(c.get("reproduce", d.reproduce)),
         )
 
 
@@ -188,6 +213,8 @@ class Task:
     #: Only for tasks that llm-gate makes itself: what this one must turn green, beside the
     #: project's checks. From then on it holds for the tasks after it and for the whole change.
     checks: list[Check] = field(default_factory=list)
+    #: Take its change only with a new test that fails without it; None = ``ladder.reproduce``.
+    reproduce: bool | None = None
 
 
 def _texts(v: Any) -> list[str]:
@@ -216,6 +243,7 @@ def parse_tasks(raw: list[dict[str, Any]], max_tasks: int) -> list[Task]:
                 depends_on=_texts(r.get("depends_on")),
                 size=size if size in ("small", "medium", "large") else "medium",
                 risk=risk if risk in ("low", "medium", "high") else "low",
+                reproduce=r["reproduce"] if isinstance(r.get("reproduce"), bool) else None,
             )
         )
     ids = [t.id for t in tasks]
@@ -315,7 +343,7 @@ def _free(tid: str, taken: Collection[str]) -> str:
     return tid if tid not in taken else _free(f"{tid}-more", taken)
 
 
-_TASK_KEYS = ("id", "title", "instruction", "files", "depends_on", "size", "risk")
+_TASK_KEYS = ("id", "title", "instruction", "files", "depends_on", "size", "risk", "reproduce")
 
 
 def read_tasks(raw: Any, max_tasks: int) -> list[Task]:
@@ -334,6 +362,8 @@ def read_tasks(raw: Any, max_tasks: int) -> list[Task]:
         for k in ("id", "title", "instruction", "size", "risk"):
             if not isinstance(r.get(k, ""), str):
                 raise ValueError(f"task {i}: {k} must be a string")  # noqa: TRY004
+        if not isinstance(r.get("reproduce", False), bool):
+            raise ValueError(f"task {i}: reproduce must be true or false")  # noqa: TRY004
         for k in ("files", "depends_on"):
             v = r.get(k, [])
             if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
@@ -788,6 +818,10 @@ class Ladder:
                 wt.remove()
 
 
+#: Of a task, not shown in the result.
+_OWN_FIELDS = ("start_level", "checks", "reproduce")
+
+
 @dataclass
 class _Outcome:
     """What became of one task, over all its attempts."""
@@ -800,6 +834,8 @@ class _Outcome:
     files: list[dict[str, str]] = field(default_factory=list)
     tree: str = ""  # the integration state with this change (for the branch)
     refused: str = ""  # an earlier attempt's change was not taken: its no_change_class
+    proof: Proof | None = None  # of the last change that was looked at
+    unproved: bool = False  # it ended for want of a proof
 
     def as_dict(self) -> dict[str, Any]:
         last = self.results[-1] if self.results else {}
@@ -809,7 +845,7 @@ class _Outcome:
             if h.get("role") == "worker" and h.get("verdict") != "unavailable"
         ]
         return {
-            **{k: v for k, v in asdict(self.task).items() if k not in ("start_level", "checks")},
+            **{k: v for k, v in asdict(self.task).items() if k not in _OWN_FIELDS},
             "status": self.status,
             "error": self.error,
             "started_at_level": started[0] if started else "",
@@ -832,10 +868,13 @@ class _Outcome:
             "checks": baseline_report([CheckResult(**c) for c in last.get("checks", [])]),
             # a change that is part of the result is in the ladder's own diff
             "diff": self.diff if self.status in ("failed", "dropped") else "",
+            **({"proof": self.proof.to_dict()} if self.proof else {}),
         }
 
     def no_change_class(self, last: Mapping[str, Any]) -> str:
         """The last cascade's; when a change was there and was not taken, that counts."""
+        if self.unproved:
+            return "not_reproduced"
         said = str(last.get("no_change_class", ""))
         return self.refused if self.refused and said and said != "out_of_steps" else said
 
@@ -1318,6 +1357,8 @@ class _Run:
         if task is self.tasks[0] and not all_pass(self.before):  # it is the repair
             red = f"These checks fail before any work:\n\n{failure_report(self.before)}"
             note = f"{red}\n\n{note}" if note else red
+        if self.wants_proof(task):
+            note = f"{_REPRODUCE}\n\n{note}" if note else _REPRODUCE
         if grow := self.rules.append_only:
             keep = (
                 "To these files you may only add: new files and new lines. Do not delete one, and "
@@ -1412,7 +1453,8 @@ class _Run:
                 o.error = "the change touches .llm-gate/ (the project's checks and permissions)"
                 return o
             touched = self.broken_rules(o.files, o.diff)
-            problem = touched or self.take(o.diff, moved)
+            unproved = "" if touched else self.unproved(o)
+            problem = touched or unproved or self.take(o.diff, moved)
             if not problem:
                 o.status = res["status"]
                 return o
@@ -1422,12 +1464,16 @@ class _Run:
                 o.status = "dropped" if over and could and not touched else "failed"
                 lead = "" if touched else "the change does not fit the other tasks': "
                 o.error = f"{lead}{problem}"[:600]
+                if unproved:
+                    self.end_unproved(o)
                 return o
             repairs += 1
             o.refused = "tests_red" if problem.startswith(_RED_TOGETHER) else "other"
+            if unproved:
+                o.refused = "not_reproduced"
             note = (
                 "This task was done once already, but the change was not taken: "
-                if touched
+                if touched or unproved
                 else "This task was done once already, but other tasks changed the project in "
                 "the meantime and the change does not fit any more:\n"
             ) + (
@@ -1436,6 +1482,59 @@ class _Run:
             )
             a = self.attempt(task, note)
             moved = False
+
+    # -- the proof of a repair -----------------------------------------------------------
+    def wants_proof(self, task: Task) -> bool:
+        """A task with a check of its own is judged by that one."""
+        if task.reproduce is not None:
+            return task.reproduce
+        return self.cfg.reproduce and not task.checks
+
+    def unproved(self, o: _Outcome) -> str:
+        """Why the change of a task that mends a fault is not taken: no new test of it fails
+        on the code as it is without it. ``""`` = it is taken, also when that cannot be told."""
+        if not self.wants_proof(o.task) or not o.diff.strip():
+            return ""
+        if (trees := self.trees(o.diff)) is None:
+            return ""  # it does not apply: take() says so
+        checks = self.asked(o.task)
+        limit = min(self.meter.left(), sum(c.timeout_s for c in checks))
+        if checks and limit <= 0:
+            proof = Proof("error", error="no time was left for it")
+        else:
+            root = self.wt.path
+            proof = prove(root, *trees, checks, self.policy, links=self.link, timeout_s=limit)
+        o.proof = proof
+        self.trace.hop(
+            level="0",
+            role="proof",
+            verdict=proof.status,
+            seconds=proof.seconds,
+            detail=f"{o.task.id}: {', '.join(proof.tests or proof.new_tests)}"[:400],
+        )
+        if proof.status == "error":
+            why = " ".join(proof.error.split())[:400]
+            self.notices.append(
+                f"task {o.task.id}: whether a new test shows the fault could not be looked at, so "
+                f"its change was not held back for that: {why}"
+            )
+        if proof.status not in _UNPROVED:
+            return ""
+        files = ", ".join(proof.new_tests[:5])
+        return _UNPROVED[proof.status].format(files=files) + _OR_NOTHING
+
+    def end_unproved(self, o: _Outcome) -> None:
+        """The last change of a task was not proved. When only tests were written, and they
+        find nothing wrong, the complaint was not true: that is no failure."""
+        assert o.proof is not None
+        o.error = f"the change is not proved: {o.proof.status}"
+        if o.status == "dropped":  # there was no time for another try
+            return
+        o.unproved = True
+        only_tests = all(is_test_file(_plain(f["path"])) for f in o.files)
+        if only_tests and o.proof.status in ("not_red", "no_new_tests"):
+            o.status, o.diff, o.files = "no_change", "", []
+            o.error = "nothing was reproduced: only tests were written, and they show no fault"
 
     def broken_rules(self, files: list[dict[str, str]], diff: str) -> str:
         """The rules about files that a change breaks, however it was made;
@@ -1468,10 +1567,8 @@ class _Run:
             )
         return "; ".join(out)
 
-    def not_only_added(self, names: set[str], diff: str) -> list[str]:
-        """Which of ``names`` lose something through ``diff``: compared as
-        trees, before and after. A diff that does not apply is :meth:`take`'s
-        business."""
+    def trees(self, diff: str) -> tuple[str, str] | None:
+        """The integration state without and with ``diff``; ``None`` = it does not apply."""
         root = self.wt.path
         before = snapshot(root, exclude=self.wt.linked)
         with tempfile.TemporaryDirectory(prefix="llm-gate-index-") as td:
@@ -1481,8 +1578,17 @@ class _Run:
             args = ["apply", "--cached", "--whitespace=nowarn", "-"]
             r = run_git(root, args, env=env, stdin=whole.encode("utf-8"))
             if r.returncode != 0:
-                return []
-            after = git(root, "write-tree", env=env).stdout.strip()
+                return None
+            return before, git(root, "write-tree", env=env).stdout.strip()
+
+    def not_only_added(self, names: set[str], diff: str) -> list[str]:
+        """Which of ``names`` lose something through ``diff``: compared as
+        trees, before and after. A diff that does not apply is :meth:`take`'s
+        business."""
+        root = self.wt.path
+        if (trees := self.trees(diff)) is None:
+            return []
+        before, after = trees
 
         def blob(sha: str) -> bytes:
             r = run_git(root, ["cat-file", "blob", sha])
@@ -1636,6 +1742,7 @@ class _Run:
             title,
             instruction,
             start_level="1b" if self.ccfg.changes_to == "deep" else "1",
+            reproduce=False,  # it mends the change, no fault of the project
         )
         self.tasks = [*self.tasks, t]
         self.run_tasks([t])

@@ -174,6 +174,11 @@ def parser() -> ResultParser:
     n.add_argument("--branch", metavar="NAME", help="leave the result as this new git branch")
     n.add_argument("--branch-force", action="store_true", help="replace the branch if it exists")
     n.add_argument(
+        "--reproduce",
+        action="store_true",
+        help="take a change only with a new test that fails on the code as it was",
+    )
+    n.add_argument(
         "--deadline", metavar="HH:MM", help="start nothing after this local time (the next such)"
     )
     return p
@@ -208,11 +213,8 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         wrong = str(exc)
     only = [("--tasks", a.tasks), ("--branch", a.branch), ("--deadline", a.deadline)]
-    if not a.ladder and (
-        given := [
-            n for n, v in [*only, ("--branch-force", a.branch_force or None)] if v is not None
-        ]
-    ):
+    flags = [("--branch-force", a.branch_force or None), ("--reproduce", a.reproduce or None)]
+    if not a.ladder and (given := [n for n, v in [*only, *flags] if v is not None]):
         wrong = f"{', '.join(given)} needs --ladder"
     if (a.ladder or a.cascade) and (a.no_memory or a.remember) and not a.background:
         wrong = "--no-memory and --remember are not for --cascade and --ladder (memory.workers)"
@@ -257,6 +259,7 @@ def main(argv: list[str] | None = None) -> int:
             slot=a.slot,
             slot_wait=a.slot_wait,
             fix_baseline=a.fix_baseline,
+            reproduce=a.reproduce,
             link=tuple(a.link),
         )
     if a.cascade:
@@ -339,6 +342,7 @@ def _background(a: argparse.Namespace, task: str | None, wrong: str) -> int:
         "--branch": a.branch is not None,
         "--branch-force": a.branch_force,
         "--deadline": a.deadline is not None,
+        "--reproduce": a.reproduce,
     }
     if given := [k for k, v in other.items() if v]:
         wrong = f"--background does not take {', '.join(given)}"

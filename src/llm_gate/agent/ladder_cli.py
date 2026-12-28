@@ -75,6 +75,7 @@ def ladder_for(
     slot: str | None = None,
     slot_wait: float | None = None,
     fix_baseline: bool = False,
+    reproduce: bool = False,
     link: tuple[str, ...] = (),
 ) -> Ladder:
     """The ladder that these options of the command line ask for."""
@@ -85,10 +86,11 @@ def ladder_for(
     if deep_model is not None:
         cfg.deep_model = deep_model
     cfg = for_caller(cfg, purpose, max_usd)
+    rules = LadderConfig.from_config(s.raw.get("ladder"))
     held = slot_for(s, "llm-gate-ladder", name=slot, wait_s=slot_wait, purpose=cfg.purpose)
     return Ladder(
         cwd,
-        LadderConfig.from_config(s.raw.get("ladder")),
+        replace(rules, reproduce=rules.reproduce or reproduce),
         cfg,
         worker=LocalWorker(
             allow=allow,

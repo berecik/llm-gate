@@ -450,6 +450,8 @@ ladder:
   large_starts_deep: true     # a task of size "large" starts on the deep model (level 1b)
   climb_no_change: true       # a task that the fast model ends without a change, with green checks, is
                               # looked at once by the deep local model; never by Claude because of it
+  reproduce: false            # take a task's change only with a new test that fails on the code
+                              # as it was (also --reproduce, and `reproduce` of a task)
 
 # llm-gate new: a new project after a conversation (docs/NEW-PROJECT.md). The
 # models are those of `cascade`, the limits of a ladder those of `ladder`.

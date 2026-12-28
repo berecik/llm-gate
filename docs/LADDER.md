@@ -14,6 +14,7 @@ llm-gate code --ladder -p "…" --apply           # apply the diff when it is go
 llm-gate code --ladder -p "…" --local-only      # never call Claude; a local model plans
 llm-gate code --ladder -p "…" -m FAST --deep-model DEEP
 llm-gate code --ladder --tasks tasks.json --branch night/work --deadline 06:00   # §8 – §11
+llm-gate code --ladder --tasks faults.json --reproduce    # repairs: only with a test that shows the fault (§3)
 llm-gate code trace                             # the last ladder and its tasks
 ```
 
@@ -119,6 +120,39 @@ current state that collects the finished tasks.
    the reviewer asks for become **one** more task, and the result is checked
    and reviewed again. Steps 6 and 7 share the bound `ladder.max_replans`.
 
+**Repairs: reproduce first.** Green checks do not say that a change mended the fault: its new
+test may pass with the fault too. With `reproduce: true` in a task (§8), or for all tasks with
+`--reproduce` or `ladder.reproduce`, the new test files of a change are laid on the code as it was before the
+change is taken, and the project's checks run there. The word of a task counts before that of the run, both ways.
+The worker is told at the start to write a test, in a **new** test file, that fails on the old
+code. `proof` in the task's result says what came of it:
+
+| `proof.status` | | then |
+|---|---|---|
+| `proved` | a new test fails on the old code, or a check does that names no tests | the change is taken |
+| `not_red` | the new tests pass on the old code | done again |
+| `no_new_tests` | the change adds no file with tests; one more test in an old file does not count | done again |
+| `cannot_run` | a new test stops at an import, a fixture or a build that needs the change | done again |
+| `red_elsewhere` | something else fails there: an old test, a linter, a type checker | done again |
+| `error` | it cannot be told: a check ran too long or was refused, the checks were red before the change, no time was left | the change is taken, and `notices` says why |
+
+*Done again* is the retry of step 3, with the reason in the prompt; it shares the bound
+`ladder.max_repairs`. When the last try is not proved either, nothing of it is taken and `no_change_class` is
+`not_reproduced`. The task is `no_change` when only tests were written and they found nothing
+wrong (`not_red`, `no_new_tests`), as for a complaint that was not true, or when the worker then changed nothing.
+Else it is `failed` with `the change is not proved: <status>`.
+
+* Switch it on for a whole run only when each task mends a fault: a task that adds
+  a feature or changes the docs would fail. Not asked for a proof by `--reproduce` or the setting: the tasks that
+  the ladder adds itself (steps 6 and 7), and the work of `llm-gate new` and `add`.
+* The proof takes the time of the checks once more, at times twice, within the ladder's time (§9).
+* A right test can be `cannot_run`: when the fault itself is an import that fails. Such a
+  task ends `failed`; give it `reproduce: false`.
+* A fault that never ends (a loop) makes the check run too long: `error`.
+* Not seen as new tests: a `tests.py` (Django's default name), Dart tests, and Rust tests inside
+  a source file. A change with only these is `no_new_tests`.
+* A test that fails for a function that the old code does not have (not at its import) counts as `proved`.
+
 Tasks are not reviewed one by one: a risky line would be paid for twice.
 
 **Review triggers** are the cascade's ([CASCADE.md](CASCADE.md) §2), applied to
@@ -187,6 +221,7 @@ sent whole: that reviewer cannot open files, so the result is `unreviewed`.
 | `outline_files` | 300 | file names shown to the planner |
 | `large_starts_deep` | true | `size: large` starts at level 1b |
 | `climb_no_change` | true | a task that level 1 ends without a change, while the checks pass, is looked at once at level 1b (§3); `false` = level 1's word is enough |
+| `reproduce` | false | a task's change is taken only with a new test that fails on the code as it was (§3); `--reproduce` for one run, `reproduce` for one task |
 
 Models, privacy, the API backup and the review thresholds are the `cascade:`
 keys ([CASCADE.md](CASCADE.md) §5). `cascade.changes_to` also decides where an
@@ -214,7 +249,9 @@ shows the ladder, then its cascades (`--json`: the ladder's records only).
   `final_from` (the worker's last reply and the round it is from,
   [CASCADE.md](CASCADE.md) §7), `wrong_tests` (the `WRONG TEST` lines of all its rounds), `checks` (as they last ran in the task's own worktree,
   in the shape of `baseline`; the ladder's `checks` do not see a failed task's
-  change), and for a failed or dropped task its `diff`;
+  change), for a failed or dropped task its `diff`, and `proof` (§3: `status`, `new_tests` (files), `tests`
+  (`file::name`, those that failed on the old code), `red_before`, `error`, `seconds`; of the last change that was looked at, so not
+  there without `reproduce` or without a change);
 * `levels` (the ladder's own hops), `by_level`, `cost` and `cost_by_route`
   ([CASCADE.md](CASCADE.md) §7), all with every task's; `purpose`;
 * `chain_end`, `privacy`, `checks`, `checks_before`, `checks_source`,
@@ -228,7 +265,7 @@ shows the ladder, then its cascades (`--json`: the ladder's records only).
   read it after the first night to choose your `--allow` options.
 
 `no_change_class` is `""` when the task left a change or no worker answered, else one of these. A `failed` task has one too
-when nothing was changed. All levels and rounds of the task count, not only the last. More values may come.
+when nothing was changed or its change was not proved. All levels and rounds of the task count, not only the last. More values may come.
 `no_change_reason` stays `said_done` when the second look (§3) was cut: level 1 did say it.
 
 | `no_change_class` | |
@@ -236,6 +273,7 @@ when nothing was changed. All levels and rounds of the task count, not only the 
 | `no_edit` | the worker ended by itself and no edit was seen: it says that nothing has to change, **or it did not find where**. These two cannot be told apart without judging its words, which are in `final` |
 | `reverted` | files were changed and all of it was taken back. An edit that a shell command made and undid within one round is not seen (`no_edit`) |
 | `tests_red` | the checks failed with the change, and it was taken back, or the ladder did not take it beside the other tasks' and the next try changed nothing |
+| `not_reproduced` | with `reproduce` (§3): no new test failed on the code as it was, so the change was not taken; or the next try then changed nothing |
 | `out_of_steps` | the last worker was cut before it changed anything: steps, time, context, no progress, or a model server that broke off; `worker_end` says which |
 | `other` | none of these: Claude approved without an edit, or a change was not taken for another reason (a protected file, a conflict) and the next try changed nothing |
 
@@ -285,6 +323,7 @@ of tasks in the planner's shape (§2):
 | `depends_on` | default `[]` | ids of tasks that must be done first |
 | `size` | `small`, `medium` (default), `large` | `large` starts at level 1b |
 | `risk` | `low` (default), `medium`, `high` | `high` makes the review certain |
+| `reproduce` | `true`, `false`; default: `ladder.reproduce` or `--reproduce` | `true`: the change is taken only with a new test that fails on the code as it was (§3) |
 
 No other names are accepted. An empty list, more than `ladder.max_tasks` tasks,
 an unknown field or value, a cycle or an unknown dependency is a usage error

@@ -155,6 +155,7 @@ NO_CHANGE_CLASS = {
     "no_edit": "the worker ended without an edit: nothing to change, or it did not find where",
     "reverted": "it was changed and all of it was taken back",
     "tests_red": "the checks failed with the change, and it was taken back or not taken",
+    "not_reproduced": "no new test fails on the code as it was, so the change was not taken",
     "out_of_steps": "the worker was cut (steps, time, context, no progress) without a change",
     "other": "something else; see the error and the trail",
 }
