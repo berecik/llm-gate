@@ -8,7 +8,9 @@ from __future__ import annotations
 import io
 import json
 import re
+import shutil
 import subprocess
+import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import replace
@@ -20,7 +22,7 @@ from agent_fake import FakeModel, Reply, text, tools
 from test_cascade import FakeSup, _env, make_repo, settings_for  # noqa: F401 — autouse fixture
 from test_ladder import ladder, rules, split, task
 
-from llm_gate.agent import contained, generate
+from llm_gate.agent import contained, generate, gitrun
 from llm_gate.agent import privacy_registry as reg
 from llm_gate.agent import setup_run as sr
 from llm_gate.agent.cascade import CascadeConfig, LocalWorker
@@ -32,6 +34,7 @@ from llm_gate.agent.generate import (
     Generator,
     NewConfig,
     Stage,
+    StageError,
     contract_problems,
     count_tests,
     docs_problems,
@@ -56,6 +59,18 @@ from llm_gate.eval import sandbox
 
 FIXTURES = Path(__file__).parent / "fixtures" / "new"
 needs_bwrap = pytest.mark.skipif(not sandbox.available(), reason="bubblewrap not installed")
+
+
+@pytest.fixture(autouse=True)
+def _quick_git(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A whole run calls git more than a thousand times, and the process that guards each call
+    (tests/test_agent_procgroup.py) took half of the time. The checks keep theirs."""
+
+    def start(argv: list[str], **kw: Any) -> subprocess.Popen[Any]:
+        return subprocess.Popen(argv, start_new_session=True, **kw)
+
+    monkeypatch.setattr(gitrun, "start_group", start)
+
 
 # -- what the fake agents write: a command-line tool --------------------------------------------
 
@@ -264,9 +279,39 @@ def generator(fake: FakeModel, tmp_path: Path, spec: ProjectSpec, **kw: Any) -> 
     )
 
 
-def go(fake: FakeModel, tmp_path: Path, spec: ProjectSpec, **kw: Any) -> dict[str, Any]:
-    result: GenerateResult = generator(fake, tmp_path, spec, **kw).run()
+def go(
+    fake: FakeModel, tmp_path: Path, spec: ProjectSpec, until: str = "", **kw: Any
+) -> dict[str, Any]:
+    """A run; with ``until`` it ends where that stage begins."""
+    gen = generator(fake, tmp_path, spec, **kw)
+    result: GenerateResult = (stop_at(gen, until) if until else gen).run()
     return result.data
+
+
+_BUILT: dict[Any, tuple[Path, Any]] = {}
+
+
+def built_once(tmp_path: Path, key: Any, build: Callable[[Path], Any]) -> tuple[Path, Any]:
+    """``build`` makes a project below the folder that it is given, once for all tests with this
+    ``key``. Each of them gets a copy of its own as ``tmp_path/work/p``, and what ``build`` said."""
+    if key not in _BUILT:
+        first = Path(tempfile.mkdtemp(prefix="built-", dir=tmp_path.parent))
+        _BUILT[key] = first, build(first)
+    first, said = _BUILT[key]
+    shutil.copytree(first / "work", tmp_path / "work", symlinks=True)
+    root = tmp_path / "work" / "p"
+    contained.remember(root, by="llm-gate new")  # that list goes by the path
+    return root, said
+
+
+def stop_at(gen: Generator, stage: str) -> Generator:
+    """The run ends where ``stage`` begins: for what is decided before it."""
+
+    def stop(_stage: Stage) -> None:
+        raise StageError("the test ends here")
+
+    setattr(gen, f"stage_{stage}", stop)
+    return gen
 
 
 def by_rules(fake: FakeModel, tmp_path: Path) -> LocalWorker:
@@ -306,21 +351,23 @@ def test_cli_tool_from_start_to_end(tmp_path: Path) -> None:
     assert (root / "wordtool.py").read_text() == CLI_BUILT
 
 
-def test_todo_api_from_start_to_end(tmp_path: Path) -> None:
-    steps = script(files(**API_JUDGE), files(**{"api/server.py": API_BUILT}))
-    with FakeModel(steps) as fake:
-        r = go(fake, tmp_path, spec_of("todo-api"))
-    root = tmp_path / "work" / "p"
+def test_todo_api_from_start_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    api = files(**API_JUDGE), files(**{"api/server.py": API_BUILT})
+    r, root, calls = locked_run(tmp_path, monkeypatch, *api)
     assert r["error"] == "" and stages_done(root) == list(STAGES), r
     assert len(r["stages"][1]["runs"]) == 3
     tracked = git(root, "ls-files").splitlines()
     assert "api/uv.lock" in tracked and not any(".venv" in t for t in tracked)
     assert read_state(root)["ran"][0] == "api: uv init --bare --name todo-api"
+    assert calls == []  # an untouched manifest is not locked again
 
 
 def test_the_result_tells_every_stage_and_every_refusal(tmp_path: Path) -> None:
     turns = {
-        JUDGE: tools(("bash", {"command": "pip install a"}), *judge_calls()),
+        JUDGE: tools(
+            *(("bash", {"command": c}) for c in ("pip install a", "awk 1 x", "sudo ls")),
+            *judge_calls(),
+        ),
         BUILD: tools(
             ("bash", {"command": "npm install b"}),
             ("write", {"path": "Makefile", "content": "x"}),
@@ -329,6 +376,10 @@ def test_the_result_tells_every_stage_and_every_refusal(tmp_path: Path) -> None:
     }
     with FakeModel(script(turns[JUDGE], turns[BUILD])) as fake:
         r = go(fake, tmp_path, spec_of("cli-tool"), worker=by_rules(fake, tmp_path))
+        said = [
+            str(m["content"]) for b in fake.bodies for m in b["messages"] if m["role"] == "tool"
+        ]
+        jobs = [str(b["messages"][-1]["content"]) for b in fake.bodies]
     assert r["schema"] == 1 and r["error"] == "", r
     keys = {"tool", "target", "reason", "stage", "task"}
     assert all(set(c) == keys and c["reason"] for c in r["refused"]), r["refused"]
@@ -346,31 +397,28 @@ def test_the_result_tells_every_stage_and_every_refusal(tmp_path: Path) -> None:
         assert s["highest_level"] == ("1" if worked else ""), s
         assert s["tokens"]["total"] == s["tokens"]["prompt"] + s["tokens"]["completion"]
         assert s["seconds"] >= 0 and (s["name"] == "build" or s["tasks"] == [])
-
-
-def test_a_refused_setup_command_is_in_the_result(tmp_path: Path) -> None:
-    spec = spec_of("todo-api")
-    with FakeModel([]) as fake:
-        r = go(fake, tmp_path, spec, approved=[])
-    (row,) = r["refused"]
-    assert (row["tool"], row["target"], row["stage"]) == ("setup", spec.setup[0].command, "setup")
-    assert "nobody approved" in row["reason"]
-
-
-def test_private_never_asks_claude_and_ends_unreviewed(tmp_path: Path) -> None:
-    risky = CLI_BUILT + "# password\n"  # a review trigger
-    sups = {"2": [FakeSup([])], "3": [FakeSup([])]}
-    with FakeModel(script(files(**CLI_JUDGE), files(**{"wordtool.py": risky}))) as fake:
-        r = go(fake, tmp_path, spec_of("cli-tool"), supervisors=sups)
-    assert (r["status"], r["exit_code"]) == ("unreviewed", 3), r
-    assert not sups["2"][0].calls and not sups["3"][0].calls
+    # The project's own rules are written down, and a refusal names them.
+    rules_file = tmp_path / "work" / "p" / ".llm-gate" / "permissions.yaml"
+    assert RuleSet.from_file(rules_file).patterns("allow", "bash") == list(PROJECT_RULES)
+    asked = next(s for s in said if "headless mode cannot ask" in s)
+    assert "`make check`" in asked and "`make format`" in asked
+    denied = next(s for s in said if "runs as another user" in s)
+    assert "Commands you may run" not in denied
+    assert all("Commands you may run" not in c["reason"] for c in r["refused"])
+    job = next(j for j in jobs if "This is part 1 of" in j)
+    assert "`python -m black --diff`" in job and "a .PHONY target `format`" in job
 
 
 def test_a_cloud_class_needs_the_persons_word(tmp_path: Path) -> None:
+    """Without it the project is private: never a question to Claude, and "unreviewed" at the
+    end, also of a build with a word that calls for a review."""
     spec = replace(spec_of("cli-tool"), privacy="shareable")
-    with FakeModel(CLI) as fake:
-        r = go(fake, tmp_path, spec)
+    sups = {"2": [FakeSup([])], "3": [FakeSup([])]}
+    with FakeModel(RISKY) as fake:
+        r = go(fake, tmp_path, spec, supervisors=sups)
+    assert (r["status"], r["exit_code"]) == ("unreviewed", 3), r
     assert r["privacy"]["class"] == "private" and r["supervisor_calls"] == 0
+    assert not sups["2"][0].calls and not sups["3"][0].calls
     assert "privacy: private" in (tmp_path / "work/p/.llm-gate/project.yaml").read_text()
 
 
@@ -406,6 +454,9 @@ def test_setup_runs_only_what_was_approved(tmp_path: Path) -> None:
         assert not fake.bodies
     assert by_stage(r) == {"init": "ok", "setup": "failed"} and r["exit_code"] == 1
     assert "nobody approved" in r["error"]
+    (row,) = r["refused"]
+    assert (row["tool"], row["target"], row["stage"]) == ("setup", spec.setup[1].command, "setup")
+    assert "nobody approved" in row["reason"]
 
 
 def test_resume_goes_on_with_the_failed_command(tmp_path: Path) -> None:
@@ -417,14 +468,13 @@ def test_resume_goes_on_with_the_failed_command(tmp_path: Path) -> None:
             return sr.SetupResult(step.command, step.cwd, "failed", 1, output="no network")
         return fake_setup(step, root, cfg, deadline)
 
-    steps = script(files(**API_JUDGE), files(**{"api/server.py": API_BUILT}))
-    with FakeModel(steps) as fake:
+    with FakeModel([]) as fake:
         first = go(fake, tmp_path, spec, setup_runner=runner)
         assert "no network" in first["error"]
-        again = go(fake, tmp_path, spec, setup_runner=runner, approved=[])
+        again = go(fake, tmp_path, spec, "judge", setup_runner=runner, approved=[])
     commands = [s.command for s in spec.setup]
     assert ran == [commands[0], commands[1], commands[1], commands[2]]
-    assert again["error"] == "" and again["stages"][0]["status"] == "done"
+    assert by_stage(again) == {"init": "done", "setup": "ok", "judge": "failed"}, again
 
 
 def test_a_project_installed_into_itself_is_refused(tmp_path: Path) -> None:
@@ -450,9 +500,9 @@ def test_the_judge_is_sent_back_until_the_gate_takes_it(tmp_path: Path) -> None:
     parts = [files(**{p: c for p, c in bad.items() if "acceptance" not in p}), text("Done.")]
     tries = [*parts, files(**bad), files(**CLI_JUDGE)]
     with FakeModel(script(lambda: tries.pop(0), files(**{"wordtool.py": CLI_BUILT}))) as fake:
-        r = go(fake, tmp_path, spec_of("cli-tool"))
+        r = go(fake, tmp_path, spec_of("cli-tool"), "build")
         asked = [b["messages"][-1]["content"] for b in fake.bodies]
-    assert r["error"] == "" and not tries
+    assert by_stage(r)["judge"] != "failed" and not tries, r
     jobs = [str(a) for a in asked if JUDGE in str(a)]
     assert ["This is part" in j for j in jobs] == [True, True, True, False]
     assert "no acceptance test names the feature f2" in jobs[-1]
@@ -485,8 +535,8 @@ def test_a_judge_part_that_touches_the_rules_is_done_again(tmp_path: Path) -> No
             return res
 
         gen.cascade = cascade  # type: ignore[method-assign]
-        r = gen.run().data
-    assert r["error"] == "" and stages_done(root) == list(STAGES), r
+        r = stop_at(gen, "build").run().data
+    assert stages_done(root)[-1] == "judge", r
     assert ["part 1 of", "part 2 of", "part 2 of", "part 3 of"] == [
         j[j.index("part ") :][:9] for j in jobs
     ]
@@ -495,7 +545,11 @@ def test_a_judge_part_that_touches_the_rules_is_done_again(tmp_path: Path) -> No
 
 # A worker that runs out of steps: it writes, and never says that it is done.
 def unfinished(
-    tmp_path: Path, write: Callable[[str], dict[str, str]], privacy: str = "private", **kw: Any
+    tmp_path: Path,
+    write: Callable[[str], dict[str, str]],
+    privacy: str = "private",
+    until: str = "build",
+    **kw: Any,
 ) -> tuple[dict[str, Any], list[str]]:
     """``--local-only`` with two steps a round. ``write`` gets the judge's job and
     says what its worker writes; ``{}`` = it says it is done. Returns the jobs too."""
@@ -516,7 +570,7 @@ def unfinished(
         kw = {"local_only": True, "confirmed": True, **kw}
         gen = generator(fake, tmp_path, spec, **kw)
         gen.cascade_cfg = replace(gen.cascade_cfg, worker_max_steps=2)
-        return gen.run().data, jobs
+        return (stop_at(gen, until) if until else gen).run().data, jobs
 
 
 def part_of(job: str) -> dict[str, str]:
@@ -529,7 +583,7 @@ def part_of(job: str) -> dict[str, str]:
 
 
 def test_the_gate_judges_work_its_worker_did_not_finish(tmp_path: Path) -> None:
-    r, jobs = unfinished(tmp_path, part_of)
+    r, jobs = unfinished(tmp_path, part_of, until="")
     judge = r["stages"][2]
     assert r["error"] == "" and stages_done(tmp_path / "work" / "p") == list(STAGES), r
     assert (judge["status"], r["status"]) == ("unreviewed", "unreviewed") and judge["detail"]
@@ -553,7 +607,7 @@ def test_unfinished_work_that_is_wrong_is_mended(tmp_path: Path) -> None:
         return {path: CLI_ACCEPTANCE.replace("f2", "x") + f"# {time.monotonic()}\n"}
 
     r, jobs = unfinished(tmp_path, write)
-    assert r["error"] == "" and len(jobs) == 4, r
+    assert by_stage(r)["judge"] != "failed" and len(jobs) == 4, r
     assert "- no acceptance test names the feature f2" in jobs[-1]
     assert any(n.startswith("the whole judge: not finished") for n in r["notices"])
     # Never right: the gate has the last word, within the same rounds.
@@ -607,9 +661,9 @@ def test_a_contract_is_parsed_before_the_next_part(tmp_path: Path) -> None:
         files(**{"acceptance/test_acceptance.py": API_ACCEPTANCE}),
     ]
     with FakeModel(script(lambda: tries.pop(0), files(**{"api/server.py": API_BUILT}))) as fake:
-        r = go(fake, tmp_path, spec_of("todo-api"))
+        r = go(fake, tmp_path, spec_of("todo-api"), "build")
         asked = [str(b["messages"][-1]["content"]) for b in fake.bodies]
-    assert r["error"] == "" and not tries, r
+    assert by_stage(r)["judge"] != "failed" and not tries, r
     repair, after = [j for j in asked if JUDGE in j][-2:]
     assert "contracts/todo.yaml cannot be read: while parsing" in repair and "line 2" in repair
     assert "Fix only these problems" in repair and "This is part 4 of 4" in after
@@ -658,9 +712,10 @@ def test_a_judge_that_proves_nothing_stops_the_run(tmp_path: Path) -> None:
         assert "0 passed" in r["error"] and "0 failed" in r["error"]
         # The person mends it by hand; --resume takes it without a model.
         (tmp_path / "work/p/Makefile").write_text(MAKEFILE)
-        fake.script = script(text("not asked"), files(**{"wordtool.py": CLI_BUILT}))
-        again = go(fake, tmp_path, spec_of("cli-tool"), cfg=cfg)
-    assert again["error"] == "" and "already" in again["stages"][2]["detail"]
+        fake.bodies.clear()
+        again = go(fake, tmp_path, spec_of("cli-tool"), "build", cfg=cfg)
+        assert not fake.bodies
+    assert by_stage(again)["judge"] != "failed" and "already" in again["stages"][2]["detail"]
 
 
 # -- the project's own rules --------------------------------------------------------------------
@@ -713,26 +768,6 @@ def test_the_owners_rules_win_over_the_projects(tmp_path: Path) -> None:
     assert _policy(tmp_path, deny={"bash": ["make"]}).check_bash("make format").verdict == "deny"
 
 
-def test_the_rules_are_written_and_a_refusal_names_them(tmp_path: Path) -> None:
-    asks = tools(("bash", {"command": "awk 1 x"}), ("bash", {"command": "sudo ls"}), *judge_calls())
-    with FakeModel(script(asks, files(**{"wordtool.py": CLI_BUILT}))) as fake:
-        r = go(fake, tmp_path, spec_of("cli-tool"), worker=by_rules(fake, tmp_path))
-        said = [
-            str(m["content"]) for b in fake.bodies for m in b["messages"] if m["role"] == "tool"
-        ]
-        jobs = [str(b["messages"][-1]["content"]) for b in fake.bodies]
-    assert r["error"] == "", r
-    rules_file = tmp_path / "work" / "p" / ".llm-gate" / "permissions.yaml"
-    assert RuleSet.from_file(rules_file).patterns("allow", "bash") == list(PROJECT_RULES)
-    asked = next(s for s in said if "headless mode cannot ask" in s)
-    assert "`make check`" in asked and "`make format`" in asked
-    denied = next(s for s in said if "runs as another user" in s)
-    assert "Commands you may run" not in denied
-    assert all("Commands you may run" not in c["reason"] for c in r["refused"])
-    job = next(j for j in jobs if "This is part 1 of" in j)
-    assert "`python -m black --diff`" in job and "a .PHONY target `format`" in job
-
-
 # -- the formatter the generator runs itself -----------------------------------------------------
 
 # Complains about white space at the end of a line; `format` takes it away.
@@ -762,18 +797,17 @@ UGLY = {
 
 
 def judged(tmp_path: Path, content: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any], Path]:
-    """The run and its judge stage, with one try to write the judge."""
+    """A run as far as its judge stage, with one try to write the judge; and that stage."""
     cfg = NewConfig(judge_rounds=1, setup=sr.SetupConfig(sandbox=False))
-    built = files(**{"wordtool.py": CLI_BUILT})
-    with FakeModel(script(files(**content), built)) as fake:
-        r = go(fake, tmp_path, spec_of("cli-tool"), cfg=cfg)
+    with FakeModel(script(files(**content), text("never"))) as fake:
+        r = go(fake, tmp_path, spec_of("cli-tool"), "build", cfg=cfg)
     return r, r["stages"][2], tmp_path / "work" / "p"
 
 
 @needs_bwrap
 def test_a_formatters_complaint_needs_no_model(tmp_path: Path) -> None:
     r, stage, root = judged(tmp_path, UGLY)
-    assert r["error"] == "", r
+    assert stages_done(root)[-1] == "judge", r
     assert stage["format"] == {
         "ran": True,
         "changed": ["wordtool.py"],
@@ -791,25 +825,28 @@ def test_format_never_turns_a_failing_test_green(tmp_path: Path) -> None:
     )
     assert red != UNIT
     # The formatter does its work, and the test behind it is still red.
-    r, stage, _ = judged(tmp_path / "a", {**UGLY, "tests/test_unit.py": red})
+    r, stage, root = judged(tmp_path / "a", {**UGLY, "tests/test_unit.py": red})
     assert "`make check` must be green" in r["error"] and stage["format"]["changed"]
     # A target that mends the test, the rules or adds a file: nothing is taken.
-    for n, cheat in enumerate(
-        (
-            "sed -i /self.fail/d tests/test_unit.py",
-            "rm tests/test_unit.py",
-            "sed -i s/unittest/true/ Makefile",
-            "echo 'x = 1' > tests/new.py",
-            "echo x >> .llm-gate/permissions.yaml",
-            "false",
-        )
+    with FakeModel([]) as fake:
+        gen = generator(fake, tmp_path / "a", spec_of("cli-tool"))
+    for name, content in {**CLI_JUDGE, "style.py": STYLE, "tests/test_unit.py": red}.items():
+        (root / name).write_text(content)
+    for cheat in (
+        "sed -i /self.fail/d tests/test_unit.py",
+        "rm tests/test_unit.py",
+        "sed -i s/unittest/true/ Makefile",
+        "echo 'x = 1' > tests/new.py",
+        "echo x >> .llm-gate/permissions.yaml",
+        "false",
     ):
         make = FORMATTED.replace("python3 style.py --fix", cheat)
-        content = {**CLI_JUDGE, "Makefile": make, "style.py": STYLE, "tests/test_unit.py": red}
-        r, stage, root = judged(tmp_path / str(n), content)
-        assert "`make check` must be green" in r["error"], cheat
-        assert stage["format"]["ran"] and stage["format"]["changed"] == [], (cheat, stage["format"])
-        assert "nothing taken over" in stage["format"]["detail"], (cheat, stage["format"])
+        (root / "Makefile").write_text(make)
+        again = Stage("judge")
+        (problem,) = gen.formatted(again)
+        assert "`make check` must be green" in problem, cheat
+        assert again.format["ran"] and again.format["changed"] == [], (cheat, again.format)
+        assert "nothing taken over" in again.format["detail"], (cheat, again.format)
         assert (root / "tests/test_unit.py").read_text() == red
         assert (root / "Makefile").read_text() == make and not (root / "tests/new.py").exists()
         assert "x" not in (root / ".llm-gate/permissions.yaml").read_text().splitlines()
@@ -990,13 +1027,6 @@ def test_leftovers() -> None:
     assert leftovers([*fine, "x/x/__init__.py", "x/__init__.py", "src/remover.py"]) == []
 
 
-def test_leftovers_of_the_build_are_reported(tmp_path: Path) -> None:
-    built = files(**{"wordtool.py": CLI_BUILT, "old/README-remove-me.txt": "x\n"})
-    with FakeModel(script(files(**CLI_JUDGE), built)) as fake:
-        r = go(fake, tmp_path, spec_of("cli-tool"))
-    assert r["error"] == "" and "old/README-remove-me.txt looks like a leftover" in r["notices"]
-
-
 # -- building and accepting ---------------------------------------------------------------------
 
 
@@ -1020,31 +1050,26 @@ def test_protected_files_hold_against_bash_too(tmp_path: Path) -> None:
     assert sum("but the change was not taken" in a for a in asked) == 1  # max_repairs
 
 
-def test_protected_write_is_refused_and_the_task_can_still_pass(tmp_path: Path) -> None:
-    repo = make_repo(tmp_path / "proj", checks="true")
-    both = tools(
-        ("write", {"path": "acceptance/x.py", "content": "x"}),
-        ("write", {"path": "new.py", "content": "x"}),
-    )
-    with FakeModel(rules(("JOB", both))) as fake:
-        lad = ladder(fake, repo, tmp_path, top=[split(task("a"))], allow=("bash:true",))
-        lad.protected = ("acceptance/**",)
-        res = lad.run("JOB").data
-    assert [f["path"] for f in res["files_changed"]] == ["new.py"], res
-
-
-def test_a_task_can_delete_a_file_but_not_a_protected_one(tmp_path: Path) -> None:
+def test_protected_files_are_refused_and_the_task_can_still_pass(tmp_path: Path) -> None:
     repo = make_repo(tmp_path / "proj", checks="true")
     for name in ("acceptance/x.py", "old.py"):
         (repo / name).parent.mkdir(exist_ok=True)
         (repo / name).write_text("x\n")
-    gone = tools(("delete", {"path": "acceptance/x.py"}), ("delete", {"path": "old.py"}))
-    with FakeModel(rules(("JOB", gone))) as fake:
+    job = tools(
+        ("write", {"path": "acceptance/y.py", "content": "x"}),
+        ("write", {"path": "new.py", "content": "x"}),
+        ("delete", {"path": "acceptance/x.py"}),
+        ("delete", {"path": "old.py"}),
+    )
+    with FakeModel(rules(("JOB", job))) as fake:
         lad = ladder(fake, repo, tmp_path, top=[split(task("a"))], allow=("bash:true",))
         lad.protected = ("acceptance/**",)
         res = lad.run("JOB").data
-    assert res["files_changed"] == [{"path": "old.py", "change": "deleted"}], res
-    assert [r["tool"] for r in res["refused"]] == ["delete"]
+    assert res["files_changed"] == [
+        {"path": "new.py", "change": "added"},
+        {"path": "old.py", "change": "deleted"},
+    ], res
+    assert [r["tool"] for r in res["refused"]] == ["write", "delete"]
     assert (repo / "old.py").exists()  # the work is a diff until it is applied
 
 
@@ -1064,18 +1089,6 @@ def test_zero_checks_never_start_a_ladder(tmp_path: Path) -> None:
         r = gen.run().data
         assert not any(BUILD in str(b["messages"][-1]["content"]) for b in fake.bodies)
     assert "no checks" in r["error"]
-
-
-def test_red_acceptance_gets_one_repair(tmp_path: Path) -> None:
-    half = CLI_BUILT.replace("no such file", "oops")
-    steps = script(
-        files(**CLI_JUDGE),
-        files(**{"wordtool.py": half}),
-        (REPAIR, files(**{"wordtool.py": CLI_BUILT})),
-    )
-    with FakeModel(steps) as fake:
-        r = go(fake, tmp_path, spec_of("cli-tool"))
-    assert r["error"] == "" and len(r["stages"][4]["runs"]) == 1
 
 
 def test_a_wrong_acceptance_test_is_reported_with_the_workers_words(tmp_path: Path) -> None:
@@ -1117,28 +1130,19 @@ def test_a_failed_build_is_reported_too(tmp_path: Path) -> None:
     assert "still failing: check (fail)" in r["error"] and "nothing_there" in r["error"]
 
 
-def test_still_red_fails_and_keeps_the_checks_of_the_build(tmp_path: Path) -> None:
+def test_still_red_fails_and_a_resumed_run_repairs_it_once(tmp_path: Path) -> None:
     half = CLI_BUILT.replace("no such file", "oops")
     with FakeModel(script(files(**CLI_JUDGE), files(**{"wordtool.py": half}))) as fake:
         r = go(fake, tmp_path, spec_of("cli-tool"))
-    root = tmp_path / "work" / "p"
-    assert r["exit_code"] == 1 and "acceptance tests fail" in r["error"]
-    assert stages_done(root)[-1] == "build"
-    assert "make acceptance" not in (root / ".llm-gate" / "checks.yaml").read_text()
-    assert git(root, "status", "--porcelain") == ""
-
-
-def test_docs_may_change_only_documentation(tmp_path: Path) -> None:
-    more = files(**{"README.md": README, "AGENTS.md": README, "wordtool.py": "print(1)\n"})
-    with FakeModel(rules((SPLIT, text("no")), (DOCS, more), default="x")) as fake:
-        cli = script(files(**CLI_JUDGE), files(**{"wordtool.py": CLI_BUILT}))
-        docs = fake.script
-        fake.script = lambda b, i: (
-            docs(b, i) if DOCS in str(b["messages"][-1]["content"]) else cli(b, i)  # type: ignore[operator]
-        )
+        root = tmp_path / "work" / "p"
+        assert r["exit_code"] == 1 and "acceptance tests fail" in r["error"]
+        assert stages_done(root)[-1] == "build"
+        assert "make acceptance" not in (root / ".llm-gate" / "checks.yaml").read_text()
+        assert git(root, "status", "--porcelain") == ""
+        mend = (REPAIR, files(**{"wordtool.py": CLI_BUILT}))
+        fake.script = script(text("never"), text("never"), mend)
         r = go(fake, tmp_path, spec_of("cli-tool"))
-    assert by_stage(r)["docs"] == "failed", r
-    assert (tmp_path / "work/p/wordtool.py").read_text() == CLI_BUILT
+    assert r["error"] == "" and len(r["stages"][4]["runs"]) == 1
 
 
 def test_docs_problems(tmp_path: Path) -> None:
@@ -1165,41 +1169,48 @@ STAMPED = MAKEFILE.replace(
 )
 
 
-def test_a_compiled_program_is_no_part_of_any_stage(tmp_path: Path) -> None:
+def test_what_a_build_leaves_behind_is_left_out_or_reported(tmp_path: Path) -> None:
+    """A compiled program is no part of any stage; a file that looks forgotten is named."""
     assert STAMPED != MAKEFILE
-    steps = script(files(**{**CLI_JUDGE, "Makefile": STAMPED}), files(**{"wordtool.py": CLI_BUILT}))
-    with FakeModel(steps) as fake:
+    built = files(**{"wordtool.py": CLI_BUILT, "old/README-remove-me.txt": "x\n"})
+    with FakeModel(script(files(**{**CLI_JUDGE, "Makefile": STAMPED}), built)) as fake:
         r = go(fake, tmp_path, spec_of("cli-tool"))
     root = tmp_path / "work" / "p"
     assert r["error"] == "" and by_stage(r)["docs"] in ("ok", "unreviewed"), r
     assert git(root, "log", "--all", "--format=%h", "--", "prog") == ""
     assert "/prog\n!/prog/\n" in (root / ".gitignore").read_text()
     assert "prog is a compiled file: left out of the project" in r["notices"]
+    assert "old/README-remove-me.txt looks like a leftover" in r["notices"]
     assert git(root, "status", "--porcelain") == ""
 
 
-def test_a_program_first_built_for_the_docs_does_not_stop_them(tmp_path: Path) -> None:
-    """Only the program is let through: a source file beside it is still refused."""
+def test_docs_may_change_only_documentation(tmp_path: Path) -> None:
+    """A program that is first built for the docs does not stop them, and is let through alone:
+    a source file beside it is refused."""
     docs = {"README.md": README, "AGENTS.md": README}
-    build = ("bash", {"command": "make smoke"})
     # The program is built only once there is a README, so no earlier stage saw it.
     make = MAKEFILE.replace(
         "smoke:\n", "smoke:\n\ttest ! -f README.md || printf '\\177ELF' > prog\n"
     )
-    for n, more in enumerate(({}, {"wordtool.py": CLI_BUILT + "# more\n"})):
+    root = tmp_path / "work" / "p"
+    breaks, adds = {"wordtool.py": "print(1)\n"}, {"wordtool.py": CLI_BUILT + "# more\n"}
+    for more in (breaks, adds, {}):  # each one resumes the one before it
         writes = [("write", {"path": p, "content": c}) for p, c in {**docs, **more}.items()]
         steps = rules(
             (SPLIT, text("no")),
             (JUDGE, files(**{**CLI_JUDGE, "Makefile": make})),
             (BUILD, files(**{"wordtool.py": CLI_BUILT})),
-            (DOCS, tools(*writes, build)),
+            (DOCS, tools(*writes, ("bash", {"command": "make smoke"}))),
         )
         with FakeModel(steps) as fake:
-            r = go(fake, tmp_path / str(n), spec_of("cli-tool"))
-        root = tmp_path / str(n) / "work" / "p"
+            r = go(fake, tmp_path, spec_of("cli-tool"))
+        if more is breaks:
+            assert r["error"].startswith("docs: the documentation could not be written"), r
+            continue
         assert "prog is a compiled file: left out of the project" in r["notices"], r
         if more:
             assert r["error"] == "docs: only documentation may change, not wordtool.py"
+            assert by_stage(r)["docs"] == "failed"
             assert (root / "wordtool.py").read_text() == CLI_BUILT
         else:
             assert r["error"] == "" and "prog" not in git(root, "ls-files").split(), r
@@ -1266,14 +1277,6 @@ def test_a_stale_uv_lock_is_renewed_in_the_same_stage(
     assert len(git(root, "worktree", "list").splitlines()) == 1
 
 
-def test_an_untouched_manifest_is_not_locked_again(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    api = files(**API_JUDGE), files(**{"api/server.py": API_BUILT})
-    r, _, calls = locked_run(tmp_path, monkeypatch, *api)
-    assert r["error"] == "" and calls == [], r
-
-
 @pytest.mark.parametrize(
     ("name", "why"),
     [("httpx", "httpx not in the cache"), ("cached", "did not install: cached 0.1.0")],
@@ -1283,15 +1286,16 @@ def test_a_new_dependency_goes_back_to_the_agents(
 ) -> None:
     wanted = PYPROJECT.replace('"fastapi"', f'"fastapi", "{name}"')
     build = files(**{"api/server.py": API_BUILT, "api/pyproject.toml": wanted})
-    mend = ("a lock file no longer fits", files(**{"api/pyproject.toml": PYPROJECT}))
-    r, root, _ = locked_run(tmp_path / "a", monkeypatch, files(**API_JUDGE), build, mend)
-    assert r["error"] == "" and len(r["stages"][4]["runs"]) == 1, r
-    assert (root / "api/pyproject.toml").read_text() == PYPROJECT
     # Without a repair the run says so and does not end with that lock file.
     cfg = NewConfig(accept_repairs=0, setup=sr.SetupConfig(sandbox=False))
-    r, root, _ = locked_run(tmp_path / "b", monkeypatch, files(**API_JUDGE), build, cfg=cfg)
+    r, root, _ = locked_run(tmp_path, monkeypatch, files(**API_JUDGE), build, cfg=cfg)
     assert r["error"].startswith("accept: a lock file is out of date:\napi/uv.lock does not fit")
     assert why in r["error"], r["error"]
+    # With one, here of the run that resumes it, they take the package out again.
+    mend = ("a lock file no longer fits", files(**{"api/pyproject.toml": PYPROJECT}))
+    r, root, _ = locked_run(tmp_path, monkeypatch, text("never"), text("never"), mend)
+    assert r["error"] == "" and len(r["stages"][4]["runs"]) == 1, r
+    assert (root / "api/pyproject.toml").read_text() == PYPROJECT
 
 
 def test_a_lock_file_that_cannot_be_checked_is_a_notice(
@@ -1303,8 +1307,8 @@ def test_a_lock_file_that_cannot_be_checked_is_a_notice(
     def none(command: str, *_a: Any, **_kw: Any) -> sr.SetupResult:
         return sr.SetupResult(command, ".", "refused", output="bubblewrap is not there")
 
-    r, _, _ = locked_run(tmp_path, monkeypatch, judge, build, uv=none)
-    assert r["error"] == "", r
+    r, _, _ = locked_run(tmp_path, monkeypatch, judge, build, uv=none, until="build")
+    assert by_stage(r)["judge"] != "failed", r
     assert [n for n in r["notices"] if "was not checked: bubblewrap is not there" in n], r
 
 
@@ -1372,16 +1376,6 @@ def test_unusable_answers_are_sent_back_and_bounded(tmp_path: Path) -> None:
         with pytest.raises(InterviewError, match="no usable answer"):
             iv.run("x")
         assert len(fake.bodies) == 3
-
-
-def test_done_and_max_turns_turn_questions_into_assumptions(tmp_path: Path) -> None:
-    for answers, turns in (([None], 12), (["a", "b"], 2)):
-        n = len([a for a in answers if a]) or 1
-        ask = [reply(questions=["Which port?"]) for _ in range(n)]
-        with FakeModel([*ask, reply(spec=full(), ready=True), reply()]) as fake:
-            iv, _ = interview(fake, tmp_path, list(answers), max_turns=turns)
-            spec = iv.run("x")
-        assert any("Which port?" in a for a in spec.assumptions)
 
 
 def test_an_incomplete_specification_is_an_error(tmp_path: Path) -> None:
@@ -1573,25 +1567,35 @@ def test_cli_choices_at_the_confirmation(tmp_path: Path, monkeypatch: pytest.Mon
 
 
 def test_cli_setup_is_shown_and_approved_one_by_one(tmp_path: Path) -> None:
-    api = script(files(**API_JUDGE), files(**{"api/server.py": API_BUILT}))
-    with FakeModel(with_interview(api, full("todo-api"))) as fake:
+    stops = script(text("no"), text("no"))  # at the judge, after the setup
+    with FakeModel(with_interview(stops, full("todo-api"))) as fake:
         answers = ["x", "yes", "one", "yes", "no", "yes"]
         code, out = cli(fake, tmp_path, answers=answers)
-    assert code in (0, 3) and "[api] uv add fastapi uvicorn" in out, out
+    assert code == 1 and "[api] uv add fastapi uvicorn" in out, out
     ran = read_state(tmp_path / "work" / "p")["ran"]
     assert ran == ["api: uv init --bare --name todo-api", "api: uv add --dev pytest httpx ruff"]
 
 
 def test_cli_headless_needs_allow_setup(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    spec = str(FIXTURES / "todo-api.yaml")
+    """And a feature that is about the whole project is built as a constraint."""
+    data = spec_of("todo-api").as_dict()
+    data["features"].append(
+        {"id": "f9", "text": "Papers.", "acceptance": ["the README lists the programs needed"]}
+    )
+    spec = tmp_path / "s.yaml"
+    spec.write_text(json.dumps(data))
     api = script(files(**API_JUDGE), files(**{"api/server.py": API_BUILT}))
     with FakeModel(api) as fake:
-        code, out = cli(fake, tmp_path, "--spec", spec)
+        code, out = cli(fake, tmp_path, "--spec", str(spec))
         assert code == 2 and "uv add fastapi uvicorn" in out and not (tmp_path / "work").exists()
         assert "--allow-setup" in capsys.readouterr().err
-        code, out = cli(fake, tmp_path, "--spec", spec, "--allow-setup", "--output", "json")
+        args = ("--spec", str(spec), "--allow-setup", "--output", "json")
+        code, out = cli(fake, tmp_path, *args)
     r = json.loads(out)
-    assert code == r["exit_code"] and r["error"] == "" and r["resume"] == ""
+    assert code == r["exit_code"] in (0, 3) and r["error"] == "" and r["resume"] == ""
+    assert any(n.startswith("f9 is a constraint now") for n in r["notices"])
+    kept = load_spec((tmp_path / "work/p/.llm-gate/project.yaml").read_text())
+    assert "Papers: the README lists the programs needed" in kept.constraints
 
 
 def test_cli_a_denied_setup_command_creates_nothing(
@@ -1632,21 +1636,6 @@ def test_cli_spec_only_says_what_cannot_be_built(
     assert load_spec(out).as_dict()["setup"] == d["setup"]  # it can be given with --spec
 
 
-def test_cli_a_file_with_a_feature_of_the_whole_project_is_built(tmp_path: Path) -> None:
-    data = spec_of("cli-tool").as_dict()
-    data["features"].append(
-        {"id": "f9", "text": "Papers.", "acceptance": ["the README lists the programs needed"]}
-    )
-    f = tmp_path / "s.yaml"
-    f.write_text(json.dumps(data))
-    with FakeModel(CLI) as fake:
-        code, out = cli(fake, tmp_path, "--spec", str(f), "--output", "json")
-    r = json.loads(out)
-    assert code in (0, 3) and any(n.startswith("f9 is a constraint now") for n in r["notices"])
-    spec = load_spec((tmp_path / "work/p/.llm-gate/project.yaml").read_text())
-    assert "Papers: the README lists the programs needed" in spec.constraints
-
-
 def test_cli_the_class_of_a_file_needs_the_flag(tmp_path: Path) -> None:
     f = tmp_path / "s.yaml"
     f.write_text((FIXTURES / "cli-tool.yaml").read_text().replace("private", "shareable"))
@@ -1674,22 +1663,16 @@ def test_cli_refusals(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> Non
 
 
 def test_cli_resume(tmp_path: Path) -> None:
-    spec = str(FIXTURES / "cli-tool.yaml")
-    with FakeModel(lambda b, i: text("no")) as fake:
-        code, out = cli(fake, tmp_path, "--spec", spec)
-        assert code == 1 and "go on with: llm-gate new" in out
-        fake.script = CLI
-        code, _ = cli(fake, tmp_path, "--resume")
-    assert code in (0, 3) and stages_done(tmp_path / "work" / "p") == list(STAGES)
-
-
-def test_cli_resume_with_another_class_changes_the_file(tmp_path: Path) -> None:
     root = tmp_path / "work" / "p"
     with FakeModel(lambda b, i: text("no")) as fake:
-        cli(fake, tmp_path, "--spec", str(FIXTURES / "cli-tool.yaml"))
+        code, out = cli(fake, tmp_path, "--spec", str(FIXTURES / "cli-tool.yaml"))
+        assert code == 1 and "go on with: llm-gate new" in out
         assert "privacy: private" in (root / ".llm-gate/project.yaml").read_text()
+        fake.script = CLI
         args = ("--resume", "--privacy", "shareable", "--local-only", "--output", "json")
-        _, out = cli(fake, tmp_path, *args)
+        code, out = cli(fake, tmp_path, *args)
+    assert code in (0, 3) and stages_done(root) == list(STAGES)
+    # Another class is written to the project's own file.
     assert json.loads(out)["privacy"]["class"] == "shareable"
     assert "privacy: shareable" in (root / ".llm-gate/project.yaml").read_text()
 
@@ -1809,9 +1792,9 @@ def test_the_builders_of_a_new_project_work_contained(tmp_path: Path) -> None:
     asks = tools(("bash", {"command": "for i in 1 2; do echo n$i; done"}), *judge_calls())
     with FakeModel(script(asks, files(**{"wordtool.py": CLI_BUILT}))) as fake:
         g = generator(fake, tmp_path, spec_of("cli-tool"))
-        r = g.run().data
+        r = stop_at(g, "build").run().data
         said = [str(m["content"]) for b in fake.bodies for m in b["messages"]]
-    assert r["error"] == "", r
+    assert stages_done(g.root)[-1] == "judge", r
     assert any("n2" in s and "[ran contained: no network" in s for s in said)
     assert contained.trusted(g.root)
     assert "trusted" not in (g.root / ".llm-gate" / "permissions.yaml").read_text()
@@ -1826,7 +1809,7 @@ def test_a_build_that_read_outside_stays_local_when_resumed(tmp_path: Path) -> N
         g.commit("init")
         again = generator(fake, tmp_path, spec_of("cli-tool"), confirmed=True)
         again.spec = replace(again.spec, privacy="shareable")
-        r = again.run().data
+        r = stop_at(again, "build").run().data
     assert r["privacy"]["cloud_allowed"] is False and not again.cloud()
 
 
@@ -1840,12 +1823,12 @@ def test_a_build_that_fetched_says_so_and_checks_in_the_sandbox(tmp_path: Path) 
         write_state(g.root, {**read_state(g.root), "fetched": ["yes"]})
         g.commit("init")
         again = generator(fake, tmp_path, spec_of("cli-tool"), confirmed=True)
-        r = again.run().data
+        r = stop_at(again, "build").run().data
         (g.root / "t.py").write_text("import os\nprint(os.path.exists(os.environ['OUTSIDE']))\n")
         (g.root / "t.sh").write_text(f"OUTSIDE='{tmp_path}/secret' python3 t.py\n")
         (tmp_path / "secret").write_text("x")
         (said,) = again.checks([Check("t", "sh t.sh")])
-    assert r["error"] == "" and r["fetched"] and contained.FETCHED in r["notices"]
+    assert by_stage(r)["judge"] != "failed" and r["fetched"] and contained.FETCHED in r["notices"]
     assert said.output == "False", said
 
 

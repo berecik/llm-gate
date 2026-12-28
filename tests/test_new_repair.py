@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 from agent_fake import FakeModel, text, tools
 from test_cascade import FakeSup, _env  # noqa: F401 — autouse fixture
-from test_new_project import (
+from test_new_project import (  # noqa: F401 — _quick_git is an autouse fixture
     CLI_ACCEPTANCE,
     CLI_BUILT,
     CLI_JUDGE,
@@ -19,6 +19,8 @@ from test_new_project import (
     FIXTURES,
     README,
     REPAIR,
+    _quick_git,
+    built_once,
     by_rules,
     by_stage,
     cli,
@@ -27,6 +29,7 @@ from test_new_project import (
     git,
     script,
     spec_of,
+    stop_at,
 )
 
 from llm_gate.agent.generate import Generator, NewConfig, docs_problems, repair_mode, stages_done
@@ -67,15 +70,20 @@ def run(
     more: dict[str, str] | None = None,
     **kw: Any,
 ) -> tuple[dict[str, Any], Path, list[str]]:
-    """The whole generation; the result, the project and what the models were asked."""
+    """The generation from its ``accept`` stage on: what is before that is built once for each
+    ``acceptance``, ``built`` and ``more``. The result, the project and what the models were
+    asked. (The test of the option is one run from start to end.)"""
     judge = {**CLI_JUDGE, TEST: acceptance, **(more or {})}
     first, final = reply or (text("never"), "")
-    rest = script(
-        files(**judge),
-        files(**{"wordtool.py": built}),
-        (DISPUTE, first),
-        (REPAIR, accept or text(SAID)),
-    )
+    never = text("never")
+    rest = script(never, never, (DISPUTE, first), (REPAIR, accept or text(SAID)))
+
+    def build(at: Path) -> None:
+        with FakeModel(script(files(**judge), files(**{"wordtool.py": built}))) as fake:
+            stop_at(generator(fake, at, spec_of("cli-tool")), "accept").run()
+        assert stages_done(at / "work" / "p")[-1] == "build"
+
+    root, _ = built_once(tmp_path, (__file__, built, *judge.items()), build)
 
     def pick(body: dict[str, Any], idx: int) -> Any:
         asked = [str(m["content"]) for m in body["messages"] if m["role"] == "user"]
@@ -84,6 +92,10 @@ def run(
         return rest(body, idx)
 
     spec = replace(spec_of("cli-tool"), privacy=kw.pop("privacy", "private"))
+    if spec.privacy != "private":
+        own = root / ".llm-gate/project.yaml"
+        own.write_text(own.read_text().replace("privacy: private", f"privacy: {spec.privacy}"))
+        git(root, "commit", "-qam", "another class")
     limits = {k: kw.pop(k) for k in ("repair_max_tests", "accept_repairs") if k in kw}
     cfg = NewConfig(repair_tests=mode, setup=SetupConfig(sandbox=False), **limits)
     rules = kw.pop("commands", "") == "rules"
@@ -92,7 +104,7 @@ def run(
             kw["worker"] = by_rules(fake, tmp_path)
         r = generator(fake, tmp_path, spec, cfg=cfg, **kw).run().data
         asked = [str(b["messages"][-1]["content"]) for b in fake.bodies]
-    return r, tmp_path / "work" / "p", asked
+    return r, root, asked
 
 
 def disputes(asked: list[str]) -> int:

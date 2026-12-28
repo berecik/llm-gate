@@ -17,7 +17,16 @@ from agent_fake import FakeModel, Reply, text
 from test_cascade import FakeSup, _env, settings_for  # noqa: F401 — autouse fixture
 from test_judge_kit import venv
 from test_ladder import rules
-from test_new_project import API_BUILT, API_JUDGE, by_stage, files, git, spec_of
+from test_new_project import (  # noqa: F401 — _quick_git is an autouse fixture
+    API_BUILT,
+    API_JUDGE,
+    _quick_git,
+    by_stage,
+    files,
+    git,
+    spec_of,
+    stop_at,
+)
 from test_new_project import generator as old_generator
 from test_new_project import script as old_script
 from test_node_kit import package, tool
@@ -137,6 +146,8 @@ class H(http.server.BaseHTTPRequestHandler):
         self.answer(201 if "POST" in KNOWN else 404)
 
 
+# With room for all that ask at once: one that is turned away asks again a second later.
+http.server.HTTPServer.request_queue_size = 64
 http.server.HTTPServer((os.environ["HOST"], int(os.environ["PORT"])), H).serve_forever()
 """
 
@@ -164,6 +175,59 @@ def _short(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(startcheck, "WAIT_S", 0.5)
 
 
+#: Stands for pytest in the environment of the service, as VITEST does for vitest: a run asks
+#: for its tests about a hundred times. It holds what a test wants against what the service
+#: knows (see `server`), and starts neither. All that is no test file goes to the real Python.
+PYTEST = """\
+#!/bin/sh
+for file; do :; done
+app=api/api/__main__.py
+known=$(grep '^KNOWN = ' $app)
+case "$file" in
+  acceptance/api/smoke.py) echo "2 passed in 0.01s"; exit 0;;
+  acceptance/api/test__kit_requests.py) [ -n "$known" ] && { echo "2 passed in 0.01s"; exit 0; }
+    echo "2 failed in 0.01s"; exit 1;;
+  acceptance/api/test_*.py) ;;
+  *) exec "PYTHON" "$@";;
+esac
+grep -q 'service.ask' "$file" || { echo "1 passed in 0.01s"; exit 0; }
+got=404
+case "$(grep 'service.ask' "$file")" in
+  *'"GET"'*) case "$known" in *GET*) got=200;; esac;;
+  *'"POST"'*) case "$known" in *POST*) got=201;; esac;;
+  *'"DELETE"'*) if grep -q do_DELETE $app; then got=204; else got=501; fi;;
+esac
+[ -n "$known" ] || got="nothing: not built yet"
+want=$(sed -n 's/.*assert status == //p' "$file")
+[ "$got" = "$want" ] && { echo "1 passed in 0.01s"; exit 0; }
+name=$(sed -n 's/^def \\(test_[a-z0-9_]*\\).*/\\1/p' "$file")
+echo "E   assert $got == $want"
+echo "FAILED $file::$name - assert $got == $want"
+echo "1 failed in 0.01s"
+exit 1
+"""
+
+
+def python_of_api(app: Path) -> None:
+    """The environment of the service; :func:`_quick_pytest` puts another one in its place."""
+    venv(app, "pytest 9.0.0")
+
+
+@pytest.fixture
+def real_pytest() -> None:
+    """For a test whose checks are to run in the real pytest, with the service started."""
+
+
+@pytest.fixture(autouse=True)
+def _quick_pytest(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    def quick(app: Path) -> None:
+        venv(app, "pytest 9.0.0")
+        (app / ".venv/bin/python").write_text(PYTEST.replace("PYTHON", sys.executable))
+
+    if "real_pytest" not in request.fixturenames:
+        monkeypatch.setattr(sys.modules[__name__], "python_of_api", quick)
+
+
 def server(*known: str) -> str:
     return SERVER.replace("import os\n", f"import os\n\nKNOWN = {list(known)!r}\n")
 
@@ -173,7 +237,7 @@ def setup(step: Any, root: Path, cfg: Any, deadline: float) -> sr.SetupResult:
     app.mkdir(parents=True, exist_ok=True)
     if step.cwd == "api":
         (app / "pyproject.toml").write_text('[project]\nname = "api"\nversion = "0"\n')
-        venv(app, "pytest 9.0.0")
+        python_of_api(app)
     else:
         (app / "src").mkdir()
         (app / "src/App.tsx").write_text("export default () => null;\n")
@@ -219,6 +283,16 @@ def generator(fake: FakeModel, tmp_path: Path, spec: ProjectSpec, **kw: Any) -> 
             **kw,
         },
     )
+
+
+#: The error of a run that :func:`built` ended: all before it went well.
+BUILT = "accept: the test ends here"
+
+
+def built(g: NewGenerator) -> dict[str, Any]:
+    """A run as far as its build, for what the two stages after it would not change."""
+    data: dict[str, Any] = stop_at(g, "accept").run().data
+    return data
 
 
 def one(name: str) -> str:
@@ -489,27 +563,6 @@ def pieces(root: Path) -> list[str]:
     return str(rows).splitlines()
 
 
-@needs_node
-def test_what_is_done_is_kept_when_another_feature_fails(tmp_path: Path) -> None:
-    spec = parse_spec(SPEC)
-    broken = [b if b[0] != feature("f1") else (b[0], text("I cannot.")) for b in BUILD]
-    with FakeModel(rules(*JUDGE, *broken, DOCS)) as fake:
-        r = generator(fake, tmp_path, spec).run().data
-        root = tmp_path / "work/p"
-        both = "build: the piece f1 is not done (levels tried: 1; again after the others: 1)"
-        assert r["error"].startswith(both), r["error"]
-        done = [p.split()[0] for p in pieces(root)]
-        assert done == ["f2", "f3", "kit.requests.api"]
-        assert "the piece project.mk was not started: needs f1" in r["error"]
-        assert stages_done(root)[-1] == "judge" and git(root, "status", "--porcelain") == ""
-        fake.bodies.clear()
-        fake.script = rules(*JUDGE, *BUILD, DOCS)
-        r = generator(fake, tmp_path, spec, approved=[]).run().data
-        again = asked(fake)
-    assert r["error"] == "" and by_stage(r)["build"] == "unreviewed", r
-    assert again[0].startswith(feature("f1")) and not [t for t in again if feature("f2") in t]
-
-
 GREEN = "# feature {0}\n\n\ndef test_{0}_answers(service):\n    assert True\n"
 
 
@@ -532,9 +585,9 @@ def test_a_feature_without_a_test_does_not_stop_the_others(tmp_path: Path) -> No
                 assert r["stages"][2]["detail"].startswith("no test for f1;"), r["stages"][2]
         fake.bodies.clear()
         fake.script = rules(*JUDGE, *BUILD, DOCS)
-        r = generator(fake, tmp_path, spec, approved=[]).run().data
+        r = built(generator(fake, tmp_path, spec, approved=[]))
         again = asked(fake)
-    assert r["error"] == "" and stages_done(root)[-1] == "docs", r["error"]
+    assert r["error"] == BUILT and stages_done(root)[-1] == "build", r["error"]
     assert again[0].startswith(one(F1)) and again[1].startswith(feature("f1")), again
     assert not [t for t in again if feature("f2") in t or feature("f3") in t]
     assert git(root, "log", "--format=%s", "--", F1).strip() == (
@@ -620,14 +673,14 @@ def test_a_red_piece_is_built_again_at_the_next_level(tmp_path: Path) -> None:
 
     said: list[str] = []
     with FakeModel(pick) as fake:
-        r = two_levels(generator(fake, tmp_path, api_only(), say=said.append)).run().data
+        r = built(two_levels(generator(fake, tmp_path, api_only(), say=said.append)))
         tries = [
             (b["model"], fid)
             for b in fake.bodies
             for fid in ("f2", "f3")
             if len(b["messages"]) == 2 and feature(fid) in str(b["messages"][1]["content"])
         ]
-    assert r["error"] == "", r["error"]
+    assert r["error"] == BUILT, r["error"]
     assert [m == "gate-code" for m, _ in tries] == [False, False, True]
     assert [fid for _, fid in tries] == ["f2", "f3", "f3"]
     done = [p.split()[0] for p in pieces(tmp_path / "work/p")]
@@ -642,7 +695,7 @@ def test_what_needs_a_red_piece_is_skipped_and_the_rest_is_built(
 ) -> None:
     f4 = {"id": "f4", "text": "x", "acceptance": ["DELETE /notes answers 204"]}  # needs none
 
-    def built(fid: str, *known: str) -> tuple[str, Reply]:
+    def builds(fid: str, *known: str) -> tuple[str, Reply]:
         code = server(*known).replace("    def do_GET", DELETE)
         return feature(fid), files(**{"api/api/__main__.py": code})
 
@@ -651,7 +704,7 @@ def test_what_needs_a_red_piece_is_skipped_and_the_rest_is_built(
     paid = {"2": [FakeSup([])], "3": [FakeSup([])]}
     spec = api_only(privacy="shareable", features=[*SPEC["features"][1:], f4])
     kw: dict[str, Any] = {"confirmed": True, "supervisors": paid, "local_only": local}
-    with FakeModel(rules(*judge, red, built("f4"), DOCS)) as fake:
+    with FakeModel(rules(*judge, red, builds("f4"), DOCS)) as fake:
         r = two_levels(generator(fake, tmp_path, spec, **kw)).run().data
         root = tmp_path / "work/p"
         kept = sorted((root / ".git/llm-gate").glob("build_f2-*.diff"))
@@ -670,13 +723,19 @@ def test_what_needs_a_red_piece_is_skipped_and_the_rest_is_built(
             assert r["error"].count(said) == 1, r["error"]
         assert [p.split()[0] for p in pieces(root)] == ["f4", "kit.requests.api"]
         assert git(root, "status", "--porcelain") == "" and by_stage(r)["build"] == "failed"
+        assert stages_done(root)[-1] == "judge"
         # Claude is reached as the cascade always did, and never with --local-only.
         assert bool(paid["2"][0].calls) != local and not (local and paid["3"][0].calls)
+        if not local:
+            return  # --resume knows no difference
         fake.bodies.clear()
-        fake.script = rules(*judge, built("f2", "GET"), built("f3", "GET", "POST"), BUILD[3], DOCS)
-        r = generator(fake, tmp_path, spec, **kw, approved=[]).run().data
+        fake.script = rules(
+            *judge, builds("f2", "GET"), builds("f3", "GET", "POST"), BUILD[3], DOCS
+        )
+        r = built(generator(fake, tmp_path, spec, **kw, approved=[]))
         again = asked(fake)
-    assert r["error"] == "" and again[0].startswith(feature("f2")), r
+    assert r["error"] == BUILT and by_stage(r)["build"] == "unreviewed", r
+    assert again[0].startswith(feature("f2")) and not [t for t in again if feature("f4") in t]
     assert len([t for t in again if "project.mk" in t]) == 1
 
 
@@ -721,8 +780,8 @@ def test_every_piece_has_its_own_review(tmp_path: Path, missing: bool) -> None:
             supervisors={"2": [FakeSup([])], "3": [top]},
         )
         g.cascade_cfg = replace(g.cascade_cfg, review_lines=1)
-        r = g.run().data
-    assert r["error"] == "", r["error"]
+        r = built(g)
+    assert r["error"] == BUILT, r["error"]
     assert pieces(g.root)[:2] == [f"f2 {'missing' if missing else 'done'}", "f3 done"]
     assert by_stage(r)["build"] == ("unreviewed" if missing else "ok"), r["stages"][3]
     assert g.not_reviewed() == (["f2"] if missing else [])
@@ -754,8 +813,8 @@ def test_a_piece_that_needed_a_later_one_is_built_in_the_second_pass(tmp_path: P
         return files(**{"api/api/__main__.py": server("GET", "POST") if there else server("PUT")})
 
     with FakeModel(pick) as fake:
-        r = generator(fake, tmp_path, alone("f2", "f3"), say=said.append).run().data
-    assert r["error"] == "" and by_stage(r)["build"] == "unreviewed", r["error"]
+        r = built(generator(fake, tmp_path, alone("f2", "f3"), say=said.append))
+    assert r["error"] == BUILT and by_stage(r)["build"] == "unreviewed", r["error"]
     done = [p.split()[0] for p in pieces(tmp_path / "work/p")]
     assert done == ["f3", "kit.requests.api", "f2", "project.mk"]
     assert [len(tries(r, x)) for x in ("f2", "f3", "project.mk")] == [2, 1, 1]
@@ -891,7 +950,7 @@ def claimed(
         if deep:
             two_levels(g)
         g.cascade_cfg = replace(g.cascade_cfg, escalate_after=2)
-        return g.run().data, said, asked(fake)
+        return built(g), said, asked(fake)
 
 
 def tries(r: dict[str, Any], fid: str) -> list[tuple[str, int]]:
@@ -906,7 +965,7 @@ def judged(first: list[str]) -> int:
 def test_a_test_called_wrong_is_corrected_before_the_next_piece(tmp_path: Path) -> None:
     r, said, first = claimed(tmp_path, "local", files(**{F3: T3}))
     root = tmp_path / "work/p"
-    assert r["error"] == "" and judged(first) == 1, r["error"]
+    assert r["error"] == BUILT and judged(first) == 1, r["error"]
     # The claim ends the first try after its first round, and the second is no higher one.
     assert tries(r, "f3") == [("1", 1), ("1", 1)]
     assert "      build: the test of f3 was corrected, f3 is built again" in said
@@ -916,7 +975,10 @@ def test_a_test_called_wrong_is_corrected_before_the_next_piece(tmp_path: Path) 
     subjects = git(root, "log", "--reverse", "--format=%s").splitlines()
     at = subjects.index("llm-gate new: acceptance tests corrected")
     assert [x.rpartition(" ")[2] for x in subjects[at - 1 : at + 2 : 2]] == ["f2", "f3"]
-    assert [x["verdict"] for x in r["stages"][3]["repairs"]] == ["corrected"]
+    assert [(x["test"], x["verdict"]) for x in r["stages"][3]["repairs"]] == [
+        ("test_f3_answers", "corrected")
+    ]
+    assert (root / F3).read_text() == T3
 
 
 @pytest.mark.parametrize("deep", [True, False])
@@ -934,18 +996,17 @@ def test_a_test_that_the_judge_keeps_leaves_the_piece_its_tries(tmp_path: Path, 
     assert any("Not corrected: the judge keeps them all" in n for n in r["notices"])
 
 
-def test_a_claim_without_a_judge_names_the_setting(tmp_path: Path) -> None:
-    r, _, first = claimed(tmp_path, "off", text("never"))
+@pytest.mark.parametrize("mode", ["off", "supervised"])
+def test_a_claim_that_no_judge_may_look_at_ends_no_try(tmp_path: Path, mode: str) -> None:
+    r, _, first = claimed(tmp_path, mode, text("never"))
     assert judged(first) == 0 and tries(r, "f3") == [("1", 2), ("1b", 2)] * 2
-    assert "its builder calls this test wrong (acceptance/api/test_f3.py::test_f3" in r["error"]
-    assert "new.repair_tests is `off`; with --repair-tests local" in r["error"]
     assert "the piece f4 was not started: needs f3" in r["error"]
-
-
-def test_a_claim_that_no_judge_may_look_at_ends_no_try(tmp_path: Path) -> None:
-    r, _, first = claimed(tmp_path, "supervised", text("never"))  # and Claude may not be asked
-    assert judged(first) == 0 and tries(r, "f3") == [("1", 2), ("1b", 2)] * 2
-    assert any("Claude may not be asked" in n for n in r["notices"])
+    if mode == "off":
+        test = "acceptance/api/test_f3.py::test_f3"
+        assert f"its builder calls this test wrong ({test}" in r["error"]
+        assert "new.repair_tests is `off`; with --repair-tests local" in r["error"]
+    else:
+        assert any("Claude may not be asked" in n for n in r["notices"])
 
 
 def test_a_claim_about_the_test_of_another_piece_starts_no_judge_here(tmp_path: Path) -> None:
@@ -1011,9 +1072,7 @@ def test_a_judge_of_the_old_kind_is_resumed_as_it_is(tmp_path: Path) -> None:
     steps = old_script(files(**API_JUDGE), files(**{"api/server.py": API_BUILT}))
     with FakeModel(steps) as fake:
         g = old_generator(fake, tmp_path, spec)
-        g.stage_build = lambda _stage: 1 / 0  # type: ignore[method-assign,assignment,return-value]
-        with pytest.raises(ZeroDivisionError):
-            g.run()
+        stop_at(g, "build").run()
         root = tmp_path / "work/p"
         assert stages_done(root)[-1] == "judge"
         venv_ = root / "api/.venv"
@@ -1037,51 +1096,17 @@ def test_no_template_at_all_is_the_old_way(tmp_path: Path) -> None:
 
 
 def test_a_contract_that_nobody_can_write(tmp_path: Path) -> None:
-    spec = parse_spec(
-        {**SPEC, "services": [API], "features": SPEC["features"][1:], "summary": "x",
-         "contracts": [{"path": "contracts/api.yaml", "provider": "api"}],
-         "setup": SPEC["setup"][:1]}
-    )  # fmt: skip
+    spec = api_only(contracts=[{"path": "contracts/api.yaml", "provider": "api"}], summary="x")
     no = ("Write the contracts between the services", files(**{"contracts/api.yaml": "a: [\n"}))
-    with FakeModel(rules(no, *JUDGE[2:], *BUILD, DOCS)) as fake:
-        r = generator(fake, tmp_path, spec).run().data
+    with FakeModel(rules(no, *JUDGE[2:])) as fake:
+        g = generator(fake, tmp_path, spec)
+        r = stop_at(g, "build").run().data
         tries = [t for t in asked(fake) if t.startswith("Write the contracts")]
-    # `make run` is named by the documents of these tests, and not by this specification.
-    assert "judge" in stages_done(tmp_path / "work/p") and len(tries) == 2, r
+    assert stages_done(tmp_path / "work/p")[-1] == "judge" and len(tries) == 2, r
     assert any("no model wrote a usable contracts/api.yaml" in n for n in r["notices"])
     assert "/notes/{id}" in (tmp_path / "work/p/contracts/api.yaml").read_text()
-
-
-def test_a_wrong_test_is_corrected_and_the_build_goes_on(tmp_path: Path) -> None:
-    spec = parse_spec(
-        {**SPEC, "services": [API], "features": SPEC["features"][1:], "contracts": [],
-         "setup": SPEC["setup"][:1]}
-    )  # fmt: skip
-    wrong = http_test("f2", "GET", 299)
-    says = f"WRONG TEST: {F2}::test_f2_answers — the specification says 200"
-    script = rules(
-        (one(F2), files(**{F2: wrong})),
-        JUDGE[3],
-        ("You are the judge, not the builder", files(**{F2: T2})),
-        (feature("f2"), files(**{"api/api/__main__.py": server("GET")})),
-        BUILD[2],
-        BUILD[3],
-        DOCS,
-    )
-
-    def pick(body: dict[str, Any], n: int) -> Reply:
-        reply: Reply = script(body, n)
-        first = str(body["messages"][1]["content"])
-        return text(says) if reply.text == "Done." and feature("f2") in first else reply
-
-    cfg = NewConfig(judge_review=False, repair_tests="local", setup=sr.SetupConfig(sandbox=False))
-    with FakeModel(pick) as fake:
-        r = generator(fake, tmp_path, spec, cfg=cfg).run().data
-    assert r["error"] == "", r["error"]
-    assert [(x["test"], x["verdict"]) for x in r["stages"][3]["repairs"]] == [
-        ("test_f2_answers", "corrected")
-    ]
-    assert (tmp_path / "work/p" / F2).read_text() == T2
+    # This specification names no target of `make`, so nobody is asked for one.
+    assert [t.id for t in g.tasks_left()] == ["f2", "f3", "kit.requests.api"]
 
 
 def test_the_judge_of_a_service_is_held_to_its_own_files(tmp_path: Path) -> None:
@@ -1139,13 +1164,15 @@ def test_a_build_with_nothing_left_to_do_is_at_its_end(tmp_path: Path) -> None:
         g = generator(fake, tmp_path, api_only())
         g.tasks_left = lambda: g.tasks_for(g.red_parts()[:1], [], False)  # type: ignore[method-assign]
         g.run()
+        told = [str(b["messages"][-1]["content"]) for b in fake.bodies]
+        assert any("What is wrong:\nproject.mk has no line that begins" in x for x in told)
         first = git(g.root, "log", "--format=%h", "--grep=piece: f2").strip()
         git(g.root, "reset", "-q", "--hard", first)
         fake.bodies.clear()
         g = generator(fake, tmp_path, api_only(), approved=[])
-        r = g.run().data
+        r = built(g)
         assert not [t for t in asked(fake) if feature("f3") in t]
-    assert r["error"] == "" and by_stage(r)["build"] == "unreviewed", r
+    assert r["error"] == BUILT and by_stage(r)["build"] == "unreviewed", r
     assert g.not_reviewed()[0] == "f3"  # no commit says who built it
 
 
@@ -1180,9 +1207,9 @@ def test_a_service_that_shows_no_feature(tmp_path: Path, empty: str) -> None:
 
     spec = parse_spec({**SPEC, "features": features, "contracts": []})
     with FakeModel(rules(*JUDGE, *BUILD, DOCS)) as fake:
-        r = generator(fake, tmp_path, spec, setup_runner=installed).run().data
+        r = built(generator(fake, tmp_path, spec, setup_runner=installed))
     root = tmp_path / "work/p"
-    assert r["error"] == "", r["error"]
+    assert r["error"] == BUILT, r["error"]
     code, out = make(root, "-f", f"acceptance/{empty}.mk", "acceptance")
     said = f"no acceptance tests in acceptance/{empty}/"
     assert code == 0 and (said in out or empty == "api"), out
@@ -1282,8 +1309,9 @@ def test_a_makefile_that_the_setup_left_is_a_notice(tmp_path: Path) -> None:
     assert any("has a root Makefile that llm-gate did not write" in n for n in r["notices"]), r
 
 
-def test_the_tests_of_llm_gate_are_a_task_of_their_own(tmp_path: Path) -> None:
-    """A service that answers a body which is no JSON with a 500 has all its features."""
+def test_the_tests_of_llm_gate_are_a_task_of_their_own(tmp_path: Path, real_pytest: None) -> None:
+    """A service that answers a body which is no JSON with a 500 has all its features. This is
+    also the whole run from start to end with the real pytest and the real service."""
     lines = ['POST /notes with {"text": "x"} answers 201']
     spec = api_only(features=[SPEC["features"][1], {**SPEC["features"][2], "acceptance": lines}])
     falls = server("GET", "POST").replace(

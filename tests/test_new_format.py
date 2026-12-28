@@ -12,11 +12,13 @@ from typing import Any
 import pytest
 from agent_fake import FakeModel, Reply, text
 from test_cascade import _env  # noqa: F401 — autouse fixture
-from test_new_project import (
+from test_new_project import (  # noqa: F401 — _quick_git is an autouse fixture
     CLI_BUILT,
     CLI_JUDGE,
     FORMATTED,
     STYLE,
+    _quick_git,
+    built_once,
     by_stage,
     files,
     generator,
@@ -24,12 +26,13 @@ from test_new_project import (
     needs_bwrap,
     script,
     spec_of,
+    stop_at,
 )
 
 from llm_gate.agent import setup_run as sr
 from llm_gate.agent.cascade import apply_diff
 from llm_gate.agent.checks import CheckResult
-from llm_gate.agent.generate import Stage, state_file
+from llm_gate.agent.generate import Stage, stages_done, state_file
 from llm_gate.agent.ladder import Task
 from llm_gate.agent.workspace import Worktree
 
@@ -40,9 +43,9 @@ SAID = "`make format` after a red `make check`: "
 
 
 def build(
-    tmp_path: Path, built: str, *, make: str = FORMATTED, fixed: str = ""
+    tmp_path: Path, built: str, *, make: str = FORMATTED, fixed: str = "", until: str = "accept"
 ) -> tuple[dict[str, Any], Path, list[str]]:
-    """The run, the project, and the prompts of the rounds after a red one."""
+    """The run until that stage, the project, and the prompts of the rounds after a red one."""
     again: list[str] = []
 
     def mend() -> Reply:
@@ -53,14 +56,21 @@ def build(
     with FakeModel(script(judge, files(**{"wordtool.py": built}), (RED, mend))) as fake:
         gen = generator(fake, tmp_path, spec_of("cli-tool"))
         gen.cascade_cfg = replace(gen.cascade_cfg, escalate_after=2)
-        r = gen.run().data
+        r = (stop_at(gen, until) if until else gen).run().data
     return r, tmp_path / "work" / "p", again
+
+
+def finished(tmp_path: Path) -> tuple[dict[str, Any], Path, list[str]]:
+    """A copy of one whole run whose builder left a layout that the formatter complains about."""
+    root, (r, _, again) = built_once(tmp_path, __file__, lambda at: build(at, UGLY, until=""))
+    assert r["error"] == "" and (root / "wordtool.py").read_text() == CLI_BUILT, r
+    return r, root, again
 
 
 @needs_bwrap
 def test_a_red_formatter_costs_the_builders_no_round(tmp_path: Path) -> None:
-    r, root, again = build(tmp_path, UGLY)
-    assert r["error"] == "" and again == [], r
+    r, root, again = finished(tmp_path)
+    assert again == []
     stage = r["stages"][3]
     assert stage["format"] == {
         "ran": True,
@@ -68,15 +78,14 @@ def test_a_red_formatter_costs_the_builders_no_round(tmp_path: Path) -> None:
         "detail": "changed wordtool.py",
     }
     assert stage["rounds"] == 1 and f"{SAID}changed wordtool.py" in r["notices"]
-    assert (root / "wordtool.py").read_text() == CLI_BUILT
     assert len(git(root, "worktree", "list").splitlines()) == 1
 
 
 @needs_bwrap
 def test_the_formatter_takes_nothing_from_a_red_test(tmp_path: Path) -> None:
     broken = UGLY.replace("sys.exit(0)", "sys.exit(1)")
-    r, _, again = build(tmp_path, broken, fixed=UGLY)
-    assert r["error"] == "" and again == ["asked"], r
+    r, root, again = build(tmp_path, broken, fixed=UGLY)
+    assert stages_done(root)[-1] == "build" and again == ["asked"], r
 
 
 @needs_bwrap
@@ -114,15 +123,14 @@ def test_without_a_sandbox_the_builders_mend_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(sr.sandbox, "available", lambda: False)
-    r, _, again = build(tmp_path, UGLY, fixed=CLI_BUILT)
-    assert r["error"] == "" and again == ["asked"], r
+    r, root, again = build(tmp_path, UGLY, fixed=CLI_BUILT)
+    assert stages_done(root)[-1] == "build" and again == ["asked"], r
     assert any("only in the sandbox" in n for n in r["notices"])
 
 
 @needs_bwrap
 def test_the_accept_stage_formats_before_it_judges(tmp_path: Path) -> None:
-    r, root, _ = build(tmp_path, CLI_BUILT)
-    assert r["error"] == "", r
+    _, root, _ = finished(tmp_path)
     (root / "wordtool.py").write_text(UGLY)
     with FakeModel([]) as fake:
         gen = generator(fake, tmp_path, spec_of("cli-tool"))
@@ -139,8 +147,8 @@ def test_the_formatter_of_a_linked_environment_starts(tmp_path: Path) -> None:
     """The links of a task's worktree lead to those of another one."""
     make = FORMATTED.replace("python3 style.py --fix", "test -e api/.venv/bin/tool && \\\n\t\t")
     make = make.replace("&& \\\n\t\t", "&& python3 style.py --fix")
-    r, root, _ = build(tmp_path, CLI_BUILT, make=make)
-    assert r["error"] == "", r
+    _, root, _ = finished(tmp_path)
+    (root / "Makefile").write_text(make)
     real = tmp_path / "elsewhere"
     (real / "bin").mkdir(parents=True)
     (real / "bin/tool").write_text("")
@@ -155,8 +163,7 @@ def test_the_formatter_of_a_linked_environment_starts(tmp_path: Path) -> None:
 
 @needs_bwrap
 def test_the_formatter_keeps_the_rules_of_the_owner(tmp_path: Path) -> None:
-    r, root, _ = build(tmp_path, CLI_BUILT)
-    assert r["error"] == "", r
+    _, root, _ = finished(tmp_path)
     red = [CheckResult("check", "make check", "fail")]
     rules = root / ".llm-gate/protected.yaml"
     with FakeModel([]) as fake:
@@ -189,8 +196,7 @@ def test_the_formatter_keeps_the_rules_of_the_owner(tmp_path: Path) -> None:
 
 @needs_bwrap
 def test_a_file_name_that_git_quotes_is_formatted(tmp_path: Path) -> None:
-    r, root, _ = build(tmp_path, CLI_BUILT)
-    assert r["error"] == "", r
+    _, root, _ = finished(tmp_path)
     make = FORMATTED.replace("python3 style.py --fix", "printf 'x = 1\\n' > é.py")
     (root / "Makefile").write_text(make)
     (root / "é.py").write_text("x = 1   \n")
