@@ -25,7 +25,6 @@ from llm_gate.dataset.sources import (
     Repo,
     ai_coauthored,
     clean_message,
-    utc,
 )
 from llm_gate.eval import agent, languages
 from llm_gate.eval.lock import HeldOutLock
@@ -277,11 +276,12 @@ def owner_commits(
 ) -> list[Commit]:
     """The owner's commits the lock lets us use, oldest first."""
     out = []
+    allowed = repo.trainable(project.id, lock)
     for c in repo.commits():
         tally.see(kind)
         if c.email not in project.owners:
             tally.drop(kind, "not by the owner")
-        elif not lock.allows_training(project.id, utc(c.time)):
+        elif c.sha not in allowed:
             tally.drop(kind, "after the held-out cut-off")
         else:
             out.append(c)

@@ -212,7 +212,7 @@ def test_the_builder_and_the_cascade_give_one_answer(world: World) -> None:
 
 def test_a_local_folder_inside_a_project_is_not_read(world: World) -> None:
     inner = HELPERS.replace("clamp_value", "inner_clamp")
-    commit(world.app, {"inner/x.py": inner}, "Add the inner part here", "2025-06-04T12:00:00Z")
+    world.add_early({"inner/x.py": inner}, "Add the inner part here", "2025-06-04T12:00:00Z")
     assert "inner_clamp" in "".join(e.text() for e in all_examples(build.build(world.cfg, "v1")))
     declare(world.app / "inner", "client")
     assert "inner_clamp" not in "".join(
@@ -290,7 +290,7 @@ def test_the_model_never_sees_a_passage_that_fails(
 ) -> None:
     monkeypatch.setattr(qa, "MIN_PASSAGE_CHARS", 50)
     bad = CALC_V2.replace("    total = a + b\n", f"{line}\n    total = a + b\n")
-    commit(world.app, {"calc.py": bad}, "Change the adder once more", "2025-06-05T12:00:00Z")
+    world.add_early({"calc.py": bad}, "Change the adder once more", "2025-06-05T12:00:00Z")
     gate = FakeGate(lambda _: '{"skip": true}')
     path = build.build(world.config(qa={"model": "local"}), "v1", ask=writer(world, gate))
     assert gate.prompts and not any(line.strip() in p for p in gate.prompts)

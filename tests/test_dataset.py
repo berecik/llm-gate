@@ -154,9 +154,7 @@ class World:
             "Refuse a negative total instead of hiding it\n\nCo-Authored-By: Claude <x@y.example>",
             d.format(3),
         )
-        self.late = commit(
-            self.app, {"late.py": LATE}, "Group rows by their late key", "2025-06-20T12:00:00+00:00"
-        )
+        self.late = self._commit_late()
         self.held = tmp / "sauce"
         commit(self.held, {"merge.py": SECRET_SAUCE}, "the held-out project", d.format(2))
         self.client = tmp / "bigclient"
@@ -167,6 +165,16 @@ class World:
             row("dev:bigclient", self.client, **{"class": "client", "train": "no"}),
         ]
         self.cfg = self.config()
+
+    def _commit_late(self) -> str:
+        date = "2025-06-20T12:00:00+00:00"
+        return commit(self.app, {"late.py": LATE}, "Group rows by their late key", date)
+
+    def add_early(self, files: Mapping[str, str], message: str, date: str) -> None:
+        """A commit from before the cut-off, put under the late one: dates stay in order."""
+        git(self.app, "reset", "-q", "--hard", f"{self.late}~1")
+        commit(self.app, files, message, date)
+        self.late = self._commit_late()
 
     def config(self, **more: Any) -> DatasetConfig:
         manifest = self.tmp / "manifest.jsonl"
@@ -383,7 +391,7 @@ def test_a_commit_example_works_in_the_harness_tools_and_a_completion_hides_the_
 
 def test_run_tests_is_described_for_the_commits_language(world: World) -> None:
     for name, text in (("a.rs", "fn main() {}\n"), ("a.py", "x = 1\n")):
-        commit(world.app, {name: text}, f"Add the file {name} here", "2025-06-05T12:00:00+00:00")
+        world.add_early({name: text}, f"Add the file {name} here", "2025-06-05T12:00:00+00:00")
     notes = {
         e.language: t["function"]["description"]
         for e in all_examples(build.build(world.cfg, "v1"))
@@ -449,6 +457,57 @@ def test_no_held_out_commit_or_content_is_in_a_dataset(world: World) -> None:
     assert gates["passed"] and gates["held_out"]["commits_indexed"] == 2
 
 
+def history_out_of_order(world: World, shape: str) -> list[str]:
+    """Commits on top of ``world``'s history, whose last one is after the cut-off.
+    Returns the commits that may be trained on, oldest first."""
+    may = [world.edit]
+    if shape == "merged":  # the late commit is only the second parent of the merge
+        git(world.app, "reset", "-q", "--hard", world.edit)
+        side = {"side.py": HELPERS.replace("clamp_value", "side_value")}
+        may.append(commit(world.app, side, "Add the side helper module", "2025-06-04T12:00:00Z"))
+        merge = ("merge", "-q", "--no-ff", "-m", "merge", world.late)
+        git(world.app, *merge, date="2025-06-09T12:00:00Z")
+    top = {"calc.py": CALC_V2.replace("def scale", "def scale_on_top")}
+    day = 21 if shape == "in order" else 10
+    commit(world.app, top, "Rename the scale function", f"2025-06-{day}T12:00:00Z")
+    return may
+
+
+HISTORIES = pytest.mark.parametrize("shape", ["in order", "on top", "merged"])
+
+
+@HISTORIES
+def test_functions_come_from_a_state_with_nothing_late_in_its_history(
+    world: World, shape: str
+) -> None:
+    may = history_out_of_order(world, shape)
+    found = [e for e in all_examples(build.build(world.cfg, "v1")) if e.kind == "completion"]
+    assert {e.origin["rev"] for e in found} == {may[-1]}
+    symbols = {e.origin["symbol"] for e in found}
+    assert "add" in symbols and not symbols & {"after_the_cutoff", "scale_on_top"}
+
+
+@HISTORIES
+def test_a_commit_with_a_late_ancestor_is_no_example(world: World, shape: str) -> None:
+    may = history_out_of_order(world, shape)
+    project = select(world.rows, load_lock(world.cfg.lock), world.cfg).projects[0]
+    mined = build.mine_project(project, load_lock(world.cfg.lock), world.cfg, lambda _: None)
+    assert [c.sha for c in mined.commits][1:] == may  # the first one is the root
+    assert {e.origin["commit"] for e in mined.examples if e.kind == "commit"} <= set(may)
+
+
+@HISTORIES
+def test_the_gate_knows_late_content_under_an_early_looking_commit(
+    world: World, shape: str
+) -> None:
+    may = history_out_of_order(world, shape)
+    held = build.checks_for(world.cfg).held_out
+    top = git(world.app, "rev-parse", "HEAD")
+    assert held.hits([LATE]) == ["content"]
+    assert held.commits >= {world.late, top}
+    assert not held.hits([CALC_V2, *may])
+
+
 def test_a_copied_held_out_file_and_the_name_of_a_client_project_are_caught(world: World) -> None:
     copied = SECRET_SAUCE.replace("    ", "  ")  # another indentation, the same lines
     named = HELPERS + "\n# copied for BigClient_api\n"
@@ -456,7 +515,7 @@ def test_a_copied_held_out_file_and_the_name_of_a_client_project_are_caught(worl
         ("borrowed.py", copied, "Borrow the merge from the other project", 10),
         ("helpers.py", named, "Prepare the helper for the other job", 11),
     ):
-        commit(world.app, {name: content}, message, f"2025-06-{day}T12:00:00+00:00")
+        world.add_early({name: content}, message, f"2025-06-{day}T12:00:00+00:00")
     path = build.build(world.cfg, "v1")
     text = "".join(e.text() for e in all_examples(path))
     assert text and "ripple_merge" not in text and "bigclient" not in text.lower()
@@ -762,8 +821,7 @@ def test_near_duplicates_keep_the_first() -> None:
 def test_the_newest_part_of_a_long_history_is_validation(world: World) -> None:
     for i in range(20):
         body = "\n".join(f"    step_{i}_{k} = {k} * {i}" for k in range(5))
-        commit(
-            world.app,
+        world.add_early(
             {f"mod{i}.py": f"def job_{i}(x):\n{body}\n    return x\n"},
             f"Add the job number {i} to the set",
             f"2025-06-04T{i:02d}:00:00+00:00",
@@ -781,8 +839,7 @@ def test_the_same_inputs_give_the_same_files_and_changes_are_listed(world: World
     assert (a / "train.jsonl").read_bytes() == (b / "train.jsonl").read_bytes()
     diff = json.loads((b / "changes-since-v1.json").read_text())
     assert not diff["added"] and not diff["removed"] and not diff["projects_changed"]
-    commit(
-        world.app,
+    world.add_early(
         {"helpers.py": HELPERS.replace("100", "255")},
         "Clamp to the full byte range instead",
         "2025-06-12T12:00:00+00:00",

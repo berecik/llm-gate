@@ -35,7 +35,10 @@ In this order; every exclusion is counted in the data card.
    its name and its copies under `deny_classes`. A declaration never lets a
    project in. A folder inside a project with a local class of its own is not read.
 2. **The held-out lock**: `HeldOutLock.allows_training` is asked for every
-   project, commit and file (files without git: by modification time).
+   project, commit and file (files without git: by modification time). A commit
+   is used only if it **and all its ancestors** are before the cut-off: with a
+   wrong clock or rewritten dates, an early-looking commit can sit on top of a
+   later one, and its files then hold the later work.
 3. **What you wrote**: commits by the manifest's `git.owner_emails`; in shared
    repositories and forks, only functions, and passages for questions, that
    `git blame` gives you 80 % of; without git, only projects of class `own`. No
@@ -150,8 +153,9 @@ Before a version appears, its written files are read back and checked:
 
 * **held out** — no commit hash (or abbreviation of seven or more digits) and no
   run of six non-trivial lines from a held-out repository, or from anything
-  committed after the cut-off, wherever it turns up. Indentation is ignored. A
-  held-out repository that cannot be read stops the build.
+  committed after the cut-off or on top of such a commit, wherever it turns up.
+  Indentation is ignored. A held-out repository that cannot be read stops the
+  build.
 * **secrets** — the built-in patterns, and `secret_scanner` if set.
 
 A failure writes no version. `verify` runs both again on an existing one.

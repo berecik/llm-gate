@@ -10,7 +10,7 @@ after the cut-off, and looks for that material in the finished examples:
   held-out file has, wherever it turns up (a copy in another project counts).
 
 For a repository that is only held out from the cut-off on, lines it already had
-before are not held out.
+before are not held out. A commit on top of a late one is late, whatever its date.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from pathlib import Path
 
 from llm_gate.dataset import clean
 from llm_gate.dataset.example import Example, message_texts
-from llm_gate.dataset.sources import Project, Repo, utc
+from llm_gate.dataset.sources import Project, Repo
 from llm_gate.eval.lock import HeldOutLock
 
 WINDOW = 6
@@ -127,11 +127,8 @@ def build_index(
         if not p.is_git:
             continue
         repo = Repo(p.root)
-        late: list[str] = []
-        early: list[str] = []
-        for ln in repo.try_run("log", "--all", "--format=%H %ct").splitlines():
-            sha, ct = ln.split()
-            (early if lock.allows_training(p.id, utc(int(ct))) else late).append(sha)
+        early = repo.trainable(p.id, lock, "--all")
+        late = [sha for sha in repo.try_run("rev-list", "--all").split() if sha not in early]
         if late:
             idx.add_commits(late)
             before = _blobs(repo, *early) if early else set()

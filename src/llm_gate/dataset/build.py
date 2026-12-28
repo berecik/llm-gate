@@ -202,7 +202,8 @@ def mine_project(
     late: Commit | None = None
     split_at = 0
     if repo is not None:
-        history = [c for c in repo.commits() if lock.allows_training(project.id, utc(c.time))]
+        allowed = repo.trainable(project.id, lock)
+        history = [c for c in repo.commits() if c.sha in allowed]
         late = history[0] if history else None
         commits = owner_commits(repo, project, lock, Tally())
         split_at = time_split(commits, cfg)

@@ -136,6 +136,18 @@ class Repo:
                 out.append(Commit(sha, parent, int(ct), email.lower(), body.strip()))
         return out
 
+    def trainable(self, project_id: str, lock: HeldOutLock, *revs: str) -> set[str]:
+        """Commits the lock allows together with all their ancestors. A commit's own
+        date is not enough: with a wrong clock or a rewritten date it can sit on top
+        of a later one, and its tree then holds what came after the cut-off."""
+        out: set[str] = set()
+        args = ("--topo-order", "--reverse", "--timestamp", "--parents", *(revs or ("HEAD",)))
+        for ln in self.try_run("rev-list", *args, "--").splitlines():  # parents come first
+            time, sha, *parents = ln.split()
+            if lock.allows_training(project_id, utc(int(time))) and out.issuperset(parents):
+                out.add(sha)
+        return out
+
     def changes(self, c: Commit) -> list[Change]:
         raw = self.run("diff-tree", "-r", "-M", "--raw", "--no-abbrev", "-z", c.parent, c.sha)
         parts = raw.split("\0")
