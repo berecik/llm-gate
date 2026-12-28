@@ -91,7 +91,7 @@ from llm_gate.agent.loop import Events
 from llm_gate.agent.openings import NOT_OPEN_FORM
 from llm_gate.agent.permissions import Policy, parse_rule, refused_by_rule
 from llm_gate.agent.settings import Settings, user_permissions_file
-from llm_gate.agent.setup_run import worktree_links
+from llm_gate.agent.setup_run import Links, links_wanted, unlinked_hint, worktree_links
 from llm_gate.agent.stubs import stub_added
 from llm_gate.agent.supervisor import (
     ApiSupervisor,
@@ -992,7 +992,7 @@ class Cascade:
     trace_dir: Path | None = None
     rng: Callable[[], float] = random.random
     clock: Callable[[], float] = time.monotonic
-    worktree_link: list[str] | None = None
+    worktree_link: Links = None  # None = by the setting
     keep_worktree: bool = False
     extra_checks: list[Check] = field(default_factory=list)  # run after the discovered ones
     parent: Parent | None = None  # set by the ladder
@@ -1070,8 +1070,8 @@ class Cascade:
             branches.check_branch(project, self.branch, False)
         s = self.settings or load_settings()
         trace = Trace(directory=self.trace_dir, say=self.say)
-        link = s.worktree_link if self.worktree_link is None else self.worktree_link
-        link, unlinked = worktree_links(project, link)
+        wanted = links_wanted(self.worktree_link, s.worktree_link)
+        link, unlinked = worktree_links(project, wanted)
         wt = Worktree.create(project, f"cascade-{trace.id}", link)
         wt.unlinked = unlinked
         try:
@@ -1607,6 +1607,11 @@ class Cascade:
         stopped = ("slot", "interrupted", "workspace", BASELINE_FAILED)
         if end.cut is not None and (st.gate_lost or end.cut["kind"] in stopped):
             ok, error = False, f"{end.reason}: {end.cut['why']}"
+            if end.cut["kind"] == BASELINE_FAILED and (
+                hint := unlinked_hint(project, self.worktree_link, s.worktree_link)
+            ):
+                st.notices.append(hint)
+                error = f"{error}; {hint}"
         elif not st.worked and not st.fixed_by_supervisor:
             # nothing ran: never a success, whatever the (unchanged) checks say
             ok = False

@@ -38,7 +38,7 @@ foreground, and no others.
 | `--wait S` | how long it may wait for its turn and the GPU slot, together (default `jobs.wait_s`) |
 | `--no-memory` | without the notes of earlier runs, also where `memory.workers` is `recall` ([MEMORY.md](MEMORY.md) §8) |
 | `--json` | the job as JSON |
-| `--ladder`, `--plan`, `--no-plan`, `--local-only`, `--deep-model`, `--fix-baseline`, `--purpose`, `--max-usd`, `--slot` | in a repository: as in `llm-gate code --cascade` / `--ladder` |
+| `--ladder`, `--plan`, `--no-plan`, `--local-only`, `--deep-model`, `--fix-baseline`, `--link`, `--purpose`, `--max-usd`, `--slot` | in a repository: as in `llm-gate code --cascade` / `--ladder` |
 | `--apply-when-green` | in a repository: §3 |
 | `--max-steps N`, `--here` | in another folder: as in `llm-gate do` |
 

@@ -29,7 +29,7 @@ import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 
@@ -39,7 +39,7 @@ from llm_gate.agent.permissions import Policy, RuleSet
 from llm_gate.agent.procgroup import start_group, stop_group
 from llm_gate.agent.spec import SetupStep
 from llm_gate.agent.tools import _cap, _kill, _shell, child_env
-from llm_gate.agent.workspace import git, is_repo
+from llm_gate.agent.workspace import WorkspaceError, git, is_repo
 from llm_gate.config import PACKAGE_DEFAULTS
 from llm_gate.eval import sandbox
 from llm_gate.limits import amount
@@ -608,6 +608,56 @@ def dependency_dirs(root: Path) -> list[str]:
     return sorted(out)
 
 
+#: What one run links: folders, ``auto``, or ``None`` = by the setting ``worktree.link``.
+Links = list[str] | Literal["auto"] | None
+
+
+def links_given(project: Path, given: Sequence[str]) -> Links:
+    """What the options ``--link`` ask for; :class:`WorkspaceError` when they cannot be meant."""
+    if not given:
+        return None
+    if "auto" in given or "none" in given:
+        if len(given) > 1:
+            raise WorkspaceError(f"--link: {' and '.join(given)}: auto or none stands alone")
+        return "auto" if given[0] == "auto" else []
+    root = project.resolve()
+    out: list[str] = []
+    for text in given:
+        p = PurePosixPath(text)
+        if p.is_absolute() or not p.parts or ".." in p.parts or p.parts[0] == ".git":
+            raise WorkspaceError(f"--link: {text!r} is not a folder below the project's root")
+        # The folder itself may be a link to elsewhere, as an environment often is.
+        parent = (root / p).parent.resolve()
+        if parent != root and root not in parent.parents:
+            raise WorkspaceError(f"--link: {text!r} leads out of the project")
+        if not (root / p).is_dir():
+            raise WorkspaceError(f"--link: {text!r}: there is no such folder in {project}")
+        out.append(p.as_posix())
+    return list(dict.fromkeys(out))
+
+
+def links_wanted(given: Links, configured: list[str] | None) -> list[str] | None:
+    """For :func:`worktree_links`: what the run was given, else the setting."""
+    return configured if given is None else None if given == "auto" else given
+
+
+def unlinked_hint(project: Path, given: Links, configured: list[str] | None) -> str:
+    """Said when checks fail before any work: what is installed and would be linked by
+    ``auto``, but not by the list of ``worktree.link``. ``""`` = nothing, or no such list."""
+    if given is not None or configured is None:
+        return ""
+    named = {PurePosixPath(c) for c in configured}
+    auto = [PurePosixPath(d) for d in worktree_links(project, None)[0]]
+    missing = [d.as_posix() for d in auto if not named & {d, *d.parents}]
+    if not missing:
+        return ""
+    more = f" and {len(missing) - 5} more" if len(missing) > 5 else ""
+    return (
+        f"installed but not linked into the worktree: {', '.join(missing[:5])}{more}, because "
+        "worktree.link in agent.yaml names a list; --link auto links what is installed for this run"
+    )
+
+
 def worktree_links(project: Path, configured: list[str] | None) -> tuple[list[str], list[str]]:
     """The folders to link into a worktree of ``project``, and what to say about those that
     are not. ``configured``: ``worktree.link``; ``None`` = auto, by the rule of ``llm-gate
@@ -667,11 +717,14 @@ def stale_sources(root: Path, linked: list[str]) -> list[str]:
 __all__ = [
     "INSTALLERS",
     "PROBED",
+    "Links",
     "SetupConfig",
     "SetupResult",
     "dependency_dirs",
     "drop_nested_repos",
     "interpreter_problem",
+    "links_given",
+    "links_wanted",
     "missing_programs",
     "programs",
     "refusal",
@@ -684,5 +737,6 @@ __all__ = [
     "shipped_install_denies",
     "stale_sources",
     "step_key",
+    "unlinked_hint",
     "worktree_links",
 ]

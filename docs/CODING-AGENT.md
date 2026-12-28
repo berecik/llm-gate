@@ -90,6 +90,7 @@ Options:
 | `-r, --resume [ID]` | continue a session (an unambiguous prefix of the id is enough; no id = the last one here) |
 | `--worktree` | headless: work in a fresh git worktree, return a diff |
 | `--keep-worktree` | do not remove that worktree afterwards |
+| `--link WHAT` | for a run in a worktree, also of a cascade or ladder: which installed folders are linked into it, instead of `worktree.link`: `auto`, `none`, or a folder such as `api/.venv` (repeatable; §7) |
 | `--max-steps N`, `--max-time S` | override the limits for this run |
 | `--allow KIND:PATTERN`, `--deny KIND:PATTERN` | session rules from the command line (repeatable) |
 | `--no-memory`, `--remember ask\|auto\|off` | without the notes of earlier runs; how new ones are kept ([MEMORY.md](MEMORY.md)) |
@@ -978,7 +979,16 @@ the cascade and the ladder, by `worktree.link` in `agent.yaml`:
   Dart package, as `llm-gate new` and `add` do. Left out, with a line in `notices`, is one in
   which the project itself is installed (editable mode, npm workspaces): it leads to the
   *original* sources, so tests in the worktree would test the wrong code.
-* a list, e.g. `[.venv]`: exactly these, also with that risk; `[]`: none.
+* a list, e.g. `[.venv]`: exactly these, also with that risk; `[]`: none. It holds for every
+  project on the machine.
+
+`--link WHAT` replaces the setting for one run (`--cascade`, `--ladder`, `-p --worktree`, and a
+[job](JOBS.md)): `auto`, `none`, or a folder as seen from the project's root, repeatable
+(`--link api/.venv --link web/node_modules`), linked with the risk of a list. `auto` or `none`
+beside another value, a path that is absolute, has `..` or leads out of the project, and a folder
+that is not there are usage errors (exit code 2). When the checks of a cascade or a ladder fail
+before any work and the list of `worktree.link` leaves out what `auto` would link, `error` and
+`notices` name those folders.
 
 The agent can read them and run what is in them, not write there (§3). A program can: a
 test runner that keeps a cache in `node_modules` keeps it in yours. At the levels

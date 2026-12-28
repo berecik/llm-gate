@@ -69,6 +69,15 @@ def parser() -> ResultParser:
     )
     p.add_argument("--worktree", action="store_true", help="headless: work in a fresh git worktree")
     p.add_argument("--keep-worktree", action="store_true", help="do not remove the worktree")
+    p.add_argument(
+        "--link",
+        action="append",
+        default=[],
+        metavar="WHAT",
+        help="for a run in a worktree: which installed folders are linked into it: auto, none, or "
+        "a folder as seen from the project's root, e.g. api/.venv (repeatable); default "
+        "worktree.link",
+    )
     p.add_argument("--max-steps", type=int, default=0)
     p.add_argument("--max-time", type=float, default=0.0, help="seconds")
     p.add_argument(
@@ -248,6 +257,7 @@ def main(argv: list[str] | None = None) -> int:
             slot=a.slot,
             slot_wait=a.slot_wait,
             fix_baseline=a.fix_baseline,
+            link=tuple(a.link),
         )
     if a.cascade:
         from llm_gate.agent.cascade_cli import run_cascade
@@ -275,9 +285,12 @@ def main(argv: list[str] | None = None) -> int:
             slot=a.slot,
             slot_wait=a.slot_wait,
             fix_baseline=a.fix_baseline,
+            link=tuple(a.link),
         )
     if a.commands and not a.worktree:
         wrong = "--commands needs a run in a worktree: --cascade, --ladder or -p --worktree"
+    if a.link and not a.worktree:
+        wrong = "--link needs a run in a worktree: --cascade, --ladder or -p --worktree"
     if wrong:
         return _refuse(wrong, a.output)
     if a.purpose or a.fix_baseline or any(x is not None for x in (a.max_usd, a.slot, a.slot_wait)):
@@ -297,6 +310,7 @@ def main(argv: list[str] | None = None) -> int:
         resume="" if a.cont else a.resume,
         worktree=a.worktree,
         keep_worktree=a.keep_worktree,
+        link=tuple(a.link),
         # The answer of -p mostly goes to a program: as a worker, unless a person says else.
         memory="off" if a.no_memory else "on" if task is None or a.remember else "worker",
         remember=a.remember,
@@ -337,6 +351,7 @@ def _background(a: argparse.Namespace, task: str | None, wrong: str) -> int:
     same = (
         *("model", "deep_model", "allow", "deny", "max_time", "max_steps", "plan", "ladder"),
         *("local_only", "fix_baseline", "purpose", "max_usd", "slot", "no_memory", "commands"),
+        "link",
     )
     how = {k: getattr(a, k) for k in same}
     how |= {"wait": a.slot_wait, "apply_when_green": a.apply}

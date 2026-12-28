@@ -27,6 +27,7 @@ from llm_gate.agent.checks import ChecksError
 from llm_gate.agent.headless import RESULT_SCHEMA_VERSION, SetupError, load_settings
 from llm_gate.agent.ladder import LADDER_SCHEMA, Ladder, LadderConfig, Task, read_tasks
 from llm_gate.agent.procgroup import signals_held
+from llm_gate.agent.setup_run import links_given
 from llm_gate.agent.webtext import printable
 from llm_gate.agent.workspace import WorkspaceError, find_root
 from llm_gate.slots import SlotBusy
@@ -74,6 +75,7 @@ def ladder_for(
     slot: str | None = None,
     slot_wait: float | None = None,
     fix_baseline: bool = False,
+    link: tuple[str, ...] = (),
 ) -> Ladder:
     """The ladder that these options of the command line ask for."""
     s = load_settings()
@@ -101,6 +103,7 @@ def ladder_for(
         slot=held,
         result_on_interrupt=True,
         fix_baseline=fix_baseline,
+        worktree_link=links_given(find_root(cwd), link),
     )
 
 

@@ -25,7 +25,7 @@ takes too long, counts as failing; its output names the `--allow` it needs. This
 holds for a planned ladder and for `--tasks`. When making the checks pass *is* the
 job, add `--fix-baseline`.
 
-`--allow`, `--deny`, `--keep-worktree` and `-C` work as for `--cascade`.
+`--allow`, `--deny`, `--keep-worktree`, `--link` and `-C` work as for `--cascade`.
 `--plan` / `--no-plan` do not apply: a ladder always plans, unless you bring
 the tasks yourself (§8). Your working tree
 is untouched unless you pass `--apply`.

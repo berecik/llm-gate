@@ -91,7 +91,7 @@ from llm_gate.agent.headless import (
 from llm_gate.agent.permissions import path_matches, refused_by_rule
 from llm_gate.agent.procgroup import all_stopped, run_group
 from llm_gate.agent.settings import NoGateError, Settings
-from llm_gate.agent.setup_run import worktree_links
+from llm_gate.agent.setup_run import Links, links_wanted, unlinked_hint, worktree_links
 from llm_gate.agent.supervisor import (
     Request,
     Supervisor,
@@ -734,7 +734,7 @@ class Ladder:
     supervisors: dict[str, list[Supervisor]] | None = None
     trace_dir: Path | None = None
     rng: Callable[[], float] = random.random
-    worktree_link: list[str] | None = None
+    worktree_link: Links = None  # None = by the setting
     keep_worktree: bool = False
     slot: Held | None = None  # the GPU slot the local work runs under
     protected: tuple[str, ...] = ()  # path globs no task may change (contracts, the judge)
@@ -771,8 +771,8 @@ class Ladder:
             check_branch(project, self.branch, self.branch_force)
         s = self.settings or load_settings()
         trace = Trace(directory=self.trace_dir, say=self.say)
-        link = s.worktree_link if self.worktree_link is None else self.worktree_link
-        link, unlinked = worktree_links(project, link)
+        wanted = links_wanted(self.worktree_link, s.worktree_link)
+        link, unlinked = worktree_links(project, wanted)
         wt = Worktree.create(project, f"ladder-{trace.id}", link)
         wt.unlinked = unlinked
         try:
@@ -1552,6 +1552,10 @@ class _Run:
                 self.planned_by["why"] = "the checks fail before any work"
                 self.last, self.final_checks = self.before, "fail"
                 error = f"{BASELINE_FAILED}: {failed['why']}"
+                given, configured = self.ladder.worktree_link, self.s.worktree_link
+                if hint := unlinked_hint(self.project, given, configured):
+                    self.notices.append(hint)
+                    error = f"{error}; {hint}"
                 return self.finish("failed", BASELINE_FAILED, error, failed)
             self.tasks = self.split()
         except GateAway as exc:  # before any task: nothing to do without a local model

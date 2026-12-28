@@ -293,6 +293,7 @@ OPTIONS: dict[str, Any] = {
     "plan": None,
     "local_only": False,
     "fix_baseline": False,
+    "link": [],
     "purpose": "",
     "max_usd": None,
     "slot": None,
@@ -304,7 +305,7 @@ OPTIONS: dict[str, Any] = {
 }
 _IN_REPO = (
     *("deep_model", "ladder", "plan", "local_only", "fix_baseline", "purpose", "max_usd"),
-    *("slot", "apply_when_green", "commands"),
+    *("slot", "apply_when_green", "commands", "link"),
 )
 _ELSEWHERE = ("max_steps", "here")
 
@@ -336,6 +337,7 @@ def _run_for(cwd: Path, o: Mapping[str, Any], wait_s: float) -> Any:
         "slot": o["slot"],
         "slot_wait": wait_s,
         "fix_baseline": o["fix_baseline"],
+        "link": tuple(o.get("link") or ()),
     }
     run: Any
     if o["ladder"]:

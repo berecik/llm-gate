@@ -43,7 +43,7 @@ from llm_gate.agent.settings import (
     user_instructions_file,
     user_permissions_file,
 )
-from llm_gate.agent.setup_run import worktree_links
+from llm_gate.agent.setup_run import links_given, links_wanted, worktree_links
 from llm_gate.agent.tools import ToolContext, ToolResult
 from llm_gate.agent.webtools import WebJob, guidance, open_web
 from llm_gate.agent.workspace import Tracker, WorkspaceError, Worktree
@@ -121,6 +121,7 @@ class Options:
     resume: str | None = None  # a session id, "" = the last one here
     worktree: bool = False
     keep_worktree: bool = False
+    link: tuple[str, ...] = ()  # --link, () = by worktree.link
     links: Mapping[str, Path] = field(default_factory=dict)  # Worktree.targets
     returns_diff: bool = False  # cwd is a worktree made for this run (permissions.Policy)
     own_history: bool = False  # git shows only what led to this worktree (permissions.Policy)
@@ -392,7 +393,8 @@ def run_headless(
         if opts.worktree:
             from llm_gate.agent.session import new_id
 
-            link, unlinked = worktree_links(project, s.worktree_link)
+            wanted = links_wanted(links_given(project, opts.link), s.worktree_link)
+            link, unlinked = worktree_links(project, wanted)
             wt = Worktree.create(project, f"wt-{new_id()}", link)
             wt.unlinked = unlinked
             root, opts = wt.path, replace(opts, links=wt.targets, returns_diff=True)

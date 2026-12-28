@@ -23,7 +23,7 @@ llm-gate code trace                               # the last cascade, hop by hop
 
 The work happens in a fresh git worktree of the project (uncommitted changes
 included, as `--worktree` does, [CODING-AGENT.md](CODING-AGENT.md) §7); the installed `.venv` and `node_modules` are
-linked into it (`worktree.link`, there). Your
+linked into it (`worktree.link`, or `--link` for one run, there). Your
 working tree is untouched unless you pass `--apply` (or answer yes when
 `/cascade` asks). The result is the change of the files, so the worker cannot commit,
 switch branches, tag or stash there; the refusal tells it so

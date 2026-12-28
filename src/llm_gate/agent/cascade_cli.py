@@ -27,6 +27,7 @@ from llm_gate.agent.cascade import (
 from llm_gate.agent.checks import ChecksError
 from llm_gate.agent.headless import SetupError, load_settings
 from llm_gate.agent.procgroup import orderly_stop, signals_held
+from llm_gate.agent.setup_run import links_given
 from llm_gate.agent.webtext import printable
 from llm_gate.agent.workspace import WorkspaceError, find_root
 from llm_gate.slots import SlotBusy
@@ -83,6 +84,7 @@ def cascade_for(
     slot: str | None = None,
     slot_wait: float | None = None,
     fix_baseline: bool = False,
+    link: tuple[str, ...] = (),
 ) -> Cascade:
     """The cascade that these options of the command line ask for."""
     s = load_settings()
@@ -110,6 +112,7 @@ def cascade_for(
         slot=held,
         result_on_interrupt=True,
         fix_baseline=fix_baseline,
+        worktree_link=links_given(find_root(cwd), link),
     )
 
 

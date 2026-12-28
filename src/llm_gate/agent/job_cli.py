@@ -93,6 +93,13 @@ def parser() -> argparse.ArgumentParser:
     r.add_argument("--local-only", action="store_true", help="never call Claude")
     r.add_argument("--deep-model", default=None, metavar="NAME")
     r.add_argument("--fix-baseline", action="store_true", help="work although the checks fail")
+    r.add_argument(
+        "--link",
+        action="append",
+        default=[],
+        metavar="WHAT",
+        help="installed folders in its worktree: auto, none, or a folder (repeatable)",
+    )
     r.add_argument("--purpose", default="", metavar="NAME")
     r.add_argument("--max-usd", type=float, default=None, metavar="USD")
     r.add_argument("--slot", default=None, metavar="NAME", help="'' = none")

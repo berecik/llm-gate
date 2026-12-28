@@ -4,16 +4,24 @@ show the links there, and an interpreter that the sandbox cannot reach is named.
 
 from __future__ import annotations
 
+import json
+import os
 import subprocess
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
+import yaml
 from agent_fake import FakeModel, text, tools
 from test_cascade import FIX, _env, by_model, cascade, make_repo  # noqa: F401 — autouse fixture
 
+from llm_gate.agent import cli, jobs
 from llm_gate.agent import setup_run as sr
+from llm_gate.agent.job_cli import main as job_main
 from llm_gate.agent.settings import GateConfigError, Settings, agent_config
-from llm_gate.agent.workspace import Worktree, git
+from llm_gate.agent.workspace import WorkspaceError, Worktree, git
+from llm_gate.config import PACKAGE_DEFAULTS
 
 
 def project(root: Path, ignore: str = ".venv/\nnode_modules/\n") -> Path:
@@ -95,6 +103,181 @@ def test_the_setting() -> None:
     cfg["worktree"] = {"link": ".venv"}
     with pytest.raises(GateConfigError, match="worktree.link"):
         Settings.from_config(cfg)
+
+
+# -- --link: another choice for one run --------------------------------------------------------
+
+RUNS = {"cascade": ["--cascade"], "ladder": ["--ladder"], "plain run": ["--worktree"]}
+Run = Callable[..., tuple[dict[str, Any], set[str]]]
+
+
+@pytest.fixture
+def two_envs(tmp_path: Path) -> Path:
+    """A project with ``.venv`` and ``sub/.venv`` whose only check fails."""
+    repo = make_repo(tmp_path / "proj", checks="ls sub/.venv/missing")
+    (repo / ".gitignore").write_text(".venv/\n")
+    (repo / "sub").mkdir()
+    (repo / "sub" / "a.py").write_text("")
+    for env in (repo / ".venv", repo / "sub" / ".venv"):
+        env.mkdir()
+        (env / "marker").write_text("")
+    return repo
+
+
+@pytest.fixture
+def run(
+    two_envs: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> Iterator[Run]:
+    """``run(setting, *options)``: the command line with ``worktree.link`` set so; its JSON
+    result and which of the two environments its worktree had."""
+    site = tmp_path / "site"
+    site.mkdir()
+    monkeypatch.setenv("LLM_GATE_CONFIG_ROOT", f"{PACKAGE_DEFAULTS}{os.pathsep}{site}")
+    create = Worktree.create
+    had: set[str] = set()
+
+    def watched(*args: Any, **kw: Any) -> Worktree:
+        wt = create(*args, **kw)
+        had.update(e for e in (".venv", "sub/.venv") if (wt.path / e / "marker").exists())
+        return wt
+
+    monkeypatch.setattr(Worktree, "create", watched)
+
+    def go(setting: Any, *options: str) -> tuple[dict[str, Any], set[str]]:
+        config = {"worktree": {"link": setting}, "gate_wait_s": 0}
+        (site / "agent.yaml").write_text(yaml.safe_dump(config))
+        had.clear()
+        cli.main(["-C", str(two_envs), "-p", "x", "--output", "json", *options])
+        return json.loads(capsys.readouterr().out), set(had)
+
+    with FakeModel(lambda body, idx: text("Done.")) as fake:
+        monkeypatch.setenv("LLM_GATE_URL", fake.url)
+        yield go
+
+
+def test_a_configured_list_links_only_what_it_names(run: Run) -> None:
+    assert run([".venv"], "--cascade")[1] == {".venv"}
+
+
+@pytest.mark.parametrize("how", RUNS.values(), ids=RUNS)
+def test_link_auto_replaces_a_configured_list(run: Run, how: list[str]) -> None:
+    assert run([".venv"], *how, "--link", "auto")[1] == {".venv", "sub/.venv"}
+
+
+@pytest.mark.parametrize("how", RUNS.values(), ids=RUNS)
+def test_a_folder_given_with_link_is_the_only_one_linked(run: Run, how: list[str]) -> None:
+    assert run([".venv"], *how, "--link", "sub/.venv/")[1] == {"sub/.venv"}
+
+
+@pytest.mark.parametrize("how", RUNS.values(), ids=RUNS)
+def test_link_none_links_nothing_where_the_setting_is_auto(run: Run, how: list[str]) -> None:
+    assert run("auto", *how, "--link", "none")[1] == set()
+
+
+def test_link_can_be_given_for_several_folders(run: Run) -> None:
+    given = ("--link", ".venv", "--link", "sub/.venv")
+    assert run([], "--cascade", *given)[1] == {".venv", "sub/.venv"}
+
+
+@pytest.mark.parametrize(
+    ("given", "why"),
+    [
+        (["auto", ".venv"], "stands alone"),
+        ([".venv", "none"], "stands alone"),
+        (["auto", "auto"], "stands alone"),
+        (["/opt/env"], "not a folder below the project's root"),
+        (["sub/../.venv"], "not a folder below the project's root"),
+        (["."], "not a folder below the project's root"),
+        ([""], "not a folder below the project's root"),
+        ([".git/hooks"], "not a folder below the project's root"),
+        (["out/.venv"], "leads out of the project"),
+        (["api/.venv"], "there is no such folder"),
+    ],
+)
+def test_a_link_that_cannot_be_meant_is_refused(
+    two_envs: Path, tmp_path: Path, given: list[str], why: str
+) -> None:
+    (tmp_path / "elsewhere" / ".venv").mkdir(parents=True)
+    (two_envs / "out").symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(WorkspaceError, match=f"^--link: .*{why}"):
+        sr.links_given(two_envs, given)
+
+
+@pytest.mark.parametrize("how", RUNS.values(), ids=RUNS)
+def test_a_wrong_link_is_a_usage_error(run: Run, how: list[str]) -> None:
+    res, _ = run("auto", *how, "--link", "auto", "--link", ".venv")
+    assert (res["stop_reason"], res["exit_code"]) == ("usage", 2)
+    assert res["error"] == "--link: auto and .venv: auto or none stands alone"
+
+
+def test_a_linked_environment_may_itself_be_a_link(two_envs: Path, tmp_path: Path) -> None:
+    (tmp_path / "env").mkdir()
+    (two_envs / "sub" / "venv").symlink_to(tmp_path / "env")
+    assert sr.links_given(two_envs, ["sub/venv"]) == ["sub/venv"]
+
+
+def test_link_needs_a_run_in_a_worktree(run: Run) -> None:
+    res, _ = run("auto", "--link", "auto")
+    assert res["exit_code"] == 2 and "--link needs a run in a worktree" in res["error"]
+
+
+def test_a_job_starts_with_the_link_option(
+    run: Run, two_envs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kept: list[Any] = []
+    monkeypatch.setattr(jobs, "_spawn", lambda job, alive: kept.append(job.data["options"]))
+    run([".venv"], "--background", "--link", "sub/.venv")
+    assert job_main(["start", "-C", str(two_envs), "--link", "sub/.venv", "--", "x"]) == 0
+    assert [jobs._run_for(two_envs, o, 0.0).worktree_link for o in kept] == [["sub/.venv"]] * 2
+
+
+def test_a_job_with_a_wrong_link_does_not_start(run: Run) -> None:
+    res, _ = run("auto", "--background", "--link", "/opt/env")
+    assert res["exit_code"] == 2 and res["error"].startswith("--link")
+
+
+# -- the hint after a failed baseline ----------------------------------------------------------
+
+HINT = (
+    "installed but not linked into the worktree: sub/.venv, because worktree.link in agent.yaml "
+    "names a list; --link auto links what is installed for this run"
+)
+
+
+@pytest.mark.parametrize("how", ["--cascade", "--ladder"])
+def test_a_failed_baseline_names_what_the_configured_list_leaves_out(run: Run, how: str) -> None:
+    res, _ = run([".venv"], how)
+    assert res["stop_reason"] == "baseline_failed"
+    assert res["notices"] == [HINT] and res["error"].endswith(HINT)
+
+
+@pytest.mark.parametrize("how", ["--cascade", "--ladder"])
+@pytest.mark.parametrize(
+    ("setting", "options"),
+    [
+        ("auto", []),
+        ([".venv", "sub/.venv"], []),
+        ([".venv"], ["--link", "auto"]),
+        ([".venv"], ["--link", ".venv"]),
+        ([".venv"], ["--link", "none"]),
+    ],
+    ids=["auto", "a list with all", "--link auto", "--link FOLDER", "--link none"],
+)
+def test_a_failed_baseline_has_no_hint(
+    run: Run, how: str, setting: Any, options: list[str]
+) -> None:
+    res, _ = run(setting, how, *options)
+    assert res["stop_reason"] == "baseline_failed"
+    assert res["notices"] == [] and "--link" not in res["error"]
+
+
+def test_a_run_that_does_not_stop_at_its_baseline_has_no_hint(run: Run) -> None:
+    res, _ = run([".venv"], "--cascade", "--fix-baseline", "--local-only")
+    assert res["stop_reason"] != "baseline_failed"
+    assert not any("--link" in n for n in res["notices"])
 
 
 # -- the interpreter of an environment ---------------------------------------------------------
