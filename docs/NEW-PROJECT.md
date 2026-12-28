@@ -953,7 +953,10 @@ can know, and a model writes one short test file for each feature.
   `make -f acceptance/<id>.mk acceptance ONLY=FILE` runs one file, and a name that is not there is an error. For Python the runner is
   loaded before the project's folders can be imported from, and files such as `pytest.py` are refused in the module's folder (§4);
 * the settings of the test runner. For vitest they start from the module's own `vitest.config.*` or `vite.config.*`, as it is when the
-  tests run: its environment (jsdom), setup files, plugins and aliases. Tests may import the module's files and its installed packages;
+  tests run: its environment (jsdom), plugins and aliases. Its setup files (`setupFiles`, `globalSetup`) and every other setting that
+  names code to run before a test are left out, so that no builder can change what an acceptance test sees; the module's own unit tests
+  still load them. The matchers of `@testing-library/jest-dom` are there when it is installed. A plugin or the configuration file itself
+  is still code of the module. Tests may import the module's files and its installed packages;
 * a smoke test that only loads or builds the module. The gate (§4) wants one
   smoke test that passes. That the module starts and answers is for the builders' unit tests to show;
 * when the setup left no source file: the smallest program, which ends with an error ("not built yet").

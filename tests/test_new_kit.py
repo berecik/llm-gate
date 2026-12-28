@@ -415,10 +415,11 @@ def test_a_page_is_rendered_with_the_service_replaced(tmp_path: Path) -> None:
     assert k.test_file("f1") == "acceptance/x/accept_f1.tsx"
     assert 'vi.stubGlobal("fetch"' in k.example and "../../web/src/App.jsx" in k.example
     config = k.files["acceptance/x/vitest.config.mjs"]
-    assert 'environment: mine.test?.environment ?? "jsdom"' in config
+    assert 'environment: kept.environment ?? "jsdom"' in config
     assert "testTimeout: 30000" in config
     module = kit_for(tmp_path, "web", "x", "web")  # the same folder for `llm-gate add`
-    assert module and module.pattern.endswith(".ts") and "unstub" not in str(module.files)
+    assert module and module.pattern.endswith(".ts")
+    assert "unstubGlobals: true" not in str(module.files)
 
 
 @pytest.mark.skipif(shutil.which("timeout") is None, reason="no timeout of the coreutils")

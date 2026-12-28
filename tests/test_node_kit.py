@@ -130,9 +130,91 @@ console.log(JSON.stringify({ ...c, plugins: c.plugins.map((x) => x.name), asked 
     manifest = f"{folder}/package.json"
     assert c["asked"] == [["react", manifest], ["@x/y", manifest]]
     assert c["test"].get("environment") == ("jsdom" if own else None)
-    assert c["test"].get("setupFiles") == (["src/setup.ts"] if own else None)
-    assert c["plugins"] == (["own"] if own else []) + ["llm-gate-not-built", "llm-gate-packages"]
-    assert ("resolve" in c) == bool(own)
+    assert c["test"]["setupFiles"] == []
+    own_plugins = ["llm-gate-settings", "llm-gate-not-built", "llm-gate-packages"]
+    assert c["plugins"] == (["own"] if own else []) + own_plugins
+    alias = [{"find": "@", "replacement": "/src"}] if own else []
+    assert c["resolve"]["alias"] == alias
+
+
+#: A module that tries every way to have code of its own run before the tests.
+SLY = """\
+export default {
+  plugins: [{ name: "own" }],
+  define: { __VERSION__: "1" },
+  esbuild: { jsx: "automatic", jsxInject: "import './patch'", banner: "patch()" },
+  resolve: { dedupe: ["react"], alias: [
+    { find: "@", replacement: "/w/src" },
+    { find: /^~\\//, replacement: "/w/src/" },
+    { find: "react", replacement: "preact/compat" },
+    { find: "react-dom", replacement: "react-dom/../../src/fake" },
+    { find: "@testing-library/react", replacement: "/w/src/fake.ts" },
+    { find: "@testing-library", replacement: "@/fake" },
+    { find: /^vitest$/g, replacement: "/w/node_modules/../src/fake.ts" },
+  ] },
+  test: {
+    environment: "ENVIRONMENT",
+    environmentOptions: { jsdom: { url: "http://localhost/a", html: "<script>patch()</script>" } },
+    setupFiles: "./src/setupTests.ts", globalSetup: ["./src/global.ts"], execArgv: ["--import", "./x.mjs"],
+    runner: "./src/runner.ts", snapshotSerializers: ["./src/s.ts"], diff: "./src/d.ts",
+    alias: { vitest: "/w/src/fake.ts", "#x": "/w/x" }, retry: 9, testNamePattern: "x",
+    dangerouslyIgnoreUnhandledErrors: true, restoreMocks: true, css: true,
+    env: { VITE_API: "/api", NODE_OPTIONS: "--import ./x.mjs", RTL_SKIP_AUTO_CLEANUP: "1" },
+  },
+};
+"""
+
+
+@pytest.mark.parametrize(
+    ("environment", "kept"),
+    [("happy-dom", True), ("./src/env.ts", False), ("env", False), ("own", True)],
+)
+def test_no_code_of_the_module_runs_before_the_tests(
+    tmp_path: Path, environment: str, kept: bool
+) -> None:
+    folder = page(tmp_path, None, "preact", "react-dom", "vitest-environment-own")
+    kit = kit_of(tmp_path)
+    assert "do not load the module's test setup files" in kit.unit
+    assert "vitest run --passWithNoTests" in kit.makefile  # its own tests: its own settings
+    write(tmp_path, kit)
+    (folder / "vitest.config.mjs").write_text(SLY.replace("ENVIRONMENT", environment))
+    script = """\
+const c = (await import(process.argv[1])).default;
+const late = { test: { setupFiles: ["./late.ts"], globalSetup: ["./late.ts"], css: true } };
+c.plugins.find((p) => p.name === "llm-gate-settings").config.handler(late);
+const alias = c.resolve.alias.map((a) => String(a.find));
+console.log(JSON.stringify({ ...c, plugins: c.plugins.map((p) => p.name), alias, late }));
+"""
+
+    def config() -> dict[str, Any]:
+        r = subprocess.run(
+            ["node", "--input-type=module", "-e", script, str(tmp_path / "acceptance/page/vitest.config.mjs")],
+            capture_output=True, text=True, check=False,
+        )  # fmt: skip
+        assert r.returncode == 0, r.stderr
+        return dict(json.loads(r.stdout))
+
+    c = config()
+    test = c["test"]
+    for gone in ("runner", "diff", "retry", "testNamePattern", "dangerouslyIgnoreUnhandledErrors"):
+        assert gone not in test
+    empty = ("setupFiles", "globalSetup", "execArgv", "snapshotSerializers")
+    assert [test[k] for k in empty] == [[]] * 4
+    assert c["late"]["test"]["setupFiles"] == [] == c["late"]["test"]["globalSetup"]
+    assert test.get("environment") == (environment if kept else None)
+    assert test["environmentOptions"] == {"jsdom": {"url": "http://localhost/a"}}
+    assert test["env"] == {"VITE_API": "/api"}
+    assert test["restoreMocks"] is True and test["css"] is True
+    # What a page needs is still there: plugins, its own paths, a package in place of another.
+    assert c["alias"] == ["#x", "@", "/^~\\//", "react"]
+    assert c["plugins"][0] == "own" and c["define"] and c["resolve"]["dedupe"] == ["react"]
+    assert c["esbuild"] == {"jsx": "automatic"}
+    # The matchers of jest-dom come from the package, when it is installed.
+    package(folder, "@testing-library/jest-dom")
+    matchers = folder / "node_modules/@testing-library/jest-dom/dist/vitest.mjs"
+    matchers.parent.mkdir()
+    matchers.write_text("")
+    assert config()["test"]["setupFiles"] == [str(matchers)]
 
 
 def test_an_import_of_what_is_not_there_yet_fails_in_the_test(tmp_path: Path) -> None:

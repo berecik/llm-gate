@@ -1084,7 +1084,7 @@ const project = fileURLToPath(new URL("../../", import.meta.url));
 const root = resolve(project, "{path}");
 const tests = `${{project}}{tests}`;
 
-// The settings of the module as they are now: its environment, setup files, plugins, aliases.
+// The settings of the module as they are now. What is taken over of them: see below.
 async function own() {{
   const kinds = ["ts", "mts", "cts", "js", "mjs", "cjs"];
   const files = ["vitest", "vite"].flatMap((name) => kinds.map((k) => `${{root}}/${{name}}.config.${{k}}`));
@@ -1131,14 +1131,88 @@ const absent = {{
   }},
 }};
 
+// The tests see what a browser would see: no code of the module runs before them. So its setup
+// files and all else that names such code are left out, and only what is listed here is kept.
 const mine = await own();
+const its = mine.test ?? {{}};
+const pick = (from, names) =>
+  Object.fromEntries(names.filter((n) => from?.[n] !== undefined).map((n) => [n, from[n]]));
+
+// The folder of an installed package, or undefined; a folder of the module's own is none.
+function installed(name) {{
+  const parts = /^(@[\\w.-]+\\/)?\\w[\\w.-]*/.exec(name)?.[0];
+  const places = parts ? createRequire(`${{root}}/package.json`).resolve.paths(parts) : [];
+  const at = places?.map((p) => `${{p}}/${{parts}}`).find((p) => existsSync(`${{p}}/package.json`));
+  return at && realpathSync(at).includes("/node_modules/") ? at : undefined;
+}}
+
+const BUILT_IN = ["node", "jsdom", "happy-dom", "edge-runtime"];
+const kept = pick(its, ["css", "clearMocks", "mockReset", "restoreMocks", "unstubEnvs", "unstubGlobals"]);
+const named = its.environment;
+if (BUILT_IN.includes(named) || (/^\\w[\\w.-]*$/.test(named ?? "") && installed(`vitest-environment-${{named}}`)))
+  kept.environment = named;
+// Of the options of a DOM only its address: its HTML could hold a script.
+const doms = ["jsdom", "happyDOM"].filter((d) => its.environmentOptions?.[d]?.url);
+kept.environmentOptions = Object.fromEntries(doms.map((d) => [d, pick(its.environmentOptions[d], ["url"])]));
+kept.env = Object.fromEntries(Object.entries(its.env ?? {{}}).filter(([k]) => !/^(NODE_OPTIONS$|VITEST|RTL_)/.test(k)));
+if (its.server?.deps?.inline) kept.server = {{ deps: pick(its.server.deps, ["inline"]) }};
+const matchers = `${{installed("@testing-library/jest-dom")}}/dist/vitest.mjs`;
+const FIXED = {{
+  setupFiles: existsSync(matchers) ? [matchers] : [],
+  globalSetup: [],
+  snapshotSerializers: [],
+  execArgv: [],
+  runner: undefined,
+  diff: undefined,
+}};
+
+// An alias may lead to the module's files (`@/…`) or to another package, but what the tests
+// themselves are made of is never a file of the module.
+const TOOLS = [
+  "vitest", "react", "react/jsx-runtime", "react/jsx-dev-runtime", "react-dom", "react-dom/client",
+  ...["react", "dom", "user-event", "jest-dom", "vue", "svelte", "preact"].map((n) => `@testing-library/${{n}}`),
+];
+const caught = (find) =>
+  TOOLS.some((t) =>
+    typeof find === "string" ? `${{t}}/`.startsWith(`${{find}}/`) || find.startsWith(`${{t}}/`) : t.search(find) >= 0,
+  );
+function aliases(said) {{
+  const all = Array.isArray(said) ? said : Object.entries(said ?? {{}}).map(([find, replacement]) => ({{ find, replacement }}));
+  const packaged = (to) => (to.startsWith("/") ? resolve(to).includes("/node_modules/") : !to.includes("..") && installed(to));
+  return all.filter((a) => !caught(a.find) || (!a.customResolver && packaged(String(a.replacement))));
+}}
+const resolving = {{ ...mine.resolve, alias: [...aliases(its.alias), ...aliases(mine.resolve?.alias)] }};
+
+// Text that is put into every file, the tests too.
+const compiler = (said) => {{
+  if (!said) return said;
+  const {{ jsxInject, inject, banner, footer, ...rest }} = said;
+  return rest;
+}};
+
+// A plugin of the module may change the settings when they are read: these stay as they are here.
+const settled = {{
+  name: "llm-gate-settings",
+  enforce: "post",
+  config: {{
+    order: "post",
+    handler(config) {{
+      Object.assign(config.test, FIXED);
+    }},
+  }},
+}};
+
 export default {{
   ...mine,
+  ...("esbuild" in mine && {{ esbuild: compiler(mine.esbuild) }}),
+  ...("oxc" in mine && {{ oxc: compiler(mine.oxc) }}),
   root,
-  plugins: [...(mine.plugins ?? []), absent, packages],
+  resolve: resolving,
+  plugins: [...(mine.plugins ?? []), settled, absent, packages],
   server: {{ ...mine.server, fs: {{ ...mine.server?.fs, allow: [project] }} }},
   test: {{
-    ...mine.test,{page}
+    ...kept,
+    ...FIXED,{page}
     testTimeout: 30000, // a test that waits for ever fails, and the others still run
     hookTimeout: 30000,
     dir: tests,
@@ -1316,7 +1390,7 @@ _JS_APART = " --ignore-pattern 'acceptance/**'"
 #: A page (``llm-gate new``): its tests need a browser's names, and nothing a test put in the
 #: place of `fetch` is there in the next one.
 _JS_PAGE = """
-    environment: mine.test?.environment ?? "@DOM@",
+    environment: kept.environment ?? "@DOM@",
     unstubGlobals: true,"""
 _APPS = ("src/App.tsx", "src/App.jsx", "src/App.ts", "src/App.js")
 #: The stand-in knows one request. The rest gets a 404 and no exception: a page that loads more
@@ -1615,7 +1689,8 @@ def _node(
         .replace("@SYNC@", ", spawnSync" if starts else "")
         .replace("@USE@", use)
         .replace("@TIMEOUT@", ", 60000" if vitest else ""),
-        unit=f"{path}/, named *.test.{'ts' if vitest else 'mjs'}",
+        unit=f"{path}/, named *.test.{'ts' if vitest else 'mjs'}"
+        + ("; the acceptance tests do not load the module's test setup files" if vitest else ""),
         notes=static + packages,
     )
 
