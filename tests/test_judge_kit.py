@@ -400,7 +400,7 @@ def test_one_small_task_for_each_feature(
 @pytest.mark.parametrize(
     ("bad", "said"),
     [
-        (test_of("f1") + "# more\n" * 130, "lines; at most 120"),
+        (test_of("f1") + "# more\n" * 160, "lines; at most 120"),
         (MARKED, "`xfail` leaves a test out"),
         (test_of("f1") + "\n\nif __name__ == '__main__':\n    test_f1_works()\n", "`__name__`"),
         ("def test_f1():\n    assert True\n", "prove nothing"),
@@ -420,6 +420,33 @@ def test_a_bad_file_goes_back_once_and_is_then_dropped(tmp_path: Path, bad: str,
     tree = Path(r["branch"]["worktree"])
     assert not (tree / F1).exists() and (tree / F2).read_text() == test_of("f2")
     assert any(n.startswith("dropped (kept as ") and said in n for n in r["notices"]), r["notices"]
+
+
+def longer(lines: int, more: str = "") -> str:
+    text = test_of("f1") + more
+    return text + "# more\n" * (lines - len(text.splitlines()))
+
+
+@pytest.mark.parametrize(
+    ("lines", "more", "taken"),
+    [(123, "", True), (150, "", True), (168, "", False), (123, "\n\nprint(__name__)\n", False)],
+)
+def test_a_file_that_stays_a_little_too_long_is_taken(
+    tmp_path: Path, lines: int, more: str, taken: bool
+) -> None:
+    root, bad = make_project(tmp_path / "p"), longer(lines, more)
+    with FakeModel(script(one(F1, bad), one(F2, test_of("f2")))) as fake:
+        _, r = run(fake, root, tmp_path)
+        asked = tasks(fake)
+    said = f"it has {lines} lines; at most 120"
+    assert len(asked) == 3 and said in asked[1]  # it went back once in any case
+    notice = f"{F1} has {lines} lines; 120 asked"
+    assert r["notices"].count(notice) == int(taken), r["notices"]
+    if taken:
+        assert r["error"] == "" and git(root, "show", f"add/table:{F1}") == bad, r
+    else:
+        assert "feature f1 has no acceptance test" in r["error"] and said in r["error"]
+        assert not more or "`__name__`" in r["error"]
 
 
 def test_a_file_that_is_mended_is_taken(tmp_path: Path) -> None:

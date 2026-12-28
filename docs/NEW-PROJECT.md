@@ -452,6 +452,13 @@ commit names it. When the reviewer asks for more than the builders could do, the
 the state of the run (a notice names it), `error` has what the reviewer asked for, and `--resume` builds that piece again. With a service that no
 template fits, or with a model's judge, a planner splits the job as before.
 
+**A feature without a test does not stop the others.** When a test was dropped (§9) and at least one other feature has a good one, the judge
+stage ends, and its `detail` names the feature. The build then makes all features that have a test and need none that is without. The rest waits,
+and so do `project.mk` and the tests that llm-gate writes, which belong to the whole project. After that the `build` stage ends `failed`, so
+the run does too: `error` names each feature without a test and why. `--resume` asks for the missing tests first, commits them and builds what is
+left. When the work on other features has made such a feature already, no new test can fail as it should: write that file yourself and commit
+it. When no feature has a good test, or a model writes a part of the judge, the judge stage fails as before.
+
 **What the builders cannot change:** the root `Makefile`, the contracts,
 `acceptance/`, every lock file and `.llm-gate/`. Writing there is refused, and
 every task's change is compared afterwards, so a change made through a command
@@ -687,7 +694,7 @@ agent.
 | `judge_rounds` | 3 | tries to write a judge that passes the gate, where a model writes a makefile (§4, §9) |
 | `judge_base_s` | 1800 | the time of the judge stage (§4), and … |
 | `judge_feature_s` | 900 | … this much more for each feature and each other part a model writes. Also the most for one try at a feature's test file (§9) |
-| `judge_test_lines` | 120 | lines of one file of acceptance tests, where llm-gate writes the makefile, and in `add` always (§9) |
+| `judge_test_lines` | 120 | lines of one file of acceptance tests, where llm-gate writes the makefile, and in `add` always; up to a quarter more is taken with a notice when the writer could not shorten it (§9) |
 | `judge_tests` | 6 | tests in one such file |
 | `judge_review` | true | a second local model compares each new acceptance test with the specification, where llm-gate writes the makefile (§9) |
 | `judge_review_s` | 300 | for so long for each test at most, also in the middle of an answer; the judge stage gets as much more |
@@ -992,9 +999,10 @@ Then it must run and fail, by itself. An import of what is not built yet (`from 
 is a good reason to fail *inside* a test. At the top of a Python file it stops the whole file and no test runs, so
 the file goes back with exactly that reason, and so it does from `setUpTestData` or `setUpClass`. This is the same for pytest and Django. A file that cannot be loaded, one whose tests all pass, and in Python a
 test that fails by a mistake of its own (`NameError`, an attribute that a `str` or a `CompletedProcess` does not have)
-are not taken. What is wrong goes back **once** (wrong types alone: twice), with the exact reason. Then the file is dropped, with a notice
+are not taken. What is wrong goes back **once** (wrong types alone: twice), with the exact reason. When it is then still too long, by a quarter
+of `new.judge_test_lines` at most, and all else is good, it is taken with a notice (*… has 123 lines; 120 asked*). Else the file is dropped, with a notice
 that says where a copy is. The gate (§4) decides about all of it as before, and a feature without a
-test fails it. There is no further round here: `--resume` keeps each file that is good and
+test fails it (in `new` only after the others are built, §4). There is no further round here: `--resume` keeps each file that is good and
 writes only the others. Progress is said for each feature, with the reason of the failure (`judge: feature f1 … test
 written, fails as it should (reviews.models is not built yet)`), and a dropped file with the reason why.
 

@@ -509,6 +509,74 @@ def test_what_is_done_is_kept_when_another_feature_fails(tmp_path: Path) -> None
     assert again[0].startswith(feature("f1")) and not [t for t in again if feature("f2") in t]
 
 
+GREEN = "# feature {0}\n\n\ndef test_{0}_answers(service):\n    assert True\n"
+
+
+@needs_node
+def test_a_feature_without_a_test_does_not_stop_the_others(tmp_path: Path) -> None:
+    spec, root = parse_spec(SPEC), tmp_path / "work/p"
+    bad = (one(F1), files(**{F1: PAGE + "// more\n" * 160}))
+    with FakeModel(rules(bad, *JUDGE, *BUILD, DOCS)) as fake:
+        for kw in ({}, {"approved": []}):  # --resume asks again, and is no better
+            fake.bodies.clear()
+            r = generator(fake, tmp_path, spec, **kw).run().data
+            assert (r["status"], r["exit_code"], by_stage(r)["build"]) == ("failed", 1, "failed")
+            assert "feature f1 has no acceptance test" in r["error"], r["error"]
+            assert "it has 165 lines; at most 120" in r["error"] and "f2" not in r["error"]
+            assert len([t for t in asked(fake) if t.startswith(one(F1))]) == 2
+            assert not [t for t in asked(fake) if "project.mk" in t or "See to it" in t]
+            assert [p.split()[0] for p in pieces(root)] == ["f2", "f3"]
+            assert stages_done(root)[-1] == "judge" and git(root, "status", "--porcelain") == ""
+            if not kw:
+                assert r["stages"][2]["detail"].startswith("no test for f1;"), r["stages"][2]
+        fake.bodies.clear()
+        fake.script = rules(*JUDGE, *BUILD, DOCS)
+        r = generator(fake, tmp_path, spec, approved=[]).run().data
+        again = asked(fake)
+    assert r["error"] == "" and stages_done(root)[-1] == "docs", r["error"]
+    assert again[0].startswith(one(F1)) and again[1].startswith(feature("f1")), again
+    assert not [t for t in again if feature("f2") in t or feature("f3") in t]
+    assert git(root, "log", "--format=%s", "--", F1).strip() == (
+        "llm-gate new: acceptance tests that were missing"
+    )
+
+
+def test_what_needs_a_feature_without_a_test_waits(tmp_path: Path) -> None:
+    more = {"id": "f4", "text": "x", "acceptance": ["DELETE /notes answers 204"]}
+    spec = api_only(features=[*SPEC["features"][1:], more])
+    script = rules(
+        (one(F2), files(**{F2: GREEN.format("f2")})),
+        *JUDGE[2:],
+        (one(F4), files(**{F4: http_test("f4", "DELETE", 204)})),
+        (feature("f4"), text("I cannot.")),
+        *BUILD,
+    )
+    with FakeModel(script) as fake:
+        g = generator(fake, tmp_path, spec)
+        r = g.run().data
+        built = [t for t in asked(fake) if t.startswith("Build ONE")]
+    # The piece that is red and the feature without a test are both named.
+    assert built and all(feature("f4") in t for t in built), built
+    assert "the piece f4 is not done" in r["error"], r["error"]
+    assert "feature f2 has no acceptance test" in r["error"]
+    assert "not built before that: f3" in r["error"]
+    # A file that an interrupted run left is looked at before anybody builds against it.
+    (g.root / F2).write_text(GREEN.format("f2"))
+    with FakeModel(script) as fake:
+        r = generator(fake, tmp_path, spec, approved=[]).run().data
+        assert asked(fake)[0].startswith(one(F2)) and "f2 has no acceptance test" in r["error"]
+
+
+def test_no_feature_with_a_test_fails_the_judge(tmp_path: Path) -> None:
+    bad = [(one(f), files(**{f: GREEN.format(i)})) for f, i in ((F2, "f2"), (F3, "f3"))]
+    with FakeModel(rules(*bad, *BUILD)) as fake:
+        r = generator(fake, tmp_path, api_only()).run().data
+        assert not [t for t in asked(fake) if t.startswith("Build ONE")]
+    assert r["error"].startswith("judge: the judge is not good enough"), r["error"]
+    assert "feature f2 has no" in r["error"] and "feature f3 has no" in r["error"]
+    assert stages_done(tmp_path / "work/p")[-1] == "setup"
+
+
 def two_levels(g: NewGenerator) -> NewGenerator:
     """The first try of a piece ends before its cascade climbs."""
     g.cascade_cfg = replace(g.cascade_cfg, deep_model="gate-code", escalate_after=2, max_rounds=2)

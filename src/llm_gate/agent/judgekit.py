@@ -1952,6 +1952,10 @@ def _python_problems(text: str, names: Names, own_path: bool) -> list[str]:
     return out
 
 
+def too_long(lines: int, most: int) -> str:
+    return f"it has {lines} lines; at most {most}"
+
+
 def file_problems(
     name: str,
     text: str,
@@ -1967,7 +1971,7 @@ def file_problems(
         return ["it holds a placeholder of an earlier call, not the test: write the whole file"]
     out, lines = [], len(text.splitlines())
     if lines > limits.lines:
-        out.append(f"it has {lines} lines; at most {limits.lines}")
+        out.append(too_long(lines, limits.lines))
     kind = PurePosixPath(name).suffix
     code = text if kind == ".py" else _LEX.sub(_blank, text)
     try:

@@ -44,6 +44,7 @@ from llm_gate.agent.judgekit import (
     own_database,
     run_problem,
     slug,
+    too_long,
     type_problems,
     without_target,
 )
@@ -57,6 +58,8 @@ from llm_gate.knowledge.secrets import redact
 _ONE_TEST_S = 300.0
 #: Of a contract, for the second look at a test.
 _CONTRACT_CHARS = 20_000
+#: So much over ``judge_test_lines`` a test may be, when its writer could not shorten it.
+_SPARE = 1.25
 
 
 def closed_paths(names: Iterable[str], opened: Iterable[str]) -> tuple[str, ...]:
@@ -377,7 +380,7 @@ class KitJudge(Generator):
         """One small task; what is wrong with its file goes back once. Then the file is
         dropped, and the gate finds the feature without a test."""
         deny = self.only(part.file)
-        for _ in range(2):
+        for first in (True, False):
             if part.live and self.stage_deadline <= time.monotonic() < self.deadline:
                 problem = f"the time of the judge stage is used up\n{problem}".strip()
                 break
@@ -393,7 +396,7 @@ class KitJudge(Generator):
                 limit_s=self.cfg.judge_feature_s,
             )
             self.take_test(res, part, stage)
-            problem = self.test_problem(part)
+            problem = self.test_problem(part, strict=first)
             if not problem:
                 self.say(f"      judge: {part.name} … test written, {self.fails(part)}")
                 self.hold_to_spec(part, stage)
@@ -430,13 +433,17 @@ class KitJudge(Generator):
             if r.returncode != 0:
                 raise StageError(f"{what} cannot be applied: {r.stderr.decode('utf-8', 'replace')}")
 
-    def test_problem(self, part: TestPart) -> str:
+    def test_problem(self, part: TestPart, *, strict: bool = False) -> str:
         """Why the file of ``part`` is no good; ``""`` = it keeps the limits, runs and
-        fails now."""
+        fails now. One that is a little too long (:data:`_SPARE`), and nothing else, is taken
+        with a notice; not when ``strict``, for the first answer of its writer."""
         if not plainfile.is_file(self.root, part.file):
             return f"{part.file} was not written"
         text = plainfile.text(self.root, part.file)
         found = self.limits_broken(part.file, text, part.feature.id)
+        lines, most, long = len(text.splitlines()), self.cfg.judge_test_lines, ""
+        if not strict and lines <= most * _SPARE and found == [too_long(lines, most)]:
+            found, long = [], f"{part.file} has {lines} lines; {most} asked"
         if not found and unnamed_features(replace(self.spec, features=[part.feature]), text):
             found = [
                 f"it does not name the feature: begin it with a comment `feature {part.feature.id}`"
@@ -461,7 +468,10 @@ class KitJudge(Generator):
         if gone := not_there(r.output):
             why = f"a test file or the test runner is not there: {gone[0]}"
         self.red_by[part.file] = how_it_fails(r.output, package)
-        return f"{part.file}: {why}\n{output[-2500:]}" if why else ""
+        if why:
+            return f"{part.file}: {why}\n{output[-2500:]}"
+        self.notices += [long] if long and long not in self.notices else []
+        return ""
 
     def types_broken(self, part: TestPart) -> list[str]:
         """By the module's own type checker, where the makefile has a target for that."""

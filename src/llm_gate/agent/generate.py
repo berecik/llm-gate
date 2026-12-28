@@ -2320,7 +2320,10 @@ class Generator:
             shared = [(n, "") for n, c in changes.items() if c.shared]
             every = [*changed, *shared]
             found = [p for c in changes.values() for p in c.problems]
-            found += unnamed_features(self.spec, "\n".join(new.values()))
+            # A feature that had no test before is not this correction's doing.
+            had = unnamed_features(self.spec, "\n".join(files.values()))
+            now = unnamed_features(self.spec, "\n".join(new.values()))
+            found += [x for x in now if x not in had]
             if found:
                 return "; ".join(found[:5]), every
             if len(every) > self.cfg.repair_max_tests:

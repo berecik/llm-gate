@@ -12,7 +12,9 @@ everything.
 from __future__ import annotations
 
 import json
+import math
 import re
+import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from functools import cached_property
@@ -43,6 +45,7 @@ from llm_gate.agent.generate import (
     contract_problems,
     count_tests,
     highest_level,
+    judge_gate,
     named_test,
     read_state,
     unnamed_features,
@@ -275,6 +278,7 @@ class NewGenerator(KitJudge):
         self.by_model: Service | None = None  # the service whose judge a model writes just now
         self.repaired: set[str] = set()  # the pieces whose test was held against the specification
         self.committed: set[str] = set()  # the pieces that this run built
+        self.goes_on = False  # the judge stage of this run ends although some tests are missing
 
     # -- what is there, once the setup has run -------------------------------------------
     @cached_property
@@ -461,8 +465,12 @@ class NewGenerator(KitJudge):
                 self.drop_extra(kit, self.place_for(sid), parts)
         self.write_parts(parts, stage)
         self.write_by_model(stage)
+        gone = self.untested()
+        self.goes_on = 0 < len(gone) < len(parts)
         if problems := self.formatted(stage):
-            raise self.not_good(problems)
+            raise self.not_good([*(self.parts_missing() if self.goes_on else ()), *problems])
+        if gone:
+            stage.detail = f"no test for {', '.join(gone)}; the other features are built first"
 
     def tell_services(self) -> None:
         """Where the features are tested, when llm-gate had to choose that."""
@@ -547,7 +555,43 @@ class NewGenerator(KitJudge):
         return {n: x for n, x in super().acceptance_files().items() if n not in own}
 
     def gate(self) -> list[str]:
-        return (not self.old and self.parts_missing()) or super().gate()
+        if self.old or not (gone := self.parts_missing()):
+            return super().gate()
+        if not self.goes_on:
+            return gone
+        without = self.untested()
+        tested = [f for f in self.spec.features if f.id not in without]
+        spec = replace(self.spec, features=tested)
+        return judge_gate(self.root, spec, self.checks, self.place) or self.relock()
+
+    def untested(self) -> list[str]:
+        """The features that have no test file, where each must have one of its own."""
+        parts = self.all_parts() if self.by_feature() else []
+        return [p.feature.id for p in parts if not plainfile.is_file(self.root, p.file)]
+
+    def waiting(self) -> list[str]:
+        """The features with a test that need one without."""
+        gone, needs = set(self.untested()), needs_all(self.spec.features)
+        return [f for f in needs if f not in gone and needs[f] & gone]
+
+    def write_late(self, stage: Stage) -> None:
+        """A resumed build: first the tests that the judge stage ended without. Only what is
+        committed counts as there: an interrupted run may have left a file nobody looked at."""
+        if self.goes_on or not self.by_feature():  # this run has tried it just now
+            return
+        known = set(git(self.root, "ls-files", "-z").stdout.split("\0"))
+        parts = [p for p in self.all_parts() if p.file not in known]
+        if not parts:
+            return
+        self.stage_deadline = time.monotonic() + self.judge_time()
+        try:
+            self.write_parts(parts, stage)
+        finally:
+            self.stage_deadline = math.inf
+        if new := [p.file for p in parts if plainfile.is_file(self.root, p.file)]:
+            git(self.root, "add", "--", *new)
+            message = "llm-gate new: acceptance tests that were missing"
+            git(self.root, "commit", "--no-gpg-sign", "-q", "-m", message, "--", *new, env=_GIT_ID)
 
     # -- the contracts
     def provide_contracts(self, stage: Stage) -> None:
@@ -805,8 +849,10 @@ cannot change them.
         return "\n".join(rows)
 
     def red_parts(self) -> list[TestPart]:
-        """The features whose own test is not green now."""
-        parts = self.all_parts()
+        """The features whose own test is not green now, and that can be built: they have
+        one, and so has all that they need."""
+        later = {*self.untested(), *self.waiting()}
+        parts = [p for p in self.all_parts() if p.feature.id not in later]
         res = self.checks([Check(p.name, self.one_test(p.file), _ONE_TEST_S) for p in parts])
         return [p for p, r in zip(parts, res, strict=True) if not r.ok]
 
@@ -817,7 +863,9 @@ cannot change them.
 
     def tasks_left(self) -> list[Task]:
         """What is not built yet: nothing is, when all tests are green and no target is
-        missing."""
+        missing. What belongs to the whole project waits until every feature has a test."""
+        if self.untested():
+            return self.tasks_for(self.red_parts(), [], False)
         # A builder of a feature may have written the targets, and nobody has started them.
         targets = self.targets_missing() or not all(r.ok for r in self.checks(self.start_checks()))
         return self.tasks_for(self.red_parts(), self.red_fixed(), bool(targets))
@@ -1152,7 +1200,21 @@ says about them:
         git(self.root, *args, env=_GIT_ID)
 
     def stage_build(self, stage: Stage) -> None:
-        super().stage_build(stage)
+        """A feature without a test fails the stage, but only after the others are built."""
+        self.write_late(stage)
+        gone = "\n".join(self.parts_missing()) if self.untested() else ""
+        if gone:
+            if later := self.waiting():
+                gone += f"\nnot built before that: {', '.join(later)}"
+            gone += "\n--resume writes the missing tests first, then it builds the rest"
+        try:
+            super().stage_build(stage)
+        except StageError as exc:
+            if not gone:
+                raise
+            raise StageError(f"{exc}\n{gone}") from exc
+        if gone:
+            raise StageError(gone)
         if names := self.not_reviewed():
             stage.status = "unreviewed"
             stage.detail = stage.detail or f"built without a review: {', '.join(names)}"
