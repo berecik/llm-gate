@@ -58,23 +58,17 @@ def test_a_call_cut_at_the_length_limit_does_not_end_the_run(tmp_path: Path) -> 
 def test_broken_arguments_of_any_kind_are_kept_as_an_object() -> None:
     def kept(raw: Any) -> str:
         call = {"id": "a", "type": "function", "function": {"name": "x", "arguments": raw}}
-        out: str = sound_calls({"role": "assistant", "tool_calls": [call]})["tool_calls"][0][
-            "function"
-        ]["arguments"]
+        (got,) = sound_calls({"role": "assistant", "tool_calls": [call]})["tool_calls"]
+        assert {**got, "function": call["function"]} == call and got["function"]["name"] == "x"
+        out: str = got["function"]["arguments"]
         return out
 
-    assert kept(CUT) == kept("") == kept("[1]") == kept("null") == "{}"
+    only_python = ('{"a": NaN}', '{"a": [-Infinity]}', '{"a": 1e999}', '{"a": "\\ud83d"}')
+    for raw in (CUT, "", "[1]", "null", *only_python):
+        assert kept(raw) == "{}", raw
     assert kept('{"a": 1}') == '{"a": 1}' == kept('"{\\"a\\": 1}"') == kept({"a": 1})
-
-
-def test_arguments_that_only_python_reads_are_not_kept() -> None:
-    for raw in ('{"a": NaN}', '{"a": [-Infinity]}', '{"a": 1e999}', '{"a": "\\ud83d"}'):
-        call = {"id": "a", "type": "function", "function": {"name": "x", "arguments": raw}}
-        kept = sound_calls({"role": "assistant", "tool_calls": [call]})["tool_calls"][0]
-        assert kept["function"]["arguments"] == "{}", raw
     pair = '{"a": "\\ud83d\\ude00"}'
-    call = {"id": "a", "type": "function", "function": {"name": "x", "arguments": pair}}
-    assert sound_calls({"role": "assistant", "tool_calls": [call]})["tool_calls"] == [call]
+    assert kept(pair) == pair
 
 
 def test_a_rate_limit_is_no_full_context(tmp_path: Path) -> None:

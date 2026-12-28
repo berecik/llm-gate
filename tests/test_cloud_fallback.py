@@ -162,7 +162,7 @@ class Site:
             anthropic_cfg=an.AnthropicConfig(models=(("claude-*", "gate-code"),)),
         )
         self.srv = GatewayServer(("127.0.0.1", 0), h)
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        threading.Thread(target=self.srv.serve_forever, args=(0.01,), daemon=True).start()
         self.port = self.srv.server_address[1]
 
     def post(
@@ -232,15 +232,15 @@ def test_private_passage_never_falls_back(site: Any, door: str, stream: bool) ->
     assert status == 503 and s.claude.calls == [] and rows(s.budget) == []
 
 
-def test_shareable_passages_go_along(site: Any) -> None:
-    s = site(model={"rag": "first"}, context=lambda q, p: ("\n\nPASSAGE", 1, False))
-    assert s.post(ask(), ALLOW)[0] == 200
-    assert "PASSAGE" in json.dumps(s.claude.calls[0]["messages"])
-
-
-def test_a_context_that_does_not_say_counts_as_private(site: Any) -> None:
-    s = site(model={"rag": "first"}, context=lambda q, p: ("\n\nPASSAGE", 1))
-    assert s.post(ask(), ALLOW)[0] == 503 and s.claude.calls == []
+@pytest.mark.parametrize(
+    ("says", "status"), [((False,), 200), ((), 503)], ids=["shareable", "does-not-say"]
+)
+def test_only_passages_that_are_called_shareable_go_along(
+    site: Any, says: tuple[bool, ...], status: int
+) -> None:
+    s = site(model={"rag": "first"}, context=lambda q, p: ("\n\nPASSAGE", 1, *says))
+    assert s.post(ask(), ALLOW)[0] == status
+    assert ["PASSAGE" in json.dumps(c["messages"]) for c in s.claude.calls] == [True] * len(says)
 
 
 def test_private_unknown_after_restart_never_falls_back(site: Any) -> None:
@@ -282,15 +282,13 @@ def test_quoting_an_answer_made_from_private_passages_never_falls_back(site: Any
 
 
 @pytest.mark.parametrize("door", ["openai", "anthropic"])
-@pytest.mark.parametrize(
-    "headers",
-    [{}, *({"X-LLM-Gate-Cloud": v} for v in ("never", "1", "ALLOW", "allow, never", "allowed"))],
-)
-def test_only_an_allow_header_falls_back(site: Any, door: str, headers: dict[str, str]) -> None:
+def test_only_an_allow_header_falls_back(site: Any, door: str) -> None:
     s = site()
-    status, _, raw = s.post(ask(door=door), headers, door=door)
-    assert status == 503 and b"no upstream answered" in raw
-    assert s.claude.calls == []
+    for value in (None, "never", "1", "ALLOW", "allow, never", "allowed"):
+        headers = {} if value is None else {"X-LLM-Gate-Cloud": value}
+        status, _, raw = s.post(ask(door=door), headers, door=door)
+        assert status == 503 and b"no upstream answered" in raw, value
+        assert s.claude.calls == [], value
 
 
 def test_off_by_default_and_config_wiring(monkeypatch: pytest.MonkeyPatch, site: Any) -> None:
@@ -618,11 +616,12 @@ def test_a_price_that_sets_only_some_rates_keeps_the_others(tmp_path: Path) -> N
 
 
 @pytest.mark.parametrize("door", ["openai", "anthropic"])
-@pytest.mark.parametrize("limit", ["0.001", "nonsense", "nan"])
-def test_the_caller_can_cap_one_call(site: Any, door: str, limit: str) -> None:
+def test_the_caller_can_cap_one_call(site: Any, door: str) -> None:
     s = site()
-    status, _, _ = s.post(ask(door=door), {**ALLOW, "X-LLM-Gate-Max-USD": limit}, door=door)
-    assert status == 503 and s.claude.calls == [] and s.budget.held() == 0
+    for limit in ("0.001", "nonsense", "nan"):
+        headers = {**ALLOW, "X-LLM-Gate-Max-USD": limit}
+        assert s.post(ask(door=door), headers, door=door)[0] == 503, limit
+        assert s.claude.calls == [] and s.budget.held() == 0, limit
     assert s.post(ask(door=door), {**ALLOW, "X-LLM-Gate-Max-USD": "0.5"}, door=door)[0] == 200
 
 
@@ -755,19 +754,16 @@ def test_parallel_results_share_one_turn_and_repeated_ids_are_renumbered() -> No
     assert "hm" not in json.dumps(out)
 
 
-@pytest.mark.parametrize(
-    "extra",
-    [
+def test_what_cannot_be_carried_over_is_refused(site: Any) -> None:
+    s = site()
+    for extra in (
         {"tool_choice": "required"},
         {"messages": [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}]},
         {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {}}]}]},
         {"response_format": {"type": "json_object"}},
-    ],
-)
-def test_what_cannot_be_carried_over_is_refused(site: Any, extra: dict[str, Any]) -> None:
-    s = site()
-    assert s.post(ask(**extra), ALLOW)[0] == 503
-    assert s.claude.calls == [] and rows(s.budget) == []
+    ):
+        assert s.post(ask(**extra), ALLOW)[0] == 503, extra
+        assert s.claude.calls == [] and rows(s.budget) == [], extra
 
 
 def test_failure_before_the_first_byte_is_503_and_after_it_in_stream(site: Any) -> None:

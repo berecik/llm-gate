@@ -161,14 +161,6 @@ def test_the_rag_model_uses_the_code_chain_with_shareable_passages_for_the_cloud
     assert len(k.asked[0]["q"]) == 1500 and k.asked[0]["q"].endswith("bramka?")
 
 
-def test_private_top_hit_keeps_the_ide_turn_local():
-    claude, local = _Fake("kod"), _Fake("lokalnie")
-    gw = _gw({"claude-ide": claude, "local-s": local}, _K(private_top=True))
-    engine, _ = gw.complete(_body("kod do furtki?"))
-    assert engine == "local-s" and claude.calls == []
-    assert "Kod furtki" in (local.calls[0][1] or "")
-
-
 def test_stream_falls_through_a_cloud_failure_before_the_first_piece():
     gw = _gw({"claude-ide": _Streaming("x", pieces=None), "local-s": _Fake("lokalnie")})
     a = gw.answer(_body("hej"), stream=True)
@@ -198,7 +190,7 @@ def test_ide_budget_has_its_own_daily_cap(tmp_path):
 
 def _serve(handler: Any) -> tuple[ThreadingHTTPServer, str]:
     srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, args=(0.01,), daemon=True).start()
     return srv, f"http://127.0.0.1:{srv.server_address[1]}"
 
 
@@ -293,19 +285,28 @@ def test_ollama_protocol_lists_models_and_streams_ndjson():
         srv.shutdown()
 
 
-def test_tokenless_ollama_caller_off_host_gets_no_private_sources():
-    k = _K(private_top=True)
-    local = _Fake("lokalnie")
-    gw = _gw({"claude-ide": _Fake("kod"), "local-s": local}, k)
-    # Nobody is "trusted" here: the loopback test client stands in for a remote device.
-    srv, url = _serve(make_ollama_handler(gw, private_from=[]))
+@pytest.mark.parametrize(
+    ("private_from", "trusted"),
+    [([], False), (["127.0.0.0/8"], True)],  # the loopback test client stands in for any device
+    ids=["off-host", "a-network-of-the-owner"],
+)
+def test_only_a_trusted_tokenless_caller_gets_private_sources_and_stays_local(
+    private_from, trusted
+):
+    k, claude, local = _K(private_top=True), _Fake("kod"), _Fake("lokalnie")
+    gw = _gw({"claude-ide": claude, "local-s": local}, k)
+    srv, url = _serve(make_ollama_handler(gw, private_from=private_from))
     try:
         _s, raw = _post(f"{url}/api/chat", _body("kod do furtki?", stream=False), token=None)
-        assert json.loads(raw)["message"]["content"] == "kod"  # public evidence → cloud ok
-        assert k.asked[-1]["include_private"] is False
-        assert all("1234" not in (s or "") for _u, s in local.calls)
     finally:
         srv.shutdown()
+    answer = json.loads(raw)["message"]["content"]
+    assert k.asked[-1]["include_private"] is trusted
+    if trusted:  # private evidence: no cloud
+        assert answer == "lokalnie" and claude.calls == []
+        assert "Kod furtki" in (local.calls[0][1] or "")
+    else:  # public evidence: the cloud is allowed
+        assert answer == "kod" and "1234" not in str(claude.calls + local.calls)
 
 
 def test_netsets_take_addresses_networks_and_mapped_ipv6():
@@ -319,7 +320,7 @@ def test_gateway_server_drops_callers_outside_allow_from():
     gw = _gw({"local-s": _Fake("ok")}, None)
     for allow, reachable in ((["198.51.100.0/24"], False), (["127.0.0.0/8"], True), (None, True)):
         srv = GatewayServer(("127.0.0.1", 0), make_ollama_handler(gw), allow_from=allow)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        threading.Thread(target=srv.serve_forever, args=(0.01,), daemon=True).start()
         try:
             url = f"http://127.0.0.1:{srv.server_address[1]}/api/version"
             try:
@@ -331,18 +332,6 @@ def test_gateway_server_drops_callers_outside_allow_from():
         finally:
             srv.shutdown()
             srv.server_close()
-
-
-def test_private_from_takes_networks():
-    k = _K(private_top=True)
-    gw = _gw({"claude-ide": _Fake("kod"), "local-s": _Fake("lokalnie")}, k)
-    srv, url = _serve(make_ollama_handler(gw, private_from=["127.0.0.0/8"]))
-    try:
-        _s, raw = _post(f"{url}/api/chat", _body("kod do furtki?", stream=False), token=None)
-        assert k.asked[-1]["include_private"] is True
-        assert json.loads(raw)["message"]["content"] == "lokalnie"  # private → stays local
-    finally:
-        srv.shutdown()
 
 
 def _reset(sock: socket.socket) -> None:
@@ -361,7 +350,7 @@ def _start(srv: GatewayServer) -> threading.Event:
         done.set()
 
     srv.shutdown_request = through  # type: ignore[method-assign]
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, args=(0.01,), daemon=True).start()
     return done
 
 

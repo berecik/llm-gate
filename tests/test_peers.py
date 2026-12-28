@@ -251,32 +251,19 @@ def test_the_anthropic_door_uses_the_other_gate_too(node, far):
     assert far.row("near")["requests"] == 2
 
 
-def test_nothing_of_the_caller_s_headers_goes_on(node, tmp_path):
-    raw = Upstream_()  # stands for the far gate, to see what it gets
-    try:
-        near = node(
-            "near",
-            {"far": gate_res(raw.url, private=True)},
-            {"gate-code": {"upstreams": ["far"]}},
-        )
-        sent = {**ALLOW, "Cookie": "a=b", "X-LLM-Gate-Max-USD": "5", "X-Other": "1"}
-        assert near.chat(headers=sent)[0] == 200
-        got = {k.lower(): v for k, v in raw.headers[-1].items()}
-    finally:
-        raw.close()
+def test_nothing_of_the_caller_s_headers_goes_on(node, server):
+    """``server`` stands for the far gate, to see what it gets, and then for a model server."""
+    models = {"gate-code": {"upstreams": ["far"]}}
+    sent = {**ALLOW, "Cookie": "a=b", "X-LLM-Gate-Max-USD": "5", "X-Other": "1"}
+    near = node("near", {"far": gate_res(server.url, private=True)}, models)
+    assert near.chat(headers=sent)[0] == 200
+    got = {k.lower(): v for k, v in server.headers[-1].items()}
     assert got["authorization"] == f"Bearer {PEER}" and got[HOP_HEADER.lower()] == "1"
     known = {"authorization", "content-type", "accept", "content-length", "host"}
     assert set(got) - known <= {HOP_HEADER.lower(), "accept-encoding"}
     assert OWNER not in str(got)
-
-
-def test_a_model_server_gets_no_hop_header(node, server):
-    near = node(
-        "near",
-        {"box": {"kind": "openai", "url": server.url}},
-        {"gate-code": {"upstreams": ["box"]}},
-    )
-    assert near.chat()[0] == 200
+    own = node("own", {"far": {"kind": "openai", "url": server.url}}, models)
+    assert own.chat()[0] == 200  # a model server gets no hop header
     assert HOP_HEADER.lower() not in {k.lower() for k in server.headers[-1]}
 
 
@@ -290,7 +277,6 @@ def test_a_bad_request_is_answered_and_not_asked_elsewhere(node, far, server, sp
 # -- the hop header --------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("path", ["/v1/models", "/v1/chat/completions", "/v1/messages", "/mcp"])
 @pytest.mark.parametrize(
     ("token", "headers", "status"),
     [
@@ -302,18 +288,20 @@ def test_a_bad_request_is_answered_and_not_asked_elsewhere(node, far, server, sp
         ("wrong", HOP, 401),
     ],
 )
-def test_only_a_peer_sends_the_header_and_never_without(far, server, path, token, headers, status):
-    body = None if path == "/v1/models" else {"model": "far-code", "messages": []}
-    got = far.ask(path, body, token, **headers)
-    assert got[0] == status and not server.bodies
-    if status != 401:
-        assert got[1]["X-LLM-Gate-Refused"] == "hop"
-    assert far.row("near").get("refused") == ({"hop": 1} if token == PEER else None)
+def test_only_a_peer_sends_the_header_and_never_without(far, server, token, headers, status):
+    paths = ("/v1/models", "/v1/chat/completions", "/v1/messages", "/mcp")
+    for n, path in enumerate(paths, 1):
+        body = None if path == "/v1/models" else {"model": "far-code", "messages": []}
+        got = far.ask(path, body, token, **headers)
+        assert got[0] == status and not server.bodies, path
+        if status != 401:
+            assert got[1]["X-LLM-Gate-Refused"] == "hop", path
+        assert far.row("near").get("refused") == ({"hop": n} if token == PEER else None), path
 
 
 def test_the_port_without_tokens_refuses_the_header(far):
     srv = GatewayServer(("127.0.0.1", 0), make_ollama_handler(far.gw))
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, args=(0.01,), daemon=True).start()
     try:
         url = f"http://127.0.0.1:{srv.server_address[1]}/api/tags"
         assert ask(url, None, "", {})[0] == 200 and ask(url, None, "", HOP)[0] == 400
@@ -1002,21 +990,19 @@ def test_without_peers_nothing_but_the_node_is_new(far_k):
     assert set(got) == {"object", "data"} and {h["node"] for h in got["data"]} == {"far"}
 
 
-@pytest.mark.parametrize(
-    "body",
-    [
+def test_a_private_passage_never_reaches_a_peer(far_k):
+    for body in (
         {"include_private": True},
         {"include_private": True, "project": "*"},
         {"include_private": True, "project": "diary"},
         {"sources": ["home"], "include_private": True},
         {"project_path": "/x/diary", "project_name": "diary", "include_private": True},
         {"peers": True},
-    ],
-)
-def test_a_private_passage_never_reaches_a_peer(far_k, body):
-    status, _h, got = far_k.search(PEER, HOP, **body)
-    assert status == 200 and "SECRET" not in json.dumps(got)
-    assert not any(h["private"] for h in got["data"])
+    ):
+        status, _h, got = far_k.search(PEER, HOP, **body)
+        assert status == 200 and "SECRET" not in json.dumps(got), body
+        assert not any(h["private"] for h in got["data"]), body
+    assert "SECRET" in json.dumps(far_k.search(include_private=True)[2])  # it is there
 
 
 def test_a_peer_needs_the_door_and_the_header(far_k, near_k, site):
@@ -1026,9 +1012,8 @@ def test_a_peer_needs_the_door_and_the_header(far_k, near_k, site):
     assert got["peers"][0]["status"] == "refused" and got["nodes"] == ["near"] and got["data"]
 
 
-@pytest.mark.parametrize(
-    "body",
-    [
+def test_a_question_that_may_be_private_is_not_sent(near_k, far_k):
+    for body in (
         {"include_private": True},
         {"peers": False},
         {"sources": ["home"]},
@@ -1038,14 +1023,12 @@ def test_a_peer_needs_the_door_and_the_header(far_k, near_k, site):
         {"project_path": "/nowhere/at/all"},
         {},  # it names no project
         {"project": "app"},  # of no class
-    ],
-)
-def test_a_question_that_may_be_private_is_not_sent(near_k, far_k, body):
-    status, _h, got = near_k.search(**body)
-    assert status == 200 and got["peers"] == [] and got["nodes"] == ["near"]
-    near_k.search(TABLET, **body)
-    near_k.search(SHARED, **body)
-    assert asked(far_k) == 0
+    ):
+        status, _h, got = near_k.search(**body)
+        assert status == 200 and got["peers"] == [] and got["nodes"] == ["near"], body
+        near_k.search(TABLET, **body)
+        near_k.search(SHARED, **body)
+        assert asked(far_k) == 0, body
 
 
 def test_the_header_of_the_cloud_models_holds_for_a_search_too(near_k, far_k):
@@ -1103,9 +1086,8 @@ def test_the_folder_and_the_project_can_each_keep_a_search_here(near_k, far_k, s
     assert near_k.search(project="app", project_path=at["app"])[2]["peers"]
 
 
-@pytest.mark.parametrize(
-    "path",
-    [
+def test_a_path_that_says_too_much_keeps_the_search_here(near_k, far_k):
+    for path in (
         "/srv/secret-client/**",
         "~/work",
         "C:/work",
@@ -1113,16 +1095,17 @@ def test_the_folder_and_the_project_can_each_keep_a_search_here(near_k, far_k, s
         "letters/notes.md",  # of the private source
         "home/letters",
         ["docs/", "letters/*"],
-    ],
-)
-def test_a_path_that_says_too_much_keeps_the_search_here(near_k, far_k, path):
-    assert near_k.search(path=path, peers=True)[2]["peers"] == [] and asked(far_k) == 0
+    ):
+        assert near_k.search(path=path, peers=True)[2]["peers"] == [], path
+        assert asked(far_k) == 0, path
 
 
-def test_a_query_with_a_secret_stays_here(near_k, far_k):
+def test_a_query_with_a_secret_or_a_quoted_private_answer_stays_here(near_k, far_k):
+    near_k.gw.work.passages.add("The deploy key lies under the third flower pot.")
     key = "AKIA" + "ABCDEFGHIJKLMNOP"
-    assert near_k.search(query=f"deploy with {key}", peers=True)[2]["peers"] == []
-    assert asked(far_k) == 0
+    for query in (f"deploy with {key}", "The deploy key lies under the third flower pot."):
+        assert near_k.search(query=query, peers=True)[2]["peers"] == [], query
+        assert asked(far_k) == 0, query
 
 
 def test_a_client_asks_other_nodes_only_with_its_setting(near_k, far_k, site):
@@ -1136,12 +1119,6 @@ def test_the_caller_can_vouch_for_a_project_that_is_not_known_here(near_k):
     got = near_k.search(project="site", peers=True)[2]
     assert [h["project"] for h in got["data"]] == ["site"]
     assert near_k.search(peers="yes")[0] == 400
-
-
-def test_a_quoted_private_answer_is_not_a_question_for_others(near_k, far_k):
-    near_k.gw.work.passages.add("The deploy key lies under the third flower pot.")
-    got = near_k.search(query="The deploy key lies under the third flower pot.", peers=True)
-    assert got[2]["peers"] == [] and asked(far_k) == 0
 
 
 def test_a_search_of_a_peer_is_not_sent_on(near_k, far_k):
@@ -1209,7 +1186,7 @@ class Stub:
 
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
         self.srv.daemon_threads = True
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        threading.Thread(target=self.srv.serve_forever, args=(0.01,), daemon=True).start()
         self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
 
 

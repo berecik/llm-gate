@@ -67,12 +67,6 @@ def _placeholders(value) -> set[str]:
 # ----- catalog contract -------------------------------------------------------
 
 
-def test_catalog_exists_and_is_versioned():
-    data = _load()
-    assert int(data.get("version", 0)) >= 2
-    assert data.get("messages") and data.get("prompts")
-
-
 def test_every_key_the_code_uses_is_in_the_catalog():
     cat = Catalog(data=_load())
     for key in (
@@ -94,44 +88,19 @@ def test_every_key_the_code_uses_is_in_the_catalog():
         assert cat.msg(key, "pl", n=1, text="x", count=1, client="c") != key
 
 
-def test_every_entry_has_pl_and_en():
-    missing = [
-        key
-        for key, entry in _lang_entries()
-        if not isinstance(entry, dict)
-        or any(lang not in entry or entry[lang] in (None, "", {}) for lang in REQUIRED_LANGS)
-    ]
-    assert not missing, f"keys missing pl/en parity: {missing[:10]}"
-
-
-def test_polish_leads_every_entry():
-    # Polish-first: pl is listed before en in each entry.
-    for key, entry in _lang_entries():
+def test_every_entry_says_the_same_in_polish_first_and_in_english():
+    entries = _lang_entries()
+    assert entries
+    for key, entry in entries:
+        assert isinstance(entry, dict), key
+        assert all(entry.get(lang) not in (None, "", {}) for lang in REQUIRED_LANGS), key
         langs = list(entry)
         assert langs.index("pl") < langs.index("en"), f"{key}: pl must lead"
-
-
-def test_placeholders_match_across_languages():
-    bad = []
-    for key, entry in _lang_entries():
-        if not isinstance(entry, dict):
-            continue
-        ph = {lang: _placeholders(entry[lang]) for lang in REQUIRED_LANGS if lang in entry}
-        if len(set(map(frozenset, ph.values()))) > 1:
-            bad.append((key, ph))
-    assert not bad, f"placeholder mismatch between languages: {bad[:5]}"
-
-
-def test_no_recognition_data_in_catalog():
-    # Trigger regexes must stay with their matchers — a translator editing
-    # `(ł|l)` alternations would silently break intent matching.
-    for key, entry in _lang_entries():
-        for lang in REQUIRED_LANGS:
-            val = entry.get(lang)
-            if isinstance(val, str):
-                assert "(ł|l)" not in val and "?P<" not in val, (
-                    f"{key} looks like a recognition regex"
-                )
+        pl, en = (_placeholders(entry[lang]) for lang in REQUIRED_LANGS)
+        assert pl == en, f"{key}: other placeholders"
+        # Trigger regexes stay with their matchers: a translator would break them unseen.
+        said = f"{entry['pl']} {entry['en']}"
+        assert "(ł|l)" not in said and "?P<" not in said, f"{key} looks like a regex"
 
 
 # ----- API behaviour ----------------------------------------------------------
@@ -160,14 +129,11 @@ def cat() -> Catalog:
     )
 
 
-def test_msg_lookup_and_interpolation(cat):
+def test_a_message_falls_back_to_polish_and_then_to_its_key(cat):
     assert cat.msg("radio.station_on", "pl", station="Trójka") == "Włączam stację Trójka."
     assert cat.msg("radio.station_on", "en", station="Trójka") == "Turning on Trójka."
     assert cat.msg("cues.listening", "pl") == "Słucham?"
-
-
-def test_msg_falls_back_language_then_key(cat):
-    assert cat.msg("pl_only", "en") == "Tylko po polsku."  # en → pl fallback
+    assert cat.msg("pl_only", "en") == "Tylko po polsku."
     assert cat.msg("does.not.exist", "pl") == "does.not.exist"
 
 

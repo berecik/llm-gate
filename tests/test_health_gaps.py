@@ -298,6 +298,7 @@ def _systemd(units: dict[str, tuple[str, str]], due: dict[str, float], enabled: 
 
 
 def test_failed_units_and_timers_that_do_not_fire(tmp_path):
+    assert _health(tmp_path).units().status == OFF  # without systemd nothing is said
     waiting = ("active", "waiting")
     units = {"llm-gate.service": ("active", "running"), "llm-gate-a.timer": waiting}
     fine = _systemd(units, {"llm-gate-a.timer": -3600}, ["llm-gate-a.timer"])
@@ -317,10 +318,6 @@ def test_failed_units_and_timers_that_do_not_fire(tmp_path):
     llm = {"health": {"units": ["llm-gate-b.service"]}}
     for h in (_health(tmp_path, run=failed), _health(tmp_path, run=failed, llm=llm)):
         assert h.units() == Check("units", FAIL, "llm-gate-b.service failed")
-
-
-def test_without_systemd_nothing_is_said(tmp_path):
-    assert _health(tmp_path).units().status == OFF
 
 
 # -- which machine a worker is on ------------------------------------------------------------

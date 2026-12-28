@@ -64,42 +64,38 @@ WRONG = [
 ]
 
 
-@pytest.mark.parametrize("asked", [["--output", "json"], ["--output=json"], ["--out", "json"]])
 @pytest.mark.parametrize(("entry", "wrong", "needle"), WRONG)
-def test_a_refused_command_line_gives_a_result(
-    capsys: Capture, entry: str, wrong: list[str], needle: str, asked: list[str]
+def test_a_refused_command_line_gives_a_result_to_who_asked_for_json(
+    capsys: Capture, entry: str, wrong: list[str], needle: str
 ) -> None:
-    for argv in ([*ENTRY[entry], *asked, *wrong], [*ENTRY[entry], *wrong, *asked]):
-        assert run(argv) == 2
+    for asked in (["--output", "json"], ["--output=json"], ["--out", "json"]):
+        for argv in ([*ENTRY[entry], *asked, *wrong], [*ENTRY[entry], *wrong, *asked]):
+            assert run(argv) == 2
+            got = capsys.readouterr()
+            check(json.loads(got.out), entry, needle)
+            assert "usage: llm-gate" in got.err and needle in got.err
+    for asked in ([], ["--output", "text"], ["--output", "jsn"]):
+        assert run([*ENTRY[entry], *asked, *wrong]) == 2
         got = capsys.readouterr()
-        check(json.loads(got.out), entry, needle)
-        assert "usage: llm-gate" in got.err and needle in got.err
+        assert got.out == "" and "usage: llm-gate" in got.err
 
 
-@pytest.mark.parametrize("asked", [[], ["--output", "text"], ["--output", "jsn"]])
-@pytest.mark.parametrize(("entry", "wrong", "needle"), WRONG)
-def test_without_json_only_the_text(
-    capsys: Capture, entry: str, wrong: list[str], needle: str, asked: list[str]
+@pytest.mark.parametrize(
+    ("entry", "option", "value"),
+    [
+        *((e, "--max-usd", v) for e in ("headless", "cascade", "ladder") for v in ("nan", "-1")),
+        ("ladder", "--deadline", "25:00"),
+    ],
+)
+def test_a_limit_that_is_no_limit_gives_a_result(
+    capsys: Capture, entry: str, option: str, value: str
 ) -> None:
-    assert run([*ENTRY[entry], *asked, *wrong]) == 2
-    got = capsys.readouterr()
-    assert got.out == "" and "usage: llm-gate" in got.err
-
-
-@pytest.mark.parametrize("entry", ["headless", "cascade", "ladder"])
-@pytest.mark.parametrize("value", ["nan", "-1"])
-def test_a_strict_limit_gives_a_result(capsys: Capture, entry: str, value: str) -> None:
-    argv = [*ENTRY[entry], "--max-usd", value]
+    argv = [*ENTRY[entry], option, value]
     assert run([*argv, "--output", "json"]) == 2
-    check(json.loads(capsys.readouterr().out), entry, "--max-usd")
+    check(json.loads(capsys.readouterr().out), entry, option)
     assert run(argv) == 2
     got = capsys.readouterr()
-    assert got.out == "" and "--max-usd" in got.err
-
-
-def test_a_deadline_that_is_no_time_gives_a_result(capsys: Capture) -> None:
-    assert run([*ENTRY["ladder"], "--deadline", "25:00", "--output", "json"]) == 2
-    check(json.loads(capsys.readouterr().out), "ladder", "--deadline")
+    assert got.out == "" and option in got.err
 
 
 @pytest.mark.parametrize(

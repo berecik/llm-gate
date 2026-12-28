@@ -25,9 +25,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-import yaml
 
-from llm_gate.config import PACKAGE_DEFAULTS
 from llm_gate.gateway import anthropic as an
 from llm_gate.gateway.passthrough import (
     CodeModel,
@@ -121,7 +119,7 @@ class Replay:
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
         self.srv.daemon_threads = True
         self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        threading.Thread(target=self.srv.serve_forever, args=(0.01,), daemon=True).start()
 
     def close(self) -> None:
         self.srv.shutdown()
@@ -169,7 +167,7 @@ def _serve(
     router = ModelRouter({"routing": {"tasks": {"open_qa": []}}}, backends={})
     h = make_handler(Gateway(router, None, code=pt), TOKEN, anthropic_cfg=cfg)
     srv = GatewayServer(("127.0.0.1", 0), h)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, args=(0.01,), daemon=True).start()
     return srv, f"http://127.0.0.1:{srv.server_address[1]}"
 
 
@@ -242,8 +240,13 @@ def test_claude_code_first_request_translates():
 
 
 def test_claude_code_tool_turn_translates():
+    """The upstream's prompt cache needs a stable prefix: turn 2's messages start with
+    exactly turn 1's."""
+    first = _fixture("claude_code_request_1.json")["body"]
+    one = an.to_openai(first, model="gate-code", max_tokens_cap=32768)["messages"]
     body = _fixture("claude_code_request_2.json")["body"]
     msgs = an.to_openai(body, model="gate-code", max_tokens_cap=32768)["messages"]
+    assert json.dumps(msgs[: len(one)]) == json.dumps(one)
     call, result = msgs[-2], msgs[-1]
     assert call["role"] == "assistant" and call["content"] == ""
     assert call["tool_calls"] == [
@@ -261,18 +264,6 @@ def test_claude_code_tool_turn_translates():
         "tool_call_id": "toolu_stub1",
         "content": "1\t# demo\n2\tA tiny demo project.\n3\t",
     }
-
-
-def test_the_same_history_translates_to_the_same_bytes():
-    """The upstream's prompt cache needs a stable prefix: turn 2's messages start
-    with exactly turn 1's."""
-    one = an.to_openai(
-        _fixture("claude_code_request_1.json")["body"], model="m", max_tokens_cap=100
-    )["messages"]
-    two = an.to_openai(
-        _fixture("claude_code_request_2.json")["body"], model="m", max_tokens_cap=100
-    )["messages"]
-    assert json.dumps(two[: len(one)]) == json.dumps(one)
 
 
 def test_blocks_tool_choice_and_sampling():
@@ -381,65 +372,28 @@ def test_thinking_disabled_and_json_output():
     }
 
 
-def test_the_earlier_signature_prefix_is_still_read():
-    sig = "blazen-local:" + base64.b64encode(b"old plan").decode()
-    body = _body(
-        messages=[
-            {"role": "user", "content": "go"},
-            {
-                "role": "assistant",
-                "content": [
-                    {"type": "thinking", "thinking": "", "signature": sig},
-                    {"type": "text", "text": "ok"},
-                ],
-            },
-            {"role": "user", "content": "more"},
-        ]
-    )
-    assert (
-        an.to_openai(body, model="m", max_tokens_cap=100)["messages"][1]["reasoning_content"]
-        == "old plan"
-    )
-    assert an.SIGNATURE_PREFIX == "llm-gate:"
-
-
-def test_hidden_reasoning_comes_back_from_the_signature():
-    sig = an.SIGNATURE_PREFIX + base64.b64encode(b"plan: read a.py").decode()
-    body = _body(
-        messages=[
-            {"role": "user", "content": "go"},
-            {
-                "role": "assistant",
-                "content": [
-                    {"type": "thinking", "thinking": "", "signature": sig},
-                    {"type": "text", "text": "ok"},
-                ],
-            },
-            {"role": "user", "content": "more"},
-        ]
-    )
-    msgs = an.to_openai(body, model="m", max_tokens_cap=100)["messages"]
-    assert msgs[1]["reasoning_content"] == "plan: read a.py"
-    # a foreign signature (a real Claude block) carries nothing
-    body["messages"][1]["content"][0]["signature"] = "EqQBCgIYAh..."
-    assert (
-        "reasoning_content" not in an.to_openai(body, model="m", max_tokens_cap=100)["messages"][1]
-    )
-
-
 @pytest.mark.parametrize(
-    "body",
+    ("signature", "reasoning"),
     [
-        {"model": MODEL, "messages": [{"role": "user", "content": "x"}]},  # no max_tokens
-        {"model": MODEL, "max_tokens": 5, "messages": []},
-        {"model": MODEL, "max_tokens": 5, "messages": [{"role": "robot", "content": "x"}]},
-        {"model": MODEL, "max_tokens": 5, "messages": [{"role": "user", "content": 5}]},
+        ("llm-gate:" + base64.b64encode(b"plan: read a.py").decode(), "plan: read a.py"),
+        ("blazen-local:" + base64.b64encode(b"old plan").decode(), "old plan"),
+        ("EqQBCgIYAh...", None),  # a real Claude block carries nothing
     ],
+    ids=["own", "earlier-prefix", "foreign"],
 )
-def test_bad_requests_are_400(body):
-    with pytest.raises(an.AnthropicError) as e:
-        an.to_openai(body, model="m", max_tokens_cap=100)
-    assert e.value.status == 400
+def test_hidden_reasoning_comes_back_from_the_signature(signature, reasoning):
+    assert an.SIGNATURE_PREFIX == "llm-gate:"  # what new answers are signed with
+    thought = {"type": "thinking", "thinking": "", "signature": signature}
+    body = _body(
+        messages=[
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": [thought, {"type": "text", "text": "ok"}]},
+            {"role": "user", "content": "more"},
+        ]
+    )
+    answer = an.to_openai(body, model="m", max_tokens_cap=100)["messages"][1]
+    assert ("reasoning_content" in answer) is (reasoning is not None)
+    assert answer.get("reasoning_content") == reasoning
 
 
 # -- answer translation --------------------------------------------------------------------------
@@ -519,7 +473,8 @@ def test_bad_tool_arguments_do_not_fail_the_answer():
 )
 def test_stream_event_sequence_byte_for_byte(ups, name, thinking):
     up = ups(_sse_lines(f"upstream_stream_{name}.sse"))
-    srv, url = _serve({"gate-code": [up.url]})
+    first = [_dead_url()] if name == "tool" else []  # then the next address is asked, unseen
+    srv, url = _serve({"gate-code": [*first, up.url]})
     try:
         body = _body(stream=True, **({"thinking": thinking} if thinking else {}))
         status, headers, raw = _post(url, body)
@@ -636,38 +591,21 @@ def _err(raw: bytes) -> dict[str, Any]:
     return e["error"]
 
 
-def test_upstream_400_is_an_invalid_request_error(ups):
-    up = ups(mode="400")
-    srv, url = _serve({"gate-code": [up.url]})
+@pytest.mark.parametrize(
+    ("mode", "stream", "kind", "word"),
+    [
+        ("400", True, "invalid_request_error", "context size"),
+        ("503", False, "overloaded_error", ""),
+    ],
+)
+def test_an_error_of_the_upstream_has_anthropic_s_shape(ups, mode, stream, kind, word):
+    srv, url = _serve({"gate-code": [_dead_url(), ups(mode=mode).url]})
     try:
-        status, _, raw = _post(url, _body(stream=True))
+        status, _, raw = _post(url, _body(stream=stream))
     finally:
         srv.shutdown()
     err = _err(raw)
-    assert status == 400 and err["type"] == "invalid_request_error"
-    assert "context size" in err["message"]
-
-
-def test_no_upstream_is_a_503_overloaded_error(ups):
-    up = ups(mode="503")
-    srv, url = _serve({"gate-code": [_dead_url(), up.url]})
-    try:
-        status, _, raw = _post(url, _body())
-    finally:
-        srv.shutdown()
-    assert status == 503 and _err(raw)["type"] == "overloaded_error"
-
-
-def test_failover_to_the_next_upstream_before_the_first_byte(ups):
-    up = ups(_sse_lines("upstream_stream_tool.sse"))
-    srv, url = _serve({"gate-code": [_dead_url(), up.url]})
-    try:
-        status, _headers, raw = _post(url, _body(stream=True))
-    finally:
-        srv.shutdown()
-    assert status == 200 and raw.endswith(
-        b'event: message_stop\ndata: {"type": "message_stop"}\n\n'
-    )
+    assert status == int(mode) and err["type"] == kind and word in err["message"]
 
 
 def test_a_break_mid_stream_is_an_error_event(ups):
@@ -712,77 +650,64 @@ def test_bad_json_is_an_anthropic_400(ups):
     assert e.value.code == 400 and _err(e.value.read())["type"] == "invalid_request_error"
 
 
-@pytest.mark.parametrize("path", ["/v1/messages", "/v1/messages/count_tokens"])
-def test_an_empty_message_probe_is_a_quiet_400(ups, caplog, path):
+def test_an_empty_message_probe_is_a_quiet_400(caplog):
     caplog.set_level("DEBUG", logger="llm_gate.gateway")
     srv, url = _serve({"gate-code": [_dead_url()]})
     try:
-        status, _, raw = _post(url, _body(messages=[]), path=path)
+        for path in ("/v1/messages", "/v1/messages/count_tokens"):
+            caplog.clear()
+            status, _, raw = _post(url, _body(messages=[]), path=path)
+            err = _err(raw)
+            assert status == 400 and err["type"] == "invalid_request_error"
+            assert err["message"] == "messages: must be a non-empty list"
+            lines = [r for r in caplog.records if "→ 400" in r.getMessage()]
+            assert [r.levelname for r in lines] == ["DEBUG"], path
+            assert "probe" in lines[0].getMessage()
     finally:
         srv.shutdown()
-    err = _err(raw)
-    assert status == 400 and err["type"] == "invalid_request_error"
-    assert err["message"] == "messages: must be a non-empty list"
-    lines = [r for r in caplog.records if "→ 400" in r.getMessage()]
-    assert [r.levelname for r in lines] == ["DEBUG"] and "probe" in lines[0].getMessage()
 
 
-@pytest.mark.parametrize(
-    ("change", "status"),
-    [
-        ({"messages": None}, 400),
-        ({"messages": {}}, 400),
-        ({"messages": ""}, 400),
-        ({"messages": [{"role": "robot", "content": ""}]}, 400),
-        ({"messages": [], "max_tokens": 0}, 400),
-        ({"messages": [], "model": "nobody"}, 404),
-    ],
-)
-def test_other_malformed_requests_are_still_logged(ups, caplog, change, status):
+def test_other_malformed_requests_are_refused_and_logged(caplog):
     caplog.set_level("DEBUG", logger="llm_gate.gateway")
+    no_limit = {k: v for k, v in _body().items() if k != "max_tokens"}
     srv, url = _serve({"gate-code": [_dead_url()]})
     try:
-        got, _, _ = _post(url, _body(**change))
+        for body, status in (
+            (no_limit, 400),
+            (_body(messages=None), 400),
+            (_body(messages={}), 400),
+            (_body(messages=""), 400),
+            (_body(messages=[{"role": "robot", "content": ""}]), 400),
+            (_body(messages=[{"role": "robot", "content": "x"}]), 400),
+            (_body(messages=[{"role": "user", "content": 5}]), 400),
+            (_body(messages=[], max_tokens=0), 400),
+            (_body(messages=[], model="nobody"), 404),
+        ):
+            caplog.clear()
+            assert _post(url, body)[0] == status, body
+            lines = [r for r in caplog.records if f"→ {status}" in r.getMessage()]
+            assert [r.levelname for r in lines] == ["INFO"], body
     finally:
         srv.shutdown()
-    lines = [r for r in caplog.records if f"→ {status}" in r.getMessage()]
-    assert got == status and [r.levelname for r in lines] == ["INFO"]
 
 
 # -- auth ------------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("headers", "status"),
-    [
-        ({"x-api-key": TOKEN}, 200),
-        ({"Authorization": f"Bearer {TOKEN}"}, 200),
-        ({"x-api-key": "wrong"}, 401),
-        ({"Authorization": "Bearer wrong"}, 401),
-        ({}, 401),
-    ],
-)
-def test_auth_by_x_api_key_or_bearer(ups, headers, status):
+def test_auth_by_x_api_key_or_bearer(ups):
     up = ups(_sse_lines("upstream_stream_text.sse"))
     srv, url = _serve({"gate-code": [up.url]})
     try:
-        got, _, raw = _post(
-            url, _body(stream=True), headers={"Content-Type": "application/json", **headers}
-        )
-    finally:
-        srv.shutdown()
-    assert got == status
-    if status == 401:
-        assert _err(raw)["type"] == "authentication_error"
+        for headers in ({"x-api-key": "wrong"}, {"Authorization": "Bearer wrong"}, {}):
+            status, _, raw = _post(url, _body(stream=True), headers=headers)
+            assert status == 401 and _err(raw)["type"] == "authentication_error", headers
         assert up.bodies == []
-
-
-def test_x_api_key_also_opens_the_openai_door(ups):
-    srv, url = _serve({"gate-code": [_dead_url()]})
-    try:
+        # The key opens the OpenAI door too.
         req = urllib.request.Request(url + "/v1/models", headers={"x-api-key": TOKEN})
         with urllib.request.urlopen(req, timeout=5) as r:
             assert r.status == 200
+        for headers in ({"x-api-key": TOKEN}, {"Authorization": f"Bearer {TOKEN}"}):
+            assert _post(url, _body(stream=True), headers=headers)[0] == 200, headers
     finally:
         srv.shutdown()
 
@@ -799,6 +724,7 @@ def test_mapping_exact_then_glob_then_own_name():
     assert cfg.target("claude-opus-5-6", served) == "gate-code"
     assert cfg.target("gate-code+rag", served) == "gate-code+rag"
     assert cfg.target("gpt-5.5", served) is None
+    assert CFG.target("claude-haiku-5-5", served) == "gate-code-fast"  # the first glob that fits
 
 
 def test_mapping_from_config_skips_targets_that_are_not_code_models():
@@ -817,30 +743,10 @@ def test_mapping_from_config_skips_targets_that_are_not_code_models():
     assert cfg.max_tokens_cap == 4096
 
 
-def test_haiku_goes_to_the_fast_tier(ups):
-    fast, deep = (
-        ups(_sse_lines("upstream_stream_text.sse")),
-        ups(_sse_lines("upstream_stream_text.sse")),
-    )
-    srv, url = _serve({"gate-code": [deep.url], "gate-code-fast": [fast.url]})
-    try:
-        assert _post(url, _body(model="claude-haiku-5-5", stream=True))[0] == 200
-        assert _post(url, _body(model="claude-opus-5-6", stream=True))[0] == 200
-    finally:
-        srv.shutdown()
-    assert len(fast.bodies) == 1 and len(deep.bodies) == 1
-
-
-def test_the_shipped_default_maps_nothing():
-    gw = yaml.safe_load((Path(PACKAGE_DEFAULTS) / "llm.yaml").read_text())["gateway"]
-    assert gw["anthropic"] == {"models": {}, "max_tokens_cap": 32768}
-    assert gw["code_models"] == {}
-
-
 def test_without_code_models_the_door_is_a_404():
     router = ModelRouter({"routing": {"tasks": {"open_qa": []}}}, backends={})
     srv = GatewayServer(("127.0.0.1", 0), make_handler(Gateway(router, None), TOKEN))
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, args=(0.01,), daemon=True).start()
     try:
         status, _, raw = _post(f"http://127.0.0.1:{srv.server_address[1]}", _body())
     finally:

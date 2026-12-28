@@ -216,17 +216,9 @@ def test_the_command(monkeypatch, capsys):
     monkeypatch.setattr(Health, "all", lambda _self: parts)
     assert main(["health"]) == 1
     assert "WARN  disk" in capsys.readouterr().out
-    assert main(["health", "--json"]) == 1
-    assert json.loads(capsys.readouterr().out)["ok"] is False
+    for word in ("health", "doctor"):  # two words for one command
+        assert main([word, "--json"]) == 1
+        assert json.loads(capsys.readouterr().out)["ok"] is False
     parts.pop()
     assert main(["health", "--sentence", "--lang", "en"]) == 0
     assert "everything is fine" in capsys.readouterr().out
-
-
-def test_doctor_is_another_word_for_health(monkeypatch: pytest.MonkeyPatch) -> None:
-    from llm_gate.gateway.__main__ import main as gate_main
-
-    seen: list[list[str] | None] = []
-    monkeypatch.setattr(health, "main", lambda argv: seen.append(argv) or 0)
-    assert gate_main(["doctor", "--json"]) == gate_main(["health", "--json"]) == 0
-    assert seen == [["--json"], ["--json"]]

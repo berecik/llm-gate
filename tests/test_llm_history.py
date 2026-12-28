@@ -54,35 +54,20 @@ def _assert_spliced(msgs, *, assistant_role: str = "assistant") -> None:
     ],
     ids=["ollama", "mesh_openai", "openai"],
 )
-def test_messages_without_history_unchanged(client):
-    # The pre-history shape, byte for byte: system? + current user.
-    assert client._messages("teraz", "S") == [
-        {"role": "system", "content": "S"},
-        {"role": "user", "content": "teraz"},
-    ]
-    assert client._messages("teraz", None) == [{"role": "user", "content": "teraz"}]
-    # Empty history is falsy → identical to no history.
-    assert client._messages("teraz", "S", []) == client._messages("teraz", "S")
-
-
-@pytest.mark.parametrize(
-    "client",
-    [
-        OllamaLlm(url="http://gpu.lan:11434"),
-        MeshOpenAiLlm("http://peer.lan:11436"),
-        OpenAiClient(api_key="test-key"),
-    ],
-    ids=["ollama", "mesh_openai", "openai"],
-)
-def test_messages_splice_history_between_system_and_user(client):
+def test_history_goes_between_the_system_prompt_and_the_question(client):
+    system, question = {"role": "system", "content": "S"}, {"role": "user", "content": "teraz"}
+    # Without history (an empty one too): the shape from before it, byte for byte.
+    assert client._messages("teraz", "S") == client._messages("teraz", "S", [])
+    assert client._messages("teraz", "S") == [system, question]
+    assert client._messages("teraz", None) == [question]
     msgs = client._messages("teraz", "S", HISTORY)
-    assert msgs[0] == {"role": "system", "content": "S"}
+    assert msgs[0] == system
     _assert_spliced(msgs)
     # Without a system prompt the turns simply lead.
     _assert_spliced(client._messages("teraz", None, HISTORY))
 
 
-def test_openai_chat_sends_spliced_history():
+def test_the_history_is_in_the_body_that_openai_gets():
     sent: list[dict] = []
 
     def transport(_url, _headers, body):
@@ -95,24 +80,11 @@ def test_openai_chat_sends_spliced_history():
     # chat_stream threads the same history through chat().
     assert list(client.chat_stream("teraz", system="S", history=HISTORY)) == ["ok"]
     _assert_spliced(sent[1]["messages"])
-
-
-def test_openai_chat_without_history_body_unchanged():
-    sent: list[dict] = []
-
-    def transport(_url, _headers, body):
-        sent.append(body)
-        return {"choices": [{"message": {"content": "ok"}}]}
-
-    client = OpenAiClient(api_key="test-key", transport=transport)
     client.chat("teraz", system="S")
-    assert sent[0]["messages"] == [
+    assert sent[2]["messages"] == [
         {"role": "system", "content": "S"},
         {"role": "user", "content": "teraz"},
     ]
-
-
-# --- Gemini (role "model", parts-shaped contents) ---------------------------
 
 
 # --- LocalLlm: conditional forwarding to the backend seam -------------------
@@ -212,13 +184,10 @@ class _StubRouter:
         pass
 
 
-def test_local_slot_no_history_works_with_legacy_llm():
-    slot = _LocalSlot("bielik-1.5b", _LegacyLlm(), _StubRouter())
+def test_the_local_slot_forwards_a_history_only_when_there_is_one():
+    slot = _LocalSlot("bielik-1.5b", _LegacyLlm(), _StubRouter())  # it knows no such argument
     assert slot.chat("teraz", system="S") == "ok"
     assert list(slot.chat_stream("teraz", system="S", history=[])) == ["ok"]
-
-
-def test_local_slot_forwards_truthy_history():
     fake = _HistoryLlm()
     slot = _LocalSlot("bielik-1.5b", fake, _StubRouter())
     assert slot.chat("teraz", system="S", history=HISTORY) == "ok"

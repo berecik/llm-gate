@@ -26,44 +26,19 @@ _YAML = textwrap.dedent("""
 """)
 
 
-def _mesh(tmp_path):
+def test_nodes_and_their_resources_are_found_by_name(tmp_path, monkeypatch):
     p = tmp_path / "mesh.yaml"
     p.write_text(_YAML)
-    return Mesh.load(str(p))
-
-
-def test_lists_nodes_and_host(tmp_path):
-    m = _mesh(tmp_path)
-    assert set(m.nodes) == {"gpu-box", "laptop"}
-    assert m.host("gpu-box") == "192.0.2.10"
-    assert m.host("nope") is None
-
-
-def test_resolves_a_resource(tmp_path):
-    m = _mesh(tmp_path)
+    m = Mesh.load(str(p))
+    assert set(m.nodes) == {"gpu-box", "laptop"} and m.self_node == "gateway"
+    assert m.host("gpu-box") == "192.0.2.10" and m.host("nope") is None
     r = m.resource("embed", "box-bge-m3")
-    assert r is not None and r.node == "gpu-box"
-    assert r.url == "http://192.0.2.10:11434"
-    assert r.kind == "ollama"
-    assert r.attrs["when"] == "idle"
-    assert not r.local
-
-
-def test_local_resource_has_no_url(tmp_path):
-    m = _mesh(tmp_path)
-    r = m.resource("llm", "laptop-local")
-    assert r is not None and r.local and r.url is None
-
-
-def test_resources_across_nodes_and_self(tmp_path, monkeypatch):
-    m = _mesh(tmp_path)
+    assert r is not None and (r.node, r.kind) == ("gpu-box", "ollama")
+    assert r.url == "http://192.0.2.10:11434" and r.attrs["when"] == "idle" and not r.local
+    here = m.resource("llm", "laptop-local")
+    assert here is not None and here.local and here.url is None
     assert {r.name for r in m.resources("llm")} == {"ollama-11b", "laptop-local"}
-    assert m.self_node == "gateway"
     assert m.resource("llm", "nope") is None
     monkeypatch.setenv("LLM_GATE_NODE", "other")
-    assert _mesh(tmp_path).self_node == "other"
-
-
-def test_missing_file_is_empty(tmp_path):
-    m = Mesh.load(str(tmp_path / "nope.yaml"))
-    assert m.nodes == []
+    assert Mesh.load(str(p)).self_node == "other"
+    assert Mesh.load(str(tmp_path / "nope.yaml")).nodes == []

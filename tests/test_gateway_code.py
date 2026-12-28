@@ -23,9 +23,9 @@ import yaml
 
 from llm_gate.config import PACKAGE_DEFAULTS
 from llm_gate.gateway import passthrough
+from llm_gate.gateway.anthropic import AnthropicConfig
 from llm_gate.gateway.passthrough import (
     CodeModel,
-    NoUpstream,
     Passthrough,
     Timeouts,
     Upstream,
@@ -127,7 +127,7 @@ class Upstream_:
 
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
         self.srv.daemon_threads = True
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        threading.Thread(target=self.srv.serve_forever, args=(0.01,), daemon=True).start()
         self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
 
     def close(self) -> None:
@@ -293,7 +293,7 @@ def _serve(gw: Gateway, private_from: list[str] | None = None) -> tuple[GatewayS
         gw, TOKEN, private_from=private_from if private_from is not None else ["127.0.0.1"]
     )
     srv = GatewayServer(("127.0.0.1", 0), h)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, args=(0.01,), daemon=True).start()
     return srv, f"http://127.0.0.1:{srv.server_address[1]}"
 
 
@@ -383,29 +383,6 @@ def test_stream_is_relayed_line_by_line(ups):
         srv.shutdown()
 
 
-def test_stream_chunks_reach_the_client_as_they_are_made(ups):
-    up = ups(chunks=5, delay=0.3)
-    srv, url = _serve(_gw(_pt({"gate-code": [Upstream("u", (up.url,))]})))
-    try:
-        host, port = url.split("//")[1].split(":")
-        conn = http.client.HTTPConnection(host, int(port), timeout=10)
-        conn.request(
-            "POST",
-            "/v1/chat/completions",
-            json.dumps(_agent_body(stream=True)),
-            {"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"},
-        )
-        started = time.monotonic()
-        resp = conn.getresponse()
-        first = resp.readline()
-        assert first.startswith(b"data: ") and time.monotonic() - started < 1.0
-        assert len(up.sent) < 5  # the upstream is still generating
-        resp.read()
-        conn.close()
-    finally:
-        srv.shutdown()
-
-
 @pytest.mark.parametrize("mode", ["503", "404", "empty"])
 def test_failover_before_the_first_byte(ups, mode):
     bad, good = ups(mode=mode), ups(alias="coder-fast")
@@ -479,23 +456,15 @@ def test_no_failover_after_the_first_byte(ups):
         srv.shutdown()
 
 
-def test_no_upstream_is_a_503(ups):
-    srv, url = _serve(_gw(_pt({"gate-code": [Upstream("a", (free_url(),))]})))
-    try:
-        status, _h, raw = _post(url, _agent_body())
-        assert status == 503 and "no upstream answered for gate-code" in raw.decode()
-    finally:
-        srv.shutdown()
-
-
-def test_a_503_says_what_each_server_answered(ups):
-    bad = ups(mode="503")
-    srv, url = _serve(_gw(_pt({"gate-code": [Upstream("a", (bad.url,))]})))
-    try:
-        status, _h, raw = _post(url, _agent_body())
-        assert status == 503 and "HTTP 503)" in raw.decode()
-    finally:
-        srv.shutdown()
+def test_no_upstream_is_a_503_that_says_what_each_server_answered(ups):
+    for up, why in ((free_url(), "a@127.0.0.1"), (ups(mode="503").url, "HTTP 503)")):
+        srv, url = _serve(_gw(_pt({"gate-code": [Upstream("a", (up,))]})))
+        try:
+            status, _h, raw = _post(url, _agent_body())
+            assert status == 503 and "no upstream answered for gate-code" in raw.decode()
+            assert why in raw.decode()
+        finally:
+            srv.shutdown()
 
 
 class _Said(io.BytesIO):
@@ -510,27 +479,31 @@ class _Said(io.BytesIO):
 
 
 @pytest.mark.parametrize(
-    ("said", "want"),
+    ("status", "said", "want"),
     [
-        ("Failed to parse JSON: missing quote; last read: '\"own text'", "Failed to parse JSON"),
-        ("Failed to parse input at pos 12: the patient has", "Failed to parse input"),
         (
+            500,
+            "Failed to parse JSON: missing quote; last read: '\"own text'",
+            "Failed to parse JSON",
+        ),
+        (500, "Failed to parse input at pos 12: the patient has", "Failed to parse input"),
+        (
+            500,
             "request (9000 tokens) exceeds the available context size (8192 tokens), own text",
             "exceeds the available context size (8192 tokens)",
         ),
         (
+            500,
             "Failed to parse tool call arguments as JSON: own",
             "Failed to parse tool call arguments as JSON",
         ),
-        ("connect http://user:secret@server/ failed", ""),
+        (500, "connect http://user:secret@server/ failed", ""),
+        # A limit per minute speaks of tokens too, and is no full context.
+        (429, "too many tokens per minute: request is too long", ""),
     ],
 )
-def test_a_refusal_is_quoted_in_known_words_only(said, want):
-    assert _refusal(_Said(said)) == ("HTTP 500: " + want if want else "HTTP 500")
-
-
-def test_a_limit_per_minute_is_not_quoted_as_a_full_context():
-    assert _refusal(_Said("too many tokens per minute: request is too long", 429)) == "HTTP 429"
+def test_a_refusal_is_quoted_in_known_words_only(status, said, want):
+    assert _refusal(_Said(said, status)) == f"HTTP {status}" + (f": {want}" if want else "")
 
 
 def test_the_log_has_no_word_of_a_server(ups, caplog, monkeypatch):
@@ -547,19 +520,22 @@ def test_the_log_has_no_word_of_a_server(ups, caplog, monkeypatch):
     assert "HTTP 503" in lines and "parse input" not in lines and "own text" not in lines
 
 
-def test_a_client_that_goes_away_stops_the_upstream(ups):
+def test_a_stream_arrives_as_it_is_made_and_stops_when_the_client_goes_away(ups):
     up = ups(chunks=400, delay=0.01)
     srv, url = _serve(_gw(_pt({"gate-code": [Upstream("u", (up.url,))]})))
     try:
         host, port = url.split("//")[1].split(":")
         conn = http.client.HTTPConnection(host, int(port), timeout=10)
+        started = time.monotonic()
         conn.request(
             "POST",
             "/v1/chat/completions",
             json.dumps(_agent_body(stream=True)),
             {"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"},
         )
-        conn.getresponse().readline()
+        first = conn.getresponse().readline()
+        assert first.startswith(b"data: ") and time.monotonic() - started < 1.0
+        assert len(up.sent) < 400  # the upstream is still generating (it needs 4 s)
         conn.sock.shutdown(socket.SHUT_RDWR)  # type: ignore[union-attr]
         conn.close()
         assert up.cancelled.wait(5), "upstream kept generating"
@@ -725,10 +701,11 @@ def test_code_models_come_from_config_and_the_mesh():
 
 
 def test_the_shipped_default_serves_no_coding_models():
-    cfg = yaml.safe_load((CONFIGS / "llm.yaml").read_text())
-    gw = cfg["gateway"]
-    assert gw["code_models"] == {} and gw["private_from"] == ["127.0.0.1", "::1"]
+    gw = yaml.safe_load((CONFIGS / "llm.yaml").read_text())["gateway"]
+    assert gw["code_models"] == gw["anthropic"]["models"] == {}
+    assert gw["private_from"] == ["127.0.0.1", "::1"]
     assert Timeouts.from_config(gw["passthrough"]) == Timeouts()
+    assert gw["anthropic"]["max_tokens_cap"] == AnthropicConfig.max_tokens_cap
 
 
 def test_sse_usage_reads_tokens_and_cache_counts():
@@ -808,9 +785,3 @@ def test_unknown_models_still_take_the_conversation_path(ups):
         assert status == 404
     finally:
         srv.shutdown()
-
-
-def test_open_raises_no_upstream_with_what_was_tried():
-    pt = _pt({"gate-code": [Upstream("a", (free_url(),))]})
-    with pytest.raises(NoUpstream, match="a@127.0.0.1"):
-        pt.open(pt.models["gate-code"], {"messages": []}, stream=False)

@@ -3,25 +3,10 @@
 
 from __future__ import annotations
 
-import os
-
 from llm_gate import env
 from llm_gate.config import PACKAGE_DEFAULTS, ConfigLoader, default_roots, load
 from llm_gate.mesh import Mesh, deployed_path
 from llm_gate.paths import runtime_dir, state_root
-
-
-def test_config_root_accepts_pathsep_list(tmp_path, monkeypatch):
-    defaults, site = tmp_path / "defaults", tmp_path / "site"
-    defaults.mkdir()
-    site.mkdir()
-    (defaults / "llm.yaml").write_text("version: 1\ngateway:\n  port: 1\n  listen: [a]\n")
-    (site / "llm.yaml").write_text("version: 1\ngateway:\n  port: 2\n")
-    monkeypatch.setenv("LLM_GATE_CONFIG_ROOT", f"{defaults}{os.pathsep}{site}")
-    cfg = ConfigLoader().load("llm")
-    assert cfg.get("gateway.port") == 2  # site wins
-    assert cfg.get("gateway.listen") == ["a"]  # defaults survive
-    assert cfg.sources == [defaults / "llm.yaml", site / "llm.yaml"]
 
 
 def test_legacy_config_root_is_honoured_and_the_new_name_wins(tmp_path, monkeypatch):

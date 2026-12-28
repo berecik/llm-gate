@@ -188,7 +188,7 @@ def test_nothing_private_is_in_a_unit(unit):
         assert "gpu-box" in text
 
 
-def test_systemd_accepts_the_units(tmp_path):
+def test_systemd_accepts_the_units(tmp_path, tmp_path_factory):
     exe = shutil.which("systemd-analyze")
     if exe is None:
         pytest.skip("systemd-analyze is not installed")
@@ -198,8 +198,7 @@ def test_systemd_accepts_the_units(tmp_path):
         stub = home / ".local" / "bin" / script
         stub.write_text("#!/bin/sh\n", "utf-8")
         stub.chmod(0o755)
-    runtime = tmp_path / "run"
-    runtime.mkdir(mode=0o700)
+    runtime = tmp_path_factory.mktemp("r")  # short: the path of a socket has a limit of 107 bytes
     env = {
         **{k: v for k, v in os.environ.items() if not k.startswith(("XDG_", "DBUS_"))},
         "HOME": str(home),

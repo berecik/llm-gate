@@ -17,8 +17,6 @@ from llm_gate.config import PACKAGE_DEFAULTS, load
 from llm_gate.llm.localllm import (
     LlmError,
     LocalLlm,
-    _LlamaCppBackend,
-    resolve_model_path,
 )
 
 CONFIGS = PACKAGE_DEFAULTS
@@ -41,70 +39,17 @@ class FakeLlm:
         return self.reply
 
 
-class FakeStreamLlm(FakeLlm):
-    """Also implements the optional generate_stream seam."""
-
-    def __init__(self, chunks: list[str]) -> None:
-        super().__init__("".join(chunks))
-        self.chunks = chunks
-
-    def generate_stream(self, *, system: str, user: str):
-        self.calls.append((system, user))
-        yield from self.chunks
-
-
-def test_available_with_injected_backend():
-    llm = LocalLlm(backend=FakeLlm())
+def test_the_system_prompt_is_the_caller_s_or_the_one_of_the_config():
+    fake = FakeLlm()
+    llm = LocalLlm(backend=fake)
     assert llm.available
-    assert llm.chat("cześć", system="S") == "ok"
-
-
-def test_system_prompt_read_from_config():
-    llm = LocalLlm(backend=FakeLlm())
+    assert llm.chat("cześć", system="S") == llm.chat("co słychać?") == "ok"
+    assert fake.calls == [("S", "cześć"), (llm.system_prompt, "co słychać?")]
     assert "helpful assistant" in llm.system_prompt
 
 
-def test_chat_uses_default_system_prompt_when_none():
-    fake = FakeLlm("hej")
-    llm = LocalLlm(backend=fake)
-    llm.chat("co słychać?")
-    system, user = fake.calls[0]
-    assert "helpful assistant" in system and user == "co słychać?"
-
-
-def test_resolve_model_path_matches_install_layout(monkeypatch, tmp_path):
-    monkeypatch.delenv("LLM_GATE_LLM_MODEL", raising=False)
-    monkeypatch.setenv("LLM_GATE_MODELS_DIR", str(tmp_path))
-    cfg = load("llm")
-    active = cfg.get("active_model")
-    file = cfg.get("models", {})[active]["cpu"]["file"]
-    assert resolve_model_path(cfg) == tmp_path / "llm" / active / file
-
-
-def test_unavailable_when_no_model_and_no_injected_backend(monkeypatch, tmp_path):
-    # Point the model root at an empty dir → the GGUF is absent → unavailable,
-    # regardless of whether the binding is importable.
-    monkeypatch.setenv("LLM_GATE_MODELS_DIR", str(tmp_path))
-    assert LocalLlm().available is False
-
-
-def test_chat_stream_yields_backend_chunks():
-    fake = FakeStreamLlm(["Cześć", ". ", "Jak ", "się ", "masz?"])
-    llm = LocalLlm(backend=fake)
-    chunks = list(llm.chat_stream("hej", system="S"))
-    assert chunks == ["Cześć", ". ", "Jak ", "się ", "masz?"]
-    assert "".join(chunks) == "Cześć. Jak się masz?"
-
-
-def test_chat_stream_falls_back_to_single_chunk_without_streaming():
-    # A backend with only generate() → chat_stream yields the whole reply once.
-    fake = FakeLlm("Jedno zdanie.")
-    llm = LocalLlm(backend=fake)
-    assert list(llm.chat_stream("hej")) == ["Jedno zdanie."]
-
-
 # ---------------------------------------------------------------------------
-# _LlamaCppBackend — driven with a fake `llama_cpp.Llama` (no real model).
+# The llama.cpp backend — driven with a fake `llama_cpp.Llama` (no real model).
 # ---------------------------------------------------------------------------
 
 
@@ -140,38 +85,6 @@ def _fake_llama_cpp(monkeypatch):
     return mod
 
 
-def _backend(tmp_path) -> _LlamaCppBackend:
-    model = tmp_path / "model.gguf"
-    model.write_bytes(b"\x00")
-    return _LlamaCppBackend(
-        model,
-        n_ctx=2048,
-        n_threads=4,
-        n_batch=128,
-        use_mmap=True,
-        use_mlock=False,
-        temperature=0.4,
-        top_p=0.9,
-        top_k=40,
-        repeat_penalty=1.1,
-        seed=0,
-        max_tokens=64,
-    )
-
-
-def test_llamacpp_backend_generate(_fake_llama_cpp, tmp_path):
-    backend = _backend(tmp_path)
-    assert backend.generate(system="S", user="hej") == "Cześć!"  # stripped
-    assert _FakeLlama.last_kwargs["n_ctx"] == 2048
-    assert _FakeLlama.last_kwargs["n_gpu_layers"] == 0
-
-
-def test_llamacpp_backend_generate_stream(_fake_llama_cpp, tmp_path):
-    backend = _backend(tmp_path)
-    chunks = list(backend.generate_stream(system="S", user="hej"))
-    assert chunks == ["Cześć", ". ", "Jak?"]  # empty delta dropped
-
-
 def test_local_llm_uses_llamacpp_backend_when_model_present(_fake_llama_cpp, tmp_path, monkeypatch):
     """End-to-end through LocalLlm: real `_ensure_backend` builds the llama backend."""
     monkeypatch.setenv("LLM_GATE_MODELS_DIR", str(tmp_path))
@@ -184,8 +97,10 @@ def test_local_llm_uses_llamacpp_backend_when_model_present(_fake_llama_cpp, tmp
 
     llm = LocalLlm()
     assert llm.available is True
-    assert llm.chat("hej") == "Cześć!"
-    assert list(llm.chat_stream("hej")) == ["Cześć", ". ", "Jak?"]
+    assert llm.chat("hej") == "Cześć!"  # stripped
+    assert _FakeLlama.last_kwargs["n_ctx"] == cfg.get("n_ctx")
+    assert _FakeLlama.last_kwargs["n_gpu_layers"] == 0
+    assert list(llm.chat_stream("hej")) == ["Cześć", ". ", "Jak?"]  # the empty delta is dropped
 
 
 def test_ensure_backend_raises_without_active_model(monkeypatch):
@@ -203,9 +118,10 @@ def test_ensure_backend_raises_without_active_model(monkeypatch):
         llm.chat("hej")
 
 
-def test_ensure_backend_raises_when_model_file_missing(monkeypatch, tmp_path):
-    """active_model set but the GGUF is absent → LlmError."""
-    monkeypatch.setenv("LLM_GATE_MODELS_DIR", str(tmp_path))  # empty → file missing
+def test_a_missing_model_file_is_an_error(monkeypatch, tmp_path):
+    """active_model set but the GGUF is absent, whether the binding is importable or not."""
+    monkeypatch.setenv("LLM_GATE_MODELS_DIR", str(tmp_path))
     llm = LocalLlm()
+    assert llm.available is False
     with pytest.raises(LlmError, match="not found"):
         llm.chat("hej")

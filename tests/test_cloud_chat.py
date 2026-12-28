@@ -180,7 +180,7 @@ def test_token_check_fails_closed():
 def test_gateway_over_http_requires_the_token_and_serves_a_mesh_client():
     gw = Gateway(_router({"local-s": _Fake("lokalnie"), "claude": _Fake("z chmury")}))
     srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(gw, "s3cret"))
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, args=(0.01,), daemon=True).start()
     url = f"http://127.0.0.1:{srv.server_address[1]}"
     try:
         with pytest.raises(urllib.error.HTTPError) as e:

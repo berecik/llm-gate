@@ -8,6 +8,7 @@ from collections.abc import Iterator
 import pytest
 
 from llm_gate.config import PACKAGE_DEFAULTS
+from llm_gate.mesh import Mesh
 from llm_gate.routing.model_router import ModelRouter, Task
 
 CONFIGS = PACKAGE_DEFAULTS
@@ -42,11 +43,9 @@ class _Fake:
         self.closed = True
 
 
-# Mesh-style multi-backend routing table for the MECHANICS tests below
-# (preference order, skip-unavailable, eviction, probe cache). The repo's real
-# llm.yaml routes every task to the on-device bielik-1.5b (node-local processing,
-# decision 2026-07-13) — that POLICY is asserted separately in
-# test_default_config_routes_everything_local.
+# A table of several backends for the tests of the mechanics (order, what is away, eviction,
+# the cached probe). What the shipped llm.yaml says is tested by itself, below.
+_QA = ["gpt-5.5", "ollama-11b", "bielik-4.5b"]
 _MESH_CFG = {
     "routing": {
         "single_local_model": True,
@@ -54,7 +53,7 @@ _MESH_CFG = {
         "tasks": {
             "command": ["ollama-11b", "bielik-1.5b"],
             "recommend": ["ollama-11b", "bielik-4.5b"],
-            "open_qa": ["gpt-5.5", "ollama-11b", "bielik-4.5b"],
+            "open_qa": _QA,
         },
         "backends": {
             "bielik-1.5b": {"model": "bielik-1.5b-v3-instruct-q4_k_m"},
@@ -95,25 +94,27 @@ def test_default_config_never_routes_to_the_cloud():
     assert down.first(Task.OPEN_QA)[0] == "bielik-1.5b"
 
 
-def test_prefers_ollama_when_up():
-    r, _ = _router(ollama_up=True, key=False)
-    assert r.first(Task.COMMAND)[0] == "ollama-11b"
-    assert r.first(Task.RECOMMEND)[0] == "ollama-11b"
-    assert r.first(Task.OPEN_QA)[0] == "ollama-11b"  # no key → skip gpt-5.5
-
-
-def test_local_tiers_when_ollama_down():
-    r, _ = _router(ollama_up=False, key=False)
-    assert r.first(Task.COMMAND)[0] == "bielik-1.5b"
-    assert r.first(Task.RECOMMEND)[0] == "bielik-4.5b"
-    assert r.first(Task.OPEN_QA)[0] == "bielik-4.5b"
-
-
-def test_open_qa_prefers_gpt_when_key_present():
-    r, _ = _router(ollama_up=False, key=True)
-    assert r.first(Task.OPEN_QA)[0] == "gpt-5.5"
-    # ...but a command never goes to the cloud.
-    assert r.first(Task.COMMAND)[0] == "bielik-1.5b"
+@pytest.mark.parametrize(
+    ("ollama_up", "key", "command", "recommend", "open_qa"),
+    [
+        (True, True, ["ollama-11b", "bielik-1.5b"], ["ollama-11b", "bielik-4.5b"], _QA),
+        (True, False, ["ollama-11b", "bielik-1.5b"], ["ollama-11b", "bielik-4.5b"], _QA[1:]),
+        (False, False, ["bielik-1.5b"], ["bielik-4.5b"], ["bielik-4.5b"]),
+        (False, True, ["bielik-1.5b"], ["bielik-4.5b"], ["gpt-5.5", "bielik-4.5b"]),
+    ],
+    ids=["all-up", "no-key", "only-local", "ollama-down"],
+)
+def test_each_task_goes_down_its_list_past_what_is_away(
+    ollama_up, key, command, recommend, open_qa
+):
+    r, _ = _router(ollama_up=ollama_up, key=key)
+    for task, names in (
+        (Task.COMMAND, command),
+        (Task.RECOMMEND, recommend),
+        (Task.OPEN_QA, open_qa),
+    ):
+        assert [n for n, _ in r.route(task)] == names
+        assert r.first(task)[0] == names[0]
 
 
 def test_single_local_eviction():
@@ -124,12 +125,6 @@ def test_single_local_eviction():
     rec.chat("polecaj")  # must evict 1.5B before 4.5B
     assert seen["bielik-1.5b-v3-instruct-q4_k_m"].closed
     assert not seen["bielik-4.5b-v3-instruct-q6_k"].closed
-
-
-def test_route_yields_in_order_and_skips_unavailable():
-    r, _ = _router(ollama_up=False, key=False)
-    names = [n for n, _ in r.route(Task.OPEN_QA)]
-    assert names == ["bielik-4.5b"]  # gpt-5.5 (no key) + ollama (down) skipped
 
 
 def test_probe_cache_avoids_repeat_network_calls():
@@ -154,111 +149,20 @@ def test_probe_cache_avoids_repeat_network_calls():
     assert calls["n"] == 1  # second call within TTL used the cache
 
 
-# -- the mesh supplies the ollama-11b endpoint (the "where") ----------
+# -- the mesh supplies the endpoints (the "where") ----------
 
 
-def _mesh_with_ollama(url: str):
-    from llm_gate.mesh import Mesh
-
-    return Mesh(
-        {
-            "nodes": {
-                "gpu-box": {
-                    "host": "192.0.2.10",
-                    "resources": {"llm": {"ollama-11b": {"kind": "openai", "url": url}}},
-                }
-            }
-        },
-        self_node="gpu-box",
-    )
-
-
-def test_ollama_url_resolved_from_the_mesh():
-    r = ModelRouter(mesh=_mesh_with_ollama("http://192.0.2.10:11434"))  # no injected ollama
-    backend = r._build("ollama-11b")
-    assert backend is not None and backend.url == "http://192.0.2.10:11434"
-
-
-def test_ollama_falls_back_to_env_when_absent_from_mesh(monkeypatch):
-    from llm_gate.mesh import Mesh
-
-    monkeypatch.setenv("LLM_GATE_OLLAMA_URL", "http://10.0.0.9:11434")
-    r = ModelRouter(
-        mesh=Mesh({"nodes": {"gpu-box": {"host": "h", "resources": {}}}}, self_node="gpu-box")
-    )
-    assert r._build("ollama-11b").url == "http://10.0.0.9:11434"  # env fallback, no hardcoded IP
-
-
-def test_ollama_box_off_still_answers_locally():
-    # The Ollama box unreachable → command falls to the in-process model.
-    r = ModelRouter(
-        cfg=_MESH_CFG,
-        ollama=_Fake("ollama", available=False),
-        openai=_Fake("gpt", available=False),
-        local_factory=lambda m: _Fake(m),
-    )
-    assert r.first(Task.COMMAND)[0] == "bielik-1.5b"
-    assert r.first(Task.RECOMMEND)[0] == "bielik-4.5b"
-
-
-# -- a generic OpenAI-compatible mesh peer (e.g. a laptop) -----------------
-
-
-def _mesh_with_peer(name: str, url: str, model: str):
-    from llm_gate.mesh import Mesh
-
-    return Mesh(
-        {
-            "nodes": {
-                "laptop": {
-                    "host": "192.0.2.20",
-                    "resources": {"llm": {name: {"kind": "openai", "url": url, "model": model}}},
-                }
-            }
-        },
-        self_node="gpu-box",
-    )
-
-
-def test_mesh_openai_peer_built_from_the_mesh():
-    # An unknown backend name that the mesh advertises as kind: openai builds a
-    # generic client from the resource's URL + model tag (no hardcoded adapter).
-    r = ModelRouter(mesh=_mesh_with_peer("mlx-qwen72b", "http://192.0.2.20:11436", "Qwen72"))
-    backend = r._build("mlx-qwen72b")
-    assert backend is not None
-    assert backend.url == "http://192.0.2.20:11436"
-    assert backend.model == "Qwen72"
-
-
-def test_unknown_backend_absent_from_mesh_is_dropped():
-    # Not a known name and not in the mesh → unbuildable → skipped, never crashes.
-    r = ModelRouter(mesh=_mesh_with_peer("mlx-qwen72b", "http://x:11436", "Q"))
-    assert r._build("some-typo-backend") is None
-
-
-def _peer_router(*, peer_up: bool):
-    """RECOMMEND routed laptop-first, with the laptop peer's availability controllable
-    and everything else down — so we see the laptop win, then the local fallback."""
-    cfg = {
-        "routing": {
-            "tasks": {"recommend": ["mlx-qwen72b", "ollama-11b", "bielik-4.5b"]},
-            "backends": {"bielik-4.5b": {"model": "b45"}},
-        }
+def test_the_mesh_says_where_a_backend_is(monkeypatch):
+    llm = {
+        "ollama-11b": {"kind": "openai", "url": "http://192.0.2.10:11434"},
+        "big-peer": {"kind": "openai", "url": "http://192.0.2.20:11436", "model": "Big"},
     }
-    return ModelRouter(
-        cfg=cfg,
-        mesh=_mesh_with_peer("mlx-qwen72b", "http://192.0.2.20:11436", "Q"),
-        backends={"mlx-qwen72b": _Fake("mlx-qwen72b", available=peer_up)},
-        ollama=_Fake("ollama", available=False),
-        openai=_Fake("gpt", available=False),
-        local_factory=lambda m: _Fake(m),
-    )
-
-
-def test_recommend_prefers_the_laptop_peer_when_up():
-    assert _peer_router(peer_up=True).first(Task.RECOMMEND)[0] == "mlx-qwen72b"
-
-
-def test_recommend_falls_back_to_local_when_peer_off():
-    # Laptop off → strict-improvement, falls through to the in-process model.
-    assert _peer_router(peer_up=False).first(Task.RECOMMEND)[0] == "bielik-4.5b"
+    r = ModelRouter(mesh=Mesh({"nodes": {"gpu-box": {"resources": {"llm": llm}}}}))
+    assert r._build("ollama-11b").url == "http://192.0.2.10:11434"
+    peer = r._build("big-peer")  # no adapter of its own: any OpenAI-compatible server
+    assert (peer.url, peer.model) == ("http://192.0.2.20:11436", "Big")
+    assert r._build("some-typo-backend") is None  # skipped, never a crash
+    # Ollama that the mesh does not name: the environment says where.
+    monkeypatch.setenv("LLM_GATE_OLLAMA_URL", "http://192.0.2.9:11434")
+    r = ModelRouter(mesh=Mesh({"nodes": {"gpu-box": {"resources": {}}}}))
+    assert r._build("ollama-11b").url == "http://192.0.2.9:11434"

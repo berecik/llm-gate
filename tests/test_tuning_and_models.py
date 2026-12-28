@@ -20,7 +20,6 @@ from llm_gate.gateway.server import (
     GatewayError,
     make_ollama_handler,
     models_from_config,
-    ollama_tags,
 )
 from llm_gate.knowledge.knowledge import Knowledge
 from llm_gate.knowledge.store import Store
@@ -193,9 +192,8 @@ def test_a_renamed_model_is_served_and_the_default_names_are_gone() -> None:
     with pytest.raises(GatewayError):
         gw.complete({"model": "gate-chat", "messages": [{"role": "user", "content": "x"}]})
     # The Ollama door lists every served model but the command one.
-    assert [m["name"] for m in ollama_tags(gw.served)["models"]] == ["assistant-chat:latest"]
     srv = ThreadingHTTPServer(("127.0.0.1", 0), make_ollama_handler(gw))
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, args=(0.01,), daemon=True).start()
     try:
         url = f"http://127.0.0.1:{srv.server_address[1]}/api/tags"
         with urllib.request.urlopen(url, timeout=5) as r:

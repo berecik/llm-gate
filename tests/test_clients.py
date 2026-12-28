@@ -114,7 +114,7 @@ class Gate:
             clients=cl.Clients(self.usage),
         )
         self.srv = GatewayServer(("127.0.0.1", 0), handler)
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        threading.Thread(target=self.srv.serve_forever, args=(0.01,), daemon=True).start()
         self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
 
     def ask(
@@ -582,13 +582,6 @@ def test_names_and_the_whole_file_are_checked(site):
     assert "secret" not in str(e.value)
 
 
-def test_the_gateway_does_not_start_with_a_wrong_file(site, monkeypatch, caplog):
-    monkeypatch.setenv("LLM_GATE_TOKEN", "x")
-    (site / "clients.yaml").write_text("clients: {a: {token_sha256: my-secret-token}}\n")
-    assert gate_main.main([]) == 2
-    assert "64 hex digits" in caplog.text and "secret" not in caplog.text
-
-
 # -- the commands ----------------------------------------------------------------------------
 
 
@@ -713,6 +706,10 @@ def test_usage_by_day_and_name(site):
     assert "model 1" in text and "1 answer(s) came without token counts" in text
     assert "7 more tokens are set aside" in text
     assert run("usage", "nobody")[0] == 2 and run("usage", "--days", "0")[0] == 2
+    # As far back as the ledger is kept.
+    code, _out, err = run("usage", "--days", "9999999")
+    assert code == 2 and "at most 400" in err
+    assert run("usage", "--days", "400")[0] == 0
 
 
 # -- health and the log ----------------------------------------------------------------------
@@ -783,7 +780,7 @@ class Raw:
 
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
         self.srv.daemon_threads = True
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        threading.Thread(target=self.srv.serve_forever, args=(0.01,), daemon=True).start()
         self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
 
 
@@ -802,13 +799,13 @@ def raw() -> Iterator[Any]:
         r.srv.server_close()
 
 
-@pytest.mark.parametrize("stream", ["x", 1, 0, [1], {}, ""])
-def test_stream_is_true_or_false_for_everybody(site, gate, upstream, stream):
+def test_stream_is_true_or_false_for_everybody(site, gate, upstream):
     write(site, tablet=entry(daily_tokens=1000))
-    for token in (OWNER, SHARED, TOKEN):
-        for model in ("gate-code", "gate-chat"):
-            assert gate.chat(model, token, stream=stream)[0] == 400
-        assert gate.message("claude-x", token, stream=stream)[0] == 400
+    for stream in ("x", 1, 0, [1], {}, ""):
+        for token in (OWNER, SHARED, TOKEN):
+            for model in ("gate-code", "gate-chat"):
+                assert gate.chat(model, token, stream=stream)[0] == 400, (stream, token, model)
+            assert gate.message("claude-x", token, stream=stream)[0] == 400, (stream, token)
     assert upstream.bodies == [] and "reserved" not in gate.row()
     # What the protocol allows goes on as it is.
     assert gate.chat("gate-code", OWNER, stream=None)[0] == 200
@@ -1110,25 +1107,30 @@ def test_an_answer_that_cannot_be_read_is_delivered_as_it_is(site, gate, raw):
 
 
 @pytest.mark.parametrize(
-    "text",
+    ("text", "word"),
     [
-        "clients: {a: {expires: !!timestamp x}}\n",
-        "clients: " + "[" * 5000 + "]" * 5000 + "\n",
-        "clients: {a: {expires: 2026-02-31}}\n",
-        "clients: {a: {daily_tokens: !!int lgc_secret}}\n",
+        ("clients: {a: {token_sha256: my-secret-token}}\n", "64 hex digits"),
+        ("clients: {a: {expires: !!timestamp x}}\n", ""),
+        ("clients: " + "[" * 5000 + "]" * 5000 + "\n", ""),
+        ("clients: {a: {expires: 2026-02-31}}\n", ""),
+        ("clients: {a: {daily_tokens: !!int lgc_secret}}\n", ""),
     ],
-    ids=["timestamp", "deep", "no-such-day", "int"],
+    ids=["no-hash", "timestamp", "deep", "no-such-day", "int"],
 )
-def test_a_file_that_breaks_the_reader_lets_no_client_in(site, gate, monkeypatch, caplog, text):
+def test_a_file_that_cannot_be_used_lets_no_client_in_and_no_gateway_start(
+    site, gate, monkeypatch, caplog, text, word
+):
     (site / "clients.yaml").write_text(text)
     with pytest.raises(cl.ClientsError) as e:
         cl.load_clients()
-    assert "secret" not in str(e.value)
+    assert word in str(e.value) and "secret" not in str(e.value)
     assert gate.chat()[0] == gate.chat()[0] == 401 and gate.chat("other", OWNER)[0] == 200
     told = [r for r in caplog.records if "no client token is accepted" in r.getMessage()]
     assert len(told) == 1
     monkeypatch.setenv("LLM_GATE_TOKEN", "x")
+    caplog.clear()
     assert gate_main.main([]) == 2
+    assert word in caplog.text and "secret" not in caplog.text
     assert run("list")[0] == 2
 
 
@@ -1194,12 +1196,6 @@ def test_a_route_without_a_door_is_closed(site, gate):
     assert gate.ask("/v1/new")[0] == gate.ask("/v1/new", {})[0] == 404
     assert gate.row() == {"refused": {"door": 2}}
     assert gate.ask("/v1/models")[0] == 200
-
-
-def test_usage_looks_back_as_far_as_the_ledger_is_kept(site):
-    code, _out, err = run("usage", "--days", "9999999")
-    assert code == 2 and "at most 400" in err
-    assert run("usage", "--days", "400")[0] == 0
 
 
 @pytest.mark.parametrize("own", [OWNER, SHARED])
