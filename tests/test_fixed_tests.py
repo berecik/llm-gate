@@ -20,6 +20,7 @@ from llm_gate.agent.fixedtests import (
     REQUESTS,
     TOGETHER,
     FixedTest,
+    _Contract,
     from_lines,
     operations,
     ports_said,
@@ -101,7 +102,7 @@ def test_the_requests_come_from_the_contract(tmp_path: Path) -> None:
     ops, source = operations(tmp_path, spec, spec.services[1], [])
     groups = {g["name"]: g["rows"] for g in request_groups(ops)}
     assert source == "contracts/api.yaml"
-    many, wrong, null, unknown, query = groups.values()
+    many, wrong, null, unknown, query, big, half = groups.values()
     assert {(r["method"], r["path"]) for r in many} == {
         ("GET", "/v1/lists"),
         ("GET", "/v1/items"),
@@ -123,6 +124,59 @@ def test_the_requests_come_from_the_contract(tmp_path: Path) -> None:
         "DELETE /v1/items/{id} with an id that is not there": "no 5xx",
     }
     assert [r["path"] for r in query] == ["/v1/items?limit=llm-gate-no-value"]
+    assert {(r["method"], r["path"], r.get("raw")) for r in big} == {
+        ("GET", f"/v1/items?limit={2**70}", None),
+        ("POST", "/v1/items", f'{{"title": "text", "note": "text", "list_id": {2**70}}}'),
+        ("GET", f"/v1/items/{2**70}", None),
+        ("DELETE", f"/v1/items/{2**70}", None),
+    }
+    assert {r["raw"] for r in half} == {
+        '{"title": "\\ud800", "note": "text"}',
+        '{"title": "text", "note": "\\ud800"}',
+        '{"title": "text", "note": "text", "external_id": "\\ud800"}',
+    }
+    assert {r["want"] for r in big + half} == {"no 5xx"}
+
+
+def harsh(paths: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    groups = request_groups(list(_Contract({"paths": paths}).operations()))
+    names = ("a whole number above 64 bits", "a text with half a character")
+    return {g["name"]: g["rows"] for g in groups if g["name"] in names}
+
+
+def takes(**fields: Any) -> dict[str, Any]:
+    schema = {"type": "object", "properties": fields}
+    return {"requestBody": {"content": {"application/json": {"schema": schema}}}}
+
+
+def test_values_that_no_store_takes_are_sent_where_the_type_fits() -> None:
+    name = {"in": "path", "name": "name", "schema": {"type": "string"}}
+    assert harsh({"/a/{name}": {"parameters": [name], "get": {}}, "/b": {"post": takes()}}) == {}
+    number = {"in": "path", "name": "id", "schema": {"type": "integer"}}
+    answered = {"type": "integer", "readOnly": True}
+    done = {"type": "boolean"}
+    put = takes(title={"type": "string"}, rank={"type": "integer"}, id=answered, done=done)
+    big, half = harsh(
+        {"/a/{id}": {"parameters": [number], "put": put}, "/a": {"post": takes(done=done)}}
+    ).values()
+    # Something is made first, so that the body for it is looked at.
+    assert [(r["method"], r["path"], r.get("raw")) for r in big] == [
+        ("POST", "/a", None),
+        ("PUT", f"/a/{2**70}", None),
+        ("PUT", "/a/1", f'{{"rank": {2**70}}}'),
+    ]
+    assert [(r["path"], r.get("raw")) for r in half] == [
+        ("/a", None),
+        ("/a/1", '{"title": "\\ud800"}'),
+    ]
+
+
+def test_there_are_not_too_many_of_them() -> None:
+    fields = {f"n{i}": {"type": ["integer", "string"]} for i in range(9)}
+    for rows in harsh({"/a": {"post": takes(**fields)}}).values():
+        assert len(rows) == 6
+    for rows in harsh({f"/a{i}": {"post": takes(**fields)} for i in range(30)}).values():
+        assert len(rows) == 40 and len({r["path"] for r in rows}) == 30
 
 
 @pytest.mark.parametrize(
@@ -268,10 +322,12 @@ class H(http.server.BaseHTTPRequestHandler):
     def handle_one(self):
         url = urllib.parse.urlsplit(self.path)
         if url.path.startswith("/v1/items/"):
+            if int(url.path.rpartition("/")[2]) >= 2**63:
+                raise ValueError("id")
             return self.answer(404)
         if self.command == "GET":
             limit = urllib.parse.parse_qs(url.query).get("limit", ["1"])[0]
-            if not limit.isdigit():
+            if not limit.isdigit() or int(limit) >= 2**63:
                 raise ValueError(limit)
             if url.path in ("/v1/items", "/v1/lists"):
                 return self.answer(200, [])
@@ -283,6 +339,7 @@ class H(http.server.BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if not isinstance(body["title"], str) or body.get("list_id"):
             raise ValueError(body)
+        body["title"].encode()
         self.answer(201, {})
 
     def do_GET(self):
@@ -310,6 +367,7 @@ http.createServer((q, r) => {
     };
     try {
       if (url.pathname === "/") return answer(200, "<html></html>", "text/html");
+      if (/[0-9]{20}/.test(q.url)) throw new Error("big");
       if (url.pathname.startsWith("/v1/items/")) return answer(404, {});
       if (q.method === "GET") {
         if (/[a-z]/.test(url.searchParams.get("limit") ?? "")) throw new Error("limit");
@@ -317,6 +375,7 @@ http.createServer((q, r) => {
       }
       const body = JSON.parse(text);
       if (typeof body.title !== "string" || body.list_id) throw new Error("body");
+      if (/[\\ud800-\\udfff]/.test(body.title)) throw new Error("title");
       answer(201, {});
     } catch (e) {
       answer(bad ? 500 : 422, String(e));
@@ -362,6 +421,10 @@ def test_a_service_that_falls_over_wrong_requests_is_red(tmp_path: Path, languag
         "POST /v1/items with title: null: 500, wanted is 4xx",
         "POST /v1/items with list_id: 987654321, which is not there: 500, wanted is 4xx",
         "GET /v1/items with limit=llm-gate-no-value: 500, wanted is 4xx",
+        f"GET /v1/items/{{id}} with id: {2**70} in the path: 500, wanted is no 5xx",
+        f"GET /v1/items with limit={2**70}: 500, wanted is no 5xx",
+        f"POST /v1/items with list_id: {2**70}: 500, wanted is no 5xx",
+        'POST /v1/items with title: "\\ud800": 500, wanted is no 5xx',
     ):
         assert said in out, out
     assert "GET /v1/lists: " not in out  # what is right stays right
@@ -483,6 +546,4 @@ def test_a_service_that_uses_another_may_say_that_it_cannot_reach_it() -> None:
     ],
 )
 def test_a_sample_text_fits_the_pattern_of_its_field(schema: dict[str, Any], want: str) -> None:
-    from llm_gate.agent.fixedtests import _Contract
-
     assert _Contract({}).sample(schema) == want

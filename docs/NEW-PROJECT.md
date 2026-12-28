@@ -245,6 +245,11 @@ the acceptance lines (`POST /todos with {"title": "milk"} …`) where it has non
 | an id that is not there, in the path | 4xx where the contract names 404, else no 5xx |
 | … or in a field `…_id`, `…Id` | 4xx where a path has that name (`list_id`, `/lists`) and the contract names a 4xx for the request, else no 5xx |
 | a query value of the wrong kind (a number, a date, one of a list) | 4xx |
+| 2**70, more than 64 bits, in each whole number of the path, the query and the body, one at a time | no 5xx |
+| a lone surrogate (`"\ud800"`) in each text field of the body, one at a time | no 5xx |
+
+The last two are read from a contract only, from the fields of the body itself and not from what is inside them: for each of the two at most 6
+requests for an operation and 40 for a service. Where a `PUT` or `PATCH` is among them, the plain `POST` requests are sent first.
 
 A 5xx that the contract names (not 500) is no fault, nor are 502, 503 and 504 of a service that uses another. Whether an answer is *right*
 is not looked at, and where a login is needed most answers are 401, so little is shown.

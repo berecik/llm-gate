@@ -15,7 +15,8 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlencode, urlsplit
@@ -38,6 +39,9 @@ _ENDS_IT = re.compile(r"shutdown|exit|quit|kill|restart", re.IGNORECASE)
 _NO_END = re.compile(r"events?|streams?|sse|ws", re.IGNORECASE)  # perhaps: read by its name
 _BURST = 40
 _DEPTH = 6
+#: Values that a type allows and a store may not: a whole number above 64 bits, half a character.
+_BIG, _HALF = 2**70, "\ud800"
+_HARSH_EACH, _HARSH_ALL = 6, 40  # requests with one of them: for an operation, for a service
 
 
 @dataclass(frozen=True)
@@ -65,6 +69,10 @@ class Operation:
     references: dict[str, tuple[Any, bool]] = field(default_factory=dict)  # value, collection known
     statuses: set[str] = field(default_factory=set)
     json: bool = False  # its good answer is said to be JSON
+    whole_ids: list[str] = field(default_factory=list)  # names whose value is a whole number
+    whole_query: list[str] = field(default_factory=list)
+    whole_fields: list[str] = field(default_factory=list)  # of the body, not of what is in it
+    text_fields: list[str] = field(default_factory=list)
 
     def url(self, **query: Any) -> str:
         path = re.sub(r"\{([^}]*)\}", lambda m: quote(str(self.ids.get(m[1], 1)), ""), self.path)
@@ -246,13 +254,18 @@ class _Contract:
             listed = owner.get("parameters")
             for p in map(self.seen, listed if isinstance(listed, list) else []):
                 name, schema = str(p.get("name") or ""), p.get("schema")
+                whole = "integer" in self.kinds(self.schema(schema))
                 if p.get("in") == "path":
                     op.ids[name] = self.unknown(schema) or 1
+                    if whole and f"{{{name}}}" in path and name not in op.whole_ids:
+                        op.whole_ids.append(name)
                 elif p.get("in") == "query" and name:
                     if p.get("required") is True:
                         op.query[name] = self.sample(schema)
                     if self.has_form(schema):
                         op.wrong_query.append(name)
+                    if whole and name not in op.whole_query:
+                        op.whole_query.append(name)
         answers = said.get("responses")
         for status, answer in answers.items() if isinstance(answers, dict) else ():
             op.statuses.add(str(status))
@@ -279,6 +292,11 @@ class _Contract:
                 if values and "null" not in values and op.takes_json:
                     op.never_null.append(name)
             for name, x in fields.items():
+                kinds_of_it = set() if self._answered(x) else self.kinds(self.schema(x))
+                if "integer" in kinds_of_it:
+                    op.whole_fields.append(name)
+                if "string" in kinds_of_it:
+                    op.text_fields.append(name)
                 m = re.fullmatch(r"(\w+?)(?:_id|Id)", name)
                 value = self.unknown(x) if m and not self._answered(x) else None
                 if m and value is not None:
@@ -388,6 +406,41 @@ def request_groups(ops: list[Operation], may: Iterable[int] = ()) -> list[dict[s
         for o in ops
         for n in o.wrong_query
     ]
+
+    def harsh(op: Operation, names: list[str], value: Any) -> list[dict[str, Any]]:
+        # ``raw``: ASCII with escapes, which the test sends as it is. In Node.js a number above
+        # 64 bits would lose digits, and half a character can be in no file. The first of a
+        # kind is asked for by its id, as what is not there may be refused before the body is read.
+        at = replace(op, ids={**op.ids, **dict.fromkeys(op.whole_ids, 1)}).url()
+        return [
+            row(op, f"{n}: {json.dumps(value)}", "no 5xx", path=at,
+                raw=json.dumps({**op.body, n: value}))
+            for n in names
+        ]  # fmt: skip
+
+    def capped(found: Iterable[list[dict[str, Any]]]) -> list[dict[str, Any]]:
+        # One of each operation in turn, so that the last operations are not left out.
+        turns = zip_longest(*(rows[:_HARSH_EACH] for rows in found))
+        out = [r for turn in turns for r in turn if r][:_HARSH_ALL]
+        if not any(r["method"] in ("PUT", "PATCH") for r in out):
+            return out
+        return [
+            *(row(o, "", "no 5xx", body=o.body) for o in ops
+              if o.method == "POST" and "{" not in o.path and o.body is not None),
+            *out,
+        ]  # fmt: skip
+
+    big = capped(
+        [
+            *(row(o, f"{n}: {_BIG} in the path", "no 5xx", body=o.body,
+                  path=replace(o, ids={**o.ids, n: _BIG}).url()) for n in o.whole_ids),
+            *(row(o, f"{n}={_BIG}", "no 5xx", body=o.body, path=o.url(**{n: _BIG}))
+              for n in o.whole_query),
+            *harsh(o, o.whole_fields, _BIG),
+        ]
+        for o in ops
+    )  # fmt: skip
+    half = capped(harsh(o, o.text_fields, _HALF) for o in ops)
     if many:  # each more than once at the same time
         many = (many * _BURST)[: max(_BURST, 2 * len(many))]
     groups = (
@@ -396,6 +449,8 @@ def request_groups(ops: list[Operation], may: Iterable[int] = ()) -> list[dict[s
         ("null in a field that must have a value", null, 1),
         ("the id of something that is not there", unknown, 1),
         ("a query value of the wrong kind", query, 1),
+        ("a whole number above 64 bits", big, 1),
+        ("a text with half a character", half, 1),
     )
     return [{"name": n, "parallel": p, "rows": rows} for n, rows, p in groups if rows]
 
@@ -863,7 +918,8 @@ def requests_test(
     told = (
         f"{file} sends {s.id} requests from {source}: many at the same time, a body that is no JSON, "
         "null in a required field, the id of something that is not there, a query value of the "
-        "wrong kind. No answer may be a 5xx, and a request that is wrong gets a 4xx"
+        f"wrong kind, a whole number above 64 bits ({_BIG}) in the path, the query and the body, a "
+        f"text with a lone surrogate ({json.dumps(_HALF)}). No answer may be a 5xx, and a request that is wrong gets a 4xx"
     )
     return FixedTest(
         f"kit.requests.{s.id}", s.id, file, f"{s.id} stands wrong requests", told, files
