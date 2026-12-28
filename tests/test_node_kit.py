@@ -15,6 +15,7 @@ import test_judge_kit as jk
 from agent_fake import FakeModel, text, tools
 from test_add_module import add, make_project
 from test_cascade import _env  # noqa: F401 — autouse fixture
+from test_judge_kit import judge_only  # noqa: F401 — a fixture
 from test_ladder import rules
 from test_new_project import files, git, reply
 
@@ -23,8 +24,6 @@ from llm_gate.agent import setup_run as sr
 from llm_gate.agent.generate import count_tests
 from llm_gate.agent.judgekit import (
     Kit,
-    Limits,
-    file_problems,
     how_it_fails,
     kit_for,
     run_problem,
@@ -378,12 +377,6 @@ apps/page/src/App.tsx(1,1): error TS2322: Type 'a' is not assignable to type 'b'
     assert len(found) == 8 and sum(map(len, found)) < 5000
 
 
-def test_a_python_test_that_does_not_compile_goes_back() -> None:
-    text = "# feature f1\ndef test_f1():\n    nonlocal x\n    assert x\n"
-    (said,) = file_problems("acceptance/x/test_f1.py", text, Limits(), feature="f1")
-    assert said.startswith("it cannot be read: ")
-
-
 # -- the stage -------------------------------------------------------------------------------------
 
 F1 = "acceptance/page/accept_f1.ts"
@@ -409,9 +402,12 @@ if grep -q hello ../../{WEB}/src/App.tsx 2>/dev/null || grep -q hello {WEB}/src/
   echo " Tests  1 passed (1)"; exit 0
 fi
 echo " FAIL  ../../{F1} > f1 greets"; echo " Tests  1 failed (1)"; exit 1"""
-TSC = f"""\
+TSC = """\
 case "$*" in
-  *acceptance*) grep -n 'password: \\[' {F1} && echo "{F1}(3,1): error TS2322: Type 'string[]' is not assignable to type 'string'."; exit 1;;
+  *acceptance*) echo the types were read
+    for f in $(grep -l 'password: \\[' acceptance/page/accept_*.ts); do
+      echo "$f(3,1): error TS2322: Type 'string[]' is not assignable to type 'string'."
+    done; exit 1;;
   *) ! grep -q wrong src/App.tsx;;
 esac"""
 
@@ -421,6 +417,7 @@ def test_types_and_scripts_in_a_whole_run(tmp_path: Path) -> None:
 
     def setup(step: SetupStep, at: Path, cfg: Any, deadline: float) -> sr.SetupResult:
         folder = page(at, {"lint": "lint", "typecheck": "tsc --noEmit", "build": "node -e 0"})
+        (folder / "package-lock.json").write_text("{}")
         tool(folder, "vitest", VITEST)
         tool(folder, "tsc", TSC)
         tool(folder, "lint", "echo a rule that nothing keeps; exit 1")
@@ -454,8 +451,46 @@ def test_types_and_scripts_in_a_whole_run(tmp_path: Path) -> None:
     assert "hello" in git(root, "show", f"add/page:{app}")
 
 
-def typed_run(tmp_path: Path, *answers: Any) -> tuple[dict[str, Any], list[str], Path]:
-    root = make_project(tmp_path / "p")
+@pytest.mark.usefixtures("judge_only")
+def test_only_wrong_types_have_one_more_round(tmp_path: Path) -> None:
+    name = {fid: f"acceptance/page/accept_{fid}.ts" for fid in ("f1", "f2", "f3", "f4")}
+    good = {fid: GOOD.replace("f1", fid) for fid in name}
+    bad = {
+        fid: text.replace("expect(1)", "const x = { password: [] }; expect(1)")
+        for fid, text in good.items()
+    }
+    # The types are wrong, and one test is left out as well.
+    skips = bad["f3"] + "test.skip('f3', () => {});\n"
+    types = "make -f acceptance/page.mk types"
+
+    def drafts(fid: str, *texts: str) -> Any:
+        return jk.in_turn(*(files(**{name[fid]: x}) for x in texts))
+
+    # The writer of f4 may run the types, and nothing more.
+    turns = iter(
+        [
+            tools(("bash", {"command": types})),
+            tools(("bash", {"command": f"{types} --eval=x"})),
+            tools(("bash", {"command": f"{types} SHELL=/bin/true"})),
+            files(**{name["f4"]: good["f4"]}),
+        ]
+    )
+    script = rules(
+        (jk.task(name["f1"]), drafts("f1", bad["f1"], bad["f1"] + "// 2\n", good["f1"])),
+        (jk.task(name["f2"]), drafts("f2", *(bad["f2"] + f"// {n}\n" for n in range(4)))),
+        (jk.task(name["f3"]), drafts("f3", *(skips + f"// {n}\n" for n in range(4)))),
+        (jk.task(name["f4"]), lambda: next(turns)),
+    )
+    seen: list[str] = []
+
+    def answer(body: dict[str, Any], idx: int) -> Any:
+        last = body["messages"][-1]
+        if last["role"] == "tool" and any(
+            jk.task(name["f4"]) in str(m["content"]) for m in body["messages"]
+        ):
+            seen.append(str(last["content"]))
+            return next(turns, text("Done."))
+        return script(body, idx)
 
     def setup(step: SetupStep, at: Path, cfg: Any, deadline: float) -> sr.SetupResult:
         folder = page(at)
@@ -464,87 +499,25 @@ def typed_run(tmp_path: Path, *answers: Any) -> tuple[dict[str, Any], list[str],
         tool(folder, "tsc", TSC)
         return sr.SetupResult(step.command, step.cwd, "ok", 0)
 
-    app = f"{WEB}/src/App.tsx"
-    readme = {f"{WEB}/README.md": "`make -f acceptance/page.mk check`\n"}
-    script = rules(
-        ("You split a job into tasks", reply()),
-        (jk.task(F1), jk.in_turn(*answers)),
-        ("Build the features", files(**{app: "export const App = () => 'hello';\n"})),
-        (f"Write {WEB}/README.md", files(**readme)),
-    )
-    with FakeModel(script) as fake:
-        _, r = add(fake, root, tmp_path, "--allow-setup", spec=SPEC, setup_runner=setup)
-        return r, jk.tasks(fake), root
-
-
-BAD = GOOD.replace("expect(1)", "const x = { password: [] }; expect(1)")
-
-
-def test_only_wrong_types_have_one_more_round(tmp_path: Path) -> None:
-    r, asked, root = typed_run(
-        tmp_path, files(**{F1: BAD}), files(**{F1: BAD + "// 2\n"}), files(**{F1: GOOD})
-    )
-    assert r["error"] == "" and len(asked) == 3, r
-    assert "TS2322" in asked[2]
-    assert git(root, "show", f"add/page:{F1}") == GOOD
-    assert not any(n.startswith("dropped") for n in r["notices"])
-
-
-def test_a_test_with_wrong_types_is_never_kept(tmp_path: Path) -> None:
-    bad = [files(**{F1: BAD + f"// {n}\n"}) for n in range(4)]
-    r, asked, _ = typed_run(tmp_path, *bad)
-    assert len(asked) == 3 and "does not fit the types" in r["error"], r
-
-
-def test_another_fault_has_no_more_rounds(tmp_path: Path) -> None:
-    # The types are wrong, and it would pass although nothing is built.
-    bad = BAD.replace("f1 greets", "f1 hello") + "test.skip('f1', () => {});\n"
-    r, asked, _ = typed_run(tmp_path, *(files(**{F1: bad + f"// {n}\n"}) for n in range(4)))
-    assert len(asked) == 2 and "leaves a test out" in r["error"], r
-
-
-def test_the_writer_may_run_the_types_and_nothing_more(tmp_path: Path) -> None:
-    types = "make -f acceptance/page.mk types"
-    seen: list[str] = []
-
-    def answer(body: dict[str, Any], idx: int) -> Any:
-        last = body["messages"][-1]
-        if last["role"] == "tool":
-            seen.append(str(last["content"]))
-            if any(jk.task(F1) in str(m["content"]) for m in body["messages"]):
-                return next(turns, text("Done."))
-        return script(body, idx)
-
-    app = f"{WEB}/src/App.tsx"
-    turns = iter(
-        [
-            tools(("bash", {"command": types})),
-            tools(("bash", {"command": f"{types} --eval=x"})),
-            tools(("bash", {"command": f"{types} SHELL=/bin/true"})),
-            files(**{F1: GOOD}),
-        ]
-    )
-    script = rules(
-        ("You split a job into tasks", reply()),
-        (jk.task(F1), lambda: next(turns)),
-        ("Build the features", files(**{app: "export const App = () => 'hello';\n"})),
-        (
-            f"Write {WEB}/README.md",
-            files(**{f"{WEB}/README.md": "`make -f acceptance/page.mk check`\n"}),
-        ),
-    )
     root = make_project(tmp_path / "p")
-
-    def setup(step: SetupStep, at: Path, cfg: Any, deadline: float) -> sr.SetupResult:
-        folder = page(at)
-        tool(folder, "vitest", VITEST)
-        tool(folder, "tsc", "echo the types were read")
-        return sr.SetupResult(step.command, step.cwd, "ok", 0)
-
+    rows = [{"id": fid, "text": "greets", "acceptance": ["it says hello"]} for fid in name]
+    spec = {**SPEC, "features": rows}
     with FakeModel(answer) as fake:
-        add(fake, root, tmp_path, "--allow-setup", spec=SPEC, setup_runner=setup)
-        (task, *_) = jk.tasks(fake)
-    assert types in task
+        _, r = add(fake, root, tmp_path, "--allow-setup", spec=spec, setup_runner=setup)
+        asked = {fid: [t for t in jk.tasks(fake) if jk.task(n) in t] for fid, n in name.items()}
+    tree = Path(r["branch"]["worktree"])
+    assert len(asked["f1"]) == 3 and "TS2322" in asked["f1"][2], r
+    # A test with wrong types is never kept, and another fault has no more rounds.
+    assert [len(asked[fid]) for fid in ("f2", "f3")] == [3, 2]
+    dropped = [n for n in r["notices"] if n.startswith("dropped")]
+    assert len(dropped) == 2 and "does not fit the types" in dropped[0], dropped
+    assert "leaves a test out" in dropped[1]
+    for fid in ("f1", "f4"):
+        assert (tree / name[fid]).read_text() == good[fid] and f"feature {fid}" not in r["error"]
+    for fid, why in (("f2", "does not fit the types"), ("f3", "leaves a test out")):
+        assert f"feature {fid} has no acceptance test" in r["error"] and why in r["error"], r
+        assert not (tree / name[fid]).exists()
+    assert types in asked["f4"][0]
     assert any("the types were read" in s for s in seen), seen
     assert sum("not permitted" in s for s in seen) == 2, seen
 

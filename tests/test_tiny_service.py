@@ -39,33 +39,23 @@ def fits(x: Any, schema: dict[str, Any]) -> bool:
     return all(fits(v, s["items"]) for v in x) if isinstance(x, list) else True
 
 
-def test_the_list_holds_on_the_service() -> None:
-    with serve() as tiny:  # with the real date: the days of the list are far from any today
-        found = [problem(row, *send(tiny.url, row)) for row in REQUESTS]
-    assert [x for x in found if x] == []
-
-
-def test_the_list_is_plain_data_and_keeps_to_the_contract(service: TinyService) -> None:
+def test_the_list_holds_on_the_service_and_keeps_to_the_contract() -> None:
     assert json.loads(json.dumps(REQUESTS)) == REQUESTS
     asked = set()
-    for row in REQUESTS:
-        path = re.sub(r"/\d+$", "/{id}", row["path"].partition("?")[0])
-        asked.add((path, row["method"].lower()))
-        answers = CONTRACT["paths"][path][row["method"].lower()]["responses"]
-        said = answers[str(row["status"])]
-        text = send(service.url, row)[1]
-        if row["status"] == 204:
-            assert "content" not in said and text == ""
-        else:
-            assert fits(json.loads(text), said["content"]["application/json"]["schema"]), row
+    with serve() as tiny:  # with the real date: the days of the list are far from any today
+        for row in REQUESTS:
+            path = re.sub(r"/\d+$", "/{id}", row["path"].partition("?")[0])
+            asked.add((path, row["method"].lower()))
+            answers = CONTRACT["paths"][path][row["method"].lower()]["responses"]
+            said = answers[str(row["status"])]
+            status, text = send(tiny.url, row)
+            assert problem(row, status, text) == ""
+            if row["status"] == 204:
+                assert "content" not in said and text == ""
+            else:
+                assert fits(json.loads(text), said["content"]["application/json"]["schema"]), row
     verbs = {(p, m) for p, item in CONTRACT["paths"].items() for m in item if m != "parameters"}
     assert asked == verbs  # every operation is asked at least once
-
-
-def test_llm_gate_reads_the_contract_and_finds_the_rack_of_a_book() -> None:
-    ops = {(o.method, o.path): o for o in _Contract(CONTRACT).operations()}
-    assert len(ops) == 9
-    assert ops["POST", "/books"].references["rack_id"][1] is True
 
 
 def test_the_comparison_sees_what_differs() -> None:
@@ -89,12 +79,6 @@ def test_overdue_is_before_today_and_not_returned(service: TinyService) -> None:
     assert ask(service, "GET", "/books?overdue=true") == (200, [])
 
 
-def test_a_book_needs_a_rack_that_is_there(service: TinyService) -> None:
-    status, answer = ask(service, "POST", "/books", {"title": "Atlas", "rack_id": 7})
-    assert (status, answer) == (422, {"detail": "rack_id: there is no rack 7"})
-    assert ask(service, "GET", "/books") == (200, [])
-
-
 def test_an_id_is_not_given_twice_and_a_change_keeps_the_rest(service: TinyService) -> None:
     ask(service, "POST", "/racks", {"name": "Hall", "colour": "red"})
     book = {"title": "Atlas", "rack_id": 1, "due_date": "2030-05-06"}
@@ -106,26 +90,25 @@ def test_an_id_is_not_given_twice_and_a_change_keeps_the_rest(service: TinyServi
     assert ask(service, "PUT", "/racks/1", {"name": "Attic"})[1]["colour"] is None
 
 
-@pytest.mark.parametrize(
-    ("method", "path", "body", "status"),
-    [
+def test_what_is_refused(service: TinyService) -> None:
+    ask(service, "POST", "/racks", {"name": "Hall"})
+    book = {"title": "Atlas", "rack_id": 1}
+    for method, path, body, status in (
         ("POST", "/racks", {"name": "x" * 41}, 422),
         ("POST", "/racks", [], 422),
-        ("POST", "/books", {"title": "Atlas", "rack_id": True}, 422),
-        ("POST", "/books", {"title": "Atlas", "rack_id": 1, "due_date": "2030-02-30"}, 422),
+        ("POST", "/books", {**book, "rack_id": True}, 422),
+        ("POST", "/books", {**book, "due_date": "2030-02-30"}, 422),
         ("GET", "/books?overdue=yes", None, 422),
         ("GET", "/racks/abc", None, 422),
         ("DELETE", "/books/1", None, 404),
         ("GET", "/nowhere", None, 404),
         ("DELETE", "/racks/1", None, 405),
-    ],
-)
-def test_what_is_refused(
-    service: TinyService, method: str, path: str, body: Any, status: int
-) -> None:
-    ask(service, "POST", "/racks", {"name": "Hall"})
-    got, answer = ask(service, method, path, body)
-    assert got == status and set(answer) == {"detail"}
+    ):
+        got, answer = ask(service, method, path, body)
+        assert got == status and set(answer) == {"detail"}, (method, path, body)
+    said = ask(service, "POST", "/books", {**book, "rack_id": 7})
+    assert said == (422, {"detail": "rack_id: there is no rack 7"})
+    assert ask(service, "GET", "/books") == (200, [])
 
 
 def test_the_service_is_stopped_when_a_test_fails() -> None:

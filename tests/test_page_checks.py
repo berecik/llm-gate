@@ -141,10 +141,6 @@ def without_w3(d: dict[str, Any]) -> None:
 DONE = 'checkbox "Done" in a row of region "Items"'
 
 
-def test_a_good_list_has_no_problems() -> None:
-    assert faults(LIST) == []
-
-
 @pytest.mark.parametrize(
     ("change", "fault"),
     [
@@ -209,8 +205,6 @@ def test_a_good_list_has_no_problems() -> None:
         # 12
         (lambda d: items(d)["users"].append("w1"), '"users" names w1, its owner'),
         (lambda d: items(d)["users"].append("w2"), '"users" names w2 twice'),
-        # 13
-        (without_w3, "the feature w3 has no region and no control"),
         # 14
         (
             lambda d: items(d).update(shown="later"),
@@ -261,55 +255,61 @@ def test_a_bad_list(change: Change, fault: str) -> None:
     assert not [f for f in found if "\n" in f]
 
 
-def test_without_a_contract_the_rows_are_not_held_against_one() -> None:
-    bad = changed(lambda d: items(d)["row"].update(collection="/item"))
-    assert faults(bad, collections=None) == []
+SENTENCE = "The shop is closed today. " * 5 + "Come back tomorrow."
 
 
-def test_a_feature_with_nothing_on_the_page_is_the_only_problem() -> None:
-    assert faults(changed(without_w3)) == ["the feature w3 has no region and no control"]
+def closed(d: dict[str, Any]) -> None:
+    items(d)["users"].append("w4")
+    items(d)["controls"].append(control("text", SENTENCE, "w4", "later"))
+    d["said"].append(said("w4", SENTENCE, "text"))
 
 
-def test_an_alert_in_a_region_and_in_its_row_cannot_be_renamed() -> None:
-    def twice(d: dict[str, Any]) -> None:
-        items(d)["controls"].append(control("alert", "", "w1", "later"))
-        items(d)["row"]["controls"].append(control("alert", "", "w3", "later"))
-
-    line = 'alert is in region "Items" and in its row; leave one of them out'
-    assert faults(changed(twice)) == [line]
+def two_alerts(d: dict[str, Any]) -> None:
+    items(d)["controls"].append(control("alert", "", "w1", "later"))
+    items(d)["row"]["controls"].append(control("alert", "", "w3", "later"))
 
 
-def test_a_text_or_a_heading_may_have_the_name_of_a_control() -> None:
-    more = [control("heading", "Add", "w2"), control("text", "Add", "w2")]
-    assert faults(changed(lambda d: form(d)["controls"].extend(more))) == []
+def same_names(d: dict[str, Any]) -> None:
+    form(d)["controls"] += [control("heading", "Add", "w2"), control("text", "Add", "w2")]
 
 
-def test_a_quoted_sentence_may_be_longer_than_a_name() -> None:
-    sentence = "The shop is closed today. " * 5 + "Come back tomorrow."
-    f = {"id": "w4", "text": "Closed.", "acceptance": [f'The page says "{sentence}"']}
+@pytest.mark.parametrize(
+    ("change", "more", "lines"),
+    [
+        pytest.param(lambda d: None, {}, [], id="a good list"),
+        pytest.param(
+            lambda d: items(d)["row"].update(collection="/item"), {"collections": None}, [],
+            id="without a contract the rows are not held against one",
+        ),
+        pytest.param(same_names, {}, [], id="a text or a heading may have the name of a control"),
+        pytest.param(
+            closed,
+            {"spec": spec_of({"id": "w4", "text": "x", "acceptance": [f'It says "{SENTENCE}"']})},
+            [], id="a quoted sentence may be longer than a name",
+        ),
+        pytest.param(
+            without_w3, {}, ["the feature w3 has no region and no control"],
+            id="a feature with nothing on the page",  # 13, and it is the only problem
+        ),
+        pytest.param(
+            two_alerts, {},
+            ['alert is in region "Items" and in its row; leave one of them out'],
+            id="an alert cannot be renamed",
+        ),
+        pytest.param(
+            lambda d: form(d)["users"].append("w1"), {"spec": spec_of(needs=())},
+            [('w1 and w2 wait for each other: w2 uses region "Items" of w1,'
+              ' w1 uses region "Add an item" of w2; the feature that is built first must own the region')],
+            id="two features that use a region of each other",
+        ),
+    ],
+)  # fmt: skip
+def test_exactly_this_is_said(change: Change, more: dict[str, Any], lines: list[str]) -> None:
+    assert faults(changed(change), **more) == lines
 
-    def closed(d: dict[str, Any]) -> None:
-        items(d)["users"].append("w4")
-        items(d)["controls"].append(control("text", sentence, "w4", "later"))
-        d["said"].append(said("w4", sentence, "text"))
 
-    assert faults(changed(closed), spec_of(f)) == []
-
-
-# -- features that wait for each other -------------------------------------------------------
-
-
-def test_two_features_that_use_a_region_of_each_other() -> None:
-    bad = changed(lambda d: form(d)["users"].append("w1"))
-    line = (
-        'w1 and w2 wait for each other: w2 uses region "Items" of w1,'
-        ' w1 uses region "Add an item" of w2; the feature that is built first must own the region'
-    )
-    assert faults(bad, spec_of(needs=())) == [line]
-
-
-def test_a_circle_by_way_of_a_feature_of_another_service() -> None:
-    """w1 needs a feature of the service, which needs w3; and w3 uses the region of w1."""
+def test_the_features_of_another_service() -> None:
+    # w1 needs a feature of the service, which needs w3; and w3 uses the region of w1.
     spec = spec_of(
         {"id": "a1", "text": "x", "acceptance": ["GET /items"], "service": "api", "needs": ["w3"]}
     )
@@ -319,12 +319,7 @@ def test_a_circle_by_way_of_a_feature_of_another_service() -> None:
         " the feature that is built first must own the region"
     )
     assert faults(LIST, spec) == [line]
-
-
-# -- which features are those of the page ----------------------------------------------------
-
-
-def test_the_features_of_another_service_are_not_asked_for() -> None:
+    # They are not asked for on the page.
     other = {"id": "a1", "text": "x", "acceptance": ['It answers "ok"']}
     assert faults(LIST, spec_of({**other, "service": "api"})) == []
     # No service is named: the caller says whose it is, else it is taken for one of the page.

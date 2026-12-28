@@ -493,6 +493,8 @@ def test_the_files_of_a_kit() -> None:
     for name in (*kit_files(), *own):
         assert any(fnmatch.fnmatch(f"agent/kit/{name}", g) for g in globs)
         assert files[name].startswith("// SPDX-License-Identifier: AGPL-3.0-or-later\n")
+        if name in kit_files():  # the stand-in needs nothing but the language and its own files
+            assert not re.search(r'^import .* from "[^.]', files[name], re.MULTILINE), name
         for there in re.findall(r'(?:from |import\()"(\./.*?)"', files[name]):
             assert {there[2:], f"{there[2:]}.ts", f"{there[2:]}.tsx"} & set(files), there
 

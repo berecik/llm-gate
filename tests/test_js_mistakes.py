@@ -203,11 +203,6 @@ SyntaxError: /work/acceptance/shop/accept_f1.tsx: Unexpected token (4:14)
 """
 
 
-def test_a_page_that_is_not_there_is_no_mistake() -> None:
-    said = problem(printed(UNRESOLVED, ran=False))
-    assert said == "it cannot be loaded, or no test in it runs"  # as before
-
-
 @pytest.mark.parametrize(
     ("failure", "why"),
     [
@@ -216,11 +211,15 @@ def test_a_page_that_is_not_there_is_no_mistake() -> None:
         (OLDER, 'ERROR: Unexpected ";"'),
         (OF_REACT, "Unexpected token (4:14)"),
         (NO_VALUE, "TypeError: Cannot read properties of undefined"),  # outside of every test
+        (UNRESOLVED, ""),  # the page is not there: no mistake
     ],
 )  # fmt: skip
 def test_a_test_file_that_cannot_be_loaded(failure: str, why: str) -> None:
     said = problem(printed(failure, ran=False))
-    assert said.startswith(OWN) and why in said, said
+    if why:
+        assert said.startswith(OWN) and why in said, said
+    else:
+        assert said == "it cannot be loaded, or no test in it runs"
 
 
 @pytest.mark.parametrize("failures", [(ASSERTION, NO_NAME), (NO_NAME, ASSERTION)])

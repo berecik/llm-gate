@@ -194,29 +194,24 @@ def test_the_setting() -> None:
 
 
 @needs_node
-@pytest.mark.parametrize(
-    ("mode", "have"),
-    [(OFF, PACKAGES), ("auto", ("vitest", "react", "jsdom")), ("auto", (*PACKAGES[:4], "x"))],
-)
-def test_without_a_kit_nothing_changes(tmp_path: Path, mode: str, have: Any) -> None:
-    name = F1 if "@testing-library/react" in have and "jsdom" in have else F1[:-1]
-    page = (one(name), files(**{name: PAGE}))
+def test_without_a_kit_nothing_changes(tmp_path: Path) -> None:
+    page = (one(F1), files(**{F1: PAGE}))
     with FakeModel(rules(contract(CONTRACT), page, TESTS[1])) as fake:
-        g = maker(fake, tmp_path, mode, have)
+        g = maker(fake, tmp_path, OFF)
         r = g.run().data
         assert r["error"] == "", r["error"]
-        assert jobs(fake) == [CONTRACTS[:39], name, F2]
-        assert "jest-dom (toBe" not in "".join(told(fake, name))
+        assert jobs(fake) == [CONTRACTS[:39], F1, F2]
+        assert "jest-dom (toBe" not in "".join(told(fake, F1))
     assert g.judge_parts() == 3
     judge = git(g.root, "show", "--name-only", "--format=", "HEAD").split()
     assert [n for n in judge if n.startswith("acceptance/web")] == [
-        "acceptance/web.mk", name, "acceptance/web/smoke.mjs", "acceptance/web/vitest.config.mjs",
+        "acceptance/web.mk", F1, "acceptance/web/smoke.mjs", "acceptance/web/vitest.config.mjs",
     ]  # fmt: skip
-    assert name in g.acceptance_files()
+    assert F1 in g.acceptance_files()
 
 
 @needs_node
-def test_a_bad_list_and_bad_rules_go_back(tmp_path: Path) -> None:
+def test_a_bad_list_and_bad_rules_go_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     wrong = copy.deepcopy(LIST)
     wrong["page"], wrong["regions"][0]["row"]["key"] = "api", "titel"
     half = copy.deepcopy(OVERDUE)
@@ -224,8 +219,16 @@ def test_a_bad_list_and_bad_rules_go_back(tmp_path: Path) -> None:
     steps = rules(
         contract(CONTRACT), gives(NAMES, wrong, LIST), gives(RULES, half, OVERDUE), *TESTS
     )
+    seen: list[tuple[int, float]] = []
     with FakeModel(steps) as fake:
         g = maker(fake, tmp_path)
+        need = g.need_judge_time
+
+        def look(left: str) -> None:
+            seen.append((g.judge_parts(), g.stage_deadline))
+            need(left)
+
+        monkeypatch.setattr(g, "need_judge_time", look)
         r = g.run().data
         assert r["error"] == "", r["error"]
         assert jobs(fake) == [CONTRACTS[:39], NAMES, NAMES, RULES, RULES, F1, F2]
@@ -238,8 +241,10 @@ def test_a_bad_list_and_bad_rules_go_back(tmp_path: Path) -> None:
         assert "- GET /books: overdue, one of true, false" in first and "this is wrong" not in first
         assert '- GET /books: "overdue" has no rule for "false"' in second
         assert "jest-dom (toBe" in told(fake, F1)[0]
-    # The contracts, the names, the rules and two features.
-    assert g.judge_parts() == 5
+    # The contracts, the names, the rules and two features. Whether rules are needed is known
+    # only when the contract is there: the time of the stage follows it.
+    assert [n for n, _ in seen] == [4, *[5] * 6] and g.judge_parts() == 5
+    assert seen[1][1] - seen[0][1] == pytest.approx(g.cfg.judge_feature_s)
     root = g.root
     assert json.loads((root / NAMES).read_text()) == LIST
     assert json.loads((root / RULES).read_text()) == OVERDUE
@@ -287,8 +292,37 @@ def test_the_stage_stops_and_a_resumed_run_keeps_what_is_good(tmp_path: Path) ->
 
 
 @needs_node
-def test_a_worker_that_fails_uses_up_a_try(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    with FakeModel(rules(contract(PLAIN), gives(NAMES, LIST), *TESTS)) as fake:
+def test_who_gets_no_kit(tmp_path: Path) -> None:
+    two = {**SPEC, "contracts": [*SPEC["contracts"], {**SPEC["contracts"][0], "path": "b.json"}]}
+    apart = [{**WEB, "depends_on": []}, API]
+    alone = {**SPEC, "services": apart, "contracts": [{"path": "a.yaml", "provider": "api"}]}
+    shown = {**SPEC, "features": SPEC["features"][1:]}
+    cases: list[tuple[Any, Any, int]] = [
+        (SPEC, PACKAGES, 1),
+        (two, PACKAGES, 0),
+        (alone, PACKAGES, 0),
+        (shown, PACKAGES, 0),
+        (SPEC, ("vitest", "react", "jsdom"), 0),
+        (SPEC, (*PACKAGES[:4], "x"), 0),
+    ]
+    with FakeModel([]) as fake:
+        for n, (data, have, kits) in enumerate(cases):
+            g = maker(fake, tmp_path / str(n), spec=parse_spec(data))
+            g.root.mkdir(parents=True)
+            for step in parse_spec(SPEC).setup:
+                with_packages(*have)(step, g.root, None, 0)
+            assert len(g.page_kits()) == kits, (data, have)
+            assert any("more than one interface" in x for x in g.notices) == (data is two)
+
+
+@needs_node
+def test_a_worker_that_fails_uses_up_a_try_and_a_dispute_never_opens_the_kit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The test imports the kit, and what a failing test imports may be corrected elsewhere."""
+    test = PAGE.replace('from "vitest";\n', 'from "vitest";\nimport { open } from "./kit/page";\n')
+    steps = rules(contract(PLAIN), gives(NAMES, LIST), (one(F1), files(**{F1: test})), TESTS[1])
+    with FakeModel(steps) as fake:
         g = maker(fake, tmp_path)
         take, left = g.take_only, ["no answer"]
 
@@ -302,55 +336,8 @@ def test_a_worker_that_fails_uses_up_a_try(tmp_path: Path, monkeypatch: pytest.M
         # A contract without such a filter: nobody is asked for rules.
         assert r["error"] == "" and jobs(fake)[1:] == [NAMES, NAMES, F1, F2], r["error"]
         assert "- no answer" in told(fake, NAMES)[1]
-    assert g.judge_parts() == 4 and not (g.root / RULES).exists()
+        assert g.judge_parts() == 4 and not (g.root / RULES).exists()
 
-
-@needs_node
-def test_the_time_of_the_stage_follows_the_contract(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Whether rules are needed is known only when the contract is there."""
-    seen: list[tuple[int, float]] = []
-    with FakeModel(
-        rules(contract(CONTRACT), gives(NAMES, LIST), gives(RULES, OVERDUE), *TESTS)
-    ) as f:
-        g = maker(f, tmp_path)
-        need = g.need_judge_time
-
-        def look(left: str) -> None:
-            seen.append((g.judge_parts(), g.stage_deadline))
-            need(left)
-
-        monkeypatch.setattr(g, "need_judge_time", look)
-        assert g.run().data["error"] == ""
-    assert [n for n, _ in seen] == [4, 5, 5, 5, 5]
-    assert seen[1][1] - seen[0][1] == pytest.approx(g.cfg.judge_feature_s)
-
-
-@needs_node
-def test_who_gets_no_kit(tmp_path: Path) -> None:
-    two = {**SPEC, "contracts": [*SPEC["contracts"], {**SPEC["contracts"][0], "path": "b.json"}]}
-    apart = [{**WEB, "depends_on": []}, API]
-    alone = {**SPEC, "services": apart, "contracts": [{"path": "a.yaml", "provider": "api"}]}
-    shown = {**SPEC, "features": SPEC["features"][1:]}
-    with FakeModel([]) as fake:
-        for n, (data, kits) in enumerate([(SPEC, 1), (two, 0), (alone, 0), (shown, 0)]):
-            g = maker(fake, tmp_path / str(n), spec=parse_spec(data))
-            g.root.mkdir(parents=True)
-            for step in parse_spec(SPEC).setup:
-                with_packages(*PACKAGES)(step, g.root, None, 0)
-            assert len(g.page_kits()) == kits, data
-            assert any("more than one interface" in x for x in g.notices) == (data is two)
-
-
-@needs_node
-def test_a_dispute_never_opens_the_kit(tmp_path: Path) -> None:
-    """The test imports the kit, and what a failing test imports may be corrected elsewhere."""
-    test = PAGE.replace('from "vitest";\n', 'from "vitest";\nimport { open } from "./kit/page";\n')
-    steps = rules(contract(PLAIN), gives(NAMES, LIST), (one(F1), files(**{F1: test})), TESTS[1])
-    with FakeModel(steps) as fake:
-        g = maker(fake, tmp_path)
-        assert g.run().data["error"] == ""
         page, before = f"{KIT}page.tsx", (g.root / KIT / "page.tsx").read_text()
         g.red = f" FAIL  ../{F1} > f1 shows the notes\n"
         fake.bodies.clear()

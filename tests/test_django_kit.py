@@ -14,10 +14,19 @@ from typing import Any
 
 import pytest
 import yaml
-from agent_fake import FakeModel, Reply
+from agent_fake import FakeModel
 from test_add_module import add, make_project
 from test_cascade import _env, settings_for  # noqa: F401 — autouse fixture
-from test_judge_kit import make, one, task, tasks, venv, write
+from test_judge_kit import (
+    in_turn,
+    judge_only,  # noqa: F401 — a fixture
+    make,
+    one,
+    task,
+    tasks,
+    venv,
+    write,
+)
 from test_ladder import rules
 from test_new_project import files, git, reply
 
@@ -25,7 +34,7 @@ from llm_gate.agent import djangoapp
 from llm_gate.agent.addmodule import AddGenerator
 from llm_gate.agent.cascade import CascadeConfig
 from llm_gate.agent.checks import Check, ChecksError, discover, run_check
-from llm_gate.agent.generate import NewConfig, count_tests
+from llm_gate.agent.generate import NewConfig, StageError, count_tests
 from llm_gate.agent.headless import SetupError
 from llm_gate.agent.judgekit import (
     HEADER,
@@ -605,7 +614,6 @@ BUILT = {
     "backend/reviews/tests/__init__.py": "",
     "backend/reviews/tests/test_unit.py": SHOP,
 }
-RED = {"backend/reviews/tests/test_unit.py": SHOP.replace("pass", "assert 0")}
 README = {"backend/reviews/README.md": "# reviews\n\n`make -f acceptance/reviews.mk check`\n"}
 
 
@@ -616,6 +624,16 @@ def script(test: Any, **built: str) -> Any:
         ("Build the features of a new module", files(**{**BUILT, **built})),
         ("Write backend/reviews/README.md", files(**README)),
     )
+
+
+@pytest.fixture
+def stopped_at_build(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A run that can be resumed after its judge stage, without the time of a build."""
+
+    def stop(self: AddGenerator, stage: Any) -> None:
+        raise StageError("nothing is built here")
+
+    monkeypatch.setattr(AddGenerator, "stage_build", stop)
 
 
 def shown(root: Path, name: str) -> str:
@@ -661,19 +679,21 @@ def test_a_patch_without_a_yes_is_not_made(tmp_path: Path) -> None:
     assert (tree / "backend/config/settings.py").read_text() == SETTINGS
 
 
-@pytest.mark.parametrize(
-    "change",
-    [
+def test_words_alone_are_no_order_to_write(tmp_path: Path) -> None:
+    root = project(tmp_path / "p")
+    words = (
         "add reviews to INSTALLED_APPS",
         "do not touch INSTALLED_APPS; include reviews.urls",
         "add rest_framework to INSTALLED_APPS, the app needs it",
-    ],
-)
-def test_words_alone_are_no_order_to_write(tmp_path: Path, change: str) -> None:
-    root = project(tmp_path / "p")
-    patch = {**SPEC["patches"][0], "change": change, "installs_app": False}
+    )
+    one_patch = SPEC["patches"][0]
+    patches = [
+        {**copy.deepcopy(one_patch), "id": f"p{n}", "change": change, "installs_app": False}
+        for n, change in enumerate(words)
+    ]
     with FakeModel(script(one(F1, "x = 1\n"))) as fake:
-        _, r = add(fake, root, tmp_path, "--allow-patches", "p1", spec={**SPEC, "patches": [patch]})
+        given = ("--allow-patches", "p0,p1,p2")
+        _, r = add(fake, root, tmp_path, *given, spec={**SPEC, "patches": patches})
     assert r["error"].startswith("judge:"), r
     assert any("no approved change has `installs_app`" in n for n in r["notices"]), r["notices"]
     tree = Path(r["branch"]["worktree"])
@@ -699,6 +719,7 @@ def edit_plan(tree: Path, old: str, new: str) -> None:
     spec.write_text(spec.read_text().replace(old, new))
 
 
+@pytest.mark.usefixtures("stopped_at_build")
 @pytest.mark.parametrize(
     ("old", "new"),
     [
@@ -722,31 +743,28 @@ def test_a_yes_that_is_taken_back(tmp_path: Path, old: str, new: str) -> None:
             said = json.loads(state.read_text())
             said["patches"][0]["approved"] = said["words"][0]["approved"] = False
             state.write_text(json.dumps(said))
-        fake.script = script(one(F1, TEST), **RED)
+        fake.script = script(one(F1, TEST))
         _, r = add(fake, root, tmp_path, "--resume", answers=["no"] if old else None)
         assert r["error"].startswith("build:") and settings.read_text() == SETTINGS, r
 
 
-def test_an_edited_plan_is_looked_at_again(tmp_path: Path) -> None:
+def test_the_way_on_has_the_rules_of_the_person_and_looks_at_the_plan_again(
+    tmp_path: Path,
+) -> None:
     root = project(tmp_path / "p")
+    rules_given = ("bash:make it", "bash:tool --token=abcdefghijkl")
+    flags = [x for r in rules_given for x in ("--allow", r)]
     with FakeModel(script(one(F1, "x = 1\n"))) as fake:
-        _, r = add(fake, root, tmp_path, "--allow-patches", "p1", spec=SPEC)
+        _, r = add(fake, root, tmp_path, "--allow-patches", "p1", *flags, spec=SPEC)
+        head = f"llm-gate add {root} --resume --branch add/reviews --spec {tmp_path / 'spec.yaml'}"
+        head += " --allow 'bash:make it'"
+        assert r["resume"] == f"{head}  # and the --allow with a secret in it", r
         edit_plan(Path(r["branch"]["worktree"]), "- backend/config/settings.py", "- backend/x.py")
         code, r = add(fake, root, tmp_path, "--resume")
     assert code == 2 and "exactly the one settings file" in r["error"], r
 
 
-@pytest.mark.parametrize(
-    ("old", "new", "refused"),
-    [
-        ("add reviews to", "add it to", "p1"),
-        ("installs_app: true", "installs_app: false", "p1"),
-        ("set the page size", "set another page size", ""),  # it only shares the file
-    ],
-)
-def test_after_the_judge_only_the_patch_of_the_line_is_fixed(
-    tmp_path: Path, old: str, new: str, refused: str
-) -> None:
+def test_after_the_judge_only_the_patch_of_the_line_is_fixed(tmp_path: Path) -> None:
     root = project(tmp_path / "p")
     other = {
         **copy.deepcopy(SPEC["patches"][0]),
@@ -755,17 +773,27 @@ def test_after_the_judge_only_the_patch_of_the_line_is_fixed(
         "installs_app": False,
     }
     plan = {**SPEC, "patches": [*SPEC["patches"], other]}
-    with FakeModel(script(one(F1, TEST), **RED)) as fake:
+    red = {"backend/reviews/tests/test_unit.py": SHOP.replace("pass", "assert 0")}
+    with FakeModel(script(one(F1, TEST), **red)) as fake:
         _, r = add(fake, root, tmp_path, "--allow-patches", "p1,p2", spec=plan)
         assert r["error"].startswith("build:"), r
-        edit_plan(Path(r["branch"]["worktree"]), old, new)
-        code, r = add(fake, root, tmp_path, "--resume", answers=None if refused else ["no"])
-    if refused:
-        assert code == 2 and f"the approved patch {refused} was changed" in r["error"], r
-    else:
-        assert code == 1 and r["error"].startswith("build:"), r
+        tree = Path(r["branch"]["worktree"])
+        edited = tree / ".llm-gate/modules/reviews.yaml"
+        before = edited.read_text()
+        for old, new in (
+            ("add reviews to", "add it to"),
+            ("installs_app: true", "installs_app: false"),
+        ):
+            edit_plan(tree, old, new)
+            code, r = add(fake, root, tmp_path, "--resume")
+            assert code == 2 and "the approved patch p1 was changed" in r["error"], r
+            edited.write_text(before)
+        edit_plan(tree, "set the page size", "set another page size")  # it only shares the file
+        code, r = add(fake, root, tmp_path, "--resume", answers=["no"])
+    assert code == 1 and r["error"].startswith("build:"), r  # it went on, and is red as before
 
 
+@pytest.mark.usefixtures("judge_only")
 def test_no_model_is_asked_without_a_database(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -796,21 +824,6 @@ def test_a_project_that_does_not_load_is_said_at_once(tmp_path: Path) -> None:
     (state,) = (root / ".git/worktrees").glob("*/llm-gate/add.json")
     for text in (json.dumps(r), state.read_text()):
         assert "u:pw@" not in text and "made-up-value-1" not in text
-
-
-def test_no_password_of_a_dropped_test_is_shown(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    root = project(tmp_path / "p")
-    bad = TEST.replace("from reviews.models import Review\n", "print('postgres://u:pw@db/x')\n")
-    with FakeModel(script(one(F1, bad))) as fake:
-        code, r = add(fake, root, tmp_path, "--allow-patches", "p1", spec=SPEC)
-        asked = tasks(fake)
-    (state,) = (root / ".git/worktrees").glob("*/llm-gate/add.json")
-    assert code == 1 and "mistake of its own: NameError" in r["error"] and len(asked) == 2, r
-    assert "postgres://u:[REDACTED]@db/x" in r["error"]
-    for text in (json.dumps(r), state.read_text(), capsys.readouterr().err, asked[1]):
-        assert "u:pw@" not in text
 
 
 @pytest.mark.parametrize(
@@ -857,20 +870,6 @@ def test_a_real_test_database_stops_the_run(tmp_path: Path) -> None:
     assert "Change that in the settings, commit it and start again" in r["error"]
 
 
-def test_a_database_that_fails_in_one_test_goes_back_with_it(tmp_path: Path) -> None:
-    root = project(tmp_path / "p")
-    bad = TEST.replace(
-        "from reviews.models import Review\n",
-        "import sqlite3\n        raise sqlite3.OperationalError('unable to open database file')\n",
-    )
-    left: list[Reply] = [one(F1, bad), one(F1, TEST)]
-    with FakeModel(script(lambda: left.pop(0))) as fake:
-        _, r = add(fake, root, tmp_path, "--allow-patches", "p1", spec=SPEC)
-        asked = tasks(fake)
-    assert r["error"] == "" and len(asked) == 2, r
-    assert "the test database did not answer this test: sqlite3.Operational" in asked[1]
-
-
 def test_what_prepares_a_class_is_named(tmp_path: Path) -> None:
     root = project(tmp_path / "p")
     kit = kit_of(root)
@@ -886,25 +885,54 @@ def test_what_prepares_a_class_is_named(tmp_path: Path) -> None:
     assert "cannot be loaded" not in why
 
 
-def test_an_import_at_the_top_goes_back_with_the_reason(
+def test_what_is_wrong_with_a_django_test_goes_back_with_the_reason(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    root = project(tmp_path / "p")
-    left: list[Reply] = [one(F1, TOP), one(F1, TEST)]
-    with FakeModel(script(lambda: left.pop(0))) as fake:
-        _, r = add(fake, root, tmp_path, "--allow-patches", "p1", spec=SPEC)
+    root, inside = project(tmp_path / "p"), "from reviews.models import Review\n"
+    database = TEST.replace(
+        inside,
+        "import sqlite3\n        raise sqlite3.OperationalError('unable to open database file')\n",
+    )
+    secret = TEST.replace(inside, "print('postgres://u:pw@db/x')\n")
+    names = {fid: F1.replace("f1", fid) for fid in ("f1", "f2", "f3")}
+    good = {fid: TEST.replace("f1", fid) for fid in names}
+    writers = {
+        "f1": in_turn(one(names["f1"], TOP), one(names["f1"], good["f1"])),
+        "f2": in_turn(one(names["f2"], database.replace("f1", "f2")), one(names["f2"], good["f2"])),
+        "f3": one(names["f3"], secret.replace("f1", "f3")),
+    }
+    rows = [{"id": fid, "text": "has stars", "acceptance": ["5 are kept"]} for fid in names]
+    spec = {**SPEC, "features": rows}
+    with FakeModel(rules(*((task(names[fid]), w) for fid, w in writers.items()))) as fake:
+        code, r = add(fake, root, tmp_path, "--allow-patches", "p1", spec=spec)
         asked = tasks(fake)
-    assert r["error"] == "" and len(asked) == 2, r
+    said = capsys.readouterr().err
+    assert code == 1 and len(asked) == 6, r
+    tree = Path(r["branch"]["worktree"])
+    for fid in ("f1", "f2"):  # mended, and taken
+        assert (tree / names[fid]).read_text() == good[fid]
+        assert f"feature {fid}" not in r["error"], r
     assert "it imports reviews.models, which is not built yet, outside of its tests" in asked[1]
-    assert "not good yet: acceptance/reviews/test_f1.py: it cannot be" in capsys.readouterr().err
+    assert f"not good yet: {F1}: it cannot be" in said
+    assert "the test database did not answer this test: sqlite3.Operational" in asked[3]
+    # No password that a dropped test prints is shown.
+    assert "mistake of its own: NameError" in r["error"]
+    assert "postgres://u:[REDACTED]@db/x" in r["error"]
+    (state,) = (root / ".git/worktrees").glob("*/llm-gate/add.json")
+    for shown_text in (json.dumps(r), state.read_text(), said, asked[5]):
+        assert "u:pw@" not in shown_text
 
 
 PYTEST = '#!/bin/sh\necho "in $(basename $PWD)"\nexit $(cat ../code)\n'
 
 
 @pytest.mark.parametrize("folder", ["", "backend/"])
-def test_the_checks_of_the_service_where_the_project_has_none(tmp_path: Path, folder: str) -> None:
+def test_the_checks_of_the_service_where_the_project_has_none(
+    tmp_path: Path, folder: str, request: pytest.FixtureRequest
+) -> None:
     """Its own `.venv/bin/pytest` needs no more permission than one at the root does."""
+    if not folder:  # a check in a folder of its own is followed to the end of the run
+        request.getfixturevalue("judge_only")
     own = {
         "Makefile": "all:\n\ttrue\n",
         f"{folder}pyproject.toml": "[tool.pytest.ini_options]\n",
@@ -954,17 +982,6 @@ def test_a_check_in_a_folder(tmp_path: Path) -> None:
         (root / ".llm-gate/checks.yaml").write_text(f"checks: [{{command: a, cwd: {bad}}}]\n")
         with pytest.raises(ChecksError, match="cwd must be a folder of the project"):
             discover(root)
-
-
-def test_the_way_on_has_the_rules_of_the_person(tmp_path: Path) -> None:
-    root = project(tmp_path / "p")
-    rules_given = ("bash:make it", "bash:tool --token=abcdefghijkl")
-    flags = [x for r in rules_given for x in ("--allow", r)]
-    with FakeModel(script(one(F1, "x = 1\n"))) as fake:
-        _, r = add(fake, root, tmp_path, "--allow-patches", "p1", *flags, spec=SPEC)
-    head = f"llm-gate add {root} --resume --branch add/reviews --spec {tmp_path / 'spec.yaml'}"
-    head += " --allow 'bash:make it'"
-    assert r["resume"] == f"{head}  # and the --allow with a secret in it", r
 
 
 # -- what a stopped run says ----------------------------------------------------------------------

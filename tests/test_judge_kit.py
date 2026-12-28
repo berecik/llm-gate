@@ -18,6 +18,7 @@ from test_cascade import _env  # noqa: F401 — autouse fixture
 from test_ladder import rules
 from test_new_project import files, git, reply
 
+from llm_gate.agent import generate
 from llm_gate.agent import setup_run as sr
 from llm_gate.agent.addmodule import AddGenerator
 from llm_gate.agent.generate import NewConfig, count_tests
@@ -225,6 +226,7 @@ GOOD = "import json\n\n\ndef test_f1_a():\n    assert json.loads('1') == 2\n"
         ("def main():\n    pass\n", "finds no test"),
         ("def test_other():\n    assert 0\n", "has no `f1` in it"),
         ("def test_f1(:\n", "cannot be read"),
+        ("def test_f1():\n    nonlocal x\n    assert x\n", "cannot be read"),
         ("X = {'skip': 1}\ndef skip(): pass\nskip()\n" + GOOD, ""),
     ],
 )
@@ -307,7 +309,7 @@ def test_of(fid: str) -> str:
 
 test_of.__test__ = False  # type: ignore[attr-defined]
 MARKED = (
-    test_of("f1")
+    test_of("f2")
     .replace("import sys\n", "import sys\n\nimport pytest\n")
     .replace("def ", "@pytest.mark.xfail\ndef ")
 )
@@ -340,6 +342,28 @@ def script(f1: Any, f2: Any) -> Any:
     )
 
 
+@pytest.fixture
+def judge_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The run ends well after the stage that these tests are about: no build, no README."""
+    monkeypatch.setattr(generate, "STAGES", generate.STAGES[:3])
+
+
+def file_of(fid: str) -> str:
+    return f"acceptance/table/test_{fid}.py"
+
+
+def spec_of(*ids: str) -> dict[str, Any]:
+    """SPEC with a feature for each id: one run of the stage then has many cases."""
+    rows = [{"id": i, "text": f"does what {i} says", "acceptance": [f"it says {i}"]} for i in ids]
+    return {**SPEC, "features": rows}
+
+
+def answers(**by_feature: Any) -> Any:
+    """The writer of each test."""
+    writers = [(task(file_of(fid)), answer) for fid, answer in by_feature.items()]
+    return rules(SILENT, ("You split a job into tasks", reply()), *writers)
+
+
 def one(name: str, text: str) -> Reply:
     return files(**{name: text})
 
@@ -367,144 +391,100 @@ def tasks(fake: FakeModel) -> list[str]:
     return out
 
 
-def test_one_small_task_for_each_feature(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    root = make_project(tmp_path / "p")
-    with FakeModel(script(one(F1, test_of("f1")), one(F2, test_of("f2")))) as fake:
-        _, r = run(fake, root, tmp_path)
-        asked, everything = tasks(fake), "\n".join(str(b["messages"]) for b in fake.bodies)
-    assert r["error"] == "" and r["status"] in ("ok", "unreviewed"), r
-    assert [t.split("\n")[0].split(":")[0] for t in asked] == [task(f)[:-1] for f in (F1, F2)]
-    judge = r["stages"][2]
-    assert len(judge["runs"]) == 2  # no model for the makefile, the smoke test or the program
-    assert "the module's makefile" not in everything
-    first, second = asked
-    assert "prints a header" in first and "refuses unknown options" not in first
-    for fact in (
-        "targets of the root Makefile: check",
-        "apps/table/pyproject.toml, apps/table/table/__init__.py",
-        "`uv init --bare` in apps/table/",
-        "(Python 3.12.4): pytest 9.0.0",
-        "At most 120 lines",
-        f"make -f acceptance/table.mk acceptance ONLY={F1}",
-        "def test_hello_greets_by_name",
-    ):
-        assert fact in first, fact
-    assert f"tests of other features are there ({F1})" in second
-    said = capsys.readouterr().err
-    assert "judge: feature f1 … test written, fails as it should" in said, said
-
-    def shown(name: str) -> str:
-        return git(root, "show", f"add/table:{name}")
-
-    assert shown("acceptance/table.mk").startswith(HEADER)
-    assert shown(F1) == test_of("f1") and shown("Makefile").startswith(PROJECT["Makefile"])
-
-
-@pytest.mark.parametrize(
-    ("bad", "said"),
-    [
-        (test_of("f1") + "# more\n" * 160, "lines; at most 120"),
-        (MARKED, "`xfail` leaves a test out"),
-        (test_of("f1") + "\n\nif __name__ == '__main__':\n    test_f1_works()\n", "`__name__`"),
-        ("def test_f1():\n    assert True\n", "prove nothing"),
-        (test_of("f1").replace("r.returncode", "r.exit_code"), "a mistake of its own"),
-    ],
-)
-def test_a_bad_file_goes_back_once_and_is_then_dropped(tmp_path: Path, bad: str, said: str) -> None:
-    root = make_project(tmp_path / "p")
-    with FakeModel(script(one(F1, bad), one(F2, test_of("f2")))) as fake:
-        code, r = run(fake, root, tmp_path)
-        asked = tasks(fake)
-    assert code == 1 and r["error"].startswith("judge:"), r
-    assert "feature f1 has no acceptance test" in r["error"] and said in r["error"]
-    assert "feature f2" not in r["error"]
-    first, again, _ = asked
-    assert "this is wrong" not in first and said in again
-    tree = Path(r["branch"]["worktree"])
-    assert not (tree / F1).exists() and (tree / F2).read_text() == test_of("f2")
-    assert any(n.startswith("dropped (kept as ") and said in n for n in r["notices"]), r["notices"]
-
-
-def longer(lines: int, more: str = "") -> str:
-    text = test_of("f1") + more
+def longer(fid: str, lines: int, more: str = "") -> str:
+    text = test_of(fid) + more
     return text + "# more\n" * (lines - len(text.splitlines()))
 
 
-@pytest.mark.parametrize(
-    ("lines", "more", "taken"),
-    [(123, "", True), (150, "", True), (168, "", False), (123, "\n\nprint(__name__)\n", False)],
-)
-def test_a_file_that_stays_a_little_too_long_is_taken(
-    tmp_path: Path, lines: int, more: str, taken: bool
-) -> None:
-    root, bad = make_project(tmp_path / "p"), longer(lines, more)
-    with FakeModel(script(one(F1, bad), one(F2, test_of("f2")))) as fake:
-        _, r = run(fake, root, tmp_path)
+def test_a_bad_file_goes_back_once_and_is_then_dropped(tmp_path: Path) -> None:
+    """Whatever is wrong with it, the other features keep their tests."""
+    bad = {
+        "f1": (longer("f1", 168), "it has 168 lines; at most 120"),
+        "f2": (MARKED, "`xfail` leaves a test out"),
+        "f3": (
+            test_of("f3") + "\n\nif __name__ == '__main__':\n    test_f3_works()\n",
+            "`__name__`",
+        ),
+        "f4": ("def test_f4():\n    assert True\n", "prove nothing"),
+        "f5": (test_of("f5").replace("r.returncode", "r.exit_code"), "a mistake of its own"),
+        # A little too long would do, but not with another fault.
+        "f6": (longer("f6", 123, "\n\nprint(__name__)\n"), "`__name__`"),
+    }
+    silent, look = "its writer answered nothing, twice", tools(("bash", {"command": "ls"}))
+    steps = answers(
+        **{fid: one(file_of(fid), text) for fid, (text, _) in bad.items()},
+        f7=in_turn(Reply(), Reply()),
+        f8=in_turn(one(file_of("f8"), longer("f8", 168)), Reply(), Reply()),
+        f9=one(file_of("f9"), test_of("f9")),
+    )
+
+    def pick(body: dict[str, Any], n: int) -> Reply:
+        first = next(str(m["content"]) for m in body["messages"] if m["role"] == "user")
+        return look if task(file_of("f0")) in first else steps(body, n)  # it never comes to an end
+
+    root, spec = make_project(tmp_path / "p"), spec_of("f0", *bad, "f7", "f8", "f9")
+    with FakeModel(pick) as fake:
+        code, r = add(
+            fake, root, tmp_path, "--allow-setup", "--local-only", spec=spec, setup_runner=setup
+        )
         asked = tasks(fake)
-    said = f"it has {lines} lines; at most 120"
-    assert len(asked) == 3 and said in asked[1]  # it went back once in any case
-    notice = f"{F1} has {lines} lines; 120 asked"
-    assert r["notices"].count(notice) == int(taken), r["notices"]
-    if taken:
-        assert r["error"] == "" and git(root, "show", f"add/table:{F1}") == bad, r
-    else:
-        assert "feature f1 has no acceptance test" in r["error"] and said in r["error"]
-        assert not more or "`__name__`" in r["error"]
-
-
-def test_a_file_that_is_mended_is_taken(tmp_path: Path) -> None:
-    root = make_project(tmp_path / "p")
-    long = test_of("f1") + "# more\n" * 130
-    f1 = in_turn(one(F1, long), one(F1, test_of("f1")))
-    with FakeModel(script(f1, one(F2, test_of("f2")))) as fake:
-        _, r = run(fake, root, tmp_path)
-    assert r["error"] == "" and len(r["stages"][2]["runs"]) == 3, r
-
-
-def test_a_worker_that_answers_nothing_is_asked_once_more(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    root = make_project(tmp_path / "p")
-    f1 = in_turn(Reply(), one(F1, test_of("f1")))
-    with FakeModel(script(f1, one(F2, test_of("f2")))) as fake:
-        _, r = run(fake, root, tmp_path)
-        asked = tasks(fake)
-    assert r["error"] == "" and git(root, "show", f"add/table:{F1}") == test_of("f1"), r
-    assert asked[0] == asked[1] and len(asked) == 3
-    assert len(r["stages"][2]["runs"]) == 3  # both jobs for f1 are counted
-    assert "its writer answered nothing; asked once more" in capsys.readouterr().err
-
-
-@pytest.mark.parametrize("draft", [False, True])
-def test_a_worker_that_answers_nothing_twice_loses_its_file_and_not_the_stage(
-    tmp_path: Path, draft: bool
-) -> None:
-    root = make_project(tmp_path / "p")
-    long = [one(F1, test_of("f1") + "# more\n" * 160)] if draft else []
-    with FakeModel(script(in_turn(*long, Reply(), Reply()), one(F2, test_of("f2")))) as fake:
-        code, r = run(fake, root, tmp_path)
-        asked = tasks(fake)
-    assert code == 1 and "its writer answered nothing, twice" in r["error"], r
-    assert "feature f1 has no acceptance test" in r["error"] and "feature f2" not in r["error"]
-    assert len(asked) == 3 + draft
+    assert code == 1 and r["error"].startswith("judge:"), r
     tree = Path(r["branch"]["worktree"])
-    assert not (tree / F1).exists() and (tree / F2).read_text() == test_of("f2")
+
+    def of(fid: str) -> list[str]:
+        return [t for t in asked if task(file_of(fid)) in t]
+
+    for fid, (_, said) in bad.items():
+        first, again = of(fid)
+        assert "this is wrong" not in first and said in again, fid
+        assert any(n.startswith("dropped (kept as ") and said in n for n in r["notices"]), fid
+        assert not (tree / file_of(fid)).exists(), fid
+    said_of = {fid: said for fid, (_, said) in bad.items()}
+    said_of |= {"f0": "test_f0.py was not written", "f7": silent, "f8": silent}
+    for fid, said in said_of.items():
+        (line,) = [x for x in r["error"].splitlines() if f"feature {fid} has no accept" in x]
+        why = r["error"].partition(line)[2].partition(" has no acceptance test")[0]
+        assert said in line + why, (fid, r["error"])
+        assert not (tree / file_of(fid)).exists(), fid
+    assert (len(of("f7")), len(of("f8"))) == (2, 3)
+    assert not any("; 120 asked" in n for n in r["notices"]), r["notices"]
+    assert "feature f9" not in r["error"] and (tree / file_of("f9")).read_text() == test_of("f9")
 
 
-def test_a_worker_changes_its_one_file_only(tmp_path: Path) -> None:
-    root = make_project(tmp_path / "p")
+@pytest.mark.usefixtures("judge_only")
+def test_a_file_that_ends_well_is_taken(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    name = {fid: file_of(fid) for fid in ("f1", "f2", "f3", "f4", "f5")}
+    good = {fid: test_of(fid) for fid in name}
+    good |= {"f1": longer("f1", 123), "f2": longer("f2", 150)}  # they stay a little too long
     more = {
-        F1: test_of("f1"),
         "acceptance/table/conftest.py": "x = 1\n",
         "acceptance/table/runner.py": "x = 1\n",
         "acceptance/table.mk": "check:\n\ttrue\n",
         "apps/table/table/own.py": "x = 1\n",
     }
-    with FakeModel(script(files(**more), one(F2, test_of("f2")))) as fake:
-        _, r = run(fake, root, tmp_path)
+    steps = answers(
+        f1=one(name["f1"], good["f1"]),
+        f2=one(name["f2"], good["f2"]),
+        f3=in_turn(one(name["f3"], longer("f3", 139)), one(name["f3"], good["f3"])),
+        f4=in_turn(Reply(), one(name["f4"], good["f4"])),
+        f5=files(**{name["f5"]: good["f5"], **more}),
+    )
+    root = make_project(tmp_path / "p")
+    with FakeModel(steps) as fake:
+        _, r = add(fake, root, tmp_path, "--allow-setup", spec=spec_of(*name), setup_runner=setup)
+        asked = tasks(fake)
     assert r["error"] == "", r
+    assert {fid: git(root, "show", f"add/table:{n}") for fid, n in name.items()} == good
+    by = {fid: [t for t in asked if task(n) in t] for fid, n in name.items()}
+    assert [len(x) for x in by.values()] == [2, 2, 2, 2, 1]
+    assert len(r["stages"][2]["runs"]) == 9  # both jobs of a silent writer are counted
+    for fid, lines in (("f1", 123), ("f2", 150)):  # it went back once in any case
+        assert f"it has {lines} lines; at most 120" in by[fid][1]
+        assert r["notices"].count(f"{name[fid]} has {lines} lines; 120 asked") == 1, r["notices"]
+    assert by["f4"][0] == by["f4"][1]
+    assert "its writer answered nothing; asked once more" in capsys.readouterr().err
+    assert "def test_hello_greets_by_name" in by["f5"][0]  # the example of a module by itself
+    # A worker changes its one file only.
     refused = " ".join(c["target"] for c in r["refused"] if c["stage"] == "judge")
     assert "table.mk" in refused and "conftest.py" in refused and "own.py" in refused
     names = git(root, "ls-tree", "-r", "--name-only", "add/table").split()
@@ -512,40 +492,9 @@ def test_a_worker_changes_its_one_file_only(tmp_path: Path) -> None:
     assert git(root, "show", "add/table:acceptance/table.mk").startswith(HEADER)
 
 
-def test_the_builders_cannot_change_the_makefile(tmp_path: Path) -> None:
-    root = make_project(tmp_path / "p")
-    build = files(**BUILT, **{"acceptance/table.mk": "check:\n\ttrue\n"})
-    steps = script(one(F1, test_of("f1")), one(F2, test_of("f2")))
-
-    def pick(body: dict[str, Any], n: int) -> Reply:
-        last = body["messages"][-1]
-        mine = last["role"] == "user" and "Build the features of a new module" in last["content"]
-        return build if mine else steps(body, n)
-
-    with FakeModel(pick) as fake:
-        _, r = run(fake, root, tmp_path)
-        told = "\n".join(str(b["messages"]) for b in fake.bodies)
-    assert [c for c in r["refused"] if c["stage"] == "build" and "table.mk" in c["target"]], r
-    assert git(root, "show", "add/table:acceptance/table.mk").startswith(HEADER)
-    assert "The unit tests go into apps/table/tests/test_*.py" in told
-
-
-def test_resume_keeps_the_good_tests(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    root = make_project(tmp_path / "p")
-    with FakeModel(script(one(F1, test_of("f1")), one(F2, "x = 1\n"))) as fake:
-        code, r = run(fake, root, tmp_path)
-        assert code == 1 and "feature f2 has no acceptance test" in r["error"], r
-        fake.bodies.clear()
-        fake.script = script(one(F1, "never\n"), one(F2, test_of("f2")))
-        _, r = run(fake, root, tmp_path, "--resume")
-        asked = tasks(fake)
-    assert r["error"] == "" and len(asked) == 1 and task(F2) in asked[0], r
-    assert "judge: feature f1 … test is there, fails as it should" in capsys.readouterr().err
-    assert git(root, "show", f"add/table:{F1}") == test_of("f1")
-
-
-def test_the_stage_stops_when_its_time_is_used_up(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.usefixtures("judge_only")
+def test_a_stage_whose_time_is_used_up_goes_on_with_what_is_good(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     root = make_project(tmp_path / "p")
     real = AddGenerator.write_test
@@ -560,32 +509,23 @@ def test_the_stage_stops_when_its_time_is_used_up(
         assert code == 1 and "has used up its 70 minutes" in r["error"], r
         assert "2 × new.judge_review_s 300" in r["error"]
         assert "Not written or not good yet: feature f2" in r["error"] and "--resume" in r["error"]
-        assert (Path(r["branch"]["worktree"]) / F1).read_text() == test_of("f1")
+        tree = Path(r["branch"]["worktree"])
+        assert (tree / F1).read_text() == test_of("f1")
         monkeypatch.setattr(AddGenerator, "write_test", real)
         fake.bodies.clear()
+        fake.script = script(one(F1, "never\n"), one(F2, test_of("f2")))
         _, r = run(fake, root, tmp_path, "--resume")
-        assert r["error"] == "" and len(tasks(fake)) == 1, r
-
-
-def test_a_worker_that_runs_out_loses_its_file_and_not_the_stage(tmp_path: Path) -> None:
-    root = make_project(tmp_path / "p")
-    look = tools(("bash", {"command": "ls"}))
-
-    def pick(body: dict[str, Any], n: int) -> Reply:
-        first = next(str(m["content"]) for m in body["messages"] if m["role"] == "user")
-        steps = script(None, one(F2, test_of("f2")))
-        return look if task(F1) in first else steps(body, n)
-
-    with FakeModel(pick) as fake:
-        code, r = run(fake, root, tmp_path, "--local-only")
-    assert code == 1 and "test_f1.py was not written" in r["error"], r
-    assert (Path(r["branch"]["worktree"]) / F2).is_file()
+        asked = tasks(fake)
+    assert r["error"] == "" and len(asked) == 1 and task(F2) in asked[0], r
+    assert "judge: feature f1 … test is there, fails as it should" in capsys.readouterr().err
+    assert git(root, "show", f"add/table:{F1}") == test_of("f1")
 
 
 def test_the_makefile_of_somebody_else_stays(tmp_path: Path) -> None:
     root = make_project(tmp_path / "p")
     with FakeModel(script(one(F1, test_of("f1")), one(F2, "x = 1\n"))) as fake:
-        _, r = run(fake, root, tmp_path)
+        code, r = run(fake, root, tmp_path)
+        assert code == 1 and "feature f2 has no acceptance test" in r["error"], r
         tree = Path(r["branch"]["worktree"])
         own = "# mine\n" + (tree / "acceptance/table.mk").read_text()
         (tree / "acceptance/table.mk").write_text(own)
@@ -623,8 +563,12 @@ def live_test(root: Path) -> str:
 
 
 def with_live(live: Any) -> Any:
+    """The builders write a makefile for the judge too."""
     steps = script(one(F1, test_of("f1")), one(F2, test_of("f2")))
-    build = files(**{**BUILT, "apps/table/table/__main__.py": TALKS})
+    build = files(
+        **BUILT | {"apps/table/table/__main__.py": TALKS},
+        **{"acceptance/table.mk": "check:\n\ttrue\n"},
+    )
     more = rules((task(LIVE), live), ("Build the features of a new module", build))
 
     def pick(body: dict[str, Any], n: int) -> Reply:
@@ -639,6 +583,7 @@ def with_api(fake: FakeModel, root: Path, tmp_path: Path) -> dict[str, Any]:
     return add(fake, root, tmp_path, "--allow-setup", spec=WITH_API, setup_runner=setup)[1]
 
 
+@pytest.mark.usefixtures("judge_only")
 def test_no_live_task_when_the_service_cannot_start_here(tmp_path: Path) -> None:
     root = make_project(tmp_path / "p")  # its api needs fastapi, which is not installed
     with FakeModel(script(one(F1, test_of("f1")), one(F2, test_of("f2")))) as fake:
@@ -650,23 +595,54 @@ def test_no_live_task_when_the_service_cannot_start_here(tmp_path: Path) -> None
     assert "contracts/api.yaml" in asked[0] and '"API_URL": url' in asked[0]
 
 
-def test_the_live_task_has_the_command_and_an_example_that_works(tmp_path: Path) -> None:
+def test_a_whole_run_with_a_small_task_for_each_feature_and_a_live_test(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     root = make_project(tmp_path / "p", **NO_PACKAGES)
     copy = make_project(tmp_path / "copy", **NO_PACKAGES)
     python_kit(copy)
     good = live_test(copy)
     with FakeModel(with_live(one(LIVE, good))) as fake:
         r = with_api(fake, root, tmp_path)
-        asked = tasks(fake)[-1]
-    assert r["error"] == "", r
-    assert task(LIVE) in asked and "`PORT=<port> python3 server.py`" in asked
-    assert 'command = [sys.executable, "server.py"]' in asked and 'cwd="apps/api"' in asked
-    assert "API_SECRET" in asked and "Never imitate the service" in " ".join(asked.split())
+        asked, everything = tasks(fake), "\n".join(str(b["messages"]) for b in fake.bodies)
+    assert r["error"] == "" and r["status"] in ("ok", "unreviewed"), r
+    names = [t.split("\n")[0].split(":")[0] for t in asked]
+    assert names == [task(f)[:-1] for f in (F1, F2, LIVE)]
+    judge = r["stages"][2]
+    assert len(judge["runs"]) == 3  # no model for the makefile, the smoke test or the program
+    assert "the module's makefile" not in everything
+    first, second, live = asked
+    assert "prints a header" in first and "refuses unknown options" not in first
+    for fact in (
+        "targets of the root Makefile: check",
+        "apps/table/pyproject.toml, apps/table/table/__init__.py",
+        "`uv init --bare` in apps/table/",
+        "(Python 3.12.4): pytest 9.0.0",
+        "At most 120 lines",
+        f"make -f acceptance/table.mk acceptance ONLY={F1}",
+    ):
+        assert fact in first, fact
+    assert f"tests of other features are there ({F1})" in second
+    assert "`PORT=<port> python3 server.py`" in live
+    assert 'command = [sys.executable, "server.py"]' in live and 'cwd="apps/api"' in live
+    assert "API_SECRET" in live and "Never imitate the service" in " ".join(live.split())
+    said = capsys.readouterr().err
+    assert "judge: feature f1 … test written, fails as it should" in said, said
+
+    def shown(name: str) -> str:
+        return git(root, "show", f"add/table:{name}")
+
+    assert shown(F1) == test_of("f1") and shown("Makefile").startswith(PROJECT["Makefile"])
     # It was red before the build, and is green in `accept` against the real service.
-    assert git(root, "show", f"add/table:{LIVE}") == good
+    assert shown(LIVE) == good
     assert not [n for n in r["notices"] if "live" in n], r["notices"]
+    # The builders cannot change the makefile that judges them.
+    assert [c for c in r["refused"] if c["stage"] == "build" and "table.mk" in c["target"]], r
+    assert shown("acceptance/table.mk").startswith(HEADER)
+    assert "The unit tests go into apps/table/tests/test_*.py" in everything
 
 
+@pytest.mark.usefixtures("judge_only")
 @pytest.mark.parametrize("deadline", [False, True])
 def test_a_dropped_live_test_is_a_notice(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deadline: bool
@@ -814,31 +790,34 @@ def test_the_package_is_the_one_that_the_setup_made(
 # -- where no template fits -----------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("fault", ["long", "extra"])
-def test_a_model_written_judge_keeps_the_limits_too(tmp_path: Path, fault: str) -> None:
+def test_a_model_written_judge_keeps_the_limits_too(tmp_path: Path) -> None:
     from test_add_module import JUDGE
     from test_add_module import SPEC as MOBILE
 
     root = make_project(tmp_path / "p")
-    name = "acceptance/mobile/accept_live.py"
-    more, said = "# more\n" * 130, "at most 120"
-    if fault == "extra":  # nobody asked for a page of statistics
-        more = "    def test_statistics(self):\n        self.fail('nothing there')\n"
-        said = "for no feature of the specification"
-    wrong = {**JUDGE, name: JUDGE[name] + more}
+    live, stats = (f"acceptance/mobile/accept_{n}.py" for n in ("live", "stats"))
+    extra = JUDGE[live].replace("test_f1_live_round_trip", "test_statistics")
+    wrong = {**JUDGE, live: JUDGE[live] + "# more\n" * 130, stats: extra}
     with FakeModel(rules(("Prepare how the module will be judged", files(**wrong)))) as fake:
         code, r = add(fake, root, tmp_path, "--allow-setup", spec=MOBILE)
         told = "\n".join(str(b["messages"]) for b in fake.bodies)
     assert code == 1 and r["error"].startswith("judge:"), r
-    assert any(n.startswith("dropped") and said in n for n in r["notices"]), r["notices"]
-    assert "What is there (looked up for you" in told and said in told
+    assert "What is there (looked up for you" in told
+    # One is too long, and nobody asked for a page of statistics.
+    for name, said in ((live, "at most 120"), (stats, "for no feature of the specification")):
+        dropped = [n for n in r["notices"] if n.startswith("dropped") and name in n]
+        assert any(said in n for n in dropped), r["notices"]
+        assert said in told
 
 
 def test_the_settings() -> None:
-    c = NewConfig.from_config({"judge_base_s": 60, "judge_feature_s": 30, "judge_test_lines": 50})
+    given = {"judge_base_s": 60, "judge_feature_s": 30, "judge_test_lines": 50}
+    c = NewConfig.from_config({**given, "judge_review": False, "judge_review_s": 9})
     assert (c.judge_base_s, c.judge_feature_s, c.judge_test_lines, c.judge_tests) == (60, 30, 50, 6)
-    with pytest.raises(ValueError, match=r"new\.judge_feature_s"):
-        NewConfig.from_config({"judge_feature_s": "long"})
+    assert (c.judge_review, c.judge_review_s) == (False, 9) and NewConfig().judge_review
+    for key, bad in (("judge_feature_s", "long"), ("judge_review", "yes")):
+        with pytest.raises(ValueError, match=rf"new\.{key}"):
+            NewConfig.from_config({key: bad})
 
 
 @pytest.mark.parametrize("name", ["test_a.py", "a.test.js", "a.rs"])

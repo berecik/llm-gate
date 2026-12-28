@@ -11,7 +11,6 @@ from datetime import date
 from typing import Any
 
 import pytest
-from tiny_service import CONTRACT
 
 from llm_gate.agent.pagekit import routes_of
 
@@ -314,20 +313,6 @@ def test_an_action_a_computed_filter_and_a_nested_list_are_holes() -> None:
         ("field", "/api/orders", "placed_at"): unset,
         ("field", "/api/orders", "lines"): unset,
     }  # fmt: skip
-
-
-def test_the_contract_of_the_tiny_service() -> None:
-    out = routes_of(CONTRACT)
-    assert list(out["collections"]) == ["/racks", "/books"]
-    name = out["collections"]["/books"]["fields"]["rack_name"]
-    assert (name["from"], name["through"], name["collection"]) == ("join", "rack_id", "/racks")
-    books = next(o for o in out["operations"] if (o["method"], o["path"]) == ("GET", "/books"))
-    assert {q["name"]: q["filter"] for q in books["query"]} == {
-        "rack_id": {"field": "rack_id"},
-        "returned": {"field": "returned"},
-        "overdue": None,
-    }
-    assert [(h["kind"], h["name"]) for h in out["holes"]] == [("filter", "overdue")]
 
 
 @pytest.mark.parametrize(

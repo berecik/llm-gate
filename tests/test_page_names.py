@@ -101,11 +101,8 @@ def test_a_good_list_is_read() -> None:
         'textbox "Title" in region "Add a book"',
         'alert in region "Add a book"',
     ]
-
-
-def test_a_row_that_is_null_is_no_row() -> None:
-    names, faults = read_names(changed(("regions", 1, "row"), None))
-    assert names == good() and not faults
+    # A row that is null is no row.
+    assert read_names(changed(("regions", 1, "row"), None)) == (names, [])
 
 
 @pytest.mark.parametrize("text", ["", "{", "names: none", "[" * 200_000, "1" * 10_000])
@@ -178,22 +175,16 @@ def test_all_faults_are_told_at_once() -> None:
     assert len(faults) == 6 and all(f.startswith("regions[2]: ") for f in faults)
 
 
-def test_who_is_built_before_whom() -> None:
-    assert after(good()) == {"b2": {"b1"}, "b3": {"b1"}}
-
-
-def test_the_controls_of_a_feature() -> None:
-    assert [p.control.name for p in controls_of(good(), "b2")] == ["Title", ""]
-    assert [(p.control.name, p.in_row) for p in controls_of(good(), "b3")] == [("Read", True)]
-    assert controls_of(good(), "b9") == []
-
-
-def test_what_is_there_at_the_start() -> None:
-    regions, controls = start_of(good(), "b2")
-    assert [r.name for r in regions] == ["Add a book"]
-    assert [p.control.name for p in controls] == ["Title"]
-    regions, controls = start_of(good(), "b1")
-    assert [r.name for r in regions] == ["Books"] and controls == []
+def test_what_a_feature_builds_and_what_is_there_before_it() -> None:
+    names = good()
+    assert after(names) == {"b2": {"b1"}, "b3": {"b1"}}
+    assert [p.control.name for p in controls_of(names, "b2")] == ["Title", ""]
+    assert [(p.control.name, p.in_row) for p in controls_of(names, "b3")] == [("Read", True)]
+    assert controls_of(names, "b9") == []
+    for feature, there, shown in (("b2", ["Add a book"], ["Title"]), ("b1", ["Books"], [])):
+        regions, controls = start_of(names, feature)
+        assert [r.name for r in regions] == there
+        assert [p.control.name for p in controls] == shown
 
 
 def test_the_part_of_a_feature_as_text() -> None:

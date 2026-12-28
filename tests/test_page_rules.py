@@ -63,6 +63,10 @@ def test_good_rules_are_put_into_the_routes() -> None:
     assert [h["name"] for h in out["holes"] if h["kind"] == "filter"] == ["sort"]
     assert rules_problems(rules(sort={"*": "all"}), ROUTES) == []
     json.dumps(out, allow_nan=False)
+    # A contract without an open filter needs none.
+    data = contract()
+    data["paths"]["/items"]["get"]["parameters"] = [param("list_id", INT)]
+    assert rules_problems({"version": 1, "rules": {}}, routes_of(data)) == []
 
 
 @pytest.mark.parametrize(
@@ -140,9 +144,3 @@ def test_a_wrong_operation_and_all_problems_at_once() -> None:
     ]
     odd = {"version": 1, "rules": {"GET /items": []}}
     assert rules_problems(odd, ROUTES)[0].startswith("GET /items: must be an object")
-
-
-def test_a_contract_without_open_filters_needs_no_rules() -> None:
-    data = contract()
-    data["paths"]["/items"]["get"]["parameters"] = [param("list_id", INT)]
-    assert rules_problems({"version": 1, "rules": {}}, routes_of(data)) == []

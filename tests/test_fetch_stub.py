@@ -68,19 +68,16 @@ NOT_KNOWN = [
 ]
 
 
-@pytest.mark.parametrize("text", BY_ADDRESS)
-def test_one_that_looks_at_the_address_is_good(text: str) -> None:
-    assert fetch_problem(text) == ""
-
-
-@pytest.mark.parametrize("text", ALL_ALIKE)
-def test_one_that_does_not_is_a_problem(text: str) -> None:
-    assert fetch_problem(text) == ALIKE
-
-
-@pytest.mark.parametrize("text", NOT_KNOWN)
-def test_what_is_not_known_or_gives_no_data_is_let_through(text: str) -> None:
-    assert fetch_problem(text) == ""
+@pytest.mark.parametrize(
+    ("text", "said"),
+    [
+        *((text, "") for text in BY_ADDRESS),
+        *((text, ALIKE) for text in ALL_ALIKE),
+        *((text, "") for text in NOT_KNOWN),  # or it gives no data: let through
+    ],
+)
+def test_only_one_that_answers_every_address_alike_is_a_problem(text: str, said: str) -> None:
+    assert fetch_problem(text) == said
 
 
 def test_the_judge_looks_at_the_page_tests() -> None:

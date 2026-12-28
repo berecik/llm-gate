@@ -5,12 +5,9 @@ the requests of the tiny service as the service itself does."""
 from __future__ import annotations
 
 import copy
-import fnmatch
 import json
-import re
 import shutil
 import subprocess
-import tomllib
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -109,20 +106,6 @@ def call(name: str, *args: Any) -> dict[str, Any]:
 
 def statuses(answers: list[Any]) -> list[int]:
     return [a[0] for a in answers]
-
-
-def test_the_files_are_in_the_package() -> None:
-    told = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())
-    globs = told["tool"]["setuptools"]["package-data"]["llm_gate"]
-    files = kit_files()
-    assert list(files) == ["filters.mjs", "schemas.mjs", "standin.mjs"]
-    for name, text in files.items():
-        assert any(fnmatch.fnmatch(f"agent/kit/{name}", g) for g in globs)
-        # They need nothing but the language and each other.
-        assert {m[1] for m in re.finditer(r'^import .* from "(.*)";$', text, re.MULTILINE)} <= {
-            f"./{other}" for other in files
-        }
-    assert "export function createStandin(" in files["standin.mjs"]
 
 
 @needs_node
@@ -454,14 +437,10 @@ def test_seeded_rows_are_rows_like_others(tmp_path: Path) -> None:
     ):
         assert said.startswith("StandinError: seed: ") and why in said
     assert [r["id"] for r in got[11]] == [5, 6]  # nothing of the refused ones stayed
-
-
-@needs_node
-def test_a_seeded_uuid_is_not_given_again(tmp_path: Path) -> None:
+    # A uuid that was seeded is not given again.
     first, second = (f"00000000-0000-4000-8000-00000000000{n}" for n in (1, 2))
-    rows = [{"uuid": first}, {}]
-    got = replay(tmp_path, ORDERS, call("seed", "/api/orders", rows))
-    assert [r["uuid"] for r in got[0]] == [first, second]
+    (made,) = replay(tmp_path, ORDERS, call("seed", "/api/orders", [{"uuid": first}, {}]))
+    assert [r["uuid"] for r in made] == [first, second]
 
 
 @needs_node

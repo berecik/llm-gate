@@ -230,6 +230,9 @@ def test_the_requests_come_from_the_acceptance_lines() -> None:
     assert ops[1].url() == "/todos/987654321?full=1"
     names = [g["name"] for g in request_groups(ops)]
     assert "a body that is no JSON" in names and "a query value of the wrong kind" not in names
+    # A service that uses another may say that it cannot reach it.
+    (group,) = request_groups(from_lines(["GET /weather answers 200"]), (502, 503))
+    assert group["rows"][0]["may"] == [502, 503]
 
 
 def test_where_the_page_is_by_the_words_of_the_specification() -> None:
@@ -525,12 +528,6 @@ def test_the_page_with_a_server_of_its_own(tmp_path: Path, language: str) -> Non
     tool(tmp_path / "web", "vite", VITE.replace("@PASSES@", "true"))
     code, out = run(tmp_path, t)
     assert code == 0, out
-
-
-def test_a_service_that_uses_another_may_say_that_it_cannot_reach_it() -> None:
-    ops = from_lines(["GET /weather answers 200"])
-    (group,) = request_groups(ops, (502, 503))
-    assert group["rows"][0]["may"] == [502, 503]
 
 
 @pytest.mark.parametrize(
