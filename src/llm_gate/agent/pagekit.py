@@ -9,6 +9,7 @@ of another type: that makes a hole too, never an error.
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -241,13 +242,40 @@ def _no_filter(name: str, asked: Mapping[str, Any], fields: Mapping[str, Any]) -
     return ""
 
 
+def _kit_texts(*ends: str) -> dict[str, str]:
+    folder = resources.files("llm_gate.agent").joinpath("kit")
+    found = sorted((f.name, f) for f in folder.iterdir() if f.name.endswith(ends))
+    return {name: f.read_text("utf-8") for name, f in found}
+
+
 def kit_files() -> dict[str, str]:
     """The JavaScript of the kit, name → text; the files import each other by these names.
     ``standin.mjs`` is the service of a page in the memory of one test, made from
     ``routes.json``."""
-    folder = resources.files("llm_gate.agent").joinpath("kit")
-    found = sorted((f.name, f) for f in folder.iterdir() if f.name.endswith(".mjs"))
-    return {name: f.read_text("utf-8") for name, f in found}
+    return _kit_texts(".mjs")
+
+
+def page_kit(
+    names: Mapping[str, Any],
+    routes: Mapping[str, Any],
+    app: str = "../../src/App",
+    export: str = "default",
+) -> dict[str, str]:
+    """All files of the kit of one page, name → text, for one folder. Its tests import
+    ``page.tsx``; ``setup.ts`` belongs into the ``setupFiles`` of vitest.
+
+    ``names`` is the data of ``names.json`` and ``routes`` that of ``routes.json`` (with its
+    rules: ``pagerules.with_rules``). ``app`` is the module with the root component of the page,
+    as an import in the folder of the kit names it, and ``export`` the name it has there."""
+    if not re.fullmatch(r"[A-Za-z_$][\w$]*", export, re.ASCII):
+        raise ValueError(f"no name of an export: {export!r}")
+    entry = (
+        "// Written by llm-gate: the root component of the page.\n"
+        f"export {{ {export} as App }} from {json.dumps(app)};\n"
+    )
+    data = {"names.json": names, "routes.json": routes}
+    texts = {k: json.dumps(v, indent=2, ensure_ascii=False) + "\n" for k, v in data.items()}
+    return {**_kit_texts(".mjs", ".mts", ".ts", ".tsx"), "entry.ts": entry, **texts}
 
 
 def routes_of(data: Any) -> dict[str, Any]:

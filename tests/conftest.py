@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Shared test baseline.
 
-Tests are hermetic: every ``LLM_GATE_*`` and legacy ``BLAZEN_*`` variable of the
+Tests are hermetic: every ``LLM_GATE_*`` (but one) and legacy ``BLAZEN_*`` variable of the
 caller's shell is dropped, configs resolve from the package defaults only, and
 the state, runtime and XDG directories point into a throw-away directory, so a
 developer box that also *runs* llm-gate never steers a test (nor is written by
@@ -19,7 +19,9 @@ import pytest
 
 from llm_gate.config import PACKAGE_DEFAULTS
 
-for _k in [k for k in os.environ if k.startswith(("LLM_GATE_", "BLAZEN_"))]:
+# Read by the tests alone: a folder with packages for test_page_helpers.py.
+_FOR_TESTS = "LLM_GATE_PAGE_KIT_MODULES"
+for _k in [k for k in os.environ if k.startswith(("LLM_GATE_", "BLAZEN_")) and k != _FOR_TESTS]:
     del os.environ[_k]
 _SCRATCH = Path(tempfile.mkdtemp(prefix="llm-gate-test-"))
 os.environ["LLM_GATE_CONFIG_ROOT"] = str(PACKAGE_DEFAULTS)
