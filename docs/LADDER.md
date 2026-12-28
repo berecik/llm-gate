@@ -103,6 +103,14 @@ current state that collects the finished tasks.
 4. A task whose worker was cut before it changed anything, at every level it could climb
    to, has `failed`: it is not done ([CASCADE.md](CASCADE.md) §2). One whose worker said that
    nothing has to change is `no_change`, and what depends on it goes on.
+   Before that the deep local model looks once (`ladder.climb_no_change`): checks that passed before any
+   work do not show that the task was needless. It gets the same session and the task again, and works as on any task: a
+   change that passes is `ok`, a red one gets fix rounds and climbs as in every cascade, so the task can
+   also end `failed`. When it changes nothing either, or is cut before it does, or its model does not answer, the
+   task is `no_change`. Claude is never asked because nothing was changed. There is no second look
+   when the task began on the deep model, when that is not served, when the rounds or the time are used up, or for a task that `llm-gate new` or
+   `add` gave a check of its own: that one says whether it is done. A gate or a GPU slot that is lost during the second
+   look ends the task `failed`, as in any round.
 5. A failed task stops the tasks whose `depends_on` names it, and those that wait
    for them. The others go on.
 6. After the tasks the full checks run on the integration worktree, with any
@@ -178,6 +186,7 @@ sent whole: that reviewer cannot open files, so the result is `unreviewed`.
 | `deadline_grace_s` | 120 | what still runs at the time limit is stopped after this |
 | `outline_files` | 300 | file names shown to the planner |
 | `large_starts_deep` | true | `size: large` starts at level 1b |
+| `climb_no_change` | true | a task that level 1 ends without a change, while the checks pass, is looked at once at level 1b (§3); `false` = level 1's word is enough |
 
 Models, privacy, the API backup and the review thresholds are the `cascade:`
 keys ([CASCADE.md](CASCADE.md) §5). `cascade.changes_to` also decides where an
@@ -200,7 +209,8 @@ shows the ladder, then its cascades (`--json`: the ladder's records only).
 * `tasks`: the planner's fields plus `status` (`ok`, `no_change`, `failed`,
   `dropped`: stopped by the time limit, `skipped`: never started), `error`, `started_at_level`, `chain_end`, `attempts`,
   `cascades`, `rounds`, `worker_end` and `no_change_reason` ([CASCADE.md](CASCADE.md) §7;
-  the second also of the whole ladder), `by_level`, `files_changed`, `planner_note` (§2), `final` and
+  the second also of the whole ladder), `no_change_class` (why nothing was changed, below), `levels_tried` (the levels that
+  worked on it, in order, such as `["1", "1b"]`; `[]` when none did), `by_level`, `files_changed`, `planner_note` (§2), `final` and
   `final_from` (the worker's last reply and the round it is from,
   [CASCADE.md](CASCADE.md) §7), `wrong_tests` (the `WRONG TEST` lines of all its rounds), `checks` (as they last ran in the task's own worktree,
   in the shape of `baseline`; the ladder's `checks` do not see a failed task's
@@ -216,6 +226,18 @@ shows the ladder, then its cascades (`--json`: the ladder's records only).
 * `refused`: each refused tool call also names its `task` (empty: the local
   planner's); `refused_by_rule` counts them ([CODING-AGENT.md](CODING-AGENT.md) §7):
   read it after the first night to choose your `--allow` options.
+
+`no_change_class` is `""` when the task left a change or no worker answered, else one of these. A `failed` task has one too
+when nothing was changed. All levels and rounds of the task count, not only the last. More values may come.
+`no_change_reason` stays `said_done` when the second look (§3) was cut: level 1 did say it.
+
+| `no_change_class` | |
+|---|---|
+| `no_edit` | the worker ended by itself and no edit was seen: it says that nothing has to change, **or it did not find where**. These two cannot be told apart without judging its words, which are in `final` |
+| `reverted` | files were changed and all of it was taken back. An edit that a shell command made and undid within one round is not seen (`no_edit`) |
+| `tests_red` | the checks failed with the change, and it was taken back, or the ladder did not take it beside the other tasks' and the next try changed nothing |
+| `out_of_steps` | the last worker was cut before it changed anything: steps, time, context, no progress, or a model server that broke off; `worker_end` says which |
+| `other` | none of these: Claude approved without an edit, or a change was not taken for another reason (a protected file, a conflict) and the next try changed nothing |
 
 **Stable for a program that reads it** — these keep their name and meaning
 until `schema` changes: `schema`, `kind`, `status`, `exit_code`, `error`,

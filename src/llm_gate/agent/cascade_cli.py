@@ -17,6 +17,7 @@ from llm_gate.agent import trace as tr
 from llm_gate.agent.allowance import for_caller
 from llm_gate.agent.cascade import (
     CASCADE_EXIT,
+    NO_CHANGE_CLASS,
     Cascade,
     LocalWorker,
     apply_diff,
@@ -193,6 +194,8 @@ def print_summary(r: dict[str, Any], err: TextIO, diff_note: str = "") -> None:
     )
     if r.get("error"):
         err.write(f"  error: {printable(r['error'])}\n")
+    if why := r.get("no_change_class"):
+        err.write(f"  nothing changed ({why}): {NO_CHANGE_CLASS[why]}\n")
     if cut:
         err.write(f"  chain cut ({cut['kind']}): {printable(cut['why'])}\n")
     err.writelines(f"  check {c['name']}: {c['status']}\n" for c in r["checks"])

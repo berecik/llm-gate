@@ -448,6 +448,8 @@ ladder:
   deadline_grace_s: 120       # what still runs then is stopped after this many seconds
   outline_files: 300          # file names shown to the planner
   large_starts_deep: true     # a task of size "large" starts on the deep model (level 1b)
+  climb_no_change: true       # a task that the fast model ends without a change, with green checks, is
+                              # looked at once by the deep local model; never by Claude because of it
 
 # llm-gate new: a new project after a conversation (docs/NEW-PROJECT.md). The
 # models are those of `cascade`, the limits of a ladder those of `ladder`.

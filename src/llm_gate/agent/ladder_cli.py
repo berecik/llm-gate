@@ -14,7 +14,14 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from llm_gate.agent.allowance import for_caller
-from llm_gate.agent.cascade import CASCADE_EXIT, LocalWorker, apply_diff, config_from, slot_for
+from llm_gate.agent.cascade import (
+    CASCADE_EXIT,
+    NO_CHANGE_CLASS,
+    LocalWorker,
+    apply_diff,
+    config_from,
+    slot_for,
+)
 from llm_gate.agent.cascade_cli import applied_words, for_terminal, with_result
 from llm_gate.agent.checks import ChecksError
 from llm_gate.agent.headless import RESULT_SCHEMA_VERSION, SetupError, load_settings
@@ -186,6 +193,9 @@ def _summary(r: dict[str, Any], err: TextIO, applied: str) -> None:
         err.write(f"  task {t['id']}: {t['status']} (level {end}) {printable(t['title'])}\n")
         if t["error"]:
             err.write(f"    {printable(t['error'])}\n")
+        if why := t["no_change_class"]:
+            err.write(f"    nothing changed ({why}): {NO_CHANGE_CLASS[why]}\n")
+            err.write(f"    levels tried: {', '.join(t['levels_tried'])}\n")
     if r["error"]:
         err.write(f"  error: {printable(r['error'])}\n")
     if ce["cut"]:

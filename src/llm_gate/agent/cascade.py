@@ -148,6 +148,16 @@ WORKER_CUT = {
     "empty_reply": "the worker stopped answering",
     "upstream_error": "the model server broke off the worker's run",
 }
+#: Why a run changed nothing (``no_change_class``), in words. Taken from what happened, never
+#: from what the worker wrote: whether it means "nothing has to change" or "I could not find
+#: the place" cannot be told apart, so both are ``no_edit``.
+NO_CHANGE_CLASS = {
+    "no_edit": "the worker ended without an edit: nothing to change, or it did not find where",
+    "reverted": "it was changed and all of it was taken back",
+    "tests_red": "the checks failed with the change, and it was taken back or not taken",
+    "out_of_steps": "the worker was cut (steps, time, context, no progress) without a change",
+    "other": "something else; see the error and the trail",
+}
 _LATE = "the answer took longer than its time"
 #: Asked once, without tools, after a round whose steps ran out (:attr:`.loop.Agent.closing`):
 #: else what the worker found out about a wrong test or a closed file is lost.
@@ -579,6 +589,7 @@ class WorkerRun:
     private_weights: bool = False  # a model tuned on private material answered
     looked: list[str] = field(default_factory=list)  # the project's files it read, latest last
     note: str = ""  # its last words and its list of things to do; for local levels only
+    edited: bool = False  # one of its tools changed a file, also when it was changed back
 
     @property
     def gate_away(self) -> bool:
@@ -728,6 +739,7 @@ class LocalWorker:
             private_weights=client.private_weights,
             looked=files_read(built.agent.messages, root),
             note=last_note(built.agent.messages, built.ctx.todos),
+            edited=bool(built.ctx.originals),
         )
 
 
@@ -821,6 +833,18 @@ def undone_prompt(task: str, wr: WorkerRun, results: Sequence[CheckResult] = ())
         "If you are sure that nothing has to change, say so and why. Finish with a short summary."
     )
     return "\n\n".join(out)
+
+
+def second_look_prompt(task: str) -> str:
+    """For the next level, after a worker that said it was done and changed nothing."""
+    return (
+        "Another worker looked at this task and ended without a change. The checks pass, but they "
+        "passed before any work too, so they do not show that the task is done. Look for "
+        f"yourself, and do not rely on what was said before.\n\nThe task:\n{task.strip()}\n\n"
+        "Make the change. If nothing has to change, leave the files alone and say what in the "
+        "code shows it. If you cannot find the place, say where you looked. Finish with a short "
+        "summary."
+    )
 
 
 def changes_prompt(changes: list[str], who: str) -> str:
@@ -981,6 +1005,10 @@ class Cascade:
     #: A level whose worker says "done" and changed nothing is not asked again: the
     #: same files fail the same checks. The chain climbs at once.
     climb_unchanged: bool = False
+    #: A worker that ends without a change while the checks pass is not the last word: the next
+    #: local level looks once. No supervisor is asked because of it. (:attr:`climb_unchanged`
+    #: is about checks that fail.)
+    climb_no_change: bool = False
     #: Leave a result that is ok or unreviewed as this new local branch, one commit.
     branch: str = ""
     #: Asked after red checks of a round: may mend the layout of the files in the worktree,
@@ -1385,6 +1413,7 @@ class Cascade:
                 idle = wr.stop_reason == "done" and now in (tree, wt.base_tree)
                 # Cut with nothing changed at all: that is no word that nothing has to change.
                 undone = wr.stop_reason in WORKER_CUT and now == wt.base_tree
+                st.edited = st.edited or wr.edited or {tree, now} != {wt.base_tree}
                 if not wr.unavailable and wr.stop_reason in (*WORKER_CUT, "done"):
                     st.undone = wr.stop_reason if undone else ""
                 if wr.final:
@@ -1427,6 +1456,8 @@ class Cascade:
                     if nxt:
                         st.level_idx, st.fails = nxt[0], 0
                         continue
+                    if st.second_look and now == wt.base_tree:  # the first word stands
+                        raise _End(local_levels[st.level_idx - 1][0], "checks pass")
                     if not st.session and len(st.dead) < len(local_levels):
                         continue  # started at 1b: level 1 has not been tried
                     if not st.session:  # no local model has worked on it at all
@@ -1440,6 +1471,7 @@ class Cascade:
                     st.session = wr.session or st.session
                     results = judge_round()
                     st.last_checks = results
+                    st.red = st.red or (now != wt.base_tree and not all_pass(results))
                     passed = (
                         all_pass(results) and not undone if checks else wr.stop_reason == "done"
                     )
@@ -1448,10 +1480,30 @@ class Cascade:
                         raise _End(level, why_not, {"kind": "not_open", "why": why_not})
                     if passed:
                         diff, files = wt.diff()
+                        if (
+                            self.climb_no_change
+                            and nxt
+                            and not st.second_look
+                            and not diff.strip()
+                            and st.rounds < cfg.max_rounds
+                            and self.clock() - started <= cfg.max_time_s
+                        ):
+                            st.second_look = True
+                            st.trail.append(
+                                f"round {st.rounds}, level {level} ({wr.model}): it changed "
+                                "nothing and the checks pass; the next level looks once"
+                            )
+                            st.prompt = second_look_prompt(task)
+                            st.level_idx, st.fails = nxt[0], 0
+                            continue
                         review_or_end(
                             level, review_triggers(diff, files, cfg, rng=self.rng), results
                         )
                         continue
+                    if st.second_look and undone and all_pass(results):
+                        # Cut without a change, too: the word of the level before stands.
+                        st.undone, st.word_stands = "", True
+                        raise _End(level, "checks pass")
                     st.fails += 1
                     failing = ", ".join(r.name for r in results if not r.ok)
                     failing = failing or ("none" if checks else wr.stop_reason)
@@ -1573,7 +1625,8 @@ class Cascade:
                 "names (or -m NAME / --deep-model NAME for one run)."
             )
         else:
-            ok = bool(final_checks) and all_pass(final_checks) if checks else st.last_stop == "done"
+            done = st.last_stop == "done" or st.word_stands
+            ok = bool(final_checks) and all_pass(final_checks) if checks else done
         if end.cut is not None and end.cut["kind"] == "interrupted":
             status = "interrupted"
         elif not ok:
@@ -1611,6 +1664,7 @@ class Cascade:
         why_no_change = ""
         if st.worked and not diff.strip() and status != "interrupted":
             why_no_change = "ran_out" if st.undone else "said_done"
+        no_change_class = st.no_change_class(all_pass(final_checks)) if why_no_change else ""
         branch = None
         if self.branch:
             good = ("ok", "unreviewed")
@@ -1637,6 +1691,7 @@ class Cascade:
                 "chain_end": chain_end,
                 "worker_end": st.last_stop,
                 "no_change_reason": why_no_change,
+                "no_change_class": no_change_class,
                 "rounds": st.rounds,
                 "supervisor_calls": st.supervisor_calls,
                 "usd": round(sum(float(h.get("usd") or 0) for h in hops), 6),
@@ -1692,6 +1747,8 @@ class Cascade:
             "chain_end": chain_end,
             "worker_end": st.last_stop,  # how the last local round ended
             "no_change_reason": why_no_change,  # "" | said_done | ran_out
+            "no_change_class": no_change_class,  # "" | a key of NO_CHANGE_CLASS
+            "levels_tried": levels_tried(hops),
             "privacy": {
                 "class": privacy,
                 "source": privacy_why,
@@ -1731,6 +1788,20 @@ class Cascade:
 
     def worker_steps(self) -> int:
         return self.cfg.worker_max_steps
+
+
+def levels_tried(hops: Iterable[Mapping[str, Any]]) -> list[str]:
+    """The levels that worked on it, in order: a local model that answered, or a supervisor
+    that was asked to fix it and did answer."""
+    away = ("unavailable", "gate_unreachable")
+    return list(
+        dict.fromkeys(
+            str(h["level"])
+            for h in hops
+            if (h.get("role") == "worker" and h.get("verdict") not in away)
+            or (h.get("role") == "fix" and h.get("verdict") in ("approve", "changes"))
+        )
+    )
 
 
 def undone_words(wr: WorkerRun) -> str:
@@ -1841,6 +1912,10 @@ class _State:
     last_stop: str = ""
     last_error: str = ""
     undone: str = ""  # the stop reason of a last worker that was cut with nothing changed
+    edited: bool = False  # in some round a file was changed, also when it was changed back
+    red: bool = False  # the checks failed on a change of some round
+    second_look: bool = False  # the next level looks, or looked (Cascade.climb_no_change)
+    word_stands: bool = False  # it was cut without a change: the level before had said "done"
     final: str = ""
     final_from: dict[str, Any] | None = None  # the round that ``final`` is from
     wrong_tests: list[str] = field(default_factory=list)  # that any round's last reply names
@@ -1852,6 +1927,19 @@ class _State:
     refused: list[dict[str, Any]] = field(default_factory=list)
     tool_calls: dict[str, int] = field(default_factory=dict)
     tool_errors: dict[str, int] = field(default_factory=dict)
+
+    def no_change_class(self, green: bool) -> str:
+        """Which of :data:`NO_CHANGE_CLASS`, for a run that left nothing. ``green``: the checks
+        pass now, so what made them fail before was the change."""
+        if self.fixed_by_supervisor:  # it approved without an edit
+            return "other"
+        if self.undone or self.last_stop in WORKER_CUT:
+            return "out_of_steps"
+        if self.last_stop != "done":
+            return "other"
+        if self.red and green:
+            return "tests_red"
+        return "reverted" if self.edited else "no_edit"
 
     def said_by_server(self) -> str:
         """What the model server answered, for the person who has to mend it."""
@@ -1913,6 +2001,7 @@ def config_from(settings: Settings) -> CascadeConfig:
 __all__ = [
     "CASCADE_EXIT",
     "DEFAULT_RISK",
+    "NO_CHANGE_CLASS",
     "PRIVATE_WEIGHTS_CUT",
     "WORKER_CUT",
     "Cascade",
@@ -1932,6 +2021,7 @@ __all__ = [
     "first_prompt",
     "fix_prompt",
     "gpu_round",
+    "levels_tried",
     "private_among",
     "review_triggers",
     "slot_for",

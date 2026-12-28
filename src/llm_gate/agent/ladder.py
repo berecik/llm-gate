@@ -63,6 +63,7 @@ from llm_gate.agent.cascade import (
     consult,
     fix_prompt,
     gpu_round,
+    levels_tried,
     private_among,
     review_triggers,
     served_models,
@@ -125,6 +126,8 @@ DONE = ("ok", "no_change")
 _LOCAL_SPLIT_CHARS = 24000
 _JOB_CONTEXT_CHARS = 2000
 _PLANNER_NOTE_CHARS = 4000
+#: Why a change was not taken that is green alone (:meth:`_Run.take`).
+_RED_TOGETHER = "the checks fail with both changes"
 #: Files that decide what the checks check.
 _JUDGE = re.compile(
     r"(^|/)(Makefile|pyproject\.toml|package\.json|Cargo\.toml|go\.mod|setup\.cfg|tox\.ini|"
@@ -144,6 +147,7 @@ class LadderConfig:
     deadline_grace_s: float = 120.0
     outline_files: int = 300
     large_starts_deep: bool = True
+    climb_no_change: bool = True
 
     @classmethod
     def from_config(cls, cfg: Mapping[str, Any] | None) -> LadderConfig:
@@ -163,6 +167,7 @@ class LadderConfig:
             ),
             outline_files=int(c.get("outline_files", d.outline_files)),
             large_starts_deep=bool(c.get("large_starts_deep", d.large_starts_deep)),
+            climb_no_change=bool(c.get("climb_no_change", d.climb_no_change)),
         )
 
 
@@ -794,6 +799,7 @@ class _Outcome:
     diff: str = ""  # the last attempt's change
     files: list[dict[str, str]] = field(default_factory=list)
     tree: str = ""  # the integration state with this change (for the branch)
+    refused: str = ""  # an earlier attempt's change was not taken: its no_change_class
 
     def as_dict(self) -> dict[str, Any]:
         last = self.results[-1] if self.results else {}
@@ -812,6 +818,8 @@ class _Outcome:
             "cascades": [r["cascade"] for r in self.results],
             "worker_end": last.get("worker_end", ""),
             "no_change_reason": last.get("no_change_reason", ""),
+            "no_change_class": self.no_change_class(last),
+            "levels_tried": levels_tried(h for r in self.results for h in r["levels"]),
             "rounds": sum(r["rounds"] for r in self.results),
             "by_level": _merge_levels(r["by_level"] for r in self.results),
             "files_changed": self.files,
@@ -825,6 +833,11 @@ class _Outcome:
             # a change that is part of the result is in the ladder's own diff
             "diff": self.diff if self.status in ("failed", "dropped") else "",
         }
+
+    def no_change_class(self, last: Mapping[str, Any]) -> str:
+        """The last cascade's; when a change was there and was not taken, that counts."""
+        said = str(last.get("no_change_class", ""))
+        return self.refused if self.refused and said and said != "out_of_steps" else said
 
 
 @dataclass
@@ -1282,7 +1295,7 @@ class _Run:
                 **{
                     k: d[k]
                     for k in ("id", "title", "size", "status", "error", "started_at_level")
-                    + ("chain_end", "worker_end", "no_change_reason", "cascades")
+                    + ("chain_end", "worker_end", "no_change_reason", "no_change_class", "cascades")
                 },
             }
         )
@@ -1344,6 +1357,8 @@ class _Run:
             clock=self.clock,
             slot=self.ladder.slot,
             climb_unchanged=self.ladder.climb_unchanged,
+            # A task with a check of its own: when that is green, it says that all is well.
+            climb_no_change=self.cfg.climb_no_change and not task.checks,
             tidy=self.ladder.tidy,
             gives_up=self.ladder.gives_up,
             say=self.ladder.say,
@@ -1409,6 +1424,7 @@ class _Run:
                 o.error = f"{lead}{problem}"[:600]
                 return o
             repairs += 1
+            o.refused = "tests_red" if problem.startswith(_RED_TOGETHER) else "other"
             note = (
                 "This task was done once already, but the change was not taken: "
                 if touched
@@ -1498,7 +1514,7 @@ class _Run:
             return ""
         if err := apply_diff(self.wt.path, diff, reverse=True):
             raise WorkspaceError(f"cannot take a change back out: {err}")
-        return "the checks fail with both changes:\n" + failure_report(results)
+        return f"{_RED_TOGETHER}:\n" + failure_report(results)
 
     # -- the whole run -------------------------------------------------------------------
     def run(self) -> LadderResult:

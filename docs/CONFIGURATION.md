@@ -274,7 +274,8 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
 * **The ladder** (`ladder:`): `max_tasks` (8), `parallel` (1), `max_replans`
   (1), `max_repairs` (1), `max_supervisor_calls` (8) and `max_time_s` (14400)
   for the whole ladder, `deadline_grace_s` (120: how long a running task may go
-  on after the time limit), `outline_files` (300) and `large_starts_deep` (true).
+  on after the time limit), `outline_files` (300), `large_starts_deep` (true) and
+  `climb_no_change` (true: a task that ended without a change is looked at once by the deep local model).
   Models, privacy and review thresholds are the cascade's. See
   [LADDER.md](LADDER.md) §5. In a project, `.llm-gate/protected.yaml` (`never`,
   `append_only`) names files that a ladder's tasks may not change (§10 there).
