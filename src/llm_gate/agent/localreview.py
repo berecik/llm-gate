@@ -16,12 +16,15 @@ from llm_gate.agent.webtext import one_line
 _SAID_CHARS = 2000
 _MOST = 10  # objections
 _ITEM_CHARS = 300
+_SENTENCES = 20  # of a task, kept in the result
 
 
 @dataclass
 class LocalVerdict:
     verdict: str  # accept | object
     objections: list[str] = field(default_factory=list)
+    #: What it said of each sentence of the task: ``{sentence, done, line}``.
+    sentences: list[dict[str, str]] = field(default_factory=list)
 
 
 def review_text(
@@ -98,7 +101,11 @@ def read_review(answer: str) -> LocalVerdict:
         raise ValueError(
             'the verdict is "accept", but there is an objection or a sentence that is not done'
         )
-    return LocalVerdict(verdict, objections)
+    said = [
+        {k: one_line(str(r.get(k) or ""), _ITEM_CHARS) for k in ("sentence", "done", "line")}
+        for r in rows[:_SENTENCES]
+    ]
+    return LocalVerdict(verdict, objections, said)
 
 
 __all__ = ["LocalVerdict", "read_review", "review_text"]

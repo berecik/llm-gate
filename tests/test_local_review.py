@@ -128,6 +128,7 @@ def test_an_accepted_change_stays_unreviewed_and_says_who_looked(tmp_path: Path,
         "level": "1",
         "verdict": "accept",
         "objections": [],
+        "sentences": [{"sentence": "DO-a", "done": "yes", "line": ""}],
     }
     assert res["chain_end"]["cut"]["kind"] == ("local_only" if why == "local_only" else "privacy")
     assert (len(reviews), len(works), res["replans"]) == (1, 1, 0)

@@ -311,7 +311,8 @@ shows the ladder, then its cascades (`--json`: the ladder's records only).
   `review`, `replans`, `rounds`, `supervisor_calls`, `notices`, `trail`,
   `applied`, `applied_without_review`;
 * `review`: `wanted` (the triggers) and `done`. After a local review (§3) also `by: "local"`, `level`,
-  `verdict` (`accept` or `object`) and `objections` (a list of lines): `done: true` alone does not say that Claude
+  `verdict` (`accept` or `object`), `objections` (a list of lines) and `sentences` (what it said of each
+  sentence of the task: `{sentence, done, line}`): `done: true` alone does not say that Claude
   approved, `status: ok` does. When a local review could not be had: `done: false` and `why`;
 * `baseline`: the checks before any work, `[{name, status, output_tail}]` (at most
   2000 characters each), also when they passed;
