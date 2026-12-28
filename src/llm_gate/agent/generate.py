@@ -97,6 +97,7 @@ from llm_gate.agent.setup_run import (
 from llm_gate.agent.spec import SPEC_FILE, ProjectSpec, decided, needs_all
 from llm_gate.agent.supervisor import Supervisor
 from llm_gate.agent.testguard import (
+    WRONG_TEST_FORM,
     Change,
     failing_tests,
     used_by,
@@ -650,11 +651,11 @@ def judge_steps(spec: ProjectSpec) -> list[str]:
     return out
 
 
-_IF_WRONG = """\
+_IF_WRONG = f"""\
 - An acceptance test can be wrong itself: it contradicts the specification, or itself. Do not \
 bend the project to such a test. Do the rest of your work, then stop and end your final answer \
 with one line for each such test, exactly in this form:
-WRONG TEST: <file>::<name of the test> — <why, with the sentence of the specification>
+{WRONG_TEST_FORM}
 """
 
 

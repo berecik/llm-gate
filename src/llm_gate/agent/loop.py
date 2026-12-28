@@ -108,6 +108,8 @@ _CONTEXT_REFUSED = re.compile(
 _RATE_LIMIT = re.compile(r"\bper (second|minute|hour|day)\b|rate.?limit|HTTP 429", re.IGNORECASE)
 _AFTER_REFUSAL = 0.9  # of the size that was refused
 MIN_ANSWER = 1024  # tokens; less is no answer
+CLOSING_S = 120.0  # for the answer to Agent.closing, and never more than the run has left
+CLOSING_TOKENS = 2048  # its length, with what a model thinks before it
 _TEXT_IDS = itertools.count(1)
 _LONG_ARGUMENT = 400  # characters of one argument that compaction leaves alone
 NUDGE = (
@@ -252,6 +254,9 @@ class Agent:
         #: After so many steps in a row that only read: one reminder, and after as many
         #: again the end. 0 = off: only the caller knows whether a change is expected.
         self.idle_steps = 0
+        #: Asked once, without tools, when the steps ran out: the answer is the run's last
+        #: reply. "" = nothing is asked. For a run whose reader waits for that reply.
+        self.closing = ""
         self._windows: dict[str, int] = {}  # model → its context size, as the gate told it
         self._window_asked: dict[str, float] = {}  # … and when it was asked for
         self._caps: dict[str, int] = {}  # model → its budget after a refusal for length
@@ -758,6 +763,39 @@ class Agent:
             return ToolResult(f"Error: {tool.name} failed: {type(exc).__name__}: {exc}", ok=False)
 
     # -- the task ----------------------------------------------------------------------
+    def _last_word(self, left: float) -> str:
+        """The answer to :attr:`closing`, within ``left`` seconds. ``""`` = there is none (an
+        error, an empty reply, a tool call): then the conversation stays as it was."""
+        left = min(CLOSING_S, left, self.client.wait_until - time.monotonic())
+        if not self.closing or left <= 0:
+            return ""
+        question = {"role": "user", "content": self.closing}
+        kept, logged = self.messages, self._logged
+        self.messages = [*kept, question]  # shortened for this one request only
+        said = ""
+        try:
+            with self.client.ends_in(left, "no time left for the last word"):
+                self._fit()
+                body = self._body()
+                del body["tools"]
+                body["max_tokens"] = min(body["max_tokens"], CLOSING_TOKENS)
+                comp = self.client.chat(
+                    body, on_text=self.events.text, on_reasoning=self.events.reasoning
+                )
+            self._account(comp)
+            self.events.turn_end(comp)
+            # Offered no tools, a server may leave a call in the text, in the model's own form.
+            if not comp.tool_calls and "<tool_call>" not in comp.content:
+                said = comp.content.strip()
+        except (_Stop, ClientStopped, GateError, StreamBroken):
+            pass
+        finally:
+            self.messages, self._logged = kept, logged
+        if said:
+            self._add(question)
+            self._add({"role": "assistant", "content": said})
+        return said
+
     def run(self, task: str) -> RunResult:
         started = self.clock()
         deadline = time.monotonic() + self.settings.limits.max_wall_s
@@ -773,9 +811,11 @@ class Agent:
         final = ""
         try:
             while True:
-                if steps >= self.settings.limits.max_steps:
-                    raise _Stop("max_steps")
                 lost = self.client.waited_s - waited
+                if steps >= self.settings.limits.max_steps:
+                    used = self.clock() - started - lost
+                    final = self._last_word(self.settings.limits.max_wall_s - used)
+                    raise _Stop("max_steps")
                 if self.clock() - started - lost > self.settings.limits.max_wall_s:
                     raise _Stop("time_limit")
                 self._fit()

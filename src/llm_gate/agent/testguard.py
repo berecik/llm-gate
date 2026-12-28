@@ -408,6 +408,10 @@ _USES: dict[str, Callable[[str, str, str], bool]] = {
 
 _DASH = r"\s+(?:—|–|--?)\s+"
 _WRONG = re.compile(rf"^\W*WRONG TEST:\s*`?(.+?)::(.+?)`?{_DASH}(.+)$", re.MULTILINE)
+#: What a worker is asked to say; :func:`wrong_tests` reads it.
+WRONG_TEST_FORM = (
+    "WRONG TEST: <file>::<name of the test> — <why, with the sentence of the specification>"
+)
 _VERDICT = re.compile(
     rf"^\W*TEST:?\s+`?(.+?)::(.+?)`?{_DASH}\W*(kept|corrected)\b\W*(.*)$",
     re.MULTILINE | re.IGNORECASE,
@@ -430,6 +434,7 @@ def verdicts(final: str) -> dict[tuple[str, str], str]:
 
 
 __all__ = [
+    "WRONG_TEST_FORM",
     "Change",
     "failing_tests",
     "read_tests",

@@ -750,7 +750,7 @@ notes that the agent itself keeps from run to run come last, as data: [MEMORY.md
 
 | Key (`agent.limits`) | Default | |
 |---|---|---|
-| `max_steps` | 60 | model turns per task (a turn may call several tools) |
+| `max_steps` | 60 | model turns per task (a turn may call several tools). A worker of a cascade is then asked for a last word ([CASCADE.md](CASCADE.md) §2) |
 | `max_wall_s` | 1800 | wall time per task; no command outlives it |
 | `context_tokens` | 32768 | the budget of a conversation with a model whose context size is not known |
 | `model_context` | `{}` | served model → its context size, e.g. `{gate-code: 131072}` |

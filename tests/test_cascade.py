@@ -736,14 +736,14 @@ def test_a_worker_cut_without_a_change_climbs_and_leaves_a_note(tmp_path: Path) 
     repo = make_repo(tmp_path / "proj", GOOD)
     write = ("write", {"path": "b.txt", "content": "b\n"})
     plan = ("todo", {"items": ["write b.txt"]})
-    fast = [tools(LOOK, plan, text="calc.py is not it.")] * 2
+    fast = [*([tools(LOOK, plan)] * 2), text("calc.py is not it.")]  # the last without tools
     script = by_model(gate_code_fast=fast, gate_code=[tools(write), text("Written.")])
     with FakeModel(script) as fake:
         res = cut_short(fake, repo, tmp_path, escalate_after=1).run("write b.txt").data
     assert res["status"] == "ok" and res["chain_end"]["level"] == "1b"
     assert res["no_change_reason"] == "" and res["worker_end"] == "done"
-    prompt = fake.bodies[2]["messages"][-1]["content"]
-    assert fake.bodies[2]["model"] == "gate-code"
+    prompt = fake.bodies[3]["messages"][-1]["content"]
+    assert fake.bodies[3]["model"] == "gate-code"
     for part in ("ran out of steps", "write b.txt", "Files read so far: calc.py", "is not it"):
         assert part in prompt
     # what a supervisor may read has none of the worker's own words
@@ -776,7 +776,7 @@ def test_red_checks_stay_what_the_next_round_is_about(tmp_path: Path) -> None:
     l2 = FakeSup([_l2_fix])
     with FakeModel(lambda b, n: tools(LOOK)) as fake:
         res = cut_short(fake, repo, tmp_path, sups={"2": [l2]}).run("fix add").data
-        assert "checks fail" in fake.bodies[2]["messages"][-1]["content"]
+        assert "checks fail" in fake.bodies[3]["messages"][-1]["content"]
     assert res["status"] == "ok" and not l2.calls[0].undone
     assert "still fail" in build_prompt(l2.calls[0])
 

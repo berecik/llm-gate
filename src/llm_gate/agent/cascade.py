@@ -88,6 +88,7 @@ from llm_gate.agent.headless import (
     load_settings,
 )
 from llm_gate.agent.loop import Events
+from llm_gate.agent.openings import NOT_OPEN_FORM
 from llm_gate.agent.permissions import Policy, parse_rule, refused_by_rule
 from llm_gate.agent.settings import Settings, user_permissions_file
 from llm_gate.agent.setup_run import worktree_links
@@ -99,7 +100,7 @@ from llm_gate.agent.supervisor import (
     Supervisor,
     Verdict,
 )
-from llm_gate.agent.testguard import wrong_tests
+from llm_gate.agent.testguard import WRONG_TEST_FORM, wrong_tests
 from llm_gate.agent.tools import render_todos
 from llm_gate.agent.trace import Trace
 from llm_gate.agent.webtools import WebJob, known_values, without_values
@@ -148,6 +149,17 @@ WORKER_CUT = {
     "upstream_error": "the model server broke off the worker's run",
 }
 _LATE = "the answer took longer than its time"
+#: Asked once, without tools, after a round whose steps ran out (:attr:`.loop.Agent.closing`):
+#: else what the worker found out about a wrong test or a closed file is lost.
+CLOSING = f"""\
+You are out of steps. Do not call tools in this answer. Say in a few lines what is done, what is \
+not, and why.
+If a test that you were given is wrong itself, add one line for each such test, exactly in this \
+form:
+{WRONG_TEST_FORM}
+If the cause is in a file that is closed to you, add one line for each such file, exactly in this \
+form:
+{NOT_OPEN_FORM}"""
 #: Ends after which the next round begins a new conversation: the old one is what the server
 #: refused, or it is too long to go on with.
 _START_ANEW = ("upstream_error", "context_full")
@@ -610,6 +622,7 @@ class LocalWorker:
     #: :attr:`.loop.Agent.idle_steps`. Set by the cascade, whose rounds have to change
     #: something; a planner or ``local_prepare`` only reads.
     idle_steps: int = 0
+    closing: str = ""  # :attr:`.loop.Agent.closing`. Set by the cascade, for its rounds only
     events: Events | None = None  # who watches the rounds (nobody can be asked)
     commands: str = ""  # --commands: the level of :mod:`.contained`, "" = by the configuration
 
@@ -683,6 +696,7 @@ class LocalWorker:
             return WorkerRun(
                 model, "gate_unreachable", error=str(exc), seconds=seconds, gate_wait_s=seconds
             )
+        built.agent.closing = self.closing
         client = built.agent.client
         client.start(self.wait_until)
         waited = client.waited_s
@@ -1129,6 +1143,7 @@ class Cascade:
                 idle_steps=0
                 if policy.check_write(root / "new-file").verdict == "deny"
                 else cfg.worker_idle_steps,
+                closing=CLOSING,
             )
 
         def checks_now(role: str = "checks") -> list[CheckResult]:
