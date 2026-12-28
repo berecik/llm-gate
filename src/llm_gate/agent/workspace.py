@@ -27,7 +27,7 @@ from typing import Self
 from llm_gate import paths
 from llm_gate.agent import plainfile
 from llm_gate.agent.childenv import ignore_in
-from llm_gate.agent.gitrun import TIMEOUT_S, run_git
+from llm_gate.agent.gitrun import TIMEOUT_S, add_and_write_tree, run_git
 from llm_gate.agent.tools import content_of, unified
 from llm_gate.knowledge.secrets import is_forbidden
 
@@ -83,13 +83,16 @@ def unpin(root: Path) -> None:
     _PINNED.pop(os.path.realpath(root), None)
 
 
+def _pinned(root: Path) -> dict[str, str]:
+    here = os.path.realpath(root)
+    return {"GIT_DIR": _PINNED[here], "GIT_WORK_TREE": here} if here in _PINNED else {}
+
+
 def _git(
     root: Path, args: Sequence[str], env: Mapping[str, str] | None = None, stdin: bytes = b""
 ) -> subprocess.CompletedProcess[bytes]:
-    here = os.path.realpath(root)
-    at = {"GIT_DIR": _PINNED[here], "GIT_WORK_TREE": here} if here in _PINNED else {}
     try:
-        return run_git(root, args, env={**at, **(env or {})}, stdin=stdin)
+        return run_git(root, args, env={**_pinned(root), **(env or {})}, stdin=stdin)
     except subprocess.TimeoutExpired as exc:
         raise WorkspaceError(f"git {args[0]} did not end in {TIMEOUT_S:g} s") from exc
 
@@ -178,9 +181,14 @@ def snapshot(
         gone = _ignored(root, out, env)
         left = [e for e in out if e not in gone]
         spec = [".", *CACHE_EXCLUDES, *(f":(exclude,literal){e}" for e in left)]
-        args = ["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"]
-        git(root, *args, env=env, stdin=_lines(spec))
-        return git(root, "write-tree", env=env).stdout.strip()
+        try:
+            r = add_and_write_tree(root, _lines(spec), env={**_pinned(root), **env})
+        except subprocess.TimeoutExpired as exc:
+            raise WorkspaceError(f"git add, write-tree did not end in {TIMEOUT_S:g} s") from exc
+        if r.returncode != 0:
+            err = r.stderr.decode("utf-8", "replace").strip()
+            raise WorkspaceError(f"{' '.join(r.args)}: {err or r.returncode}")
+        return r.stdout.decode().strip()
 
 
 def ignored_files(root: Path) -> list[str]:

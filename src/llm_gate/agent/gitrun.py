@@ -78,6 +78,15 @@ _PLAIN_PATCH = (
     """diff -u --label "a/$1" --label "b/$1" -- "$2" "$5"; exit 0; }; f"""
 )
 _PLAIN_MERGE = "git merge-file %A %O %B"
+#: :func:`add_and_write_tree`. The text is constant: the paths come on stdin, the settings in
+#: the environment. ``git add`` writes nothing to stdout, so the line says that it succeeded.
+_ADD = ("add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul")
+_ADDED = b"added\n"
+_ADD_AND_WRITE_TREE = """\
+command git add -A --pathspec-from-file=- --pathspec-file-nul || exit
+echo added
+exec git write-tree
+"""
 
 
 def _run(
@@ -243,6 +252,22 @@ def run_git(
     return _run(argv, at, full, stdin, timeout, not _is_plain(args))
 
 
+def add_and_write_tree(
+    at: Path, paths: bytes, *, env: Mapping[str, str], timeout: float = TIMEOUT_S
+) -> subprocess.CompletedProcess[bytes]:
+    """``git add -A`` of the pathspecs ``paths`` (each ends with NUL) and, when that succeeded,
+    ``git write-tree``: as two calls of :func:`run_git`, but in one process group, with one
+    time limit and the same settings for both. ``args`` of the result is the command that
+    ended last. The index must be filled before: it names the submodules, whose filters are
+    switched off too."""
+    _, full = hardened(at, _ADD, env=env)  # without git this is an OSError, as in run_git
+    r = _run(["/bin/sh", "-c", _ADD_AND_WRITE_TREE], at, full, paths, timeout, True)
+    added = r.stdout.startswith(_ADDED)
+    r.args = ["git", "write-tree"] if added else ["git", *_ADD]
+    r.stdout = r.stdout.removeprefix(_ADDED)
+    return r
+
+
 def filtered(at: Path) -> list[str]:
     """The tracked files below ``at`` that a configured filter rewrites on their way into
     the repository (git-lfs, git-crypt)."""
@@ -256,4 +281,13 @@ def filtered(at: Path) -> list[str]:
     return [f for f, value in zip(rows[::3], rows[2::3], strict=False) if value in names]
 
 
-__all__ = ["SETTINGS", "TIMEOUT_S", "filtered", "hardened", "is_bare", "run_git", "worker_env"]
+__all__ = [
+    "SETTINGS",
+    "TIMEOUT_S",
+    "add_and_write_tree",
+    "filtered",
+    "hardened",
+    "is_bare",
+    "run_git",
+    "worker_env",
+]

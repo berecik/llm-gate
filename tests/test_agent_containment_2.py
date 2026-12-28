@@ -9,6 +9,7 @@ import io
 import itertools
 import json
 import os
+import shutil
 import subprocess
 import sys
 from collections.abc import Callable
@@ -31,7 +32,14 @@ from llm_gate.agent.permissions import RULES_CHANGED, Policy
 from llm_gate.agent.settings import Settings, agent_config
 from llm_gate.agent.tools import content_of
 from llm_gate.agent.webtools import is_material
-from llm_gate.agent.workspace import Worktree, file_at, shared_state, snapshot, tree_diff
+from llm_gate.agent.workspace import (
+    WorkspaceError,
+    Worktree,
+    file_at,
+    shared_state,
+    snapshot,
+    tree_diff,
+)
 from llm_gate.dataset.sources import Repo
 from llm_gate.eval import repos
 from llm_gate.gateway import __main__ as command
@@ -370,6 +378,127 @@ def test_reading_a_file_of_a_commit_starts_git_alone(
 ) -> None:
     guarded = starts(monkeypatch)
     assert read(kept, "HEAD", "filtered.txt") and guarded == [] and not filters.exists()
+
+
+# -- a snapshot: "git add" and "git write-tree" under one warden --------------------------------
+
+
+def test_a_snapshot_starts_the_guard_twice(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    guarded = starts(monkeypatch)
+    snapshot(repo)
+    assert len(guarded) == 2 and guarded[0] == "read-tree"
+
+
+def test_a_snapshot_runs_no_filter_and_no_hook(filters: Path, repo: Path) -> None:
+    put(repo, "b.txt", "new\n")
+    snapshot(repo)
+    assert not filters.exists()
+    subprocess.run(["git", "add", "b.txt"], cwd=repo, capture_output=True, check=False)
+    assert filters.exists()  # the canary works
+
+
+def test_a_snapshot_runs_no_filter_of_a_submodule(lib: Path, tmp_path: Path) -> None:
+    module, ran = lib / "vendor/lib", tmp_path / "ran"
+    git(module, "config", "filter.own.clean", f"echo >> {ran}; cat")
+    put(lib, ".git/modules/vendor/lib/info/attributes", "* filter=own\n")
+    put(module, "f.py", "y\n")  # of the same length: git has to read it
+    snapshot(lib)
+    assert not ran.exists()
+    git(lib, "add", "-A")
+    assert ran.exists()  # the canary works
+
+
+@pytest.fixture
+def index(repo: Path, tmp_path: Path) -> dict[str, str]:
+    """The environment of a snapshot after its ``git read-tree``."""
+    env = {"GIT_INDEX_FILE": str(tmp_path / "index")}
+    run_git(repo, ["read-tree", "HEAD"], env=env).check_returncode()
+    return env
+
+
+def fake_git(at: Path, monkeypatch: pytest.MonkeyPatch, command: str, does: str) -> None:
+    """From now on ``git COMMAND`` is the shell line ``does``; the rest is git."""
+    real = shutil.which("git")
+    line = f'#!/bin/sh\nif [ "$1" = {command} ]; then {does}; fi\nexec {real} "$@"\n'
+    put(at, "bin/git", line).chmod(0o755)
+    monkeypatch.setenv("PATH", str(at / "bin"), prepend=os.pathsep)
+
+
+@pytest.mark.parametrize(
+    "command", ["add -A --pathspec-from-file=- --pathspec-file-nul", "write-tree"]
+)
+def test_a_failure_in_a_snapshot_names_the_command(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    fake_git(tmp_path, monkeypatch, command.split()[0], "echo no room >&2; exit 3")
+    with pytest.raises(WorkspaceError) as e:
+        snapshot(repo)
+    assert str(e.value) == f"git {command}: no room"
+
+
+def test_no_tree_is_written_after_a_failed_add(repo: Path, index: dict[str, str]) -> None:
+    put(repo, "src/a.py", "changed\n")
+    before = git(repo, "count-objects")
+    r = gitrun.add_and_write_tree(repo, b"src\0missing\0", env=index)
+    assert r.returncode == 128 and r.args[1] == "add" and r.stdout == b""
+    assert b"missing" in r.stderr
+    assert git(repo, "count-objects") == before
+
+
+def test_a_snapshot_without_git_is_an_os_error(
+    repo: Path, index: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PATH", str(tmp_path / "nothing"))
+    with pytest.raises(FileNotFoundError, match="git"):
+        gitrun.add_and_write_tree(repo, b".\0", env=index)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="a child in a session of its own")
+@pytest.mark.parametrize("command", ["add", "write-tree"])
+def test_a_snapshot_that_hangs_is_ended_with_its_child(
+    repo: Path,
+    index: dict[str, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+) -> None:
+    pid = tmp_path / "pid"
+    child = f"setsid sh -c 'echo $$ > {pid}; exec sleep 600'"
+    fake_git(tmp_path, monkeypatch, command, f"{child} & wait")
+    with pytest.raises(subprocess.TimeoutExpired):
+        gitrun.add_and_write_tree(repo, b".\0", env=index, timeout=2)
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid.read_text()), 0)
+
+
+#: What a snapshot is asked for, and the paths that this means for ``git add``.
+SHAPES: dict[str, tuple[dict[str, Any], list[str]]] = {
+    "all": ({}, []),
+    "without some": ({"exclude": ["new.txt", ".env"]}, [":(exclude,literal)new.txt"]),
+    "a strange name": ({"exclude": ["$(x) '*\n"]}, [":(exclude,literal)$(x) '*\n"]),
+    "another base": ({"base": "topic"}, []),
+    "once hidden": ({"base": "topic", "hidden": ["was/"]}, [":(exclude,literal)was/"]),
+}
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_a_snapshot_is_the_tree_that_git_alone_writes(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: str
+) -> None:
+    git(repo, "switch", "-q", "topic")
+    put(repo, "kept.log", "tracked in topic alone\n")
+    git(repo, "add", "-f", "kept.log")
+    git(repo, "commit", "-qm", "a log")
+    git(repo, "switch", "-q", "main")
+    (repo / "src/b.py").unlink()
+    for name in ("kept.log", "x.log", "new.txt", "src/a.py", "was/x", "$(x) '*\n", "c/x.pyc"):
+        put(repo, name, "new\n")
+    asked, paths = SHAPES[shape]
+    got = snapshot(repo, **asked)
+    monkeypatch.setenv("GIT_INDEX_FILE", str(tmp_path / "index"))
+    git(repo, "read-tree", asked.get("base", "HEAD"))
+    git(repo, "add", "-A", "--", ".", ":(exclude,glob)**/*.pyc", *paths)
+    assert got == git(repo, "write-tree").strip()
 
 
 # -- the list of the changed files ------------------------------------------------------------
