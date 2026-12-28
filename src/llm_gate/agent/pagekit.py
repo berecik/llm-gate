@@ -12,6 +12,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from importlib import resources
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -238,6 +239,12 @@ def _no_filter(name: str, asked: Mapping[str, Any], fields: Mapping[str, Any]) -
     if "enum" in have and set(map(str, asked.get("enum", ()))) - set(map(str, have["enum"])):
         return "it has values that the field of this name never has"
     return ""
+
+
+def standin_text() -> str:
+    """``standin.mjs``: the service of a page in the memory of one test, made from
+    ``routes.json``. A file of its own, so that JavaScript tools can read it."""
+    return resources.files("llm_gate.agent").joinpath("kit/standin.mjs").read_text("utf-8")
 
 
 def routes_of(data: Any) -> dict[str, Any]:
