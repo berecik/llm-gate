@@ -510,24 +510,27 @@ class Store:
                     [*fargs, *sorted(allowed or ())],
                 )
             }
-        # Lexical (BM25).
+        # Lexical (BM25). Every condition is in the SQL, before the LIMIT: rows the
+        # caller may not have must not use up the pool.
         fq = fts_query(query)
         if fq and w_fts > 0:
+            asql, aargs = "", []
+            if allowed:
+                asql += f" AND c.source IN ({','.join('?' * len(allowed))})"
+                aargs += sorted(allowed)
+            out_src = sorted({*hidden_sources, *(() if include_private else private_sources)})
+            if out_src:
+                asql += f" AND c.source NOT IN ({','.join('?' * len(out_src))})"
+                aargs += out_src
+            if not include_private:
+                asql += " AND c.private=0"
             sql = (
-                "SELECT c.id, c.source, c.private FROM chunks_fts f JOIN chunks c "
-                f"ON c.id = f.rowid WHERE chunks_fts MATCH ?{fsql} ORDER BY rank LIMIT ?"
+                "SELECT c.id FROM chunks_fts f JOIN chunks c ON c.id = f.rowid "
+                f"WHERE chunks_fts MATCH ?{fsql}{asql} ORDER BY rank LIMIT ?"
             )
-            rank = 0
-            for cid, src, priv in self.db.execute(sql, (fq, *fargs, pool_n * 3)):
-                if (allowed and src not in allowed) or src in hidden_sources:
-                    continue
-                if not include_private and (priv or src in private_sources):
-                    continue
-                fused[int(cid)] = fused.get(int(cid), 0.0) + w_fts / (k_rrf + rank + 1)
+            for rank, (cid,) in enumerate(self.db.execute(sql, (fq, *fargs, *aargs, pool_n))):
+                fused[int(cid)] = w_fts / (k_rrf + rank + 1)
                 lex[int(cid)] = rank
-                rank += 1
-                if rank >= pool_n:
-                    break
         # Semantic (cosine over the memory-mapped matrices).
         cos: dict[int, float] = {}
         if qvec is not None and w_vec > 0:

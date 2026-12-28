@@ -391,6 +391,78 @@ def test_hybrid_search_fuses_and_filters_private(tmp_path):
     assert "dev" not in st.stats()
 
 
+def _add(st: Store, source: str, private: bool, texts: list[str]) -> list[int]:
+    from llm_gate.knowledge.chunker import Chunk
+
+    path = f"/{source}/{private}.md"
+    return st.replace_file(
+        source, path, 1.0, 1, [Chunk(source, path, 1, 1, "", t, private) for t in texts]
+    )
+
+
+@pytest.mark.parametrize(
+    ("flag", "args"),
+    [
+        (True, {"include_private": False}),
+        (False, {"include_private": False, "private_sources": {"crowd"}}),
+        (False, {"hidden_sources": {"crowd"}}),
+        (False, {"sources": ["few"]}),
+    ],
+)
+def test_rows_the_caller_may_not_have_take_no_place_among_the_keyword_candidates(
+    tmp_path, flag, args
+):
+    st = Store(tmp_path, dim=8)
+    _add(st, "crowd", flag, ["furtka"] * 200)  # shorter, so each ranks above the five
+    few = _add(st, "few", False, ["furtka " + "inne słowa " * 20] * 5)
+    assert {h.id for h in st.search("furtka", top_k=50, **args)} == set(few)
+
+
+@pytest.mark.parametrize("include_private", [True, False])
+@pytest.mark.parametrize("sources", [None, ["open", "notes"], ["late"]])
+@pytest.mark.parametrize("hidden", [set(), {"open"}, {"late", "notes"}])
+def test_what_a_search_may_return_and_its_keyword_ranking(
+    tmp_path, include_private, sources, hidden
+):
+    st = Store(tmp_path, dim=8)
+    rows: dict[int, tuple[str, bool]] = {}
+    # "late" is private by today's configuration only: its stored flags still say shareable.
+    for n, (src, flag) in enumerate(
+        [("open", False), ("open", True), ("notes", True), ("late", False)]
+    ):
+        texts = ["furtka" + " słowo" * (4 * k + n) for k in range(3)]  # all lengths differ
+        ids = _add(st, src, flag, texts)
+        st.set_vectors(ids, np.stack([_vec(0, n + 1)] * 3))
+        rows |= {i: (src, flag or src == "late") for i in ids}
+    for src in ("open", "notes", "late"):
+        st.export_vectors(src)
+    may = {
+        i
+        for i, (src, private) in rows.items()
+        if (include_private or not private) and (not sources or src in sources)
+        if src not in hidden
+    }
+    ranking = [
+        i
+        for (i,) in st.db.execute(
+            "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH 'furtka' ORDER BY rank"
+        )
+        if i in may
+    ]
+    for qvec in (None, _vec(0)):  # keywords alone, then fused with the vectors
+        hits = st.search(
+            "furtka",
+            qvec,
+            top_k=50,
+            sources=sources,
+            include_private=include_private,
+            private_sources={"late"},
+            hidden_sources=hidden,
+        )
+        assert {h.id for h in hits} == may
+        assert {h.id: h.lex_rank for h in hits} == {i: r for r, i in enumerate(ranking)}
+
+
 def test_partly_embedded_source_counts_and_exports_only_its_vectors(tmp_path):
     from llm_gate.knowledge.chunker import Chunk
 
