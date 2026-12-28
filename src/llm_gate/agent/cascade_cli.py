@@ -41,6 +41,9 @@ def applied_words(result: dict[str, Any]) -> str:
     if not result["applied_without_review"]:
         return "applied to the working tree"
     wanted = "; ".join(result["review"]["wanted"])
+    if result["review"].get("by") == "local":
+        said = {"accept": "accepts it", "object": "objects to it"}[result["review"]["verdict"]]
+        wanted += f"; a local model {said}"
     return "applied without review to the working tree" + (f" (wanted: {wanted})" if wanted else "")
 
 

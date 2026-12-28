@@ -317,6 +317,7 @@ models are local); nothing the supervisor sees comes from the knowledge base.
 | `worker.commands`, `worker.database_sockets` | `auto`, false | commands that no rule allows: refused or in a sandbox, and whether tests and checks run in it, `--commands` ([CODING-AGENT.md](CODING-AGENT.md) §3) |
 | `checks.baseline`, `checks.output_chars` | true, 6000 | |
 | `plan.enabled`, `plan.task_chars` | true, 2000 | |
+| `review.local` | true | in a ladder, a local model reviews where Claude may not be asked ([LADDER.md](LADDER.md) §3); not in a plain cascade, `llm-gate new` or `add` |
 | `review.enabled`, `review.lines`, `review.files`, `review.sample_rate`, `review.risk` | true, 300, 10, 0.0, built in | §2 |
 | `supervisor.level2` | `{model: opus, edit: true, max_turns: 40, timeout_s: 1200}` | |
 | `supervisor.level3` | `{model: fable, max_turns: 30, timeout_s: 900}` | |

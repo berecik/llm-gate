@@ -12,7 +12,8 @@ docs/LADDER.md.
   changes of a wave are applied after all of it has ended, in task order.
 * **Integrate.** The full checks run on the integration worktree, then level 3
   reviews the whole change when a review trigger fires. What it asks for
-  becomes one more task, at most ``ladder.max_replans`` times.
+  becomes one more task, at most ``ladder.max_replans`` times. Where Claude may not be asked,
+  a local model reviews (:mod:`.localreview`), and the result stays ``unreviewed``.
 
 A caller may bring its own tasks (:func:`read_tasks`; then nobody splits), ask
 for the result as a branch (:func:`check_branch`) and set a deadline. A project
@@ -89,12 +90,14 @@ from llm_gate.agent.headless import (
     client_options,
     load_settings,
 )
+from llm_gate.agent.localreview import read_review, review_text
 from llm_gate.agent.permissions import path_matches, refused_by_rule
 from llm_gate.agent.procgroup import all_stopped, run_group
 from llm_gate.agent.proof import Proof, is_test_file, prove
 from llm_gate.agent.settings import NoGateError, Settings
 from llm_gate.agent.setup_run import Links, links_wanted, unlinked_hint, worktree_links
 from llm_gate.agent.supervisor import (
+    PROMPT_CHARS,
     Request,
     Supervisor,
     Verdict,
@@ -999,6 +1002,8 @@ class _Run:
         self.refused: list[dict[str, Any]] = []  # by the local planner
         self.wanted: list[str] = []
         self.reviewed = False
+        self.local: dict[str, Any] = {}  # what a local review adds to the result's `review`
+        self.mend: Task | None = None  # the task for what a local reviewer objected to
         self.replans = 0
         self.not_started: list[str] = []  # tasks the time limit kept from starting
         self.dropped: list[str] = []  # tasks it stopped
@@ -1402,6 +1407,8 @@ class _Run:
                 f"{these} you may only add: new files and new lines. Do not delete one, and "
                 f"do not remove or alter a line that is there: {', '.join(grow)}."
             )
+            if task is self.mend:
+                keep += " What the change under review added itself you may alter and delete."
             note = f"{keep}\n\n{note}" if note else keep
         if protected := self.protected:
             # An early refusal; the change itself is looked at in integrate().
@@ -1534,7 +1541,7 @@ class _Run:
                 o.status = "failed"
                 o.error = "the change touches .llm-gate/ (the project's checks and permissions)"
                 return o
-            touched = self.broken_rules(o.files, o.diff, task)
+            touched = self.broken_rules(o.files, o.diff, task) or self.emptied(o)
             if touched and (tests := self.refused_for_tests(o)):
                 o.status, o.error, o.blocked_by = "failed", blocking.in_words(tests), tests
                 return o
@@ -1575,13 +1582,31 @@ class _Run:
             return task.reproduce
         return self.cfg.reproduce and not task.checks
 
+    def still_to_prove(self, task: Task) -> bool:
+        """Must the whole change, with what ``task`` made of it for a local reviewer, still show
+        the fault? Only when it is the work of one proved task: on the code before all of them
+        the new tests of several may not even start."""
+        made = [o for o in self.outcomes if o.status == "ok"]
+        proof = made[0].proof if len(made) == 1 else None
+        return task is self.mend and proof is not None and proof.status == "proved"
+
+    def emptied(self, o: _Outcome) -> str:
+        """A local reviewer may be wrong: its objections do not undo all of the work."""
+        if o.task is not self.mend or not o.diff.strip():
+            return ""
+        trees = self.trees(o.diff)
+        return "it takes the whole change back" if trees and trees[1] == self.wt.base_tree else ""
+
     def unproved(self, o: _Outcome) -> str:
         """Why the change of a task that mends a fault is not taken: no new test of it fails
         on the code as it is without it. ``""`` = it is taken, also when that cannot be told."""
-        if not self.wants_proof(o.task) or not o.diff.strip():
+        whole = self.still_to_prove(o.task)
+        if not (whole or self.wants_proof(o.task)) or not o.diff.strip():
             return ""
         if (trees := self.trees(o.diff)) is None:
             return ""  # it does not apply: take() says so
+        if whole:
+            trees = (self.wt.base_tree, trees[1])
         checks = self.asked(o.task)
         limit = min(self.meter.left(), sum(c.timeout_s for c in checks))
         if checks and limit <= 0:
@@ -1617,7 +1642,7 @@ class _Run:
             return
         o.unproved = True
         only_tests = all(is_test_file(_plain(f["path"])) for f in o.files)
-        if only_tests and o.proof.status in ("not_red", "no_new_tests"):
+        if o.task is not self.mend and only_tests and o.proof.status in ("not_red", "no_new_tests"):
             o.status, o.diff, o.files = "no_change", "", []
             o.error = "nothing was reproduced: only tests were written, and they show no fault"
 
@@ -1642,7 +1667,8 @@ class _Run:
         grown = matching(self.rules.append_only)
         if task.may_change_tests:
             grown = [n for n in grown if not is_test_file(n)]
-        if bad := self.not_only_added(set(grown), diff) if grown else []:
+        since = self.wt.base_tree if task is self.mend else ""  # what the ladder added may go
+        if bad := self.not_only_added(set(grown), diff, since) if grown else []:
             quoted = "".join(
                 f'; {PROTECTED_FILE} says append_only: "{g}"'
                 for g in self.rules.append_only
@@ -1668,14 +1694,14 @@ class _Run:
                 return None
             return before, git(root, "write-tree", env=env).stdout.strip()
 
-    def not_only_added(self, names: set[str], diff: str) -> list[str]:
+    def not_only_added(self, names: set[str], diff: str, since: str = "") -> list[str]:
         """Which of ``names`` lose something through ``diff``: compared as
-        trees, before and after. A diff that does not apply is :meth:`take`'s
+        trees, before (or ``since``) and after. A diff that does not apply is :meth:`take`'s
         business."""
         root = self.wt.path
         if (trees := self.trees(diff)) is None:
             return []
-        before, after = trees
+        before, after = since or trees[0], trees[1]
 
         def blob(sha: str) -> bytes:
             r = run_git(root, ["cat-file", "blob", sha])
@@ -1819,8 +1845,9 @@ class _Run:
             self.notices.append(f"the branch {name!r} was not written: {out['error']}")
         return out
 
-    def replan(self, title: str, instruction: str) -> bool:
-        """One more task from the integration state, when the bounds allow it."""
+    def replan(self, title: str, instruction: str, *, mend: bool = False) -> bool:
+        """One more task from the integration state, when the bounds allow it. ``mend``: it is
+        for the objections of a local reviewer."""
         if self.replans >= self.cfg.max_replans or self.meter.remaining() <= 0:
             return False
         self.replans += 1
@@ -1831,6 +1858,8 @@ class _Run:
             start_level="1b" if self.ccfg.changes_to == "deep" else "1",
             reproduce=False,  # it mends the change, no fault of the project
         )
+        if mend:
+            self.mend = t
         self.tasks = [*self.tasks, t]
         self.run_tasks([t])
         return True
@@ -1893,8 +1922,10 @@ class _Run:
                 cut = {"kind": "supervisor", "why": "cascade.review.enabled is false"}
                 return "unreviewed", "checks pass; review wanted", "", cut
             if not self.may_ask():
-                reason = "checks pass; review wanted but not allowed"
-                return "unreviewed", reason, "", self.cloud_cut()
+                if reason := self.local_end(diff, files):
+                    return "unreviewed", reason, "", self.cloud_cut()
+                again = [f"an earlier review asked for: {self.objected}"]
+                continue
             if cut := self.time_cut():
                 return "unreviewed", "checks pass; review wanted, but the time is over", "", cut
             v, is_cut = self.review(diff, files)
@@ -1944,6 +1975,141 @@ class _Run:
             names = ", ".join(f["path"] for f in files)[:4000]
             req.trail.insert(0, f"the diff below is CUT; read the changed files: {names}")
         return self.ask(req), is_cut
+
+    # -- the review by a local model -----------------------------------------------------
+    @property
+    def objected(self) -> str:
+        return "; ".join(self.local.get("objections", []))[:500]
+
+    def local_end(self, diff: str, files: list[dict[str, str]]) -> str:
+        """A review is wanted and Claude may not be asked: why the ladder ends here, or ``""``:
+        the objections of a local reviewer were met, so the change is looked at once more. It
+        may be wrong, so what it says fails nothing: the reader decides."""
+        not_allowed = "checks pass; review wanted but not allowed"
+        if not self.ccfg.review_local:
+            return not_allowed
+        self.local = self.review_locally(diff, files)
+        if not self.local["done"]:
+            return not_allowed
+        if self.local["verdict"] == "accept":
+            return "checks pass; reviewed by a local model"
+        self.trail.append(f"the local review asked for: {self.objected}")
+        if self.mend is None:
+            who = "A reviewer, who saw only the task and the change,"
+            asked = changes_prompt(self.local["objections"], who)
+            asked += " Where the reviewer is wrong, change nothing and say why."
+            if self.ladder.tasks is not None:  # else the job is in the prompt anyhow
+                asked += f"\n\nWhat the change is for:\n{self.review_job()}"
+            if self.replan("The local reviewer's objections", asked, mend=True):
+                o = self.outcomes[-1]
+                if o.status in DONE:
+                    return ""
+                self.notices.append(
+                    "what the local reviewer asked for was not done, and the change is as it was "
+                    f"before: {o.error}"
+                )
+        self.notices += [f"the local reviewer objects: {x}" for x in self.local["objections"]]
+        return "checks pass; a local model objects to the change"
+
+    def local_question(self, diff: str, files: list[dict[str, str]]) -> str:
+        names = [(_plain(f["path"]), f["change"]) for f in files]
+        proofs = [o for o in self.outcomes if o.proof and o.status == "ok"]
+        proofs = [o for o in proofs if o.task is self.mend] or proofs  # that is of it all
+        proof = [
+            f"{o.task.title}: {o.proof.status}"
+            + (f", these fail there: {', '.join(o.proof.tests)}" if o.proof.tests else "")
+            for o in proofs
+            if o.proof
+        ]
+        mended = any(o.task is self.mend and o.status == "ok" for o in self.outcomes)
+        if proof and mended and proofs[-1].task is not self.mend:
+            proof.append("this was looked at before the last correction of the change")
+        prompt = review_text(
+            self.review_job(),
+            diff,
+            tests=[f"{n} ({change})" for n, change in names if is_test_file(n)],
+            proof=proof,
+            said=[
+                f"[{o.task.title}]\n{o.results[-1]['final']}" for o in self.outcomes if o.results
+            ],
+        )
+        return redact(prompt)
+
+    def review_locally(self, diff: str, files: list[dict[str, str]]) -> dict[str, Any]:
+        """One question to the highest local model that answers, in a conversation of its own,
+        without tools and in an empty folder; asked once more after an answer that cannot be
+        read."""
+        prompt = first = self.local_question(diff, files)
+        if len(first) > PROMPT_CHARS:
+            return {
+                "done": False,
+                "why": "the change is too long for one question to a local model",
+            }
+        worker = replace(
+            self.worker,
+            allow=(),
+            deny=("read:**", "write:**", "bash:*", "web:*"),
+            knowledge_private=False,
+            memory=False,
+            links={},
+            project=self.project,
+            privacy=self.privacy[0],
+            rules=None,
+        )
+        fast, deep = self.ccfg.fast_model, self.ccfg.deep_model
+        why = "no local model answers"
+        for level, model in (("1b", deep if deep != fast else ""), ("1", fast)):
+            if not model or (self.served is not None and model not in self.served):
+                continue
+            session, prompt = None, first
+            for _ in range(2):
+                if self.meter.remaining() <= 0:
+                    return {"done": False, "why": self.meter.reason}
+                limit = max(1.0, min(self.ccfg.worker_max_time_s, self.meter.left()))
+                try:
+                    with (
+                        gpu_round(self.ladder.slot, self.meter.deadline),
+                        tempfile.TemporaryDirectory(prefix="llm-gate-review-") as empty,
+                    ):
+                        wr = worker.run(
+                            Path(empty), prompt, model, resume=session, max_steps=2, max_time=limit
+                        )
+                except SlotBusy as exc:
+                    return {"done": False, "why": str(exc)[:400]}
+                self.tuned = self.tuned or wr.private_weights
+                found, verdict = None, "unavailable" if wr.unavailable else wr.stop_reason
+                detail = wr.error
+                if wr.stop_reason in ("done", "empty_reply", "max_steps"):  # it answered
+                    try:
+                        known = [self.s.token, *known_values()]
+                        found = read_review(redact(without_values(wr.final, known)))
+                        verdict, detail = found.verdict, "; ".join(found.objections)
+                    except ValueError as exc:
+                        verdict, detail = "unreadable", str(exc)
+                self.trace.hop(
+                    level=level,
+                    role="review",
+                    model=wr.model,
+                    tokens_in=wr.tokens_in,
+                    tokens_out=wr.tokens_out,
+                    verdict=verdict,
+                    seconds=wr.seconds,
+                    detail=detail[:400],
+                    **({"gate_wait_s": wr.gate_wait_s} if wr.gate_wait_s else {}),
+                )
+                if found is not None:
+                    return {"done": True, "by": "local", "level": level, **asdict(found)}
+                if wr.unavailable:
+                    why = (wr.error or why)[:400]
+                    break
+                if verdict != "unreadable":  # its time or context is used up, or the gate is gone
+                    return {"done": False, "why": f"the local reviewer: {detail or verdict}"[:400]}
+                why = f"the local reviewer's answer cannot be read: {detail}"
+                prompt = f"That is not usable: {detail}. Answer with the JSON object only."
+                session = wr.session or None
+            else:
+                return {"done": False, "why": why}  # it answered, twice not usably
+        return {"done": False, "why": why}
 
     def no_change_reason(self, diff: str) -> str:
         said = [str(o.results[-1].get("no_change_reason")) for o in self.outcomes if o.results]
@@ -2066,7 +2232,7 @@ class _Run:
             "baseline": baseline_report(self.before),
             "checks_before": [r.as_dict() for r in self.before],
             "checks_source": self.checks_source,
-            "review": {"wanted": self.wanted, "done": self.reviewed},
+            "review": {"wanted": self.wanted, "done": self.reviewed, **self.local},
             "branch": branch,
             "project_moved": project_moved,
             "replans": self.replans,

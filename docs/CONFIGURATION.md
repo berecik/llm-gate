@@ -264,7 +264,8 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   trusted, else `rules`; at the last two the tests and checks run in the sandbox too; `open` gives a command all files and the network at once,
   [CODING-AGENT.md](CODING-AGENT.md) §3) and whether such commands reach the sockets of local
   databases (`worker.database_sockets`, false),
-  review triggers, the supervisors (`claude -p` on the subscription; the API
+  review triggers, the review of a ladder by a local model where Claude may not be asked
+  (`review.local`, true), the supervisors (`claude -p` on the subscription; the API
   backup off by default, with its ledger purpose `cascade` and daily cap),
   budget lines of a caller's own (`purpose`, `purposes`, `api.max_usd_per_run`),
   the GPU slot of command-line runs (`slot`, `slot_wait_s`, [SLOTS.md](SLOTS.md)),

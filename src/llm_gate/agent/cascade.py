@@ -253,6 +253,7 @@ class CascadeConfig:
     plan_enabled: bool = True
     plan_task_chars: int = 2000
     review_enabled: bool = True
+    review_local: bool = True  # a ladder's, by a local model where Claude may not be asked
     review_lines: int = 300
     review_files: int = 10
     review_sample_rate: float = 0.0
@@ -330,6 +331,7 @@ class CascadeConfig:
                 plan.get("task_chars", d.plan_task_chars), "cascade.plan.task_chars"
             ),
             review_enabled=bool(review.get("enabled", d.review_enabled)),
+            review_local=bool(review.get("local", d.review_local)),
             review_lines=count(review.get("lines", d.review_lines), "cascade.review.lines"),
             review_files=count(review.get("files", d.review_files), "cascade.review.files"),
             review_sample_rate=amount(

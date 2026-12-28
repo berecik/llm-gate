@@ -1530,7 +1530,7 @@ class Generator:
                     max_time_s=max(1.0, min(c.max_time_s, self.remaining(), limit_s)),
                     reproduce=False,  # it builds, and has a judge of its own
                 ),
-                self.cascade_cfg,
+                replace(self.cascade_cfg, review_local=False),  # for the same reason
                 worker=self.ruled(),
                 settings=self.settings,
                 local_only=self.local_only,

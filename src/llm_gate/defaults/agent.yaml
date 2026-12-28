@@ -393,6 +393,8 @@ cascade:
     task_chars: 2000          # "large" = a task text at least this long (or --plan)
   review:                     # level 3 reviews a change whose checks pass when:
     enabled: true
+    local: true               # in a ladder, where Claude may not be asked (privacy class,
+                              # --local-only): a local model reviews. The result stays `unreviewed`
     lines: 300                # this many lines change, or
     files: 10                 # this many files, or
     sample_rate: 0.0          # by chance (0.05 = one change in twenty), or

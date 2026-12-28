@@ -39,7 +39,7 @@ is untouched unless you pass `--apply`.
 | Work | levels 1 and 1b: the local models, one cascade per task | the task, then fix rounds |
 | Debug | level 2 (`cascade.supervisor.level2`), inside a task's cascade | fixes what the local levels could not |
 | Judge | level 0: the project's checks | after every round, and on the whole change |
-| Review | level 3 | the whole change, when a review trigger fires |
+| Review | level 3; where Claude may not be asked, a local model (§3) | the whole change, when a review trigger fires |
 
 ## 2. The split
 
@@ -119,6 +119,7 @@ current state that collects the finished tasks.
 7. The whole change is reviewed at level 3 when a trigger fires. The changes
    the reviewer asks for become **one** more task, and the result is checked
    and reviewed again. Steps 6 and 7 share the bound `ladder.max_replans`.
+   Where Claude may not be asked, a local model reviews (*The local review*, below).
 
 **Repairs: reproduce first.** Green checks do not say that a change mended the fault: its new
 test may pass with the fault too. With `reproduce: true` in a task (§8), or for all tasks with
@@ -182,6 +183,35 @@ the whole change, and: a task the planner calls high-risk; a task that changed
 nothing; a change to the checks' configuration (`pyproject.toml`, `Makefile`,
 `package.json`, `conftest.py` and similar); tests removed or renamed.
 
+**The local review.** When a review is wanted and Claude may not be asked (the privacy class,
+`--local-only`, private weights, a command that could read outside the project), a local model
+looks at the change instead: the highest local level that answers, 1b before 1. It is a new
+conversation without tools. It gets the task, the diff, the names of the new and changed test files, the
+`proof` when there is one, and what the workers said at the end; not their conversation. It is asked whether the diff does
+each sentence of the task, whether it does anything else, whether a new test tests what its name
+says, and whether the workers' last words are true.
+
+* It **accepts**: the result stays `unreviewed` (exit code 3), for a local model's yes is weak.
+  `stop_reason` is `checks pass; reviewed by a local model`.
+* It **objects**: the objections become one more task, once in a ladder and within
+  `ladder.max_replans`. Then the checks run, and a new conversation reviews the change once more. When one task
+  made the change and was proved (`reproduce`), the corrected change has to be proved too, on the code
+  as it was before the ladder. What the change added itself may go again, also in files that are
+  `append_only` (§10).
+* It **still objects**, or the correction was not taken (red checks, no proof, all of the work taken back,
+  no `max_replans` left): the change is **not** `failed`, because the reviewer can be wrong. It is `unreviewed` with
+  `stop_reason` `checks pass; a local model objects to the change`, and the objections are in
+  `review` and in `notices`. **You decide**: `--apply` and `--branch` take such a change as any
+  other `unreviewed` one. A correction that was not taken leaves the change as it was before; its task
+  `replan-1` is then `failed` in `tasks`, and the ladder is not.
+* **No answer**: none that can be read after two tries, no local model, no time left, or a
+  change too long for one question. The result is `checks pass; review wanted but not allowed`, and
+  `review.why` says what was missing.
+
+Claude never sees any of this, and where Claude may be asked no local model is.
+`cascade.review.local: false` switches it off. A plain `--cascade` has no local review,
+nor has the work of `llm-gate new` and `add`, which has acceptance tests of its own.
+
 A change that touches `.llm-gate/` (the project's checks and permissions) is
 refused and its task fails. The rules are read once, for all tasks and rounds. [`llm-gate new`](NEW-PROJECT.md) protects more files
 (contracts, acceptance tests, lock files, the root `Makefile`): a task that
@@ -207,7 +237,7 @@ supervisor is asked.
 
 The privacy class is decided **once, on the real project**, and handed to every
 task. A project that stays local makes no supervisor call at any level: no
-split, no fix, no review. A local planner is given no private passages from
+split, no fix, no review by Claude (§3 has the local one). A local planner is given no private passages from
 the knowledge base, because the text of a task may later reach a supervisor.
 When a command of one task could read outside the project (`--commands`,
 [CODING-AGENT.md](CODING-AGENT.md) §3), the whole ladder stays local from there on.
@@ -217,7 +247,7 @@ When a command of one task could read outside the project (`--commands`,
 | `ok` | 0 | every task done, the checks pass, a wanted review approved |
 | `failed` | 1 | a task failed, was dropped or was skipped, the checks fail on the whole change, or the reviewer asked for changes that were not made |
 | `error` | 2 | bad options or configuration, `stop_reason: "usage"` (§6) |
-| `unreviewed` | 3 | the checks pass, a review was wanted but could not be had |
+| `unreviewed` | 3 | the checks pass, a review was wanted but could not be had, or only a local model made it (§3), whatever it said |
 | `no_change` | 4 | nothing was changed |
 | `busy` | 5 | the GPU slot (`--slot`) was not free in time: nothing was run and Claude was not called |
 | `interrupted` | 130 | stopped by Ctrl-C, SIGTERM or SIGHUP (§7) |
@@ -280,6 +310,9 @@ shows the ladder, then its cascades (`--json`: the ladder's records only).
 * `chain_end`, `privacy`, `checks`, `checks_before`, `checks_source`,
   `review`, `replans`, `rounds`, `supervisor_calls`, `notices`, `trail`,
   `applied`, `applied_without_review`;
+* `review`: `wanted` (the triggers) and `done`. After a local review (§3) also `by: "local"`, `level`,
+  `verdict` (`accept` or `object`) and `objections` (a list of lines): `done: true` alone does not say that Claude
+  approved, `status: ok` does. When a local review could not be had: `done: false` and `why`;
 * `baseline`: the checks before any work, `[{name, status, output_tail}]` (at most
   2000 characters each), also when they passed;
 * `branch` (§8): `null` without `--branch`; `project_moved` ([CASCADE.md](CASCADE.md) §7);

@@ -320,6 +320,8 @@ def _show(job: Job) -> str:
         lines.append("  checks: " + ", ".join(f"{c['name']} {c['status']}" for c in checks))
     if (review := r.get("review")) and review["wanted"]:
         done = "made" if review["done"] else "NOT made"
+        if review.get("by") == "local":
+            done = f"made by a local model only ({review['verdict']})"
         lines.append(f"  review {done}, wanted because of: {'; '.join(review['wanted'])[:300]}")
     for x in (r.get("refused") or [])[:NAMES]:
         lines.append(f"  refused {x['tool']}: {x['target']} ({str(x['reason'])[:200]})")
