@@ -438,8 +438,13 @@ the features built before it in this run still are. Only features whose test is 
 Each task is a *piece*: it has a ladder of its own, and when that ends well its work is committed at once (*a part of the build: f1*), before the
 next piece starts. A piece that ends red at the fast local model is built once more, from the state before it, at the deep one (when there is
 one); from there it climbs to Claude as every task does, within the same limits, and never with `--local-only`. When it stays red, the pieces
-that need it are skipped and all others are built. The stage then fails: `error` names each failed piece, the levels tried, its test and the
-files with its work, then the skipped ones. `--resume` goes on with the first piece whose test is red. Ctrl-C and the end of the time keep
+that need it are skipped and all others are built.
+When a piece was committed after another one went red, there is a second pass, and never a third: the red pieces and those skipped because of
+them are tried once more, in their order, with everything that is built by then. That helps a feature whose test needs more than its `needs` says.
+The time and all other limits hold for both passes together. The stage fails when a piece is still left: `error` names each failed piece, the
+levels tried in both passes, its test and the files with its work, then the skipped ones.
+When the project's checks do not pass before any work and this run has committed no piece yet, that is no fault of a piece: the build stops
+there, without a higher level or another piece, and `error` shows the output of those checks once. `--resume` goes on with the first piece whose test is red. Ctrl-C and the end of the time keep
 all pieces that are committed.
 A review is asked for each piece when its change calls for one, within `new.max_supervisor_calls`, and the commit says what came of it
 (`llm-gate-review: done`, `not wanted` or `missing`). The stage ends `unreviewed` when one is `missing`, or when a feature is built and no such

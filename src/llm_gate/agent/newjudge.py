@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from pathlib import PurePosixPath
 from typing import Any
@@ -23,7 +23,7 @@ import yaml
 
 from llm_gate.agent import plainfile
 from llm_gate.agent.cascade import LocalWorker
-from llm_gate.agent.checks import _MAKE_TARGET, Check
+from llm_gate.agent.checks import _MAKE_TARGET, BASELINE_FAILED, Check
 from llm_gate.agent.fixedtests import (
     REQUESTS,
     TOGETHER,
@@ -256,6 +256,14 @@ def derived_contract(c: Contract, features: Iterable[Feature]) -> str:
 # -- the generator -----------------------------------------------------------------------------
 
 
+@dataclass
+class _Tries:
+    """What the passes over one piece left, for the error."""
+
+    levels: list[str] = field(default_factory=list)  # one row for each pass
+    kept: list[str] = field(default_factory=list)  # the files with its work
+
+
 class NewGenerator(KitJudge):
     """:class:`.Generator` with the judge and the split described above."""
 
@@ -266,6 +274,7 @@ class NewGenerator(KitJudge):
         super().__post_init__()
         self.by_model: Service | None = None  # the service whose judge a model writes just now
         self.repaired: set[str] = set()  # the pieces whose test was held against the specification
+        self.committed: set[str] = set()  # the pieces that this run built
 
     # -- what is there, once the setup has run -------------------------------------------
     @cached_property
@@ -956,40 +965,73 @@ says about them:
     def build_once(self, stage: Stage) -> dict[str, Any]:
         """With a test for each feature the split is known, and no planner is asked. Each task
         is a piece with a ladder and a commit of its own. One that stays red is left out with
-        those that need it, the others are built, and ``--resume`` goes on with the rest."""
+        those that need it, and the others are built. When one was built after it, what is left is
+        tried once more: a test may need more than the specification says. ``--resume`` goes on
+        with the rest."""
         if not self.by_feature():
             return super().build_once(stage)
         tasks = self.tasks_left()
         if not tasks:
             stage.detail = "every feature is built already"
         built: list[Task] = []
-        red: dict[str, dict[str, Any]] = {}  # the failed pieces → their last ladder
-        rows: list[str] = []
+        red: dict[str, tuple[dict[str, Any], str]] = {}  # failed → the last ladder, and why
         skipped: dict[str, str] = {}
-        for t in tasks:
-            if gone := [d for d in t.depends_on if d in red or d in skipped]:
-                skipped[t.id] = f"needs {', '.join(gone)}"
-            elif self.remaining() <= 0:
-                skipped[t.id] = f"new.max_time_s {self.cfg.max_time_s:g} reached"
-            else:
-                res, why = self.build_piece(t, built, stage)
+        tries = {t.id: _Tries() for t in tasks}
+        for again in (False, True):
+            helped = False  # was a piece committed after another one went red?
+            for t in [t for t in tasks if not again or t.id in red or t.id in skipped]:
+                if gone := [d for d in t.depends_on if d in red or d in skipped]:
+                    skipped[t.id] = f"needs {', '.join(gone)}"
+                    continue
+                if self.remaining() <= 0:
+                    if t.id not in red:
+                        skipped[t.id] = f"new.max_time_s {self.cfg.max_time_s:g} reached"
+                    continue
+                if t.id in red:
+                    self.say(f"      build: {t.id} is tried again after the others")
+                skipped.pop(t.id, None)
+                res, why = self.build_piece(t, built, stage, tries[t.id])
+                if why and self.red_baseline(res):
+                    raise StageError("\n".join([*(x for _, x in red.values()), why]))
                 if why:
-                    red[t.id] = res
-                    rows.append(why)
-                else:
-                    self.commit_piece(t, res)
-                    built.append(t)
-                    self.say(f"      build: {t.id} is done and committed")
+                    red[t.id] = res, why
+                    continue
+                red.pop(t.id, None)
+                self.commit_piece(t, res)
+                built.append(t)
+                self.committed.add(t.id)
+                helped = helped or bool(red)
+                self.say(f"      build: {t.id} is done and committed")
+            if not helped:
+                break
         if not red and not skipped:
             return {"status": "ok", "diff": "", "compiled": []}
+        failed = [red[t.id] for t in tasks if t.id in red]
+        rows = [why for _, why in failed]
         rows += [f"the piece {x} was not started: {why}" for x, why in skipped.items()]
         rows += [f"built and committed: {', '.join(t.id for t in built)}"] if built else []
-        error = "\n".join([*rows, f"--resume goes on with {next(iter({**red, **skipped}))}"])
-        if not red:
+        first = next(t.id for t in tasks if t.id in (red or skipped))
+        error = "\n".join([*rows, f"--resume goes on with {first}"])
+        if not failed:
             raise StageError(error)
-        return {**next(iter(red.values())), "error": error}
+        return {**failed[0][0], "error": error}
 
-    def build_piece(self, t: Task, built: list[Task], stage: Stage) -> tuple[dict[str, Any], str]:
+    def red_baseline(self, res: Mapping[str, Any]) -> str:
+        """What to say when the ladder ended at checks that were red before any work, and no
+        piece of this run can have broken them; ``""`` = it is the piece's own matter."""
+        if res["stop_reason"] != BASELINE_FAILED or self.committed:
+            return ""
+        bad = [r for r in res["baseline"] if r["status"] != "pass"]
+        shown = [f"## {r['name']}: {r['status']}\n{r['output_tail'].strip()}" for r in bad]
+        head = (
+            "the project's checks do not pass before any work. This is not a fault of a piece, "
+            "so the build stops here. Mend the checks, then use --resume:"
+        )
+        return "\n".join([head, *shown])
+
+    def build_piece(
+        self, t: Task, built: list[Task], stage: Stage, tries: _Tries
+    ) -> tuple[dict[str, Any], str]:
         """The ladder of one piece, and why it is red; ``""`` = it is done. A red one is built
         again from the state before it, by the next higher level that a task can start at.
         When its builder calls its own test wrong and that may be judged, the try ends there and
@@ -1002,7 +1044,6 @@ says about them:
         checks = [*t.checks, *(c for x in built for c in x.checks)]
         piece = replace(t, depends_on=[], checks=checks)
         levels: list[str] = []
-        kept: list[str] = []
 
         def gives_up(final: str) -> str:
             wrong = self.own_claims(t, wrong_tests(final))
@@ -1012,6 +1053,9 @@ says about them:
             judge = self.cfg.repair_tests != "off" and t.id not in self.repaired
             ends = gives_up if judge and not self.no_judge() else None
             res = self.ladder(job, stage, tasks=[piece], gives_up=ends)
+            if why := self.red_baseline(res):
+                self.say("      build: the project's checks do not pass before any work")
+                return res, why
             # Who built it: a review of the whole change is no try at a higher level.
             level = highest_level(x for o in res["tasks"] for x in o["by_level"])
             levels.append(level or "none")
@@ -1022,7 +1066,7 @@ says about them:
             if res["diff"].strip():  # the look at the whole change failed it, not its task
                 self.keep_diff(res, stage)
             files = [self.kept_file(stage, x, res) for x in ("", *(o["id"] for o in res["tasks"]))]
-            kept += [str(f) for f in files if f.is_file()]
+            tries.kept += [str(f) for f in files if f.is_file()]
             lines = self.clean([x for o in res["tasks"] for x in o["wrong_tests"]])
             wrong = self.own_claims(t, lines)
             if wrong and judge:
@@ -1046,9 +1090,11 @@ says about them:
             piece = replace(piece, start_level=higher)
         still = "still red" if len(levels) > 1 else "red"
         self.say(f"      build: {t.id} is {still} at level {levels[-1]}")
+        tries.levels.append(", ".join(levels))
+        tried = "; again after the others: ".join(tries.levels)
         return res, "\n".join(
             [
-                f"the piece {t.id} is not done (levels tried: {', '.join(levels)}): "
+                f"the piece {t.id} is not done (levels tried: {tried}): "
                 + str(res["error"] or res["stop_reason"]),
                 f"its test: {'; '.join(f'`{c.command}`' for c in t.checks)}",
                 *(
@@ -1057,7 +1103,9 @@ says about them:
                     for x in lines
                     if self.cfg.repair_tests == "off" and self.own_claims(t, [x])
                 ),
-                f"its work, not applied: {', '.join(kept)}" if kept else "it left no change",
+                f"its work, not applied: {', '.join(tries.kept)}"
+                if tries.kept
+                else "it left no change",
             ]
         )
 

@@ -25,7 +25,7 @@ from test_node_kit import package, tool
 from llm_gate.agent import setup_run as sr
 from llm_gate.agent import startcheck
 from llm_gate.agent.cascade import CascadeConfig, LocalWorker
-from llm_gate.agent.checks import CheckResult
+from llm_gate.agent.checks import Check, CheckResult
 from llm_gate.agent.docsclaims import false_claims
 from llm_gate.agent.fixedtests import ports_said
 from llm_gate.agent.generate import (
@@ -39,7 +39,7 @@ from llm_gate.agent.generate import (
     stages_done,
 )
 from llm_gate.agent.judgekit import HEADER, kit_for
-from llm_gate.agent.ladder import LadderConfig, _Run
+from llm_gate.agent.ladder import LadderConfig, Task, _Run
 from llm_gate.agent.newjudge import (
     NewGenerator,
     _texts,
@@ -495,9 +495,8 @@ def test_what_is_done_is_kept_when_another_feature_fails(tmp_path: Path) -> None
     with FakeModel(rules(*JUDGE, *broken, DOCS)) as fake:
         r = generator(fake, tmp_path, spec).run().data
         root = tmp_path / "work/p"
-        assert r["error"].startswith("build: the piece f1 is not done (levels tried: 1)"), r[
-            "error"
-        ]
+        both = "build: the piece f1 is not done (levels tried: 1; again after the others: 1)"
+        assert r["error"].startswith(both), r["error"]
         done = [p.split()[0] for p in pieces(root)]
         assert done == ["f2", "f3", "kit.requests.api"]
         assert "the piece project.mk was not started: needs f1" in r["error"]
@@ -548,29 +547,40 @@ def test_a_red_piece_is_built_again_at_the_next_level(tmp_path: Path) -> None:
 def test_what_needs_a_red_piece_is_skipped_and_the_rest_is_built(
     tmp_path: Path, local: bool
 ) -> None:
+    f4 = {"id": "f4", "text": "x", "acceptance": ["DELETE /notes answers 204"]}  # needs none
+
+    def built(fid: str, *known: str) -> tuple[str, Reply]:
+        code = server(*known).replace("    def do_GET", DELETE)
+        return feature(fid), files(**{"api/api/__main__.py": code})
+
+    judge = (*JUDGE[2:], (one(F4), files(**{F4: http_test("f4", "DELETE", 204)})))
     red = (feature("f2"), files(**{"api/api/__main__.py": server("PUT")}))
     paid = {"2": [FakeSup([])], "3": [FakeSup([])]}
-    spec = api_only(privacy="shareable")
+    spec = api_only(privacy="shareable", features=[*SPEC["features"][1:], f4])
     kw: dict[str, Any] = {"confirmed": True, "supervisors": paid, "local_only": local}
-    with FakeModel(rules(*JUDGE[2:], red, *BUILD, DOCS)) as fake:
+    with FakeModel(rules(*judge, red, built("f4"), DOCS)) as fake:
         r = two_levels(generator(fake, tmp_path, spec, **kw)).run().data
         root = tmp_path / "work/p"
         kept = sorted((root / ".git/llm-gate").glob("build_f2-*.diff"))
-        assert len(kept) == 2 and all(str(k) in r["error"] for k in kept), r["error"]
+        # Two tries in each of the two passes, and one row for them all.
+        assert len(kept) == 4 and all(str(k) in r["error"] for k in kept), r["error"]
+        assert r["error"].count("the piece f2 is not done") == 1 and not tries(r, "f3")
+        up = "1, 1b" if local else "1, 2"
         for said in (
-            f"the piece f2 is not done (levels tried: 1, {'1b' if local else '2'})",
+            f"the piece f2 is not done (levels tried: {up}; again after the others: {up})",
             f"ONLY={F2}`",
             "the piece f3 was not started: needs f2",
             "the piece project.mk was not started: needs f2, f3",
+            "built and committed: f4, kit.requests.api",
             "--resume goes on with f2",
         ):
-            assert said in r["error"], r["error"]
-        assert [p.split()[0] for p in pieces(root)] == []
+            assert r["error"].count(said) == 1, r["error"]
+        assert [p.split()[0] for p in pieces(root)] == ["f4", "kit.requests.api"]
         assert git(root, "status", "--porcelain") == "" and by_stage(r)["build"] == "failed"
         # Claude is reached as the cascade always did, and never with --local-only.
         assert bool(paid["2"][0].calls) != local and not (local and paid["3"][0].calls)
         fake.bodies.clear()
-        fake.script = rules(*JUDGE[2:], *BUILD, DOCS)
+        fake.script = rules(*judge, built("f2", "GET"), built("f3", "GET", "POST"), BUILD[3], DOCS)
         r = generator(fake, tmp_path, spec, **kw, approved=[]).run().data
         again = asked(fake)
     assert r["error"] == "" and again[0].startswith(feature("f2")), r
@@ -623,6 +633,132 @@ def test_every_piece_has_its_own_review(tmp_path: Path, missing: bool) -> None:
     assert pieces(g.root)[:2] == [f"f2 {'missing' if missing else 'done'}", "f3 done"]
     assert by_stage(r)["build"] == ("unreviewed" if missing else "ok"), r["stages"][3]
     assert g.not_reviewed() == (["f2"] if missing else [])
+
+
+# -- the second pass, and checks that are red before any work ------------------------------------
+
+
+def alone(*ids: str) -> ProjectSpec:
+    """Features that need no other, as far as the specification says."""
+    texts = {"f2": "GET /notes/3 answers 200 with a note", "f3": "POST /notes answers 201"}
+    rows = [{"id": i, "text": i, "acceptance": [texts[i]]} for i in ids]
+    return api_only(features=rows)
+
+
+def test_a_piece_that_needed_a_later_one_is_built_in_the_second_pass(tmp_path: Path) -> None:
+    """And the target that starts the project, which waits for every feature, comes after it."""
+    app = tmp_path / "work/p/api/api/__main__.py"
+    said: list[str] = []
+    only_post = (feature("f3"), files(**{"api/api/__main__.py": server("POST")}))
+    script = rules(*JUDGE[2:], only_post, BUILD[3], DOCS)
+
+    def pick(body: dict[str, Any], n: int) -> Reply:
+        last = body["messages"][-1]
+        if last["role"] != "user" or feature("f2") not in str(last["content"]):
+            reply: Reply = script(body, n)
+            return reply
+        there = app.is_file() and "'POST'" in app.read_text()  # f3 is built
+        return files(**{"api/api/__main__.py": server("GET", "POST") if there else server("PUT")})
+
+    with FakeModel(pick) as fake:
+        r = generator(fake, tmp_path, alone("f2", "f3"), say=said.append).run().data
+    assert r["error"] == "" and by_stage(r)["build"] == "unreviewed", r["error"]
+    done = [p.split()[0] for p in pieces(tmp_path / "work/p")]
+    assert done == ["f3", "kit.requests.api", "f2", "project.mk"]
+    assert [len(tries(r, x)) for x in ("f2", "f3", "project.mk")] == [2, 1, 1]
+    assert said.count("      build: f2 is tried again after the others") == 1
+
+
+def pieces_with(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    green: set[str],
+    late: bool = False,
+    mends: bool = False,
+) -> tuple[list[str], str]:
+    """The pieces that :meth:`build_once` starts when only ``green`` end well, and its error.
+    ``late``: the time is over after the last one of the first pass. ``mends``: a second try
+    ends well."""
+    with FakeModel(rules(*JUDGE[2:], *BUILD, DOCS)) as fake:
+        g = generator(fake, tmp_path, alone("f2", "f3"))
+        started: list[str] = []
+        tasks = [Task(id=x, title=x, instruction=x) for x in ("a", "b", "c")]
+        tasks[1] = replace(tasks[1], depends_on=["a"])
+
+        def build(t: Task, *_: Any) -> tuple[dict[str, Any], str]:
+            started.append(t.id)
+            if late and t.id == "c":
+                g.deadline = 0.0
+            ok = t.id in green or (mends and started.count(t.id) == 2)
+            return {"status": "failed", "stop_reason": "x"}, "" if ok else f"{t.id} red"
+
+        monkeypatch.setattr(g, "by_feature", lambda: True)
+        monkeypatch.setattr(g, "tasks_left", lambda: tasks)
+        monkeypatch.setattr(g, "build_piece", build)
+        monkeypatch.setattr(g, "commit_piece", lambda *_: None)
+        return started, str(g.build_once(Stage("build")).get("error", ""))
+
+
+def test_when_there_is_a_second_pass(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Nothing was built after the red one: nothing has changed for it.
+    assert pieces_with(tmp_path, monkeypatch, {"a", "b"})[0] == ["a", "b", "c"]
+    assert pieces_with(tmp_path, monkeypatch, set())[0] == ["a", "c"]
+    # One more pass and no third one; what needs a red piece is not started in it either.
+    started, error = pieces_with(tmp_path, monkeypatch, {"c"})
+    assert started == ["a", "c", "a"] and error.count("a red") == 1
+    assert error.count("the piece b was not started: needs a") == 1
+    # What was skipped is built there, once what it needs is.
+    assert pieces_with(tmp_path, monkeypatch, {"b", "c"}, mends=True) == (["a", "c", "a", "b"], "")
+    # Without time there is none, and the error still says what was red.
+    started, error = pieces_with(tmp_path, monkeypatch, {"c"}, late=True)
+    assert started == ["a", "c"] and "a red" in error and "b was not started: " in error
+
+
+@pytest.mark.parametrize("after", [False, True])
+def test_checks_that_are_red_before_any_work_stop_the_build_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, after: bool
+) -> None:
+    """``after``: they turn red when a piece is committed, so it is no matter of the start."""
+    said: list[str] = []
+    with FakeModel(rules(*JUDGE[2:], *BUILD, DOCS)) as fake:
+        g = two_levels(generator(fake, tmp_path, alone("f2", "f3"), say=said.append))
+        build, commit = g.stage_build, g.commit_piece
+
+        def spoil() -> None:
+            g.write_checks([Check("smoke", "make no-such-tool")])
+            git(g.root, "commit", "-qam", "x")
+
+        def build_red(stage: Stage) -> None:
+            spoil()
+            build(stage)
+
+        def commit_red(*args: Any) -> None:
+            commit(*args)
+            spoil()
+
+        if after:
+            monkeypatch.setattr(g, "commit_piece", commit_red)
+        else:
+            monkeypatch.setattr(g, "stage_build", build_red)
+        ladders: list[str] = []
+        real = g.ladder
+
+        def ladder(job: str, *args: Any, **kw: Any) -> dict[str, Any]:
+            ladders.append(kw["tasks"][0].id)
+            return real(job, *args, **kw)
+
+        monkeypatch.setattr(g, "ladder", ladder)
+        r = g.run().data
+    assert by_stage(r)["build"] == "failed"
+    whole = "the project's checks do not pass before any work"
+    if after:
+        assert ladders[:3] == ["f2", "f3", "kit.requests.api"] and whole not in r["error"]
+        assert "the piece f3 is not done" in r["error"]
+        return
+    assert ladders == ["f2"] and pieces(g.root) == []
+    assert r["error"].count(whole) == 1 and "not a fault of a piece" in r["error"], r["error"]
+    assert "no-such-tool" in r["error"] and "the piece" not in r["error"]
+    assert not [x for x in said if "f3" in x and "build:" in x]
 
 
 # -- a piece whose builder calls a test wrong ---------------------------------------------------
@@ -696,15 +832,18 @@ def test_a_test_that_the_judge_keeps_leaves_the_piece_its_tries(tmp_path: Path, 
     r, _, first = claimed(tmp_path, "local", kept, deep=deep)
     assert judged(first) == 1 and by_stage(r)["build"] == "failed"
     # Without a higher level the one that the claim cut short gets its rounds.
-    assert tries(r, "f3") == [("1", 1), ("1b" if deep else "1", 2)]
-    assert f"f3 is not done (levels tried: {'1, 1b' if deep else '1'})" in r["error"], r["error"]
+    # The second pass starts as the first one, and no judge is asked again.
+    last = [("1", 2), ("1b", 2)] if deep else [("1", 2)]
+    assert tries(r, "f3") == [("1", 1), last[-1], *last]
+    up = "1, 1b" if deep else "1"
+    assert f"f3 is not done (levels tried: {up}; again after the others: {up})" in r["error"]
     assert "the piece f4 was not started: needs f3" in r["error"]
     assert any("Not corrected: the judge keeps them all" in n for n in r["notices"])
 
 
 def test_a_claim_without_a_judge_names_the_setting(tmp_path: Path) -> None:
     r, _, first = claimed(tmp_path, "off", text("never"))
-    assert judged(first) == 0 and tries(r, "f3") == [("1", 2), ("1b", 2)]
+    assert judged(first) == 0 and tries(r, "f3") == [("1", 2), ("1b", 2)] * 2
     assert "its builder calls this test wrong (acceptance/api/test_f3.py::test_f3" in r["error"]
     assert "new.repair_tests is `off`; with --repair-tests local" in r["error"]
     assert "the piece f4 was not started: needs f3" in r["error"]
@@ -712,7 +851,7 @@ def test_a_claim_without_a_judge_names_the_setting(tmp_path: Path) -> None:
 
 def test_a_claim_that_no_judge_may_look_at_ends_no_try(tmp_path: Path) -> None:
     r, _, first = claimed(tmp_path, "supervised", text("never"))  # and Claude may not be asked
-    assert judged(first) == 0 and tries(r, "f3") == [("1", 2), ("1b", 2)]
+    assert judged(first) == 0 and tries(r, "f3") == [("1", 2), ("1b", 2)] * 2
     assert any("Claude may not be asked" in n for n in r["notices"])
 
 
