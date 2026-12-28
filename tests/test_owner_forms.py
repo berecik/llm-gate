@@ -102,39 +102,75 @@ def test_a_form_gets_its_defaults() -> None:
 
 
 @pytest.mark.parametrize(
-    ("said", "lang", "n"),
+    ("said", "lang", "unit", "n"),
     [
-        ("7", "pl", 7),
-        ("siedem", "pl", 7),
-        ("Siedem.", "pl", 7),
-        ("no, siedem proszę", "pl", 7),
-        ("dwadzieścia pięć", "pl", 25),
-        ("sto pięć", "pl", 105),
-        ("dwa tysiące trzysta", "pl", 2300),
-        ("tysiąc", "pl", 1000),
-        ("dwa i pół", "pl", 2.5),
-        ("półtora", "pl", 1.5),
-        ("trzy przecinek pięć", "pl", 3.5),
-        ("3,5", "pl", 3.5),
-        ("minus pięć", "pl", -5),
-        ("-5", "en", -5),
-        ("12 000", "pl", 12000),
-        ("twenty-five", "en", 25),
-        ("a hundred and five", "en", 105),
-        ("two thousand", "en", 2000),
-        ("two and a half", "en", 2.5),
-        ("three point one four", "en", 3.14),
-        ("10,000", "en", 10000),
-        ("10,000", "pl", None),  # ten, or ten thousand
-        ("dwa trzy", "pl", None),
-        ("about five", "en", None),
-        ("the user said five", "en", None),
-        ("włącz radio", "pl", None),
-        ("", "pl", None),
+        ("7", "pl", "", 7),
+        ("siedem", "pl", "", 7),
+        ("Siedem.", "pl", "", 7),
+        ("no, siedem proszę", "pl", "", 7),
+        ("dwadzieścia pięć", "pl", "", 25),
+        ("sto pięć", "pl", "", 105),
+        ("dwa tysiące trzysta", "pl", "", 2300),
+        ("tysiąc", "pl", "", 1000),
+        ("dwa i pół", "pl", "", 2.5),
+        ("półtora", "pl", "", 1.5),
+        ("trzy przecinek pięć", "pl", "", 3.5),
+        ("3,5", "pl", "", 3.5),
+        ("minus pięć", "pl", "", -5),
+        ("-5", "en", "", -5),
+        ("12 000", "pl", "", 12000),
+        ("five, please", "en", "", 5),
+        ("twenty five", "en", "", 25),
+        ("twenty-five", "en", "", 25),
+        ("a hundred and five", "en", "", 105),
+        ("two thousand", "en", "", 2000),
+        ("two and a half", "en", "", 2.5),
+        ("three point one four", "en", "", 3.14),
+        ("10,000", "en", "", 10000),
+        ("10,000", "pl", "", None),  # ten, or ten thousand
+        ("dwa trzy", "pl", "", None),
+        ("about five", "en", "", None),
+        ("the user said five", "en", "", None),
+        ("is it five", "en", "", None),
+        ("czy to pięć", "pl", "", None),
+        ("włącz radio", "pl", "", None),
+        ("", "pl", "", None),
+        # A pause ends a number.
+        ("twenty, five", "en", "", None),
+        ("twenty. Five.", "en", "", None),
+        ("5, 100", "en", "", None),
+        ("5. 100", "en", "", None),
+        ("one thousand, two", "en", "", None),
+        ("dwadzieścia. Pięć.", "pl", "", None),
+        ("sto, dwadzieścia", "pl", "", None),
+        # A sign is no part of it, but for a minus and the unit.
+        ("\u22125", "en", "", -5),
+        ("\u20135", "en", "", -5),
+        ("- 5", "en", "", None),
+        ("5%", "en", "", None),
+        ("5%", "en", "percent", 5),
+        ("5%", "en", "%", 5),
+        ("$5", "en", "", None),
+        ("$5", "en", "dollars", 5),
+        ("€5", "en", "dollars", None),
+        ("<5", "en", "", None),
+        (">5", "en", "", None),
+        ("~5", "en", "", None),
+        ("5°", "en", "", None),
+        # A unit is said as a whole, and only the one that was asked for.
+        ("5 dollars", "en", "", None),
+        ("5 zł", "pl", "", None),
+        ("five minutes", "en", "minutes", 5),
+        ("five minutes", "en", "min", 5),
+        ("five million", "en", "m", None),
+        ("five minutes", "en", "m", None),
+        ("five minus", "en", "min", None),
+        ("five boxes", "en", "boxes", 5),
+        ("five boxers", "en", "boxes", None),
     ],
 )
-def test_numbers(said: str, lang: str, n: float | None) -> None:
-    assert w.parse_number(said, lang) == n
+def test_numbers(said: str, lang: str, unit: str, n: float | None) -> None:
+    assert w.parse_number(said, lang, unit) == n
 
 
 def test_a_number_with_its_unit_and_its_bounds() -> None:
@@ -220,6 +256,9 @@ def test_a_day_and_a_time(said: str, lang: str, iso: str) -> None:
         ("jutro o 25", "pl"),
         ("30 lutego o piątej", "pl"),
         ("in 99999999999 weeks", "en"),
+        ("tomorrow at five, six", "en"),
+        ("tomorrow at 5 6", "en"),
+        ("not at five", "en"),
         ("", "en"),
     ],
 )
@@ -249,13 +288,6 @@ def test_a_date_has_to_be_within_its_bounds() -> None:
     with pytest.raises(forms.Invalid) as e:
         forms.heard(f, "in three days at five", NOW, "en")
     assert e.value.say("en") == "That is too late. The latest is: tomorrow, 8 PM."
-
-
-def test_summer_and_winter_time() -> None:
-    assert forms.check(form(type="datetime"), "2027-07-01T10:00", NOW, "pl").endswith("+02:00")
-    # Another zone is turned into the machine's.
-    got = forms.check(form(type="datetime"), "2026-12-24T10:00:00Z", NOW, "pl")
-    assert got == "2026-12-24T11:00:00+01:00"
 
 
 # -- typed, and said back --------------------------------------------------------------------
@@ -318,19 +350,6 @@ def test_hints_for_the_command_line() -> None:
 # -- after the review ------------------------------------------------------------------------
 
 
-def test_a_unit_is_said_as_a_whole() -> None:
-    for unit, said, n in (
-        ("minutes", "five minutes", 5),
-        ("min", "five minutes", 5),
-        ("m", "five million", None),
-        ("m", "five minutes", None),
-        ("min", "five minus", None),
-        ("boxes", "five boxes", 5),
-        ("boxes", "five boxers", None),
-    ):
-        assert w.parse_number(said, "en", unit) == n, said
-
-
 def test_a_time_that_has_passed_is_refused() -> None:
     f = form(type="datetime")
     for said in ("today at 13:00", "2024-01-01 at 10:00", "2024-01-01T10:00"):
@@ -362,8 +381,11 @@ def test_midnight_is_said_with_its_date(said: str, lang: str, day: str) -> None:
     assert number in back and ("start of the day" in back or "na początku dnia" in back)
 
 
-def test_the_nights_when_the_clocks_change() -> None:
+def test_summer_and_winter_time_and_the_nights_when_the_clocks_change() -> None:
     f, spring = form(type="datetime"), datetime(2027, 3, 28, 1, 30)
+    assert forms.check(f, "2027-07-01T10:00", NOW, "pl").endswith("+02:00")
+    # Another zone is turned into the machine's.
+    assert forms.check(f, "2026-12-24T10:00:00Z", NOW, "pl") == "2026-12-24T11:00:00+01:00"
     with pytest.raises(forms.Invalid) as e:
         forms.check(f, "2027-03-28T02:30", spring, "en")
     assert e.value.key == "proxy.need_real_time"
@@ -402,6 +424,13 @@ def test_the_nights_when_the_clocks_change() -> None:
         ("pl", "jutro albo w piątek o piątej", [], ["24T17:00", "25T17:00"]),
         ("pl", "jutro przed piątą", [], ["24T17:00"]),
         ("en", "if it rains, tomorrow at five", [], ["24T17:00"]),
+        # The words bind the day and the hour.
+        (
+            "en",
+            "may 5th at 10 I guess",
+            ["2027-05-05T10:00", "2027-05-05T22:00"],
+            ["2027-05-10T10:00", "2027-05-10T05:00", "2028-05-05T10:00"],
+        ),
     ],
 )
 def test_a_day_and_an_hour_are_just_what_was_said(
@@ -409,27 +438,8 @@ def test_a_day_and_an_hour_are_just_what_was_said(
 ) -> None:
     it = form(type="datetime")
     for short in right + wrong:
-        value = forms.check(it, f"2026-12-{short}", NOW, lang)
+        value = forms.check(it, short if short[2:3] != "T" else f"2026-12-{short}", NOW, lang)
         assert forms.supported(it, value, said, NOW, lang) is (short in right), (said, short)
-
-
-def test_the_words_bind_the_day_and_the_hour() -> None:
-    it = form(type="datetime")
-    said = "may 5th at 10 I guess"
-    for value, ok in (
-        ("2027-05-05T10:00", True),
-        ("2027-05-05T22:00", True),
-        ("2027-05-10T10:00", False),
-        ("2027-05-10T05:00", False),
-        ("2028-05-05T10:00", False),
-    ):
-        got = forms.check(it, value, NOW, "en")
-        assert forms.supported(it, got, said, NOW, "en") is ok, value
-
-
-@pytest.mark.parametrize("text", ["tomorrow at five, six", "tomorrow at 5 6", "not at five"])
-def test_two_hours_or_a_not_are_no_time(text: str) -> None:
-    assert w.parse_when(text, "datetime", NOW, "en") is None
 
 
 def test_a_word_for_a_number_may_be_an_hour() -> None:
@@ -445,45 +455,6 @@ def test_numbers_are_compared_by_their_value() -> None:
 
 
 # -- after the third review --------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("lang", "said", "unit", "n"),
-    [
-        ("en", "twenty, five", "", None),
-        ("en", "twenty. Five.", "", None),
-        ("en", "twenty five", "", 25),
-        ("en", "5, 100", "", None),
-        ("en", "5. 100", "", None),
-        ("en", "one thousand, two", "", None),
-        ("en", "\u22125", "", -5),
-        ("en", "\u20135", "", -5),
-        ("en", "- 5", "", None),
-        ("en", "5%", "", None),
-        ("en", "5%", "percent", 5),
-        ("en", "5%", "%", 5),
-        ("en", "$5", "", None),
-        ("en", "$5", "dollars", 5),
-        ("en", "€5", "dollars", None),
-        ("en", "<5", "", None),
-        ("en", ">5", "", None),
-        ("en", "~5", "", None),
-        ("en", "5°", "", None),
-        ("en", "5 dollars", "", None),
-        ("en", "is it five", "", None),
-        ("en", "five", "", 5),
-        ("en", "five, please", "", 5),
-        ("pl", "czy to pięć", "", None),
-        ("pl", "dwadzieścia. Pięć.", "", None),
-        ("pl", "sto, dwadzieścia", "", None),
-        ("pl", "5 zł", "", None),
-        ("pl", "dwadzieścia pięć", "", 25),
-    ],
-)
-def test_a_number_has_no_pause_and_no_strange_sign(
-    lang: str, said: str, unit: str, n: float | None
-) -> None:
-    assert w.parse_number(said, lang, unit) == n
 
 
 @pytest.mark.parametrize(

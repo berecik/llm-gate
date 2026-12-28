@@ -26,6 +26,7 @@ from llm_gate.routing.model_router import ModelRouter
 
 CONFIGS = PACKAGE_DEFAULTS
 WAKE = re.compile("(asysten|assistant)")
+OPTIONS = ["retry", "rollback", "wait"]
 DAY = datetime(2026, 12, 23, 14, 0, 0)
 NIGHT = datetime(2026, 12, 23, 23, 30, 0)
 
@@ -57,6 +58,11 @@ def test_repo_default_is_off(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     assert n.notify("Build finished", now=DAY) == {"status": "dropped", "reason": "disabled"}
     assert not (tmp_path / "run" / "announce").exists()
     assert owner_doors.advertised_tools() == []
+    cfg = n.config()
+    for part in ("interpreter", "answers"):
+        assert cfg[part]["enabled"] is False
+        # What the code assumes without a file is what the file says.
+        assert cfg[part] == n._DEFAULTS[part]
 
 
 def test_notice_is_spooled_in_the_current_language(node: Path) -> None:
@@ -73,11 +79,6 @@ def test_notice_is_spooled_in_the_current_language(node: Path) -> None:
     assert en["priority"] == "low"  # a node notice does not stop the radio
 
 
-def test_failures_and_questions_are_urgent(node: Path) -> None:
-    n.notify("Tests failed", kind="failed", now=DAY)
-    assert _spooled(node)[0]["priority"] == "high"
-
-
 def test_text_is_capped_redacted_and_code_free(node: Path) -> None:
     secret = "sk-ant-api03-" + "A" * 40
     n.notify(f"Key {secret} leaked ```rm -rf /``` " + "word " * 200, now=DAY)
@@ -91,7 +92,10 @@ def test_repeat_is_dropped_and_rate_is_limited(node: Path) -> None:
     for i in range(11):
         assert n.notify(f"Step {i} done", now=DAY)["status"] == "queued"
     assert n.notify("One too many", now=DAY) == {"status": "dropped", "reason": "rate"}
+    # A failure is urgent: it is said all the same.
     assert n.notify("Tests failed", kind="failed", now=DAY)["status"] == "queued"
+    (failed,) = [x for x in _spooled(node) if x["text"] == "Tests failed"]
+    assert failed["priority"] == "high"
 
 
 def test_quiet_hours_hold_then_summarise(node: Path) -> None:
@@ -139,42 +143,32 @@ def test_cli_only_question_refuses_a_voice_answer(node: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("said", "expected"),
+    ("options", "said", "expected"),
     [
-        ("Tak.", "yes"),
-        ("Asystencie, tak", "yes"),
-        ("Yes", "yes"),
-        ("Assistant, yes.", "yes"),
-        ("Nie", "no"),
-        ("no", None),  # in Polish it is "well"
-        ("Później", n.LATER),
-        ("not now", n.LATER),
-        ("włącz radio", None),
-        ("what time is it", None),
-        ("", None),
+        ([], "Tak.", "yes"),
+        ([], "Asystencie, tak", "yes"),
+        ([], "Yes", "yes"),
+        ([], "Assistant, yes.", "yes"),
+        ([], "Nie", "no"),
+        ([], "no", None),  # in Polish it is "well"
+        ([], "Później", n.LATER),
+        ([], "not now", n.LATER),
+        ([], "włącz radio", None),
+        ([], "what time is it", None),
+        ([], "", None),
+        (OPTIONS, "opcja druga", "2"),
+        (OPTIONS, "Asystencie, opcja 1", "1"),
+        (OPTIONS, "option two", "2"),
+        (OPTIONS, "number three", "3"),
+        (OPTIONS, "wybieram opcję trzecią", "3"),
+        (OPTIONS, "rollback", "2"),
+        (OPTIONS, "opcja czwarta", None),
+        (OPTIONS, "tak", None),
+        (OPTIONS, "później", n.LATER),
     ],
 )
-def test_spoken_yes_no_pl_and_en(said: str, expected: str | None) -> None:
-    assert n.classify_answer(said, {"options": []}, wake=WAKE) == expected
-
-
-@pytest.mark.parametrize(
-    ("said", "expected"),
-    [
-        ("opcja druga", "2"),
-        ("Asystencie, opcja 1", "1"),
-        ("option two", "2"),
-        ("number three", "3"),
-        ("wybieram opcję trzecią", "3"),
-        ("rollback", "2"),
-        ("opcja czwarta", None),
-        ("tak", None),
-        ("później", n.LATER),
-    ],
-)
-def test_spoken_options_pl_and_en(said: str, expected: str | None) -> None:
-    q = {"options": ["retry", "rollback", "wait"]}
-    assert n.classify_answer(said, q, wake=WAKE) == expected
+def test_spoken_answers_pl_and_en(options: list[str], said: str, expected: str | None) -> None:
+    assert n.classify_answer(said, {"options": options}, wake=WAKE) == expected
 
 
 def test_wake_words_come_from_the_config(node: Path) -> None:
@@ -224,7 +218,7 @@ def _get(url: str) -> Any:
 def served(node: Path) -> Any:
     gw = Gateway(ModelRouter({"routing": {"tasks": {}}}, backends={}), None)
     srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(gw, "s3cret"))
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, args=(0.01,), daemon=True).start()
     yield f"http://127.0.0.1:{srv.server_address[1]}", node
     srv.shutdown()
 
