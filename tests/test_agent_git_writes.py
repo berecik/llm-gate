@@ -5,11 +5,14 @@ a run which returns a diff neither loses it nor moves the owner's branches."""
 
 from __future__ import annotations
 
+import functools
 import io
 import itertools
 import json
 import re
+import shlex
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -194,22 +197,18 @@ ASKED = [
 ]
 
 
-@pytest.mark.parametrize("cmd", ALLOWED)
-def test_local_git_runs(repo: Path, cmd: str) -> None:
-    d = policy(repo).check_bash(cmd)
-    assert d.allowed, d.reason
+def test_local_git_runs_and_the_rest_asks(repo: Path) -> None:
+    pol = policy(repo)
+    for verdict, commands in (("allow", ALLOWED), ("ask", ASKED)):
+        for cmd in commands:
+            d = pol.check_bash(cmd)
+            assert d.verdict == verdict, (cmd, d.reason)
 
 
-@pytest.mark.parametrize("cmd", ASKED)
-def test_the_rest_asks(repo: Path, cmd: str) -> None:
-    d = policy(repo).check_bash(cmd)
-    assert d.verdict == "ask", d
-
-
-@pytest.mark.parametrize("cmd", ["git push", "git push --force", "git add -A && git push"])
-def test_push_stays_denied(repo: Path, cmd: str) -> None:
-    assert policy(repo).check_bash(cmd).verdict == "deny"
-    assert policy(repo, returns_diff=True).check_bash(cmd).verdict == "deny"
+def test_push_stays_denied(repo: Path) -> None:
+    for cmd in ("git push", "git push --force", "git add -A && git push"):
+        for returns_diff in (False, True):
+            assert policy(repo, returns_diff=returns_diff).check_bash(cmd).verdict == "deny", cmd
 
 
 def test_the_owners_rule_lifts_what_asks(repo: Path) -> None:
@@ -431,18 +430,17 @@ IN_A_WORKTREE = {
 }
 
 
-@pytest.mark.parametrize(
-    ("verdict", "cmd"), [(v, c) for v, cs in IN_A_WORKTREE.items() for c in cs]
-)
-def test_what_a_worktree_run_may_do(repo: Path, verdict: str, cmd: str) -> None:
-    pol = policy(repo, returns_diff=True)
-    d = pol.check_bash(cmd)
-    assert d.verdict == verdict, d.reason
-    if verdict == "deny":
-        assert RETURNS_DIFF in d.reason
-        pol.grant("bash", "git")  # no rule lifts it: the branches are the owner's
-        pol.grant("bash", "sh")
-        assert pol.check_bash(cmd).verdict == "deny"
+def test_what_a_worktree_run_may_do(repo: Path) -> None:
+    pol, granted = policy(repo, returns_diff=True), policy(repo, returns_diff=True)
+    granted.grant("bash", "git")  # no rule lifts it: the branches are the owner's
+    granted.grant("bash", "sh")
+    for verdict, commands in IN_A_WORKTREE.items():
+        for cmd in commands:
+            d = pol.check_bash(cmd)
+            assert d.verdict == verdict, (cmd, d.reason)
+            if verdict == "deny":
+                assert RETURNS_DIFF in d.reason, cmd
+                assert granted.check_bash(cmd).verdict == "deny", cmd
 
 
 def test_the_diff_of_a_worktree_is_the_net_change(repo: Path) -> None:
@@ -526,9 +524,22 @@ def test_a_worktree_run_end_to_end(repo: Path, tmp_path: Path) -> None:
 # -- old and new ---------------------------------------------------------------------------
 
 
-def test_only_the_listed_commands_changed(repo: Path) -> None:
+def test_only_the_listed_commands_changed(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The shipped rules with and without the git commands of this list: nothing that
     was denied is allowed, and no other line has another verdict."""
+    # Nothing changes here while it looks at 2600 lines, twice: what git says of the
+    # repository, and the words of a rule, are found out once.
+    words, ask = functools.cache(shlex.split), gitwrites._ask_git
+    said: dict[str, str | None] = {}
+
+    def ask_once(at: Path, args: Sequence[str], **env: str) -> str | None:
+        key = repr((at, [*args], env))
+        if key not in said:
+            said[key] = ask(at, args, **env)
+        return said[key]
+
+    monkeypatch.setattr(shlex, "split", lambda *a, **kw: [*words(*a, **kw)])
+    monkeypatch.setattr(gitwrites, "_ask_git", ask_once)
     listed = [r for r in RULES["allow"]["bash"] if r.split()[1:2] and r.startswith("git ")]
     listed = [r for r in listed if r.split()[1] in gitwrites._COMMANDS and r != "git stash list"]
     assert len(listed) == 18

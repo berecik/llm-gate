@@ -199,21 +199,19 @@ def test_a_folder_with_a_protected_file(ctx: ToolContext) -> None:
     assert check(ctx, "move", source="README.md", destination="docs/x.md").verdict == "ask"
 
 
-@pytest.mark.parametrize("name", ["move", "copy"])
-def test_a_secret_file_keeps_its_name(ctx: ToolContext, name: str) -> None:
-    for a, b in (("conf/.env", "x.txt"), ("conf/.env", "README.md")):
-        d = check(ctx, name, source=a, destination=b, overwrite=True)
-        assert d.verdict != "allow", (a, b)
-    d = check(ctx, name, source="conf/.env", destination="x.txt")
-    assert d.verdict == "deny" and "plain name" in d.reason
-    ctx.policy.grant("read", "**")
-    assert check(ctx, name, source="conf/.env", destination="x.txt").verdict == "deny"
-    assert check(ctx, name, source="conf", destination="conf2").allowed  # it still looks secret
-
-
-def test_a_secret_file_is_read_by_a_copy(ctx: ToolContext) -> None:
-    d = check(ctx, "copy", source="conf", destination="conf2")
+def test_a_secret_file_keeps_its_name(ctx: ToolContext) -> None:
+    d = check(ctx, "copy", source="conf", destination="conf2")  # a copy reads it
     assert d.verdict == "ask" and d.kind == "read" and ".env" in d.reason
+    for name in ("move", "copy"):
+        for to in ("x.txt", "README.md"):
+            d = check(ctx, name, source="conf/.env", destination=to, overwrite=True)
+            assert d.verdict != "allow", (name, to)
+        d = check(ctx, name, source="conf/.env", destination="x.txt")
+        assert d.verdict == "deny" and "plain name" in d.reason
+    ctx.policy.grant("read", "**")
+    for name in ("move", "copy"):
+        assert check(ctx, name, source="conf/.env", destination="x.txt").verdict == "deny"
+        assert check(ctx, name, source="conf", destination="conf2").allowed  # still looks secret
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads everything")

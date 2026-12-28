@@ -160,6 +160,13 @@ def test_a_server_is_asked_after_an_answer_and_never_for_a_list(servers: Any) ->
     while told(pt)["gate-code"] != 65536 and time.monotonic() < end:
         time.sleep(0.01)
     assert told(pt) == {"gate-code": 65536}
+    s.pages.clear()  # another program runs there now: what is no longer said is dropped
+    now[0] += context_size.AGAIN_S + 1
+    answer(pt)
+    end = time.monotonic() + 5
+    while told(pt, wait=False) and time.monotonic() < end:
+        time.sleep(0.01)
+    assert told(pt, wait=False) == {}
 
 
 def test_the_size_is_that_of_the_server_that_answered_last(servers: Any) -> None:
@@ -174,21 +181,6 @@ def test_the_size_is_that_of_the_server_that_answered_last(servers: Any) -> None
     big.status = 503
     answer(pt)
     assert told(pt) == {"gate-code": 16384}
-
-
-def test_a_size_that_is_no_longer_said_is_dropped(servers: Any) -> None:
-    s = servers(props=props(131072))
-    now = [1000.0]
-    pt = one(Upstream("big", (s.url,)), clock=lambda: now[0])
-    answer(pt)
-    assert told(pt) == {"gate-code": 131072}
-    s.pages.clear()  # another program runs there now
-    now[0] += context_size.AGAIN_S + 1
-    answer(pt)
-    end = time.monotonic() + 5
-    while told(pt, wait=False) and time.monotonic() < end:
-        time.sleep(0.01)
-    assert told(pt, wait=False) == {}
 
 
 @pytest.mark.parametrize("head", [b"", b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n"])

@@ -147,14 +147,6 @@ def test_parallel_tool_calls_run_in_order(root: Path) -> None:
     assert ids == ["call_0", "call_1", "call_2"]
 
 
-def test_tool_call_deltas_without_index(root: Path) -> None:
-    script = [tools(("read", {"path": "calc.py"}), no_index=True), text("ok")]
-    with FakeModel(script) as fake:
-        agent = make_agent(fake, root)
-        agent.run("go")
-    assert "return a + b" in tool_msgs(agent)[0]
-
-
 def test_malformed_arguments_get_a_recoverable_error(root: Path) -> None:
     script = [
         tools(("read", '{"path": "calc.py"')),
@@ -181,22 +173,6 @@ def test_unknown_tool_and_missing_argument(root: Path) -> None:
     assert "edit needs old_string, new_string" in b
 
 
-def test_aliases_of_tools_and_arguments(root: Path) -> None:
-    script = [tools(("read_file", {"file_path": "calc.py"})), text("ok")]
-    with FakeModel(script) as fake:
-        agent = make_agent(fake, root)
-        agent.run("go")
-    assert "return a + b" in tool_msgs(agent)[0]
-
-
-def test_arguments_encoded_twice_are_accepted(root: Path) -> None:
-    script = [tools(("read", json.dumps(json.dumps({"path": "calc.py"})))), text("ok")]
-    with FakeModel(script) as fake:
-        agent = make_agent(fake, root)
-        agent.run("go")
-    assert "return a + b" in tool_msgs(agent)[0]
-
-
 def test_tool_calls_written_as_text(root: Path) -> None:
     call = '<tool_call>{"name": "read", "arguments": {"path": "calc.py"}}</tool_call>'
     with FakeModel([text("Reading. " + call), text("ok")]) as fake:
@@ -207,9 +183,24 @@ def test_tool_calls_written_as_text(root: Path) -> None:
     assert calls[0].name == "read" and rest == "x"
 
 
-def test_non_streamed_json_answer_is_read(root: Path) -> None:
-    script = [Reply(calls=[("read", {"path": "calc.py"})], json_body=True), text("ok")]
-    with FakeModel(script) as fake:
+@pytest.mark.parametrize(
+    "call",
+    [
+        pytest.param(
+            tools(("read", {"path": "calc.py"}), no_index=True), id="deltas-without-index"
+        ),
+        pytest.param(tools(("read_file", {"file_path": "calc.py"})), id="other-names"),
+        pytest.param(
+            tools(("read", json.dumps(json.dumps({"path": "calc.py"})))),
+            id="arguments-encoded-twice",
+        ),
+        pytest.param(
+            Reply(calls=[("read", {"path": "calc.py"})], json_body=True), id="not-streamed"
+        ),
+    ],
+)
+def test_the_forms_of_a_tool_call_that_are_read(root: Path, call: Reply) -> None:
+    with FakeModel([call, text("ok")]) as fake:
         agent = make_agent(fake, root)
         r = agent.run("go")
     assert r.stop_reason == "done" and "return a + b" in tool_msgs(agent)[0]
@@ -247,20 +238,6 @@ def test_unknown_model_falls_back(root: Path) -> None:
         assert [b["model"] for b in fake.bodies] == ["gate-code-fast", "gate-code"]
 
 
-def test_no_upstream_503_falls_back_then_fails(root: Path) -> None:
-    with FakeModel([Reply(status=503), Reply(status=503)]) as fake:
-        agent = make_agent(fake, root)
-        r = agent.run("go")
-    assert r.stop_reason == "upstream_error" and "503" in r.error
-
-
-def test_auth_error_does_not_fall_back(root: Path) -> None:
-    with FakeModel([Reply(status=401)]) as fake:
-        agent = make_agent(fake, root)
-        r = agent.run("go")
-        assert r.stop_reason == "upstream_error" and "401" in r.error and len(fake.bodies) == 1
-
-
 def test_gate_not_reachable(root: Path) -> None:
     with FakeModel([]) as fake:
         url = fake.url
@@ -287,12 +264,17 @@ def test_context_error_from_server_compacts_and_retries(root: Path) -> None:
     assert tool_msgs(agent)[0].startswith("[compacted")
 
 
-def test_plain_400_is_not_retried(root: Path) -> None:
-    with FakeModel([Reply(status=400, message="bad field")]) as fake:
-        agent = make_agent(fake, root)
-        r = agent.run("go")
-        assert r.stop_reason == "upstream_error" and "bad field" in r.error
-        assert len(fake.bodies) == 1
+@pytest.mark.parametrize(
+    ("status", "message", "asked"),
+    [(400, "bad field", 1), (401, "", 1), (503, "", 2)],  # only 503 tries the other model
+)
+def test_an_error_of_the_gate_ends_the_run(
+    root: Path, status: int, message: str, asked: int
+) -> None:
+    with FakeModel([Reply(status=status, message=message)] * 2) as fake:
+        r = make_agent(fake, root).run("go")
+        assert r.stop_reason == "upstream_error" and (message or str(status)) in r.error
+        assert len(fake.bodies) == asked
 
 
 def test_read_stream_variants() -> None:
@@ -312,13 +294,6 @@ def test_read_stream_variants() -> None:
 
 def _looping(body: dict[str, Any], n: int) -> Reply:
     return tools(("glob", {"pattern": "*.py"}))
-
-
-def test_step_limit(root: Path) -> None:
-    with FakeModel(_looping) as fake:
-        agent = make_agent(fake, root, max_steps=3)
-        r = agent.run("go")
-    assert r.stop_reason == "max_steps" and r.steps == 3 and len(fake.bodies) == 3
 
 
 def test_time_limit(root: Path) -> None:
@@ -467,23 +442,18 @@ def test_estimated_usage_when_server_sends_none(root: Path) -> None:
 
 
 def test_headless_refuses_what_would_ask(root: Path) -> None:
-    script = [tools(("bash", {"command": "curl -s https://example.invalid"})), text("could not")]
-    with FakeModel(script) as fake:
+    here_document = "python -m pytest - <<'E'\nx = 1\nE"
+    commands = [{"command": "curl -s https://example.invalid"}, {"command": here_document}]
+    with FakeModel([tools(*(("bash", c) for c in commands)), text("could not")]) as fake:
         agent = make_agent(fake, root)
         r = agent.run("go")
-    assert r.stop_reason == "done"
-    assert tool_msgs(agent)[0].startswith("Error: not permitted")
+    assert r.stop_reason == "done" and len(agent.refused) == 2
+    curl, document = tool_msgs(agent)
+    assert curl.startswith("Error: not permitted")
     assert agent.refused[0]["tool"] == "bash" and "headless" in agent.refused[0]["reason"]
-
-
-def test_a_refused_here_document_says_what_to_do(root: Path) -> None:
-    line = "python -m pytest - <<'E'\nx = 1\nE"
-    with FakeModel([tools(("bash", {"command": line})), text("ok")]) as fake:
-        agent = make_agent(fake, root)
-        agent.run("go")
-    said = tool_msgs(agent)[0]
-    assert said.startswith("Error: not permitted") and said.count("write tool") == 1
-    assert "then run the command on the file" in said and len(agent.refused) == 1
+    # The refusal of a here-document says what to do instead.
+    assert document.startswith("Error: not permitted") and document.count("write tool") == 1
+    assert "then run the command on the file" in document
 
 
 def test_denied_command_is_refused_even_interactive(root: Path) -> None:

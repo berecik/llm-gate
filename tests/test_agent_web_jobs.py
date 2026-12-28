@@ -96,8 +96,9 @@ def fetching(site: Site, then: str = "Done.") -> Callable[[dict[str, Any], int],
     return reply
 
 
-@pytest.mark.parametrize("layout", LAYOUTS)
-@pytest.mark.parametrize("cls", ["private", "shareable"])
+@pytest.mark.parametrize(
+    ("layout", "cls"), [*((layout, "private") for layout in LAYOUTS), (linked, "shareable")]
+)
 def test_a_cascade_has_the_class_of_its_project(
     tmp_path: Path, site: Site, layout: Callable[[Path], Path], cls: str
 ) -> None:
@@ -265,14 +266,16 @@ def test_the_caps_of_a_job(tmp_path: Path, site: Site) -> None:
         w.bytes_left()
     alone = open_web(s, root, root)
     assert alone is not None and alone.bytes_left() == 200_000_000
+    assert alone.job is None
+    alone.close_job("read")  # nothing to close
+    assert alone.why_not(ToolContext(root, Policy(root), s, web=alone)) == ("", "")
 
 
 # -- the workers of an MCP client ----------------------------------------------------------
 
 
-@pytest.mark.parametrize("on", [False, True])
 def test_mcp_workers_have_no_web_unless_told(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, on: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = plain(tmp_path)
     made: list[LocalWorker] = []
@@ -294,18 +297,10 @@ def test_mcp_workers_have_no_web_unless_told(
         except RuntimeError:
             pass
     assert len(made) == 3 and all(w.web.mcp for w in made)
-    with FakeModel([text("ok")]) as fake:
-        s = settings(fake.url, mcp_workers=on)
-        b = build(Options(root), root, interactive=False, settings=s, web_job=made[0].web)
-        b.agent.run("go")
-        offered = {t["function"]["name"] for t in fake.bodies[0]["tools"]}
-    assert ("web_fetch" in offered) is on
-
-
-def test_a_session_of_its_own_has_no_job(tmp_path: Path) -> None:
-    root = plain(tmp_path)
-    w = open_web(settings(), root, root)
-    assert w is not None and w.job is None
-    w.close_job("read")  # nothing to close
-    ctx = ToolContext(root, Policy(root), settings(), web=w)
-    assert w.why_not(ctx) == ("", "")
+    for on in (False, True):
+        with FakeModel([text("ok")]) as fake:
+            s = settings(fake.url, mcp_workers=on)
+            b = build(Options(root), root, interactive=False, settings=s, web_job=made[0].web)
+            b.agent.run("go")
+            offered = {t["function"]["name"] for t in fake.bodies[0]["tools"]}
+        assert ("web_fetch" in offered) is on

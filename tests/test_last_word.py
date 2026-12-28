@@ -65,18 +65,29 @@ def test_the_question_has_the_forms_that_are_read() -> None:
     assert len(wrong_tests(CLOSING)) == 1 and len(not_open(CLOSING)) == 1
 
 
-@pytest.mark.parametrize(
-    "answer",
-    [
-        tools(("write", {"path": "new.txt", "content": "x"}), text=SAID),
-        text(f"{SAID}\n<tool_call>\n<function=read>\n</function>\n</tool_call>"),
-        text(""),
-        Reply(status=400, message="no"),
-        text(SAID, cut=True),
-    ],
-)
-def test_no_usable_last_word_changes_nothing(tmp_path: Path, answer: Reply) -> None:
-    with FakeModel(by_model(gate_code_fast=[LOOK, LOOK, answer, text("Next.")])) as fake:
+NO_LAST_WORD = [
+    tools(("write", {"path": "new.txt", "content": "x"}), text=SAID),
+    text(f"{SAID}\n<tool_call>\n<function=read>\n</function>\n</tool_call>"),
+    text(""),
+    Reply(status=400, message="no"),
+    text(SAID, cut=True),
+]
+
+
+@pytest.mark.parametrize("answer", NO_LAST_WORD)
+def test_an_answer_that_is_no_last_word_is_dropped(tmp_path: Path, answer: Reply) -> None:
+    with FakeModel([tools(("glob", {"pattern": "*"})), answer]) as fake:
+        agent = make_agent(fake, tmp_path, max_steps=1)
+        agent.closing = CLOSING
+        r = agent.run("go")
+        assert len(fake.bodies) == 2  # it was asked, once
+    assert (r.stop_reason, r.final, r.steps) == ("max_steps", "", 1)
+    assert agent.messages[-1]["role"] == "tool" and not (tmp_path / "new.txt").exists()
+
+
+def test_no_usable_last_word_changes_nothing(tmp_path: Path) -> None:
+    script = [LOOK, LOOK, NO_LAST_WORD[0], text("Next.")]
+    with FakeModel(by_model(gate_code_fast=script)) as fake:
         c = one_round(fake, tmp_path)
         c.cfg.max_rounds = 2
         res = c.run("fix add").data

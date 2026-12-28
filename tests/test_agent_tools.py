@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -61,6 +62,10 @@ def test_read_numbers_lines_and_pages(ctx: ToolContext) -> None:
     assert r.text.splitlines()[0] == "     1\tdef add(a, b):"
     r = run(ctx, "read", path="src/calc.py", offset=5, limit=1)
     assert r.text.startswith("     5\tdef sub") and "read again with offset=6" in r.text
+    ctx.settings.tools["read"]["max_lines"] = 10
+    (ctx.root / "long.txt").write_text("".join(f"{i}\n" for i in range(100)))
+    r = run(ctx, "read", path="long.txt")
+    assert len(r.text.splitlines()) == 11 and "offset=11" in r.text
 
 
 def test_read_errors(ctx: ToolContext) -> None:
@@ -72,13 +77,6 @@ def test_read_errors(ctx: ToolContext) -> None:
     assert "whole number" in run(ctx, "read", path="README.md", offset="x").text
 
 
-def test_read_caps_long_files(ctx: ToolContext) -> None:
-    ctx.settings.tools["read"]["max_lines"] = 10
-    (ctx.root / "long.txt").write_text("".join(f"{i}\n" for i in range(100)))
-    r = run(ctx, "read", path="long.txt")
-    assert len(r.text.splitlines()) == 11 and "offset=11" in r.text
-
-
 # -- glob / grep ---------------------------------------------------------------------------
 
 
@@ -87,9 +85,6 @@ def test_glob(ctx: ToolContext) -> None:
     assert run(ctx, "glob", pattern="src/**/*.py").text == "src/calc.py"
     assert "no files match" in run(ctx, "glob", pattern="*.rs").text
     assert "is not a folder" in run(ctx, "glob", pattern="*", path="README.md").text
-
-
-def test_glob_respects_gitignore(ctx: ToolContext) -> None:
     subprocess.run(["git", "init", "-q"], cwd=ctx.root, check=True)
     (ctx.root / ".gitignore").write_text("gen/\n")
     (ctx.root / "gen").mkdir()
@@ -211,21 +206,21 @@ STUBS = [
 ]
 
 
-@pytest.mark.parametrize("stub", STUBS)
-def test_a_placeholder_is_never_written(ctx: ToolContext, stub: str) -> None:
+def test_a_placeholder_is_never_written(ctx: ToolContext) -> None:
     calc = ctx.root / "src" / "calc.py"
     was = calc.read_text()
-    for r in (
-        run(ctx, "write", path="src/calc.py", content=stub),
-        run(ctx, "write", path="src/calc.py", content=f"import os\n\n{stub}\n"),
-        run(ctx, "write", path="new.py", content=stub[:-1]),  # not copied to its end
-        run(ctx, "edit", path="src/calc.py", old_string="return a + b", new_string=stub),
-        run(ctx, "edit", path="src/calc.py", old_string=stub, new_string="pass"),
-        run(ctx, "bash", command=f"cat > src/calc.py <<'E'\n{stub}\nE"),
-    ):
-        assert not r.ok and "placeholder" in r.text and "read" in r.text.lower(), r.text
-    assert calc.read_text() == was and not (ctx.root / "new.py").exists()
-    assert not ctx.originals
+    for stub in STUBS:
+        for r in (
+            run(ctx, "write", path="src/calc.py", content=stub),
+            run(ctx, "write", path="src/calc.py", content=f"import os\n\n{stub}\n"),
+            run(ctx, "write", path="new.py", content=stub[:-1]),  # not copied to its end
+            run(ctx, "edit", path="src/calc.py", old_string="return a + b", new_string=stub),
+            run(ctx, "edit", path="src/calc.py", old_string=stub, new_string="pass"),
+            run(ctx, "bash", command=f"cat > src/calc.py <<'E'\n{stub}\nE"),
+        ):
+            assert not r.ok and "placeholder" in r.text and "read" in r.text.lower(), r.text
+        assert calc.read_text() == was and not (ctx.root / "new.py").exists()
+        assert not ctx.originals
 
 
 def test_a_file_that_has_a_placeholder_can_be_mended(ctx: ToolContext) -> None:
@@ -242,16 +237,19 @@ def test_a_file_that_has_a_placeholder_can_be_mended(ctx: ToolContext) -> None:
     assert page.read_text() == "# Page\n> gone\n"
 
 
-@pytest.mark.parametrize(
-    "name", ["src/llm_gate/agent/stubs.py", "src/llm_gate/agent/loop.py", "docs/CODING-AGENT.md"]
-)
-def test_the_source_of_the_placeholders_can_be_edited(ctx: ToolContext, name: str) -> None:
-    text = (Path(__file__).parents[1] / name).read_text(encoding="utf-8")
-    assert "compact" in text
-    assert run(ctx, "write", path="x.txt", content=text).ok
-    line = next(ln for ln in text.splitlines() if "[compacted" in ln or "call_stub(" in ln)
-    r = run(ctx, "edit", path="x.txt", old_string=line, new_string=f"{line} ", replace_all=True)
-    assert r.ok, r.text
+def test_the_source_of_the_placeholders_can_be_edited(ctx: ToolContext) -> None:
+    for name in (
+        "src/llm_gate/agent/stubs.py",
+        "src/llm_gate/agent/loop.py",
+        "docs/CODING-AGENT.md",
+        "tests/test_agent_tools.py",
+    ):
+        text = (Path(__file__).parents[1] / name).read_text(encoding="utf-8")
+        assert "compact" in text and ("characters cut" in text or name.endswith("loop.py")), name
+        assert run(ctx, "write", path="x.txt", content=text).ok, name
+        line = next(ln for ln in text.splitlines() if "[compacted" in ln or "call_stub(" in ln)
+        r = run(ctx, "edit", path="x.txt", old_string=line, new_string=f"{line} ", replace_all=True)
+        assert r.ok, r.text
     assert run(ctx, "write", path="y.py", content='f"[compacted: {n} characters of an"\n').ok
 
 
@@ -327,18 +325,11 @@ def test_write_ends_a_text_file_with_a_line_end(ctx: ToolContext) -> None:
     assert (ctx.root / "a.py").read_bytes() == b"x = 3"
 
 
-def test_a_shortened_output_is_no_text_of_a_file(ctx: ToolContext) -> None:
+def test_a_long_output_is_shortened_and_is_no_text_of_a_file(ctx: ToolContext) -> None:
     ctx.settings.tools["bash"]["output_chars"] = 300
     shown = run(ctx, "bash", command="seq 1 5000").text
+    assert "characters cut" in shown and "5000" in shown and len(shown) < 500
     assert not run(ctx, "write", path="numbers.txt", content=shown).ok
-    # What makes the mark, or speaks of it, has no number in it.
-    for name in (
-        "src/llm_gate/agent/stubs.py",
-        "docs/CODING-AGENT.md",
-        "tests/test_agent_tools.py",
-    ):
-        text = (Path(__file__).parents[1] / name).read_text(encoding="utf-8")
-        assert "characters cut" in text and run(ctx, "write", path="x.txt", content=text).ok, name
 
 
 def test_delete_follows_the_write_rules(ctx: ToolContext) -> None:
@@ -353,41 +344,22 @@ def test_delete_follows_the_write_rules(ctx: ToolContext) -> None:
 # -- bash ----------------------------------------------------------------------------------
 
 
-def test_bash_runs_in_the_root_with_exit_code(ctx: ToolContext) -> None:
+def test_bash_always_runs_in_the_root_and_gives_the_exit_code(ctx: ToolContext) -> None:
+    run(ctx, "bash", command="cd src")  # does not last
     r = run(ctx, "bash", command="pwd; echo err >&2; exit 3")
     assert os.path.realpath(r.text.splitlines()[0]) == os.path.realpath(ctx.root)
     assert "err" in r.text and r.text.endswith("[exit code 3]") and not r.ok
     assert ctx.commands[-1]["exit_code"] == 3
+    assert "non-empty" in run(ctx, "bash", command="").text
 
 
-def test_bash_cwd_is_pinned(ctx: ToolContext) -> None:
-    run(ctx, "bash", command="cd src")
-    r = run(ctx, "bash", command="pwd")
-    assert os.path.realpath(r.text.splitlines()[0]) == os.path.realpath(ctx.root)
-
-
-def test_bash_timeout_kills_the_group(ctx: ToolContext) -> None:
-    r = run(ctx, "bash", command="sleep 30 & sleep 30", timeout=1)
+@pytest.mark.parametrize("limit", ["timeout", "deadline of the task"])
+def test_bash_timeout_kills_the_group(ctx: ToolContext, limit: str) -> None:
+    if limit != "timeout":
+        ctx.deadline = time.monotonic() + 1
+    r = run(ctx, "bash", command="sleep 30 & sleep 30", timeout=1 if limit == "timeout" else 600)
     assert not r.ok and "timed out after 1 s" in r.text
     assert ctx.commands[-1]["exit_code"] is None
-
-
-def test_bash_output_cap(ctx: ToolContext) -> None:
-    ctx.settings.tools["bash"]["output_chars"] = 300
-    r = run(ctx, "bash", command="seq 1 5000")
-    assert "characters cut" in r.text and "5000" in r.text and len(r.text) < 500
-
-
-def test_bash_hides_the_gate_token(ctx: ToolContext, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("LLM_GATE_TOKEN", "sekrit-value")
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-x")
-    assert "LLM_GATE_TOKEN" not in child_env() and "ANTHROPIC_API_KEY" not in child_env()
-    r = run(ctx, "bash", command="echo ${LLM_GATE_TOKEN:-none}")
-    assert "sekrit" not in r.text and r.text.startswith("none")
-
-
-def test_bash_bad_argument(ctx: ToolContext) -> None:
-    assert "non-empty" in run(ctx, "bash", command="").text
 
 
 # -- knowledge / todo ----------------------------------------------------------------------
@@ -472,17 +444,9 @@ def test_schemas_are_small_and_valid() -> None:
         assert len(s["description"]) < 200
 
 
-def test_bash_never_outlives_the_task(ctx: ToolContext) -> None:
-    import time
-
-    ctx.deadline = time.monotonic() + 1
-    r = run(ctx, "bash", command="sleep 20", timeout=600)
-    assert not r.ok and "timed out after 1 s" in r.text
-
-
-def test_a_command_never_sees_the_gateways_other_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
-    from llm_gate.agent.tools import child_env
-
+def test_a_command_never_sees_the_gateways_tokens(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
     hidden = (
         "LLM_GATE_TOKEN",
         "LLM_GATE_TOKEN_PREVIOUS",
@@ -499,3 +463,4 @@ def test_a_command_never_sees_the_gateways_other_tokens(monkeypatch: pytest.Monk
     assert not [n for n in hidden if n in env]
     assert env["LLM_GATE_STATE_DIR"] == "/somewhere"
     assert env["MY_APP_KEY"] == "the project's own"
+    assert run(ctx, "bash", command="echo ${LLM_GATE_TOKEN:-none}").text.startswith("none")

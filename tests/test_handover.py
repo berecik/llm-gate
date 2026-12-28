@@ -130,21 +130,39 @@ def table(tmp_path: Path, setup: Any = with_lock, **more: Any) -> tuple[dict[str
 OWN = ".PHONY: check install\ncheck:\n\tpython3 -m unittest discover -s tests\n"
 
 
-def test_the_merge_says_what_to_install(tmp_path: Path) -> None:
-    r, root = table(tmp_path, project={"Makefile": f"{OWN}install:\n\ttrue\n"})
+def test_a_merge_with_an_install_target_and_a_readme(tmp_path: Path) -> None:
+    main = "apps/table/table/__main__.py"
+    built = {**kit.BUILT, main: "# Written by hand\n" + kit.BUILT[main]}
+    readme = {k: f"<!-- Written by hand -->\n{v}" for k, v in kit.README.items()}
+    project = {"Makefile": f"{OWN}install:\n\ttrue\n"}
+    r, root = table(tmp_path, project=project, built=built, readme=readme)
     assert r["error"] == "", r
+    # The merge says what to install.
     made = git(root, "show", "add/table:Makefile")
     assert "check: check-table" in made and "install: install-table" in made
     assert "cd apps/table && uv sync --locked" in made and "test -d apps/table/.venv" in made
     said = "after the merge run: `make install-table` (cd apps/table && uv sync --locked)"
     assert said in r["notices"], r["notices"]
+    # A README that is there only gets its section.
+    old, new = (git(root, "show", f"{b}:README.md") for b in ("main", "add/table"))
+    assert new.startswith(old) and "## Commands" not in new
+    # False headers are taken out.
+    assert git(root, "show", f"add/table:{main}") == kit.BUILT[main]
+    assert git(root, "show", "add/table:apps/table/README.md").startswith("# table")
+    assert sum("an agent wrote this file" in n for n in r["notices"]) == 2, r["notices"]
 
 
-def test_without_an_install_target_or_a_lock_file(tmp_path: Path) -> None:
-    r, root = table(tmp_path, kit.setup)
+def test_a_merge_without_install_target_lock_file_or_readme(tmp_path: Path) -> None:
+    r, root = table(tmp_path, kit.setup, bare=True)
     assert r["error"] == "", r
     assert "install" not in git(root, "show", "add/table:Makefile")
     assert any("found no lock file that says how" in n for n in r["notices"]), r["notices"]
+    # The project gets a README.
+    text = git(root, "show", "add/table:README.md")
+    assert text.startswith("# p\n") and "`make check`" in text and "`apps/api/`" in text
+    assert "[apps/table/README.md](apps/table/README.md)" in text
+    assert any("had no README.md" in n for n in r["notices"])
+    assert not any("does not exist" in n for n in r["notices"]), r["notices"]
 
 
 # -- the README --------------------------------------------------------------------------------
@@ -162,22 +180,6 @@ def test_a_readme_of_facts(tmp_path: Path) -> None:
     assert "- Test: `make test`, `make check`\n- Run: `make run-api`\n" in text
     assert "deploy" not in text and "testimony" not in text and "- all" not in text
     assert "- api (Python) in `api/`: [api/README.md](api/README.md)\n- web in `web/`\n" in text
-
-
-def test_a_project_without_a_readme_gets_one(tmp_path: Path) -> None:
-    r, root = table(tmp_path, bare=True)
-    assert r["error"] == "", r
-    text = git(root, "show", "add/table:README.md")
-    assert text.startswith("# p\n") and "`make check`" in text and "`apps/api/`" in text
-    assert "[apps/table/README.md](apps/table/README.md)" in text
-    assert any("had no README.md" in n for n in r["notices"])
-    assert not any("does not exist" in n for n in r["notices"]), r["notices"]
-
-
-def test_a_readme_that_is_there_only_gets_its_section(tmp_path: Path) -> None:
-    _, root = table(tmp_path)
-    old, new = (git(root, "show", f"{b}:README.md") for b in ("main", "add/table"))
-    assert new.startswith(old) and "## Commands" not in new
 
 
 # -- who wrote it? -----------------------------------------------------------------------------
@@ -220,17 +222,6 @@ def test_a_header_that_cannot_be_true(
         assert text == left
         # What the file said before the agents came is not theirs.
         assert without_headers(root, "HEAD", name, content)[1] == []
-
-
-def test_false_headers_are_taken_out_of_a_run(tmp_path: Path) -> None:
-    main = "apps/table/table/__main__.py"
-    built = {**kit.BUILT, main: "# Written by hand\n" + kit.BUILT[main]}
-    readme = {k: f"<!-- Written by hand -->\n{v}" for k, v in kit.README.items()}
-    r, root = table(tmp_path, built=built, readme=readme)
-    assert r["error"] == "", r
-    assert git(root, "show", f"add/table:{main}") == kit.BUILT[main]
-    assert git(root, "show", "add/table:apps/table/README.md").startswith("# table")
-    assert sum("an agent wrote this file" in n for n in r["notices"]) == 2, r["notices"]
 
 
 NOTES = "# Shop\n\nThis app was created by scaffolder.\n\n- one\n- two\n"
@@ -287,25 +278,17 @@ def test_a_line_that_says_more_stays(tmp_path: Path, name: str, text: str, told:
     assert ["llm-gate left them" in x for x in said] == [True] * told
 
 
-def test_the_comment_at_the_top_is_cleaned_below_a_shebang(tmp_path: Path) -> None:
-    root = make_repo(tmp_path / "p", "")
-    put(
-        root,
-        **{"a.py": "#!/usr/bin/env python3\n# -*- coding: utf-8 -*-\n# Written by hand\nx = 1\n"},
-    )
-    clean_new_files(root, "HEAD", [{"path": "a.py", "change": "added"}])
-    want = "#!/usr/bin/env python3\n# -*- coding: utf-8 -*-\nx = 1\n"
-    assert (root / "a.py").read_text() == want
-
-
 def test_only_new_files_are_cleaned(tmp_path: Path) -> None:
     root = make_repo(tmp_path / "p", "")
-    put(root, **{"new.py": "# Written by hand\nx = 1\n", "old.py": "# Written by hand\n"})
-    rows = [{"path": "new.py", "change": "added"}, {"path": "old.py", "change": "modified"}]
-    (said,) = clean_new_files(root, "HEAD", rows)
-    assert said.startswith("new.py: an agent wrote this file")
+    top = "#!/usr/bin/env python3\n# -*- coding: utf-8 -*-\n"
+    hand = "# Written by hand\n"
+    put(root, **{"new.py": f"{hand}x = 1\n", "run.py": f"{top}{hand}x = 1\n", "old.py": hand})
+    rows = [{"path": p, "change": "added"} for p in ("new.py", "run.py")]
+    said = clean_new_files(root, "HEAD", [*rows, {"path": "old.py", "change": "modified"}])
+    assert "new.py: an agent wrote this file" in "\n".join(said) and "old.py" not in str(said)
     assert (root / "new.py").read_text() == "x = 1\n"
-    assert (root / "old.py").read_text() == "# Written by hand\n"
+    assert (root / "run.py").read_text() == f"{top}x = 1\n"  # below a shebang, too
+    assert (root / "old.py").read_text() == hand
 
 
 def test_no_link_is_followed_to_look_at_a_file(tmp_path: Path) -> None:

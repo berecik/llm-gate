@@ -438,14 +438,14 @@ def test_launcher_header_by_class(root: Path) -> None:
         assert not la.cloud_allowed(root, [], config(root, cls))
 
 
-@pytest.mark.parametrize(
-    "args",
-    [["--continue"], ["-c"], ["--resume"], ["--resume=ab"], ["-r", "ab"], ["-rab"]]
-    + [["-pc", "x"], ["--from-pr", "7"], ["--teleport"], ["-p", "x", "--continue"]],
-)
-def test_launcher_never_allows_a_continued_session(root: Path, args: list[str]) -> None:
-    assert not la.cloud_allowed(root, args, config(root))
-    assert la.cloud_allowed(root, ["-p", "x", "--model", "m", "--verbose"], config(root))
+def test_launcher_never_allows_a_continued_session(root: Path) -> None:
+    cfg = config(root)
+    assert la.cloud_allowed(root, ["-p", "x", "--model", "m", "--verbose"], cfg)
+    for args in (
+        *(["--continue"], ["-c"], ["--resume"], ["--resume=ab"], ["-r", "ab"], ["-rab"]),
+        *(["-pc", "x"], ["--from-pr", "7"], ["--teleport"], ["-p", "x", "--continue"]),
+    ):
+        assert not la.cloud_allowed(root, args, cfg), args
 
 
 def test_launcher_keeps_other_headers_and_drops_a_smuggled_one() -> None:

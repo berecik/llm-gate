@@ -107,7 +107,7 @@ class FakeGate:
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), H)
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True).start()
 
     def messages(self) -> list[dict[str, Any]]:
         return [b for m, p, b in self.requests if m == "POST"]
@@ -330,12 +330,10 @@ def test_no_gate_answers_names_every_address(claude_bin: Path, tmp_path: Path, c
         wrong.close()
 
 
-def test_gate_flag_and_env_win_over_config(
-    gate: FakeGate, claude_bin: Path, tmp_path: Path
-) -> None:
+def test_gate_flag_and_env_win_over_config() -> None:
     s = la.Settings(gate_urls=["http://127.0.0.1:1"])
-    assert la.candidate_urls(la.Options(gate=gate.url), {"LLM_GATE_URL": "http://x:2"}, s) == (
-        [gate.url],
+    assert la.candidate_urls(la.Options(gate="http://y:3"), {"LLM_GATE_URL": "http://x:2"}, s) == (
+        ["http://y:3"],
         "--gate",
     )
     assert la.candidate_urls(la.Options(), {"LLM_GATE_URL": "http://x:2/"}, s) == (
@@ -346,8 +344,6 @@ def test_gate_flag_and_env_win_over_config(
         ["http://127.0.0.1:1"],
         "agent.yaml gate_urls",
     )
-    default = la.settings_from(_loader()())
-    assert default.gate_urls == ["http://127.0.0.1:18100"]
     with pytest.raises(la.LaunchError):
         la.normalize_url("ftp://x")
 

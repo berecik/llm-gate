@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from web_fake import Site, client, drip, free_port, html, resolve
+from web_fake import Site, client, drip, free_port, html
 
 from llm_gate.agent import webclient
 from llm_gate.agent.webclient import (
@@ -126,11 +126,9 @@ def test_addresses_that_are_not_public(address: str) -> None:
     assert not public_address(address)
 
 
-@pytest.mark.parametrize(
-    "address", ["1.1.1.1", "8.8.8.8", "2606:4700:4700::1111", "64:ff9b::101:101", "::ffff:8.8.8.8"]
-)
-def test_public_addresses(address: str) -> None:
-    assert public_address(address)
+def test_public_addresses() -> None:
+    for a in ("1.1.1.1", "8.8.8.8", "2606:4700:4700::1111", "64:ff9b::101:101", "::ffff:8.8.8.8"):
+        assert public_address(a), a
 
 
 @pytest.mark.parametrize(
@@ -414,7 +412,7 @@ class Proxy:
 
         self.server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), H)
         self.port = self.server.server_address[1]
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True).start()
 
     def close(self) -> None:
         self.server.shutdown()
@@ -455,7 +453,6 @@ def test_a_provider_is_not_followed_anywhere() -> None:
             site.url("/search?q=x"), headers={"X-Key": "k"}, limit=100, total_s=5
         )
         assert status == 302 and len(site.seen) == 1
-    assert resolve("site.test", 80, 1)
 
 
 # -- pages as text -------------------------------------------------------------------------

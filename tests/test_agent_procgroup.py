@@ -20,7 +20,7 @@ from typing import Any
 
 import pytest
 
-from llm_gate.agent import ladder, procgroup, setup_run, supervisor
+from llm_gate.agent import procgroup, setup_run, supervisor
 from llm_gate.agent.checks import Check, run_check
 from llm_gate.agent.permissions import Policy
 from llm_gate.agent.settings import Settings, agent_config
@@ -393,7 +393,3 @@ def test_a_group_that_is_already_gone(tmp_path: Path) -> None:
     proc.wait(timeout=30)
     procgroup.stop_group(proc)
     assert proc.returncode == 0
-
-
-def test_the_ladder_still_offers_its_runner() -> None:
-    assert ladder.run_group is procgroup.run_group

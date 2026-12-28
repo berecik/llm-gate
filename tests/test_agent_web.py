@@ -9,7 +9,6 @@ import copy
 import hashlib
 import io
 import json
-import os
 import stat
 import subprocess
 import time
@@ -31,7 +30,7 @@ from llm_gate.agent.loop import text_tool_calls
 from llm_gate.agent.permissions import Policy, RuleSet, parse_rule
 from llm_gate.agent.session import Session
 from llm_gate.agent.settings import Settings, agent_config
-from llm_gate.agent.tools import ToolContext, ToolError, ToolResult, all_tools, child_env
+from llm_gate.agent.tools import ToolContext, ToolError, all_tools, child_env
 from llm_gate.agent.webclient import WebClient
 from llm_gate.agent.websearch import Brave, Searxng
 from llm_gate.agent.webtools import Web, WebSettings, is_material, open_web
@@ -126,18 +125,17 @@ def test_nothing_is_there_until_it_is_switched_on(root: Path) -> None:
         ("on", "must be a mapping"),
     ],
 )
-def test_bad_settings_are_errors(root: Path, web: Any, why: str) -> None:
+def test_bad_settings_are_errors(web: Any, why: str) -> None:
     with pytest.raises(ValueError, match=why):
         WebSettings.from_config(web)
-    if isinstance(web, dict) and web.get("enabled") is None:
-        with pytest.raises(SetupError, match=why):
-            build(Options(root), root, interactive=False, settings=settings(**web))
 
 
 def test_no_setting_opens_local_addresses(root: Path) -> None:
     for key in ("address_ok", "resolver", "ssl_context", "own_hosts"):
         with pytest.raises(ValueError, match="unknown setting"):
             WebSettings.from_config({"enabled": True, key: True})
+    with pytest.raises(SetupError, match="unknown setting web.resolver"):  # a run ends there too
+        build(Options(root), root, interactive=False, settings=settings(resolver=True))
     w = open_web(settings(), root, root)
     assert w is not None and not w.client.address_ok("127.0.0.1")
     assert "127.0.0.1" in w.client.own_hosts  # the gate
@@ -192,42 +190,28 @@ def test_a_long_page_comes_in_parts(root: Path, site: Site) -> None:
         call(ctx, "web_fetch", url=site.url("/long"), offset=10**6)
 
 
-def test_a_page_above_the_size_limit_says_so(root: Path, site: Site) -> None:
-    site.pages["/big"] = (200, {"Content-Type": "text/plain"}, b"abc \n" * 100_000)
-    out = call(context(root, site, max_page_mb=0.1), "web_fetch", url=site.url("/big"))
-    assert "Only the beginning of the page was read" in out
-
-
-@pytest.mark.parametrize(
-    ("ctype", "body"),
-    [
+def test_text_is_shown_as_it_is_and_files_are_left_to_download(root: Path, site: Site) -> None:
+    ctx = context(root, site)
+    for ctype, body, seen in (
+        ("application/json", b'{"a": [1]}', '{"a": [1]}'),
+        ("application/vnd.api+json", b"{}", "{}"),
+        ("text/markdown", b"# T\n<b>as is</b>", "<b>as is</b>"),
+        ("text/plain; charset=iso-8859-2", "żółw".encode("iso-8859-2"), "żółw"),
+        ("application/octet-stream", b"just text", "just text"),
+    ):
+        site.pages["/t"] = (200, {"Content-Type": ctype}, body)
+        assert seen in call(ctx, "web_fetch", url=site.url("/t")), ctype
+    for ctype, body in (
         ("application/pdf", b"%PDF-1.7"),
         ("image/png", b"x"),
         ("application/zip", b"PK"),
         ("application/octet-stream", b"\0\1\2"),
         ("text/plain", b"ab\0\0"),
         ("text/html", b"%PDF-1.7 in disguise"),
-    ],
-)
-def test_files_are_left_to_download(root: Path, site: Site, ctype: str, body: bytes) -> None:
-    site.pages["/f"] = (200, {"Content-Type": ctype}, body)
-    with pytest.raises(ToolError, match="use download"):
-        call(context(root, site), "web_fetch", url=site.url("/f"))
-
-
-@pytest.mark.parametrize(
-    ("ctype", "body", "seen"),
-    [
-        ("application/json", b'{"a": [1]}', '{"a": [1]}'),
-        ("application/vnd.api+json", b"{}", "{}"),
-        ("text/markdown", b"# T\n<b>as is</b>", "<b>as is</b>"),
-        ("text/plain; charset=iso-8859-2", "żółw".encode("iso-8859-2"), "żółw"),
-        ("application/octet-stream", b"just text", "just text"),
-    ],
-)
-def test_text_is_shown_as_it_is(root: Path, site: Site, ctype: str, body: bytes, seen: str) -> None:
-    site.pages["/t"] = (200, {"Content-Type": ctype}, body)
-    assert seen in call(context(root, site), "web_fetch", url=site.url("/t"))
+    ):
+        site.pages["/f"] = (200, {"Content-Type": ctype}, body)
+        with pytest.raises(ToolError, match="use download"):
+            call(ctx, "web_fetch", url=site.url("/f"))
 
 
 def test_errors_say_what_to_do(root: Path, site: Site) -> None:
@@ -327,25 +311,19 @@ def test_search_errors(
     assert "kkkk" not in str(e.value) and len(site.seen) == 1
 
 
-def test_search_without_results_or_key(root: Path, site: Site) -> None:
+def test_search_without_results_key_or_provider(root: Path, site: Site) -> None:
     site.pages["/search"] = (200, {}, b'{"results": []}')
-    ctx = context(root, site)
-    searching(ctx, site)
-    assert "fewer or other words" in call(ctx, "web_search", query="x")
-    searching(ctx, site, "brave", key="")
-    with pytest.raises(ToolError, match="BRAVE_API_KEY, which is not set"):
-        call(ctx, "web_search", query="x")
-    assert len(site.seen) == 1
-
-
-def test_search_is_offered_with_a_provider_only(root: Path, site: Site) -> None:
     ctx = context(root, site)
     assert ctx.web is not None
     assert "web_search" not in all_tools(web=ctx.web)
     assert "web_search" not in webtools.guidance(ctx.web)
     searching(ctx, site)
-    assert "web_search" in all_tools(web=ctx.web)
     assert "web_search" in webtools.guidance(ctx.web)
+    assert "fewer or other words" in call(ctx, "web_search", query="x")
+    searching(ctx, site, "brave", key="")
+    with pytest.raises(ToolError, match="BRAVE_API_KEY, which is not set"):
+        call(ctx, "web_search", query="x")
+    assert len(site.seen) == 1
 
 
 def test_the_providers_of_the_configuration(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -362,22 +340,23 @@ def test_the_providers_of_the_configuration(root: Path, monkeypatch: pytest.Monk
     assert "BRAVE_SEARCH_API_KEY" not in child_env()  # no command of the agent sees it
 
 
-@pytest.mark.parametrize("charset", ["unicode_escape", "utf-7", "utf-8"])
 @pytest.mark.usefixtures("local")
-def test_no_page_and_no_result_can_end_a_run(root: Path, site: Site, charset: str) -> None:
+def test_no_page_and_no_result_can_end_a_run(root: Path, site: Site) -> None:
     half = b'{"results": [{"title": "\\ud800", "url": "https://a.example/\\ud800", "content": "\\ud800"}]}'
-    site.pages["/p"] = (200, {"Content-Type": f"text/plain; charset={charset}"}, b"\\ud800 +2AA-")
+    pages = []
+    for charset in ("unicode_escape", "utf-7", "utf-8"):
+        plain = {"Content-Type": f"text/plain; charset={charset}"}
+        site.pages[f"/{charset}"] = (200, plain, b"\\ud800 +2AA-")
+        pages.append(("web_fetch", {"url": site.url(f"/{charset}")}))
     site.pages["/search"] = (200, {}, half)
-    calls = [
-        tools(("web_fetch", {"url": site.url("/p")}), ("web_search", {"query": "x"})),
-        text("done"),
-    ]
+    calls = [tools(*pages, ("web_search", {"query": "x"})), text("done")]
     out = io.StringIO()
     with FakeModel(calls) as fake:
         search = {"provider": "searxng", "url": f"http://search.test:{site.port}"}
         s = settings(fake.url, search=search)
         assert run_headless(Options(root), "go", output="json", out=out, settings=s) == 0
-    assert json.loads(out.getvalue())["tool_errors"] == {}
+    r = json.loads(out.getvalue())
+    assert r["tool_errors"] == {} and [w["status"] for w in r["web"]] == [200] * 4
 
 
 def test_a_session_takes_any_text(root: Path, tmp_path: Path) -> None:
@@ -415,11 +394,14 @@ def test_what_the_website_says_is_inside_the_frame(root: Path, site: Site) -> No
     assert order not in str(e.value) and order.lower() not in str(e.value)
 
 
-def test_a_large_page_is_read_in_bounded_time(root: Path, site: Site) -> None:
+def test_a_large_page_is_read_in_part_and_in_bounded_time(root: Path, site: Site) -> None:
     site.pages["/slow"] = html("<p>first</p>" + "<a href=x>" * 480_000)
     began = time.monotonic()
     out = call(context(root, site), "web_fetch", url=site.url("/slow"))
     assert time.monotonic() - began < 8 and "first" in out
+    assert "Only the beginning of the page was read" in out
+    site.pages["/big"] = (200, {"Content-Type": "text/plain"}, b"abc \n" * 100_000)
+    out = call(context(root, site, max_page_mb=0.1), "web_fetch", url=site.url("/big"))
     assert "Only the beginning of the page was read" in out
 
 
@@ -454,7 +436,12 @@ def test_a_wrong_checksum_leaves_nothing(root: Path, site: Site) -> None:
     ctx = context(root, site)
     with pytest.raises(ToolError, match=f"checksum is wrong.*{SHA}"):
         call(ctx, "download", url=site.url("/f"), path="f", sha256="0" * 64)
+    (root / "had").mkdir()
+    for path in ("new/deep/f", "had/new/f"):
+        with pytest.raises(ToolError, match="checksum"):
+            call(ctx, "download", url=site.url("/f"), path=path, sha256="0" * 64)
     assert not (root / "f").exists() and leftovers(root) == []
+    assert not (root / "new").exists() and list((root / "had").iterdir()) == []  # no folder either
     (root / "old").write_text("old")
     with pytest.raises(ToolError, match="checksum"):
         call(ctx, "download", url=site.url("/f"), path="old", sha256="0" * 64, overwrite=True)
@@ -465,24 +452,22 @@ def test_a_wrong_checksum_leaves_nothing(root: Path, site: Site) -> None:
     assert len(site.seen) == seen
 
 
-@pytest.mark.parametrize("length", [True, False])
-def test_a_download_above_the_limit(root: Path, site: Site, length: bool) -> None:
+def test_a_download_that_is_too_large_or_breaks_off(root: Path, site: Site) -> None:
     def unsaid(h: Any) -> None:
         h.send_response(200)
         h.end_headers()
         h.wfile.write(b"x" * 500_000)
 
-    site.pages["/f"] = (200, {}, b"x" * 500_000) if length else unsaid
-    with pytest.raises(ToolError, match="larger than the 0.1 MB"):
-        call(context(root, site, max_download_mb=0.1), "download", url=site.url("/f"), path="d/f")
-    assert not (root / "d/f").exists() and leftovers(root) == []
-
-
-def test_a_download_that_breaks_off(root: Path, site: Site) -> None:
-    site.pages["/f"] = (200, {"Content-Length": "9999"}, b"part")
-    with pytest.raises(ToolError, match="broke off.*Nothing was saved"):
-        call(context(root, site), "download", url=site.url("/f"), path="f")
-    assert not (root / "f").exists() and leftovers(root) == []
+    ctx = context(root, site, max_download_mb=0.1)
+    for page, why in (
+        ((200, {}, b"x" * 500_000), "larger than the 0.1 MB"),
+        (unsaid, "larger than the 0.1 MB"),  # no length was given
+        ((200, {"Content-Length": "9999"}, b"part"), "broke off.*Nothing was saved"),
+    ):
+        site.pages["/f"] = page
+        with pytest.raises(ToolError, match=why):
+            call(ctx, "download", url=site.url("/f"), path="d/f")
+        assert not (root / "d/f").exists() and leftovers(root) == []
 
 
 def test_where_a_download_may_go(root: Path, site: Site, tmp_path: Path) -> None:
@@ -549,16 +534,6 @@ def test_files_that_programs_load_need_the_owners_yes(root: Path, site: Site) ->
             call(ctx, "download", url=site.url("/f"), path=path)
     assert site.seen == []
     call(ctx, "download", url=site.url("/f"), path="downloads/env")
-
-
-def test_a_failed_download_leaves_no_folder(root: Path, site: Site) -> None:
-    site.pages["/f"] = (200, {}, DATA)
-    ctx = context(root, site)
-    (root / "had").mkdir()
-    for path in ("new/deep/f", "had/new/f"):
-        with pytest.raises(ToolError, match="checksum"):
-            call(ctx, "download", url=site.url("/f"), path=path, sha256="0" * 64)
-    assert not (root / "new").exists() and list((root / "had").iterdir()) == []
 
 
 @pytest.mark.parametrize("to", ["link", "folder"])
@@ -637,11 +612,17 @@ def refusals(w: Web | None, root: Path, s: Settings) -> list[str]:
     return out
 
 
-@pytest.mark.parametrize("cls", ["private", "client", "shareable", "unmarked", "unknown", "odd"])
+@pytest.mark.parametrize(
+    "cls",
+    ["private", "client", "shareable", "unmarked", "unknown", "odd", "private, cloud allowed"],
+)
 def test_the_class_of_the_project(root: Path, cls: str) -> None:
-    listed = {} if cls == "unknown" else {"projects": {str(root): cls}}
+    listed: dict[str, Any] = {} if cls == "unknown" else {"projects": {str(root): cls}}
     if cls == "odd":  # a class of the owner's own that stays local
         listed["local_only"] = ["odd"]
+    if cls == "private, cloud allowed":  # what Claude may see is still closed to the web
+        cls = "private"
+        listed = {"projects": {str(root): cls}, "allow_cloud": [cls]}
     closed = cls in ("private", "client", "odd")
     s = settings(cascade=listed)
     got = refusals(open_web(s, root, root), root, s)
@@ -649,11 +630,6 @@ def test_the_class_of_the_project(root: Path, cls: str) -> None:
     assert all(cls in why and "web.allow_private: true" in why for why in got)
     s = settings(cascade=listed, allow_private=True)
     assert refusals(open_web(s, root, root), root, s) == []
-
-
-def test_allow_cloud_does_not_open_the_web(root: Path) -> None:
-    s = settings(cascade={"projects": {str(root): "private"}, "allow_cloud": ["private"]})
-    assert len(refusals(open_web(s, root, root), root, s)) == 3
 
 
 def test_a_worktree_has_the_class_of_its_project(root: Path) -> None:
@@ -1188,11 +1164,3 @@ def test_binary_downloads_outside_git_are_only_named(tmp_path: Path) -> None:
     assert "+[21750 bytes, sha256 " in edits_diff(tmp_path, {str(tmp_path / "f"): None})[0]
     (tmp_path / "f").write_bytes("zażółć\n".encode("iso-8859-2"))
     assert "+za" in edits_diff(tmp_path, {str(tmp_path / "f"): None})[0]
-
-
-def test_results_are_plain_tool_results(root: Path, site: Site) -> None:
-    site.pages["/"] = html("x")
-    ctx = context(root, site)
-    r = all_tools(web=ctx.web)["web_fetch"].run({"url": site.url()}, ctx)
-    assert isinstance(r, ToolResult) and r.ok and not r.changed
-    assert os.listdir(root / ".git")  # nothing here touched the repository

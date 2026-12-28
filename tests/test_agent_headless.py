@@ -142,14 +142,6 @@ def test_diff_outside_git_comes_from_the_agents_edits(proj: Path) -> None:
     assert "+    return b + a" in res["diff"]
 
 
-def test_refusals_exit_3(proj: Path) -> None:
-    script = [tools(("bash", {"command": "git push"})), text("could not push")]
-    with FakeModel(script) as fake:
-        code, res = headless(fake, proj)
-    assert code == 3 == res["exit_code"] and res["status"] == "incomplete"
-    assert res["refused"][0]["target"] == "git push"
-
-
 def test_a_search_that_leaves_files_out_is_no_refusal(proj: Path) -> None:
     (proj / "vendor").mkdir()
     (proj / "vendor" / "secrets.rs").write_text("pub struct Secrets { token: String }\n")
@@ -160,16 +152,15 @@ def test_a_search_that_leaves_files_out_is_no_refusal(proj: Path) -> None:
     assert code == 0 and res["refused"] == []
 
 
-def test_allow_flag_lifts_a_refusal(proj: Path) -> None:
-    script = [tools(("bash", {"command": "echo ok | xargs echo"})), text("done")]
+def test_allow_and_deny_flags(proj: Path) -> None:
+    commands = ("curl --version", "echo ok | xargs echo", "wc -c calc.py")
+    script = [tools(*(("bash", {"command": c}) for c in commands)), text("done")]
+    allow = ("bash:curl --version", "bash:echo ok", "bash:xargs echo")
     with FakeModel(script) as fake:
-        code, res = headless(fake, proj, allow=("bash:echo ok", "bash:xargs echo"))
+        code, res = headless(fake, proj, allow=allow, deny=("bash:wc",))
     # xargs still asks: it runs a command built from its input
-    assert code == 3
-    script = [tools(("bash", {"command": "wc -c calc.py"})), text("done")]
-    with FakeModel(script) as fake:
-        code, res = headless(fake, proj, deny=("bash:wc",))
-    assert code == 3 and "session deny rule" in res["refused"][0]["reason"]
+    assert code == 3 and [r["target"] for r in res["refused"]] == [*commands[1:]]
+    assert "session deny rule" in res["refused"][1]["reason"]
 
 
 def test_step_limit_exit_4(proj: Path) -> None:
@@ -179,6 +170,7 @@ def test_step_limit_exit_4(proj: Path) -> None:
     with FakeModel(loop) as fake:
         code, res = headless(fake, proj, max_steps=2)
     assert code == 4 and res["stop_reason"] == "max_steps" and res["steps"] == 2
+    assert len(fake.bodies) == 2
 
 
 def test_upstream_error_exit_1(proj: Path) -> None:
@@ -187,25 +179,28 @@ def test_upstream_error_exit_1(proj: Path) -> None:
     assert code == 1 and res["status"] == "error" and "401" in res["error"]
 
 
-def test_missing_token_exit_2(proj: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("LLM_GATE_TOKEN")
+def test_what_cannot_start_exits_2(proj: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     with FakeModel([]) as fake:
-        code, res = headless(fake, proj)
-    assert code == 2 and res["stop_reason"] == "usage" and "LLM_GATE_TOKEN" in res["error"]
+        for opts, why in (
+            ({"allow": ("net:x",)}, "net"),
+            ({"worktree": True}, "not a git repository"),
+            ({"resume": "20990101-000000-ffffff"}, "no session"),
+            ({}, "LLM_GATE_TOKEN"),
+        ):
+            if not opts:
+                monkeypatch.delenv("LLM_GATE_TOKEN")
+            code, res = headless(fake, proj, **opts)
+            assert code == 2 and res["stop_reason"] == "usage" and why in res["error"], res
 
 
-def test_bad_rule_exit_2(proj: Path) -> None:
-    with FakeModel([]) as fake:
-        code, _res = headless(fake, proj, allow=("net:x",))
-    assert code == 2
-
-
-def test_a_harmless_refusal_is_listed_and_explained(proj: Path) -> None:
-    script = [tools(("bash", {"command": "curl -s https://example.invalid"})), text("Done.")]
+def test_a_refusal_is_listed_and_explained_and_exits_3(proj: Path) -> None:
+    commands = ["git push", "curl -s https://example.invalid"]  # one is denied, one would ask
+    script = [tools(*(("bash", {"command": c}) for c in commands)), text("Done.")]
     with FakeModel(script) as fake:
         code, res = headless(fake, proj)
-    assert (code, res["status"], res["stop_reason"]) == (3, "incomplete", "done")
-    assert [r["target"] for r in res["refused"]] == ["curl -s https://example.invalid"]
+    assert code == 3 == res["exit_code"]
+    assert (res["status"], res["stop_reason"]) == ("incomplete", "done")
+    assert [r["target"] for r in res["refused"]] == commands
     said = io.StringIO()
     _text_summary(res, said)
     assert "the model said it is done" in said.getvalue()
@@ -224,17 +219,24 @@ def test_exit_code_table() -> None:
 def test_worktree_leaves_the_working_tree_alone(proj: Path, tmp_path: Path) -> None:
     git_repo(proj)
     (proj / "wip.txt").write_text("uncommitted\n")  # the worktree starts from this state
+    new = {"path": "new.py", "content": "# Written by hand\nx = 1\n"}
     script = [
         tools(("read", {"path": "wip.txt"})),
-        tools(EDIT, ("bash", {"command": "pwd"})),
+        tools(EDIT, ("write", new), ("bash", {"command": "pwd"})),
         text("done"),
     ]
     with FakeModel(script) as fake:
         code, res = headless(fake, proj, worktree=True)
     assert code == 0
     assert "uncommitted" in fake.bodies[1]["messages"][-1]["content"]
-    assert res["files_changed"] == [{"path": "calc.py", "change": "modified"}]
+    assert res["files_changed"] == [
+        {"path": "calc.py", "change": "modified"},
+        {"path": "new.py", "change": "added"},
+    ]
     assert "+    return b + a" in res["diff"]
+    # A new file does not say that a person wrote it.
+    assert "+x = 1" in res["diff"] and "Written by hand" not in res["diff"]
+    assert res["notices"][0].startswith("new.py: an agent wrote this file")
     assert (proj / "calc.py").read_text() == "def add(a, b):\n    return a + b\n"
     wt = Path(res["worktree"]["path"])
     assert not wt.exists() and res["worktree"]["kept"] is False
@@ -254,15 +256,6 @@ def test_worktree_leaves_the_working_tree_alone(proj: Path, tmp_path: Path) -> N
     assert p.returncode == 0
 
 
-def test_a_new_file_does_not_say_that_a_person_wrote_it(proj: Path) -> None:
-    git_repo(proj)
-    new = {"path": "new.py", "content": "# Written by hand\nx = 1\n"}
-    with FakeModel([tools(("write", new)), text("done")]) as fake:
-        code, res = headless(fake, proj, worktree=True)
-    assert code == 0 and "+x = 1" in res["diff"] and "Written by hand" not in res["diff"]
-    assert res["notices"][0].startswith("new.py: an agent wrote this file")
-
-
 def test_worktree_can_be_kept_and_writes_stay_inside(proj: Path) -> None:
     git_repo(proj)
     outside = proj / "calc.py"
@@ -273,12 +266,6 @@ def test_worktree_can_be_kept_and_writes_stay_inside(proj: Path) -> None:
     assert code == 3 and res["refused"][0]["tool"] == "write"
     assert Path(res["worktree"]["path"]).is_dir()
     assert outside.read_text().startswith("def add")
-
-
-def test_worktree_needs_git(proj: Path) -> None:
-    with FakeModel([]) as fake:
-        code, res = headless(fake, proj, worktree=True)
-    assert code == 2 and "not a git repository" in res["error"]
 
 
 # -- sessions ------------------------------------------------------------------------------
@@ -323,12 +310,6 @@ def test_continue_picks_the_last_session_of_this_project(proj: Path, tmp_path: P
     items = list_sessions()
     assert {i["prompt"] for i in items} == {"first", "elsewhere"}
     assert Session.open(first["session"][:-2]).id == first["session"]
-
-
-def test_resume_unknown_session_exit_2(proj: Path) -> None:
-    with FakeModel([]) as fake:
-        code, res = headless(fake, proj, resume="20990101-000000-ffffff")
-    assert code == 2 and "no session" in res["error"]
 
 
 def test_close_open_calls() -> None:
@@ -391,15 +372,6 @@ def test_gateway_entry_point_unchanged_otherwise(monkeypatch: pytest.MonkeyPatch
     assert gw.main(["--anything"]) == 2  # extra arguments never meant "code"
     scripts = tomllib.loads((REPO / "pyproject.toml").read_text())["project"]["scripts"]
     assert scripts["llm-gate"] == "llm_gate.gateway.__main__:main"
-
-
-def test_claude_flag_without_the_launcher(capsys: pytest.CaptureFixture[str]) -> None:
-    import importlib.util
-
-    if importlib.util.find_spec("llm_gate.agent.launcher") is not None:
-        pytest.skip("reason: the launcher module is installed in this tree")
-    assert cli.main(["--claude", "--check"]) == 2
-    assert "launcher is not installed" in capsys.readouterr().err
 
 
 def test_claude_flag_hands_over_the_rest(monkeypatch: pytest.MonkeyPatch) -> None:

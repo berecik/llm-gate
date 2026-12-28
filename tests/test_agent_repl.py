@@ -156,15 +156,21 @@ def test_cascade_applies_on_a_yes_and_the_conversation_goes_on(
     assert last["messages"][3]["content"] == "and then?"  # the note is given once
 
 
-@pytest.mark.parametrize("answer", ["", "n", "a", "^C", None])
-def test_cascade_applies_only_on_a_yes(
-    tmp_path: Path, monkeypatch: Any, answer: str | None
-) -> None:
+def test_cascade_applies_only_on_a_yes(tmp_path: Path, monkeypatch: Any) -> None:
     repo = _repo(tmp_path, monkeypatch)
-    lines = ["/cascade --local-only fix add", *([] if answer is None else [answer])]
+    real, results = Cascade.run, []
+
+    def run_once(self: Cascade, task: str) -> Any:  # its result is offered again and again
+        results.append(results[0] if results else real(self, task))
+        return results[-1]
+
+    monkeypatch.setattr(Cascade, "run", run_once)
+    answers = ["", "n", "a", "^C"]
+    ask = "/cascade --local-only fix add"
+    lines = [x for a in answers for x in (ask, a)] + [ask]  # the last one: end of the input
     with FakeModel(_fixes()) as fake:
         out = session(fake, repo, lines, monkeypatch)
-    assert "not applied (the user said no)" in out
+    assert out.count("not applied (the user said no)") == len(results) == len(answers) + 1
     assert (repo / "calc.py").read_text() == BAD
 
 
