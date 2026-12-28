@@ -78,7 +78,7 @@ from llm_gate.agent.generate import (
     unnamed_features,
     write_state,
 )
-from llm_gate.agent.gitrun import filtered, run_git
+from llm_gate.agent.gitrun import filtered
 from llm_gate.agent.handover import (
     Install,
     clean_file,
@@ -144,6 +144,7 @@ from llm_gate.agent.workspace import (
     STATUS,
     WorkspaceError,
     Worktree,
+    file_at,
     git,
     nested_repositories,
     shared_state,
@@ -1388,7 +1389,7 @@ class AddGenerator(KitJudge):
         p.parent.mkdir(exist_ok=True)
         self.own_writes.add(CHECKS_FILE)
         whole = [*self.existing, *more]
-        old = git(self.root, "show", f"{self.base}:{CHECKS_FILE}", check=False)
+        old = git(self.root, "cat-file", "blob", f"{self.base}:{CHECKS_FILE}", check=False)
         if old.returncode == 0:
             for indent in ("", "  "):
                 body = yaml.safe_dump(rows, sort_keys=False)
@@ -1650,7 +1651,7 @@ class AddGenerator(KitJudge):
                 self.save({"registered": row})
                 self.say(f"      judge: {app} is in INSTALLED_APPS of {name}, as approved")
                 return
-            old = run_git(self.root, ["show", f"HEAD:{name}"]).stdout
+            old = file_at(self.root, "HEAD", name) or b""
             why = djangoapp.why_not(old, app) or "it was changed meanwhile"
             why = f"in {name} that cannot be done safely ({why}); the builders have to do it"
         note = f"the app {app} was not added to INSTALLED_APPS: {why}"
@@ -1662,10 +1663,10 @@ class AddGenerator(KitJudge):
         """Is ``app`` in ``INSTALLED_APPS`` of this file now? Only a file that is as in the
         last commit, or as this wrote it, is changed."""
         p = self.own_file(name)
-        r = run_git(self.root, ["show", f"HEAD:{name}"])
-        if r.returncode != 0 or not plainfile.is_file(self.root, name):
+        old = file_at(self.root, "HEAD", name)
+        if old is None or not plainfile.is_file(self.root, name):
             return False
-        old, now = r.stdout, plainfile.read_bytes(self.root, name)
+        now = plainfile.read_bytes(self.root, name)
         new = djangoapp.with_app(old, app)
         if new is None or now not in (old, new):
             return False
@@ -2431,7 +2432,7 @@ further: stop, and end your final answer with one line for each such file, exact
         for n in self.changes("HEAD", snapshot(self.root, exclude=links)):
             if not n.startswith(head) or self.owner_note(n):
                 continue
-            before = run_git(self.root, ["show", f"HEAD:{n}"]).stdout if n in old else b""
+            before = (file_at(self.root, "HEAD", n) if n in old else None) or b""
             was = before.decode("utf-8", "replace")
             prose = self.stages[-1].name == "docs" and n.endswith(".md")
             self.own_file(n)
@@ -2580,7 +2581,7 @@ further: stop, and end your final answer with one line for each such file, exact
             ("deny", "write"): [self.place.makefile],
         }
         note = f"llm-gate add: the checks of the module {self.module.id}"
-        old = git(self.root, "show", f"HEAD:{RULES_FILE}", check=False)
+        old = git(self.root, "cat-file", "blob", f"HEAD:{RULES_FILE}", check=False)
         known = old.returncode == 0
         text = None
         if known or not os.path.lexists(self.project / RULES_FILE):

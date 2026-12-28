@@ -1060,7 +1060,9 @@ class AddCommand(NewCommand):
             raise Usage(f"the specification of {branch!r} cannot be read: {exc}") from exc
         spec = parse_module(plainyaml.load(text), self.map)
         was = spec_mark(spec)
-        last = parse_module(plainyaml.load(git(where, "show", f"HEAD:{own[0]}").stdout), self.map)
+        last = parse_module(
+            plainyaml.load(git(where, "cat-file", "blob", f"HEAD:{own[0]}").stdout), self.map
+        )
         # An older llm-gate kept no marks. HEAD may have an edit that somebody committed.
         first = self.begun_with(where, str(state["base"]), own[0]) or last
         self.fixed = (first.id, state.get("path") or first.path)
@@ -1155,7 +1157,7 @@ class AddCommand(NewCommand):
         for line in git(where, "log", "--reverse", fmt, f"{base}..HEAD").stdout.splitlines():
             commit, _, stage = line.partition(" ")
             if stage.strip() == "init":
-                text = git(where, "show", f"{commit}:{name}").stdout
+                text = git(where, "cat-file", "blob", f"{commit}:{name}").stdout
                 return parse_module(plainyaml.load(text), self.map)
         return None
 

@@ -1724,7 +1724,9 @@ class Generator:
             if not plainfile.is_file(tree.path, lock):
                 return "`uv lock` left no lock file"
             text = plainfile.read_text(tree.path, lock)
-            first = git(self.root, "show", f"{base}:{lock.as_posix()}", check=False).stdout
+            first = git(
+                self.root, "cat-file", "blob", f"{base}:{lock.as_posix()}", check=False
+            ).stdout
             if new := sorted(uv_packages(text) - uv_packages(first)):
                 return f"it would need packages that the setup did not install: {', '.join(new)}"
             if text != plainfile.read_text(self.root, lock):

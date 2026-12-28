@@ -189,7 +189,7 @@ def export(mirror_dir: Path, rev: str, dest: Path, *, drop: Sequence[str] = ()) 
 
 def show(mirror_dir: Path, rev: str, rel: str) -> bytes | None:
     try:
-        return git(mirror_dir, "show", f"{rev}:{rel}")
+        return git(mirror_dir, "cat-file", "blob", f"{rev}:{rel}")
     except subprocess.CalledProcessError:
         return None
 

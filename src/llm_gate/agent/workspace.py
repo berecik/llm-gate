@@ -120,6 +120,13 @@ def _git_exact(root: Path, *args: str) -> str:
     return r.stdout.decode("utf-8")
 
 
+def file_at(root: Path, rev: str, name: str) -> bytes | None:
+    """The file ``name`` as the commit or tree ``rev`` has it, byte for byte; ``None`` when
+    there is no such file in it (also: a folder or a submodule)."""
+    r = run_git(root, ["cat-file", "blob", f"{rev}:{name}"])
+    return r.stdout if r.returncode == 0 else None
+
+
 def find_root(cwd: Path) -> Path:
     """The repository's top folder, or ``cwd`` outside a repository."""
     try:
@@ -456,7 +463,7 @@ class Worktree:
             r = run_git(self.path, ["ls-files", "-coz", "--", ":(glob)**/.gitattributes"])
             for name in sorted({n for n in os.fsdecode(r.stdout).split("\0") if n}):
                 now = plainfile.text(self.path, name)
-                old = run_git(self.path, ["show", f"{self.base_tree}:{name}"]).stdout
+                old = file_at(self.path, self.base_tree, name)
                 if _ENCODING.search(now) and now.encode() != old:
                     return (
                         f"the run wrote `working-tree-encoding` into {name}, and there are files "
@@ -530,6 +537,7 @@ __all__ = [
     "WorkspaceError",
     "Worktree",
     "edits_diff",
+    "file_at",
     "find_root",
     "git",
     "ignored_files",

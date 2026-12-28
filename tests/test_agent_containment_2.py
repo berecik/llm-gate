@@ -11,6 +11,7 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,7 @@ import test_agent_containment as first
 from agent_fake import FakeModel, text, tools
 from test_agent_containment import ALL, context, git, headless, policy, put, use
 
+from llm_gate.agent import gitrun
 from llm_gate.agent.cascade import WorkerRun, apply_diff
 from llm_gate.agent.childenv import child_env
 from llm_gate.agent.client import ChatClient
@@ -29,7 +31,7 @@ from llm_gate.agent.permissions import RULES_CHANGED, Policy
 from llm_gate.agent.settings import Settings, agent_config
 from llm_gate.agent.tools import content_of
 from llm_gate.agent.webtools import is_material
-from llm_gate.agent.workspace import Worktree, shared_state, snapshot, tree_diff
+from llm_gate.agent.workspace import Worktree, file_at, shared_state, snapshot, tree_diff
 from llm_gate.dataset.sources import Repo
 from llm_gate.eval import repos
 from llm_gate.gateway import __main__ as command
@@ -37,6 +39,7 @@ from llm_gate.knowledge import gitmeta
 
 own_git = first.own_git  # the fixtures of the first review
 repo = first.repo
+filters = first.filters
 
 
 def bare(at: Path, *, commondir: bool = False, config: str = "") -> Path:
@@ -310,6 +313,105 @@ def test_the_other_modules_run_nothing(armed: Path, tmp_path: Path) -> None:
     repos.git(armed, "log", "-1")
     repos.git(armed, "status")
     assert not (tmp_path / "ran").exists()
+
+
+#: What a commit has under these names: bytes, or something that is no file.
+KEPT = {
+    "crlf.py": b"one\r\ntwo\r\n",
+    "filtered.txt": b"plain\n",
+    "logo.bin": b"\x00\xff\r\n\x80",
+    "folder": None,
+    "module": None,
+    "missing.txt": None,
+}
+
+
+@pytest.fixture
+def kept(filters: Path, repo: Path) -> Path:
+    """A commit with the files of ``KEPT``, for which the configuration names programs."""
+    for name, data in KEPT.items():
+        if data is not None:
+            (repo / name).write_bytes(data)
+    put(repo, "folder/x", "x\n")
+    module = "160000," + git(repo, "rev-parse", "HEAD").strip() + ",module"
+    for args in (["add", "-A"], ["update-index", "--add", "--cacheinfo", module]):
+        run_git(repo, args).check_returncode()
+    run_git(repo, ["commit", "-qm", "kept"]).check_returncode()
+    assert not filters.exists()
+    return repo
+
+
+@pytest.mark.parametrize("read", [file_at, repos.show])
+@pytest.mark.parametrize("name", KEPT)
+def test_a_file_of_a_commit_comes_as_git_keeps_it(
+    kept: Path, name: str, read: Callable[[Path, str, str], bytes | None]
+) -> None:
+    assert read(kept, "HEAD", name) == KEPT[name]
+
+
+def starts(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The git commands that get a warden from now on."""
+    got, real = list[str](), gitrun.start_group
+
+    def start(argv: list[str], **kw: Any) -> Any:
+        got.append(argv[1])
+        return real(argv, **kw)
+
+    monkeypatch.setattr(gitrun, "start_group", start)
+    return got
+
+
+@pytest.mark.parametrize("read", [file_at, repos.show])
+def test_reading_a_file_of_a_commit_starts_git_alone(
+    kept: Path,
+    filters: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    read: Callable[[Path, str, str], bytes | None],
+) -> None:
+    guarded = starts(monkeypatch)
+    assert read(kept, "HEAD", "filtered.txt") and guarded == [] and not filters.exists()
+
+
+# -- the list of the changed files ------------------------------------------------------------
+
+#: As ``git diff --name-status`` writes them, in its order.
+CHANGED = [
+    ('"\\001\\177.txt"', "added"),
+    ("a b.txt", "added"),
+    ("b.txt", "deleted"),
+    ('"caf\\303\\251.txt"', "added"),
+    ("moved.py", "added"),
+    ('"q\\"\\\\\\t\\r\\n.txt"', "added"),
+    ("src/a.py", "modified"),
+    ("src/b.py", "deleted"),
+    ("tool.sh", "modified"),
+    ("turned", "modified"),
+    ('"\\377.txt"', "added"),
+]
+
+
+@pytest.fixture
+def changed(repo: Path) -> tuple[Path, str, str]:
+    """Two trees with every kind of change between them, and names that git quotes."""
+
+    put(repo, "tool.sh", "true\n")
+    put(repo, "turned", "file\n")
+    before = snapshot(repo)
+    (repo / "tool.sh").chmod(0o755)
+    (repo / "turned").unlink()
+    (repo / "turned").symlink_to("src/a.py")
+    (repo / "src/b.py").rename(repo / "moved.py")
+    (repo / "b.txt").unlink()
+    put(repo, "src/a.py", "changed\n")
+    for name in (b"a b.txt", "café.txt".encode(), b'q"\\\t\r\n.txt', b"\x01\x7f.txt", b"\xff.txt"):
+        put(repo, os.fsdecode(name), "new\n")
+    return repo, before, snapshot(repo)
+
+
+def test_the_changed_files_are_listed_as_git_names_them(changed: tuple[Path, str, str]) -> None:
+    root, before, after = changed
+    files = tree_diff(root, before, after)[1]
+    assert [(f["path"], f["change"]) for f in files] == CHANGED
 
 
 # -- A7: the keys in llm-gate's own process ---------------------------------------------------
