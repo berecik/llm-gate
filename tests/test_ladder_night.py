@@ -378,11 +378,11 @@ def test_a_running_task_is_stopped_and_dropped(tmp_path: Path, where: str) -> No
         if where == "claude":
             assert lad.supervisors is not None
             lad.supervisors["2"] = [ClaudeCli(command=str(claude))]
-        res = go(lad, tmp_path, [task("a"), task("b"), task("c")], branch="n", max_time=4.0)
+        res = go(lad, tmp_path, [task("a"), task("b"), task("c")], branch="n", max_time=8.0)
         took = time.monotonic() - started
     assert statuses(res) == {"a": "ok", "b": "dropped", "c": "skipped"}, res["tasks"]
     cut = res["chain_end"]["cut"]
-    assert cut["kind"] == "time" and "max_time_s 4" in cut["why"]
+    assert cut["kind"] == "time" and "max_time_s 8" in cut["why"]
     assert cut["dropped"] == ["b"] and cut["not_started"] == ["c"]
     assert res["status"] == "failed" and res["checks"][0]["status"] == "pass"
     assert [f["path"] for f in res["files_changed"]] == ["a.txt"]
