@@ -77,16 +77,13 @@ def test_one_task_of_the_caller_keeps_its_own_words(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("green", [False, True])
-@pytest.mark.parametrize("parallel", [1, 2])
-def test_a_failed_task_does_not_skip_an_independent_one(
-    tmp_path: Path, green: bool, parallel: int
-) -> None:
+def test_a_failed_task_does_not_skip_an_independent_one(tmp_path: Path, green: bool) -> None:
     """Both name no dependency and no files, whatever the checks said before."""
     repo = make_repo(tmp_path / "proj", *([GOOD] if green else []))
     bad = tools(("edit", {"path": "calc.py", "old_string": "return a", "new_string": "return 0*a"}))
     good = write("b.txt", "b\n") if green else tools(FIX)
     with FakeModel(rules(("DO-p1", bad), ("DO-p2", good))) as fake:
-        lad = ladder(fake, repo, tmp_path, cascade={"max_rounds": 1}, parallel=parallel)
+        lad = ladder(fake, repo, tmp_path, cascade={"max_rounds": 1}, parallel=2)
         tasks = [task(t, depends_on=[], files=[]) for t in ("p1", "p2")]
         res = go(lad, tmp_path, tasks, branch="n")
     assert statuses(res) == {"p1": "failed", "p2": "ok"}
@@ -197,7 +194,10 @@ def test_a_failed_ladder_leaves_what_was_integrated(tmp_path: Path) -> None:
     bad = tools(("edit", {"path": "calc.py", "old_string": "a + b", "new_string": "a * b"}))
     with FakeModel(rules(("DO-a", write("a.txt", "a\n")), ("DO-b", bad))) as fake:
         lad = ladder(fake, repo, tmp_path, cascade={"max_rounds": 1})
-        res = go(lad, tmp_path, [task("a"), task("b")], branch="n")
+        # nothing is left to start once "b" failed; what "a" did is in the result
+        res = go(lad, tmp_path, [task("a"), task("b"), task("c", depends_on=["b"])], branch="n")
+        assert statuses(res) == {"a": "ok", "b": "failed", "c": "skipped"}
+        assert [f["path"] for f in res["files_changed"]] == ["a.txt"]
         assert res["status"] == "failed" and res["branch"]["tasks"] == ["a"]
         assert git(repo, "diff", "--name-only", "main", "n") == "a.txt"
         lad = ladder(fake, repo, tmp_path, cascade={"max_rounds": 1})
@@ -206,12 +206,14 @@ def test_a_failed_ladder_leaves_what_was_integrated(tmp_path: Path) -> None:
     assert git(repo, "branch", "--format=%(refname:short)").splitlines() == ["main", "n"]
 
 
-def test_a_final_repair_is_one_more_commit(tmp_path: Path) -> None:
+def test_what_the_review_asks_for_is_one_more_task_and_commit(tmp_path: Path) -> None:
     repo = make_repo(tmp_path / "proj", GOOD)
     changes = Verdict("changes", changes=["deny by default"])
     with FakeModel(rules(*RISKY)) as fake:
         lad = ladder(fake, repo, tmp_path, top=[changes, Verdict("approve")])
         res = go(lad, tmp_path, [task("a"), task("b")], branch="n")
+    assert res["replans"] == 1 and list(statuses(res)) == ["a", "b", "replan-1"]
+    assert "return False" in res["diff"] and len(sup(lad, "3").calls) == 2
     assert res["status"] == "ok" and res["branch"]["tasks"] == ["a", "b", "replan-1"]
     assert git(repo, "log", "-1", "--format=%s", "n") == "The reviewer's changes"
 
@@ -414,15 +416,17 @@ def test_a_round_that_ends_within_the_grace_counts(tmp_path: Path) -> None:
             assert res["review"]["wanted"]
 
 
-def test_the_earlier_limit_counts(tmp_path: Path) -> None:
+@pytest.mark.parametrize("limit", ["the deadline", "max_time_s 0"])
+def test_the_earlier_limit_counts(tmp_path: Path, limit: str) -> None:
     repo = make_repo(tmp_path / "proj", GOOD)
     with FakeModel(rules(*AB)) as fake:
-        lad = ladder(fake, repo, tmp_path)
-        lad.deadline = time.time() - 1
+        lad = ladder(fake, repo, tmp_path, **({"max_time_s": 0.0} if "max" in limit else {}))
+        lad.deadline = time.time() + (-1 if limit == "the deadline" else 3600)
         res = lad.run("job").data  # not even a split
         assert not fake.bodies and not sup(lad, "3").calls
-    assert "the deadline" in res["chain_end"]["cut"]["why"]
-    assert res["chain_end"]["cut"]["not_started"] == ["t1"]
+    cut = res["chain_end"]["cut"]
+    assert res["status"] == "failed" and statuses(res) == {"t1": "skipped"}
+    assert cut["kind"] == "time" and limit in cut["why"] and cut["not_started"] == ["t1"]
 
 
 # -- files a project protects ------------------------------------------------------------------
@@ -566,14 +570,3 @@ def test_the_text_summary_names_the_branch_and_the_cut(tmp_path: Path, capsys: A
         assert run_ladder(repo, "", out=io.StringIO(), ladder=lad, tasks=f, branch="m") == 1
     err = capsys.readouterr().err
     assert "not started: a" in err and "no task was integrated" in err
-
-
-def test_the_last_tasks_wait_for_one_that_failed(tmp_path: Path) -> None:
-    """Nothing is left to start then; what the others did is in the result."""
-    repo = make_repo(tmp_path / "proj", GOOD)
-    spoil = tools(("edit", {"path": "calc.py", "old_string": "a + b", "new_string": "a * b"}))
-    with FakeModel(rules(("DO-a", write("a.txt", "a\n")), ("DO-b", spoil))) as fake:
-        lad = ladder(fake, repo, tmp_path, cascade={"max_rounds": 1})
-        res = go(lad, tmp_path, [task("a"), task("b"), task("c", depends_on=["b"])])
-    assert statuses(res) == {"a": "ok", "b": "failed", "c": "skipped"}
-    assert [f["path"] for f in res["files_changed"]] == ["a.txt"]

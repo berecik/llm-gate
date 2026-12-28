@@ -39,12 +39,11 @@ DONE = text("Nothing has to change.")
 
 #: The way, what the worker does, what the task then says: status, class, reason.
 PATHS: dict[str, tuple[list[Reply], tuple[str, str, str]]] = {
-    "a: it says done": ([LOOK, DONE], ("no_change", "no_edit", "said_done")),
+    # its words do not count: "nothing has to change" (below, "d") is the same class
     "a: it did not find the place": (
         [LOOK, text("I could not find where this is.")],
         ("no_change", "no_edit", "said_done"),
     ),
-    "b: taken back in the round": ([NEW, GONE, DONE], ("no_change", "reverted", "said_done")),
     "c: red, then taken back": (
         [SPOIL, text("Changed."), MEND, text("Taken back.")],
         ("no_change", "tests_red", "said_done"),
@@ -115,6 +114,7 @@ def test_the_summary_says_why_in_words(tmp_path: Path, capsys: Any) -> None:
     with FakeModel([NEW, GONE, DONE]) as fake:
         lad = ladder(fake, repo, tmp_path)
         assert run_ladder(repo, "", out=io.StringIO(), ladder=lad, tasks=f) == 4
+    # taken back in the same round
     said = capsys.readouterr().err
     assert f"nothing changed (reverted): {NO_CHANGE_CLASS['reverted']}" in said
 

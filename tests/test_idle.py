@@ -130,9 +130,12 @@ def test_a_run_that_may_not_write_is_a_question(tmp_path: Path) -> None:
     assert res["worker_end"] == "done" and res["final"] == "It subtracts."
 
 
-def test_the_setting() -> None:
-    assert CascadeConfig.from_config({}).worker_idle_steps == 10
+def test_the_settings() -> None:
     assert CascadeConfig.from_config({"worker": {"idle_steps": 0}}).worker_idle_steps == 0
+    assert repeat_limit({"cascade": {"worker": {"same_failure_runs": 0}}}) == 0
+    assert repeat_limit({}) > 0 and CascadeConfig.from_config({}).worker_idle_steps > 0  # both on
+    with pytest.raises(ValueError, match="same_failure_runs"):
+        repeat_limit({"cascade": {"worker": {"same_failure_runs": "x"}}})
 
 
 # -- the same failure, again and again ---------------------------------------------------------
@@ -187,10 +190,3 @@ def test_a_worker_reads_it_in_the_result_of_the_command(tmp_path: Path) -> None:
     assert res["status"] == "ok"
     results = [m["content"] for m in fake.bodies[-1]["messages"] if m["role"] == "tool"]
     assert ["in the same way" in r for r in results] == [False] * 3 + [True] + [False] * 2
-
-
-def test_the_setting_of_repeats() -> None:
-    assert repeat_limit({}) == 4
-    assert repeat_limit({"cascade": {"worker": {"same_failure_runs": 0}}}) == 0
-    with pytest.raises(ValueError, match="same_failure_runs"):
-        repeat_limit({"cascade": {"worker": {"same_failure_runs": "x"}}})

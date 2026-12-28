@@ -36,7 +36,6 @@ from llm_gate.agent.supervisor import (
     ClaudeCli,
     Request,
     cli_argv,
-    cli_env,
     find_verdict_json,
     parse_cli_output,
 )
@@ -183,6 +182,7 @@ def run_cli(claude: Path, tmp_path: Path, mode: str, req: Request, **kw: Any) ->
     environ = {
         "PATH": f"{claude.parent}{os.pathsep}/usr/bin{os.pathsep}/bin",
         "HOME": str(tmp_path),
+        "LANG": "C",
         "FAKE_CLAUDE_OUT": str(tmp_path / "dump.json"),
         "FAKE_MODE": mode,
         # everything that must not reach the child
@@ -207,7 +207,9 @@ def run_cli(claude: Path, tmp_path: Path, mode: str, req: Request, **kw: Any) ->
 def test_cli_child_environment_and_command_line(claude: Path, tmp_path: Path) -> None:
     wt = tmp_path / "wt"
     wt.mkdir()
-    v = run_cli(claude, tmp_path, "approve", Request("review", "do x", wt, "+a\n", model="fable"))
+    secret = "sk-ant-api03-" + "A" * 40
+    diff = f'+a\n+KEY = "{secret}"\n'
+    v = run_cli(claude, tmp_path, "approve", Request("review", "do x", wt, diff, model="fable"))
     assert v.outcome == "approve" and v.route == "subscription" and v.model == "fable"
     assert (v.tokens_in, v.tokens_out, v.usd, v.usd_notional) == (15, 7, 0.0, 0.0123)
     dump = json.loads((tmp_path / "dump.json").read_text())
@@ -216,6 +218,7 @@ def test_cli_child_environment_and_command_line(claude: Path, tmp_path: Path) ->
         assert not k.startswith(("ANTHROPIC_", "LLM_GATE_", "CLAUDE_CODE_USE_", "BLAZEN_")), k
     assert "OPENAI_API_KEY" not in env and "AWS_BEARER_TOKEN_BEDROCK" not in env
     assert env["CLAUDE_CODE_OAUTH_TOKEN"] == "oauth-subscription"
+    assert env["HOME"] == str(tmp_path) and env["LANG"] == "C"  # ordinary ones stay
     assert all("should-not-pass" not in str(x) for x in dump["argv"])
     assert dump["cwd"] == str(wt)
     argv = dump["argv"][1:]
@@ -225,6 +228,7 @@ def test_cli_child_environment_and_command_line(claude: Path, tmp_path: Path) ->
     assert argv[argv.index("--permission-mode") + 1] == "dontAsk"
     assert "--restricted" in argv and "--strict-mcp-config" in argv
     assert "do x" in dump["prompt"] and "+a" in dump["prompt"]
+    assert secret not in dump["prompt"]
 
 
 def test_cli_fix_mode_may_edit_and_run_only_the_checks(claude: Path, tmp_path: Path) -> None:
@@ -260,19 +264,16 @@ def test_cli_fix_mode_may_edit_and_run_only_the_checks(claude: Path, tmp_path: P
         ("plain_login", "auth"),
         ("garbage", "garbage"),
         ("bad_verdict", "garbage"),
+        ("hang", "timeout"),
     ],
 )
 def test_cli_outcomes(claude: Path, tmp_path: Path, mode: str, outcome: str) -> None:
-    v = run_cli(claude, tmp_path, mode, Request("review", "t", tmp_path))
+    kw = {"timeout_s": 1.0} if mode == "hang" else {}
+    v = run_cli(claude, tmp_path, mode, Request("review", "t", tmp_path), **kw)
     assert v.outcome == outcome
     if outcome == "changes":
         assert v.changes == ["a.py: x"]
     assert v.available == (outcome == "changes")
-
-
-def test_cli_hang_is_stopped(claude: Path, tmp_path: Path) -> None:
-    v = run_cli(claude, tmp_path, "hang", Request("review", "t", tmp_path), timeout_s=1.0)
-    assert v.outcome == "timeout" and not v.available
 
 
 def test_cli_missing_executable(tmp_path: Path) -> None:
@@ -292,18 +293,6 @@ def test_parsing_is_robust() -> None:
     assert parse_cli_output(stream, "", 0, "review").outcome == "approve"
     sub = json.dumps({"type": "result", "subtype": "error_max_turns", "result": ""})
     assert parse_cli_output(sub, "", 1, "review").outcome == "error"
-
-
-def test_cli_env_keeps_ordinary_variables() -> None:
-    env = cli_env({"PATH": "/bin", "HOME": "/h", "ANTHROPIC_API_KEY": "k", "LANG": "C"})
-    assert env["PATH"] == "/bin" and env["LANG"] == "C" and "ANTHROPIC_API_KEY" not in env
-
-
-def test_secrets_are_redacted_from_the_prompt(claude: Path, tmp_path: Path) -> None:
-    secret = "sk-ant-api03-" + "A" * 40
-    req = Request("review", "t", tmp_path, diff=f'+KEY = "{secret}"\n')
-    run_cli(claude, tmp_path, "approve", req)
-    assert secret not in json.loads((tmp_path / "dump.json").read_text())["prompt"]
 
 
 # -- MCP worker tools ------------------------------------------------------------------------
@@ -351,12 +340,17 @@ def _factories(url: str, tmp_path: Path) -> tuple[Any, Any]:
     return cascade, worker
 
 
-def test_mcp_tools_are_not_advertised_by_default() -> None:
+def test_mcp_tools_are_advertised_only_with_roots(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     gw = Gateway(router=None)
-    tools_ = gw.mcp({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
-    assert tools_ is not None
-    names = {t["name"] for t in tools_["result"]["tools"]}
-    assert not names & local_tools.MCP_TOOL_NAMES
+
+    def names() -> set[str]:
+        res = gw.mcp({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        assert res is not None
+        return {t["name"] for t in res["result"]["tools"]}
+
+    assert not names() & local_tools.MCP_TOOL_NAMES
     call = gw.mcp(
         {
             "jsonrpc": "2.0",
@@ -367,15 +361,8 @@ def test_mcp_tools_are_not_advertised_by_default() -> None:
     )
     assert call is not None and call["result"]["isError"]
     assert "unknown tool" in call["result"]["content"][0]["text"]
-
-
-def test_mcp_tools_advertised_with_roots(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(local_tools, "config", lambda: CascadeConfig(mcp_roots=[str(tmp_path)]))
-    gw = Gateway(router=None)
-    res = gw.mcp({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
-    assert res is not None
-    names = {t["name"] for t in res["result"]["tools"]}
-    assert local_tools.MCP_TOOL_NAMES <= names
+    assert names() >= local_tools.MCP_TOOL_NAMES
 
 
 def test_mcp_refuses_paths_outside_the_roots_and_private_repos(tmp_path: Path) -> None:

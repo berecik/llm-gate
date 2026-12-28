@@ -27,7 +27,7 @@ from test_ladder import ladder, rules, split, statuses, sup, task, worktrees, wr
 from test_ladder_night import go
 
 from llm_gate.agent import cli
-from llm_gate.agent.cascade import Cascade, CascadeConfig
+from llm_gate.agent.cascade import CascadeConfig
 from llm_gate.agent.checks import CheckResult, baseline_report
 from llm_gate.gateway import local_tools
 
@@ -85,6 +85,8 @@ def test_the_opt_out_works_on_it_and_a_green_baseline_is_reported(tmp_path: Path
             fix = name == "red"
             res = cascade(fake, repo, tmp_path, checks_baseline=True, fix_baseline=fix).run("x")
         assert res.status == "ok" and res.data["baseline"][0]["status"] == status
+        assert res.data["checks_before"][0]["status"] == status
+        assert hops(res.data, "baseline")[0]["verdict"] == status
 
 
 def test_a_check_that_may_not_run_stops_the_ladder_and_names_the_option(tmp_path: Path) -> None:
@@ -113,6 +115,8 @@ def test_a_check_that_takes_too_long_stops_the_run(tmp_path: Path) -> None:
 def test_the_time_limit_is_not_taken_for_a_red_baseline(tmp_path: Path) -> None:
     slow = f"{Path(sys.executable).name} -c 'import time; time.sleep(30)'"
     repo = make_repo(tmp_path / "proj", GOOD, checks=slow)
+    f = repo / ".llm-gate" / "checks.yaml"  # the ladder's last word is bound by this alone
+    f.write_text(f.read_text().replace("timeout_s: 30", "timeout_s: 3"))
     with FakeModel([]) as fake:
         lad = ladder(
             fake,
@@ -156,20 +160,8 @@ def test_the_command_line_has_the_option(monkeypatch: pytest.MonkeyPatch, capsys
     assert "--fix-baseline need" in capsys.readouterr().err
 
 
-def test_the_prompt_and_the_worker_tools_work_on_red_checks(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_the_worker_tools_work_on_red_checks(tmp_path: Path) -> None:
     assert local_tools._default_cascade(tmp_path, CascadeConfig()).fix_baseline
-    made: list[bool] = []
-
-    def run(self: Cascade, task: str) -> Any:
-        made.append(self.fix_baseline)
-        raise ValueError("enough")
-
-    monkeypatch.setattr(Cascade, "run", run)
-    with pytest.raises(ValueError, match="enough"):
-        local_tools._default_cascade(tmp_path, CascadeConfig()).run("x")
-    assert made == [True]
 
 
 # -- refused calls, by rule ------------------------------------------------------------------------

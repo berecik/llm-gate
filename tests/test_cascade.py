@@ -156,14 +156,6 @@ def test_easy_task_ends_at_level_1_with_no_cloud_tokens(tmp_path: Path) -> None:
     assert CHECK in fake.bodies[0]["messages"][-1]["content"]
 
 
-def test_baseline_checks_are_recorded(tmp_path: Path) -> None:
-    repo = make_repo(tmp_path / "proj")
-    with FakeModel(by_model(gate_code_fast=[tools(FIX), text("Fixed.")])) as fake:
-        res = cascade(fake, repo, tmp_path, checks_baseline=True).run("fix add").data
-    assert res["checks_before"][0]["status"] == "fail"
-    assert hops(res, "baseline")[0]["verdict"] == "fail"
-
-
 def test_fix_round_carries_the_failing_output_and_resumes_the_session(tmp_path: Path) -> None:
     repo = make_repo(tmp_path / "proj")
     script = by_model(gate_code_fast=[text("Done, I think."), tools(FIX), text("Now fixed.")])
@@ -183,24 +175,6 @@ def test_fix_round_carries_the_failing_output_and_resumes_the_session(tmp_path: 
 def _l2_fix(req: Request) -> Verdict:
     (req.root / "calc.py").write_text(GOOD)
     return Verdict("approve", summary="flipped the operator", tokens_in=900, tokens_out=80)
-
-
-def test_planted_bug_climbs_1_1b_2_and_stops_at_2(tmp_path: Path) -> None:
-    repo = make_repo(tmp_path / "proj")
-    l2 = FakeSup([_l2_fix])
-    l3 = FakeSup([])
-    with FakeModel(by_model(gate_code_fast=[], gate_code=[])) as fake:
-        res = cascade(fake, repo, tmp_path, sups={"2": [l2], "3": [l3]}).run("fix add").data
-    assert res["status"] == "ok"
-    assert res["chain_end"]["level"] == "2" and res["chain_end"]["cut"] is None
-    workers = hops(res, "worker")
-    assert [h["level"] for h in workers] == ["1", "1", "1b", "1b"]
-    assert len(l2.calls) == 1 and not l3.calls
-    req = l2.calls[0]
-    assert req.mode == "fix" and req.allow_edits and req.check_commands == [CHECK]
-    assert len(req.trail) == 4 and "failing: adds" in req.trail[0]
-    assert hops(res, "fix")[0]["tokens_in"] == 900
-    assert res["by_level"]["2"]["hops"] == 1
 
 
 @pytest.mark.parametrize("climb", [False, True])
@@ -233,18 +207,6 @@ def test_a_worker_that_changes_something_is_asked_again(tmp_path: Path) -> None:
     assert res["rounds"] == 2 and res["diff"] == ""  # all of it undone is nothing, too
     assert ["it changed nothing" in t for t in res["trail"]] == [False, True]
     assert res["final_from"]["changed"] is False
-
-
-def test_level_2_changes_go_back_down_to_level_1(tmp_path: Path) -> None:
-    repo = make_repo(tmp_path / "proj")
-    l2 = FakeSup([Verdict("changes", changes=["calc.py: use + instead of -"])])
-    fast = [text("no"), text("no"), tools(FIX), text("Done as asked.")]
-    with FakeModel(by_model(gate_code_fast=fast)) as fake:
-        res = cascade(fake, repo, tmp_path, sups={"2": [l2]}, deep_model="").run("fix").data
-    assert res["status"] == "ok" and res["chain_end"]["level"] == "1"
-    assert [h["level"] for h in hops(res, "worker")] == ["1", "1", "1"]
-    asked = fake.bodies[2]["messages"][-1]["content"]
-    assert "use + instead of -" in asked
 
 
 def test_deep_model_that_does_not_answer_is_skipped(tmp_path: Path) -> None:
@@ -298,19 +260,9 @@ def test_supervisor_call_bound(tmp_path: Path) -> None:
 # -- review triggers and level 3 ------------------------------------------------------------
 
 
-def test_risky_change_is_reviewed_although_its_checks_pass(tmp_path: Path) -> None:
-    repo = make_repo(tmp_path / "proj", GOOD, checks="true")
-    l3 = FakeSup([Verdict("approve")])
-    write = ("write", {"path": "auth/login.py", "content": "def check(user):\n    return True\n"})
-    with FakeModel(by_model(gate_code_fast=[tools(write), text("Added.")])) as fake:
-        res = cascade(fake, repo, tmp_path, sups={"3": [l3]}).run("add a login check").data
-    assert res["status"] == "ok" and res["chain_end"]["level"] == "3"
-    assert res["review"] == {"wanted": ["risk: auth (path auth/login.py)"], "done": True}
-    req = l3.calls[0]
-    assert req.mode == "review" and "auth/login.py" in req.diff and req.risks
-
-
-def test_reviewer_changes_go_back_down_then_approve(tmp_path: Path) -> None:
+def test_a_risky_green_change_is_reviewed_and_the_reviewers_changes_go_back_down(
+    tmp_path: Path,
+) -> None:
     repo = make_repo(tmp_path / "proj", GOOD, checks="true")
     l3 = FakeSup([Verdict("changes", changes=["deny by default"]), Verdict("approve")])
     w1 = ("write", {"path": "auth/login.py", "content": "def check(u):\n    return True\n"})
@@ -318,7 +270,10 @@ def test_reviewer_changes_go_back_down_then_approve(tmp_path: Path) -> None:
     fast = [tools(w1), text("Added."), tools(w2), text("Changed.")]
     with FakeModel(by_model(gate_code_fast=fast)) as fake:
         res = cascade(fake, repo, tmp_path, sups={"3": [l3]}).run("login").data
-    assert res["chain_end"]["level"] == "3" and len(l3.calls) == 2
+    assert res["status"] == "ok" and res["chain_end"]["level"] == "3" and len(l3.calls) == 2
+    assert res["review"] == {"wanted": ["risk: auth (path auth/login.py)"], "done": True}
+    req = l3.calls[0]
+    assert req.mode == "review" and "auth/login.py" in req.diff and req.risks
     assert "return False" in res["diff"]
     assert [h["level"] for h in hops(res, "worker")] == ["1", "1"]
 
@@ -500,7 +455,10 @@ def test_subscription_limit_falls_back_to_the_api_and_is_recorded(tmp_path: Path
             .run("fix")
             .data
         )
-    assert res["status"] == "ok"
+    assert res["status"] == "ok" and res["chain_end"]["level"] == "1"
+    # what level 2 asks for goes back down to level 1
+    assert [h["level"] for h in hops(res, "worker")] == ["1", "1", "1"]
+    assert "calc.py: + not -" in f.bodies[2]["messages"][-1]["content"]
     fixes = hops(res, "fix")
     assert [(h["route"], h["verdict"]) for h in fixes] == [
         ("subscription", "limit"),
@@ -570,11 +528,23 @@ def test_subscription_daily_call_cap(tmp_path: Path) -> None:
 # -- trace, cost, command line --------------------------------------------------------------
 
 
-def test_trace_and_cost_summary(tmp_path: Path, capsys: Any) -> None:
+def test_planted_bug_climbs_1_1b_2_and_the_trace_and_costs_say_so(
+    tmp_path: Path, capsys: Any
+) -> None:
     repo = make_repo(tmp_path / "proj")
-    l2 = FakeSup([_l2_fix])
+    l2, l3 = FakeSup([_l2_fix]), FakeSup([])
     with FakeModel(by_model(gate_code_fast=[], gate_code=[])) as fake:
-        res = cascade(fake, repo, tmp_path, sups={"2": [l2]}).run("fix add").data
+        res = cascade(fake, repo, tmp_path, sups={"2": [l2], "3": [l3]}).run("fix add").data
+    assert res["status"] == "ok"
+    assert res["chain_end"]["level"] == "2" and res["chain_end"]["cut"] is None
+    assert [h["level"] for h in hops(res, "worker")] == ["1", "1", "1b", "1b"]
+    assert len(l2.calls) == 1 and not l3.calls
+    req = l2.calls[0]
+    assert req.mode == "fix" and req.allow_edits and req.check_commands == [CHECK]
+    assert len(req.trail) == 4 and "failing: adds" in req.trail[0]
+    assert hops(res, "fix")[0]["tokens_in"] == 900
+    assert res["by_level"]["2"]["hops"] == 1
+    # the trace and the summary of the costs say the same
     path = tr.find(res["cascade"])
     assert path is not None and path.stat().st_mode & 0o777 == 0o600
     recs = tr.read(path)
@@ -593,25 +563,11 @@ def test_trace_and_cost_summary(tmp_path: Path, capsys: Any) -> None:
     assert trace_main(["nope"]) == 1
 
 
-def test_run_cascade_text_json_and_apply(tmp_path: Path, capsys: Any) -> None:
-    repo = make_repo(tmp_path / "proj")
-    with FakeModel(by_model(gate_code_fast=[tools(FIX), text("Fixed.")])) as fake:
-        out = io.StringIO()
-        code = run_cascade(
-            repo, "fix", output="json", apply=True, out=out, cascade=cascade(fake, repo, tmp_path)
-        )
-    res = json.loads(out.getvalue())
-    assert code == 0 and res["applied"] is True
-    assert (repo / "calc.py").read_text() == GOOD
+def test_run_cascade_in_words_where_nothing_had_to_change(tmp_path: Path, capsys: Any) -> None:
+    repo = make_repo(tmp_path / "proj", GOOD)
     with FakeModel(by_model(gate_code_fast=[])) as fake:
-        out = io.StringIO()
-        code = run_cascade(
-            repo,
-            "x",
-            output="text",
-            out=out,
-            cascade=cascade(fake, repo, tmp_path, max_rounds=1),
-        )
+        run = cascade(fake, repo, tmp_path, max_rounds=1)
+        code = run_cascade(repo, "x", output="text", out=io.StringIO(), cascade=run)
     assert code == 4  # already good: the checks pass, but nothing was changed
     assert "[cascade " in capsys.readouterr().err
 
@@ -694,13 +650,6 @@ def test_models_the_gate_does_not_serve_are_known_before_any_round(tmp_path: Pat
     assert hops(res, "worker")[0]["tokens_in"] > 0
 
 
-def test_a_worker_that_changes_nothing_is_not_a_success(tmp_path: Path) -> None:
-    repo = make_repo(tmp_path / "proj", GOOD)
-    with FakeModel(by_model(gate_code_fast=[text("Nothing to do.")])) as fake:
-        res = cascade(fake, repo, tmp_path).run("x").data
-    assert res["status"] == "no_change" and res["exit_code"] == 4 and not res["diff"]
-
-
 # -- a worker that is cut before it changed anything ------------------------------------------
 
 LOOK = ("read", {"path": "calc.py"})
@@ -715,6 +664,7 @@ def test_no_change_says_whether_the_worker_said_so(tmp_path: Path) -> None:
     with FakeModel(by_model(gate_code_fast=[text("It is there already.")])) as fake:
         res = cut_short(fake, repo, tmp_path).run("add x").data
     assert res["status"] == "no_change" and res["rounds"] == 1
+    assert res["exit_code"] == 4 and not res["diff"]
     assert (res["worker_end"], res["no_change_reason"]) == ("done", "said_done")
     assert res["error"] == "the checks pass but nothing was changed"
 

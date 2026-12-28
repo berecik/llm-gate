@@ -250,17 +250,7 @@ def test_level_2_debugging_stays_inside_a_task(tmp_path: Path) -> None:
     assert res["by_level"]["2"]["tokens_in"] == 10 and res["supervisor_calls"] == 2
 
 
-def test_one_task_is_a_plain_cascade_of_the_job(tmp_path: Path) -> None:
-    repo = make_repo(tmp_path / "proj")
-    with FakeModel(rules(("MY JOB", tools(FIX)))) as fake:
-        res = ladder(fake, repo, tmp_path, top=[split(task("only"))]).run("MY JOB").data
-    assert res["status"] == "ok" and len(res["tasks"]) == 1
-    assert res["tasks"][0]["instruction"] == "MY JOB"
-    assert fake.bodies[0]["messages"][-1]["content"].startswith("MY JOB")
-    assert "larger job" not in fake.bodies[0]["messages"][-1]["content"]
-
-
-def test_one_task_keeps_what_the_planner_found(tmp_path: Path) -> None:
+def test_one_task_is_a_plain_cascade_of_the_job_with_what_the_planner_found(tmp_path: Path) -> None:
     repo = make_repo(tmp_path / "proj")
     found = task("only", title="The operator is wrong", instruction="See calc.py, line 2.")
     same = task("only", title="MY JOB", instruction="MY JOB")
@@ -268,19 +258,24 @@ def test_one_task_keeps_what_the_planner_found(tmp_path: Path) -> None:
         with FakeModel(rules(("MY JOB", tools(FIX)))) as fake:
             res = ladder(fake, repo, tmp_path, top=[split(planned)]).run("MY JOB").data
             prompt = fake.bodies[0]["messages"][-1]["content"]
-        assert res["tasks"][0]["planner_note"] == note
+        (t,) = res["tasks"]
+        assert res["status"] == "ok" and t["instruction"] == "MY JOB"
+        assert t["planner_note"] == note and "larger job" not in prompt
         assert prompt.startswith("MY JOB") and ("A planner has read" in prompt) == bool(note)
         assert note in prompt
 
 
-def test_the_repair_sees_the_failing_output_from_the_start(tmp_path: Path) -> None:
+def test_the_repair_comes_first_and_sees_the_failing_output_from_the_start(tmp_path: Path) -> None:
     repo = make_repo(tmp_path / "proj", checks="cat missing.txt")
     steps = rules(("DO-a", write("missing.txt", "x\n")), ("DO-b", write("b.txt", "b\n")))
     with FakeModel(steps) as fake:
-        lad = ladder(fake, repo, tmp_path, top=[split(task("a"), task("b"))])
+        lad = ladder(fake, repo, tmp_path, top=[split(task("a"), task("b"))], parallel=2)
         res = lad.run("job").data
         asked = [str(b["messages"][-1]["content"]) for b in fake.bodies]
     assert res["status"] == "ok", res
+    assert res["tasks"][1]["depends_on"] == ["a"]
+    assert res["checks_before"][0]["status"] == "fail" and res["checks"][0]["status"] == "pass"
+    assert "adds" in build_prompt(sup(lad, "3").calls[0])
     (first,), (second,) = ([a for a in asked if k in a] for k in ("DO-a", "DO-b"))
     assert "These checks fail before any work" in first and "$ cat missing.txt\ncat:" in first
     assert "before any work" not in second
@@ -298,30 +293,26 @@ def test_a_failed_task_says_which_checks_fail_and_who_spoke_last(tmp_path: Path)
     assert "missing.txt" in check["output_tail"]
 
 
-def test_red_baseline_is_shown_and_fixed_first(tmp_path: Path) -> None:
-    repo = make_repo(tmp_path / "proj")  # the check fails before any work
-    with FakeModel(rules(("DO-a", tools(FIX)), ("DO-b", write("b.txt", "b\n")))) as fake:
-        lad = ladder(fake, repo, tmp_path, top=[split(task("a"), task("b"))], parallel=2)
-        res = lad.run("job").data
-    assert res["status"] == "ok" and res["tasks"][1]["depends_on"] == ["a"]
-    assert res["checks_before"][0]["status"] == "fail" and res["checks"][0]["status"] == "pass"
-    assert "adds" in build_prompt(sup(lad, "3").calls[0])
-
-
 @pytest.mark.parametrize(
-    ("served", "on", "level"),
+    ("served", "on", "answers", "level"),
     [
-        (["gate-code-fast", "gate-code"], True, "1b"),
-        (["gate-code-fast", "gate-code"], False, "1"),
-        (["gate-code-fast"], True, "1"),
-        (None, True, "1b"),  # the list cannot be read: tried
+        (["gate-code-fast", "gate-code"], True, True, "1b"),
+        (["gate-code-fast", "gate-code"], False, True, "1"),
+        (["gate-code-fast"], True, True, "1"),
+        (None, True, True, "1b"),  # the list cannot be read: tried
+        (None, True, False, "1"),  # and it is not there
     ],
 )
 def test_a_large_task_starts_on_the_deep_model(
-    tmp_path: Path, served: list[str] | None, on: bool, level: str
+    tmp_path: Path, served: list[str] | None, on: bool, answers: bool, level: str
 ) -> None:
     repo = make_repo(tmp_path / "proj", GOOD)
-    script = rules(("DO-a", write("a.txt", "a\n")), ("DO-b", write("b.txt", "b\n")))
+    inner = rules(("DO-a", write("a.txt", "a\n")), ("DO-b", write("b.txt", "b\n")))
+
+    def script(body: dict[str, Any], idx: int) -> Reply:
+        dead = body["model"] == "gate-code" and not answers
+        return Reply(status=404) if dead else inner(body, idx)
+
     with FakeModel(script) as fake:
         fake.served = served
         lad = ladder(
@@ -336,25 +327,6 @@ def test_a_large_task_starts_on_the_deep_model(
     assert res["status"] == "ok"
     assert [t["started_at_level"] for t in res["tasks"]] == [level, "1"]
     assert res["tasks"][0]["size"] == "large"
-
-
-def test_a_deep_start_falls_back_to_level_1_when_it_does_not_answer(tmp_path: Path) -> None:
-    repo = make_repo(tmp_path / "proj", GOOD)
-    inner = rules(("DO-a", write("a.txt", "a\n")))
-
-    def script(body: dict[str, Any], idx: int) -> Reply:
-        return Reply(status=404) if body["model"] == "gate-code" else inner(body, idx)
-
-    with FakeModel(script) as fake:
-        lad = ladder(
-            fake,
-            repo,
-            tmp_path,
-            top=[split(task("a", size="large"), task("b", depends_on=["a"]))],
-            cascade={"deep_model": "gate-code"},
-        )
-        res = lad.run("job").data
-    assert res["tasks"][0]["status"] == "ok" and res["tasks"][0]["started_at_level"] == "1"
 
 
 # -- who plans ---------------------------------------------------------------------------------
@@ -667,14 +639,6 @@ def test_meter_daily_cap_deadline_and_free_refusals(tmp_path: Path) -> None:
     assert late.outcome == "budget" and "max_time_s" in late.detail
 
 
-def test_time_limit_skips_what_is_left(tmp_path: Path) -> None:
-    repo = make_repo(tmp_path / "proj", GOOD)
-    with FakeModel(rules()) as fake:
-        res = ladder(fake, repo, tmp_path, local_only=True, max_time_s=0.0).run("job").data
-    assert res["status"] == "failed" and res["chain_end"]["cut"]["kind"] == "time"
-    assert set(statuses(res).values()) == {"skipped"}
-
-
 # -- the final review --------------------------------------------------------------------------
 
 
@@ -689,44 +653,23 @@ RISKY: tuple[Rule, ...] = (
 )
 
 
-def test_the_whole_change_is_reviewed_once(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("verdict", "status", "code", "cut"),
+    [
+        (Verdict("timeout", detail="x"), "unreviewed", 3, "supervisor"),
+        (Verdict("changes", changes=["deny by default"]), "failed", 1, "rounds"),
+    ],
+    ids=["no answer", "rejected and no replan left"],
+)
+def test_a_change_that_no_review_approved_is_not_ok(
+    tmp_path: Path, verdict: Verdict, status: str, code: int, cut: str
+) -> None:
     repo = make_repo(tmp_path / "proj", GOOD)
     with FakeModel(rules(*RISKY)) as fake:
-        lad = _risky(fake, repo, tmp_path, Verdict("approve"))
-        res = lad.run("job").data
-    assert res["status"] == "ok" and res["chain_end"]["level"] == "3" and res["review"]["done"]
-    split_req, review = sup(lad, "3").calls
-    assert split_req.mode == "split" and review.mode == "review" and review.task == "job"
-    assert "auth/login.py" in review.diff and "b.txt" in review.diff
-    assert review.risks == ["risk: auth (path auth/login.py)"]
-
-
-def test_review_changes_become_one_more_task(tmp_path: Path) -> None:
-    repo = make_repo(tmp_path / "proj", GOOD)
-    changes = Verdict("changes", changes=["deny by default", "and say so"])
-    with FakeModel(rules(*RISKY)) as fake:
-        lad = _risky(fake, repo, tmp_path, changes, Verdict("approve"))
-        res = lad.run("job").data
-    assert res["status"] == "ok" and res["replans"] == 1
-    assert list(statuses(res)) == ["a", "b", "replan-1"]
-    assert "return False" in res["diff"] and len(sup(lad, "3").calls) == 3
-
-
-def test_a_rejected_change_is_a_failure_when_no_replan_is_left(tmp_path: Path) -> None:
-    repo = make_repo(tmp_path / "proj", GOOD)
-    with FakeModel(rules(*RISKY)) as fake:
-        no = Verdict("changes", changes=["deny by default"])
-        res = _risky(fake, repo, tmp_path, no, max_replans=0).run("job").data
-    assert res["status"] == "failed" and "deny by default" in res["error"]
-    assert res["chain_end"]["cut"]["kind"] == "rounds"
-
-
-def test_review_unavailable_is_unreviewed(tmp_path: Path) -> None:
-    repo = make_repo(tmp_path / "proj", GOOD)
-    with FakeModel(rules(*RISKY)) as fake:
-        res = _risky(fake, repo, tmp_path, Verdict("timeout", detail="x")).run("job").data
-    assert res["status"] == "unreviewed" and res["exit_code"] == 3
-    assert res["chain_end"]["cut"]["kind"] == "supervisor"
+        res = _risky(fake, repo, tmp_path, verdict, max_replans=0).run("job").data
+    assert (res["status"], res["exit_code"]) == (status, code)
+    assert res["chain_end"]["cut"]["kind"] == cut
+    assert all(c in res["error"] for c in verdict.changes)
 
 
 @pytest.mark.parametrize(("route", "status"), [("api", "unreviewed"), ("subscription", "ok")])
@@ -774,13 +717,6 @@ def test_nothing_ran_is_a_failure(tmp_path: Path) -> None:
     assert "no local model answers" in res["planned_by"]["why"]
 
 
-def test_nothing_changed_is_not_a_success(tmp_path: Path) -> None:
-    repo = make_repo(tmp_path / "proj", GOOD)
-    with FakeModel(rules()) as fake:
-        res = ladder(fake, repo, tmp_path, top=[split(task("a"), task("b"))]).run("job").data
-    assert res["status"] == "no_change" and res["exit_code"] == 4
-
-
 def test_a_task_whose_worker_ran_out_is_not_done(tmp_path: Path) -> None:
     repo = make_repo(tmp_path / "proj", GOOD)
     look = tools(("read", {"path": "calc.py"}))
@@ -804,11 +740,19 @@ def test_a_task_whose_worker_ran_out_is_not_done(tmp_path: Path) -> None:
 # -- trace, cost, command line -----------------------------------------------------------------
 
 
-def test_trace_and_cost_count_every_hop_once(tmp_path: Path, capsys: Any) -> None:
+def test_the_whole_change_is_reviewed_once_and_every_hop_counted_once(
+    tmp_path: Path, capsys: Any
+) -> None:
     repo = make_repo(tmp_path / "proj", GOOD)
     top = [split(task("a"), task("b"), tokens_in=100), Verdict("approve", tokens_in=50)]
     with FakeModel(rules(*RISKY)) as fake:
-        res = ladder(fake, repo, tmp_path, top=top).run("job").data
+        lad = ladder(fake, repo, tmp_path, top=top)
+        res = lad.run("job").data
+    assert res["status"] == "ok" and res["chain_end"]["level"] == "3" and res["review"]["done"]
+    split_req, review = sup(lad, "3").calls
+    assert split_req.mode == "split" and review.mode == "review" and review.task == "job"
+    assert "auth/login.py" in review.diff and "b.txt" in review.diff
+    assert review.risks == ["risk: auth (path auth/login.py)"]
     s = tr.summary()
     assert s["cascades"] == 2 and s["ladders"] == 1 and s["chain_ends"] == {"1": 2}
     assert s["levels"]["3 (subscription)"]["tokens_in"] == 150 == res["by_level"]["3"]["tokens_in"]

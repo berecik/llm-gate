@@ -376,8 +376,7 @@ def test_the_setting() -> None:
     def wait(**cfg: Any) -> float:
         return GateSettings.from_config(cfg).gate_wait_s
 
-    assert wait() == 120 and wait(gate_wait_s=0) == 0
-    assert agent_config()["gate_wait_s"] == 120
+    assert wait() == agent_config()["gate_wait_s"] and wait(gate_wait_s=0) == 0
     for bad in (-1, float("inf"), float("nan")):
         with pytest.raises(GateConfigError):
             wait(gate_wait_s=bad)

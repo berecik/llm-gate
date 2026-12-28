@@ -147,12 +147,11 @@ def test_a_person_keeps_jobs_off_for_a_while(slots: Slots, clock: Clock) -> None
     take(slots, "b")
 
 
-@pytest.mark.parametrize("bad", ["", "../x", "GPU", "a/b", "x" * 33, "a b"])
-def test_names_are_plain(slots: Slots, bad: str) -> None:
-    with pytest.raises(ValueError):
-        slots.take(bad, "me")
-    with pytest.raises(ValueError):
-        slots.take("gpu", "some one")
+def test_names_are_plain(slots: Slots) -> None:
+    names = [(n, "me") for n in ("", "../x", "GPU", "a/b", "x" * 33, "a b")]
+    for name, owner in [*names, ("gpu", "some one")]:
+        with pytest.raises(ValueError):
+            slots.take(name, owner)
 
 
 def test_two_processes_race_and_one_wins(tmp_path: Path) -> None:
