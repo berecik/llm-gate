@@ -82,6 +82,7 @@ def knows_code(pt: Passthrough) -> None:
 @pytest.mark.parametrize(
     ("known", "params"),
     [
+        (knows_passages, schema(properties={SAID: {"type": "string"}})),
         (knows_weights, user(f"Summary. {SAID} Go on.")),
         (knows_passages, user([{"type": "text", "text": "Notes"}, {"type": "text", "text": SAID}])),
         (knows_code, {"system": SAID}),

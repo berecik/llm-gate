@@ -135,6 +135,45 @@ The commented shipped file is the reference; the important parts:
   the evaluation harness: name → `{model, max_tokens, effort}`. Same header and
   privacy rule, budget purpose `eval`; not listed in `/v1/models` and not a target
   of the Anthropic door.
+* **`gateway.batch`** — the door for Claude's Message Batches (`POST /v1/messages/batches`, `GET …/ID`,
+  `GET …/ID/results`, `POST …/ID/cancel`): half the price, an answer within a day. `enabled` (default
+  `false`: the routes do not exist), `purposes` (`[night]`; each needs a cap `budget.daily_caps.<name>`,
+  or `X-LLM-Gate-Max-USD` with every submit), `models` (empty; Claude ids with a price), `max_requests` (2),
+  `max_tokens` (16000, per request), `max_input_bytes` (262144, the whole batch), `keep_days` (30: so
+  long a key is known). A value that cannot be used stops the start. It needs a `budget` block,
+  `ANTHROPIC_API_KEY` and the `cloud` extra. What may leave: [PRIVACY.md](PRIVACY.md) §2, "A batch"; the
+  money: §4. A purpose has one open batch at a time; one that still seems open after 48 hours no longer
+  blocks the next, but stays booked. The results are read only from the address that the SDK is set to
+  (`ANTHROPIC_BASE_URL`, or the provider's own); a proxy that passes on another `results_url` cannot be used. How to use it:
+
+  ```python
+  client = anthropic.Anthropic(base_url="http://gpu-box:18100", api_key=GATE_TOKEN)  # no /v1
+  batch = client.messages.batches.create(
+      requests=[{"custom_id": "review", "params": params}],
+      extra_body={"shareable": ["review"]},
+      extra_headers={
+          "X-LLM-Gate-Cloud": "allow",
+          "X-LLM-Gate-Purpose": "night",
+          "X-LLM-Gate-Batch-Key": "night-2026-01-31",  # the same for every retry
+      },
+  )
+  ```
+
+  `params` may have `model`, `max_tokens`, `system`, one user message, `stop_sequences`, `output_config`,
+  `thinking` of type `adaptive` and `cache_control`; anything else is refused by name. The same key and
+  body return the same batch, also after a restart; a key never sends twice. After a cancel, wait for
+  `ended` before you read the results. A refusal has its reason in `X-LLM-Gate-Refused`:
+
+  | Answer | Word |
+  |---|---|
+  | 400 | `shape`: a field, a header or the key |
+  | 403 | `cloud`, `shareable`, `private`; `owner` |
+  | 404 | `model`; `not-found` (an id that did not come through this door) |
+  | 409 | `key-reused`, `in-progress`, `open-batch`; `unknown` (the answer to the submit was lost, it may be paid); `not-ended` (no results yet) |
+  | 413 | `too-large` |
+  | 429 | `budget`: the message names the most this batch can cost |
+  | 502 | `provider`: it refused the submit (nothing spent), or did not answer a later call |
+  | 503 | `config` (key, SDK, budget, price or cap is missing), `ledger`, `state` |
 * **`gateway.anthropic`** — the Anthropic Messages door (`POST /v1/messages`)
   onto the coding models: `models` maps requested names or globs to served code
   models (default: nothing mapped), `max_tokens_cap` clamps `max_tokens`. See
@@ -158,7 +197,7 @@ OK    code     big away, coder on demand
 
 One line per part: the gate, the conversation, coding and embedding model servers,
 the age of the index, the last complete evaluation and its held-out lock, the spend
-with its caps and open reservations, disk and mounts, units and timers, notices, the
+with its caps, open reservations and batches, disk and mounts, units and timers, notices, the
 listen addresses and who may use them, the modes of the secret files and the state
 directory, the named clients, the project classes; the other gateways with what they offer, when there are any; and who holds which GPU slot, when there are any, and one for the nightly loop, when it is on.
 Exit code 1 when something needs you; `--json` for a

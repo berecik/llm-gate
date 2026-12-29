@@ -47,7 +47,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlsplit
 
-from llm_gate.gateway import anthropic, local_tools, owner_doors
+from llm_gate.gateway import anthropic, batch_door, local_tools, owner_doors
+from llm_gate.gateway.batches import Batches
 from llm_gate.gateway.clients import (
     NO_PEER,
     RAG_SUFFIX,
@@ -875,7 +876,7 @@ class _Base(BaseHTTPRequestHandler):
             raise GatewayError(413 if length > MAX_BODY else 400, "bad body size")
         try:
             return json.loads(self.rfile.read(length).decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        except (ValueError, RecursionError) as exc:  # also a number of too many digits
             raise GatewayError(400, "body is not JSON") from exc
 
     def _stream(
@@ -941,6 +942,7 @@ def make_handler(
     previous_token: str = "",
     shareable_token: str = "",
     clients: Clients | None = None,
+    batches: Batches | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     """A request handler bound to ``gateway`` and the shared ``token``.
     ``previous_token`` is accepted like ``token`` while a rotation is under way
@@ -950,7 +952,8 @@ def make_handler(
     may have one of the tokens above.
     ``private_from``: callers whose coding-model requests may carry private
     passages (when the model allows it). ``anthropic_cfg``: the Anthropic
-    Messages door for the coding models (anthropic.py)."""
+    Messages door for the coding models (anthropic.py). ``batches``: the door for
+    Message Batches (batch_door.py); None = its routes do not exist."""
     trusted = NetSet(private_from)
     if clients is not None:
         own = (token, previous_token, shareable_token)
@@ -1045,6 +1048,8 @@ def make_handler(
         def do_GET(self) -> None:
             if not self._authorized():
                 return
+            if self._batch_door():
+                return
             route = self.path.rstrip("/")
             if route == "/v1/models":
                 self._send(200, gateway.models(self.guest))
@@ -1058,6 +1063,23 @@ def make_handler(
                     self._error(exc.status, str(exc))
             else:
                 self._error(404, "not found")
+
+        def _batch_door(self) -> bool:
+            """Answer a request for the door of batches; False when it is not one, or when
+            that door is off: then the route is as unknown as any other."""
+            route = self.path.split("?", 1)[0]  # as it is: one that is not exact is unknown
+            if batches is None or not batch_door.is_batch(route):
+                return False
+            batch_door.serve(
+                self,
+                batches,
+                route,
+                client=self.who,
+                owner=self.guest is None,
+                trusted=self.private_ok and self.client_address[0] in trusted,
+                query_of=lambda c: content_text(c)[-RETRIEVAL_TAIL_CHARS:],
+            )
+            return True
 
         def _said(self, text: str) -> None:
             """A conversation model answered with ``text``. These backends give no numbers."""
@@ -1111,6 +1133,8 @@ def make_handler(
                     self.charge.close()
 
         def _post(self) -> None:
+            if self._batch_door():
+                return
             route = self.path.rstrip("/")
             if route in ("/v1/notify", "/v1/ask"):
                 self._owner_door(route)

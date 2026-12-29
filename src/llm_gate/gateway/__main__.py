@@ -42,7 +42,7 @@ from typing import Any
 from llm_gate import env
 from llm_gate.agent.childenv import shield_process
 from llm_gate.config import load
-from llm_gate.gateway import anthropic, usage_log
+from llm_gate.gateway import anthropic, batches, usage_log
 from llm_gate.gateway.clients import Clients, load_clients, token_digest
 from llm_gate.gateway.cloud_code import PURPOSE_CODE, CloudCoder, CloudRoute
 from llm_gate.gateway.passthrough import (
@@ -123,7 +123,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         served = models_from_config(cfg.get("models"))
         # A cap that is no number would be no cap: say so now, not at the first call.
-        CloudBudget.from_config(load("llm"))
+        llm = load("llm")
+        budget = CloudBudget.from_config(llm)
+        batch = batches.from_config(
+            cfg.get("batch"), budget if llm.get("budget") else None, Passthrough({})
+        )
         CloudRoute.from_config(cfg.get("cloud_fallback"), purpose=PURPOSE_CODE)
         own = (token, _token("PREVIOUS"), _token("SHAREABLE"))
         named = load_clients(token_digest(t) for t in own if t)
@@ -152,6 +156,12 @@ def main(argv: list[str] | None = None) -> int:
         code=_code_models(cfg, knowledge, reserved=list(served)),
         models=served,
     )
+    if batch is not None:
+        # What the other doors know to be private, this one must know too.
+        if gateway.code is not None:
+            batch.pt = gateway.code
+        else:
+            batch.pt.work = gateway.work
     allow = [str(a) for a in (cfg.get("allow_from") or [])] or None
 
     def bind(p: int, handler: type[BaseHTTPRequestHandler]) -> list[GatewayServer]:
@@ -179,11 +189,16 @@ def main(argv: list[str] | None = None) -> int:
             previous_token=_token("PREVIOUS"),
             shareable_token=_token("SHAREABLE"),
             clients=Clients(),
+            batches=batch,
         ),
     )
     if not servers:
         log.error("gateway: no listen address could be bound")
         return 1
+    if batch is not None:  # only now: another gateway may be running and sending one
+        batch.start()
+        threading.Thread(target=batch.settle_open, daemon=True).start()
+        log.info("Message Batches door: %s", ", ".join(batch.limits.models) or "no model")
     oll = cfg.get("ollama", {}) or {}
     if bool(oll.get("enabled", False)):
         oport = int(oll.get("port", 11500))

@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from llm_gate import health
+from llm_gate.gateway.batch_state import BatchState
 from llm_gate.health import FAIL, OFF, OK, WARN, Health, on_demand_ports, sentence
 from llm_gate.knowledge.cli import cmd_index
 from llm_gate.knowledge.knowledge import Knowledge
@@ -181,6 +182,55 @@ def test_spend_eval_and_questions(tmp_path):
     assert got.status == OK and "$0.25 today, $1.25 of $50" in got.text
     assert "1 OpenAI calls today" in got.text
     assert "gate-code passed 12 of 22 on 2026-12-22" in h.eval().text
+
+
+@pytest.mark.parametrize("at", [1e18, -1e18, 1e12])
+def test_a_batch_with_an_absurd_time_is_a_damaged_list(tmp_path, at):
+    h, _a = _health(tmp_path, up=set())
+    path = tmp_path / "gateway" / "batches.json"
+    how = {"purpose": "night", "model": "m", "requests": 1, "reserved_usd": 0.73}
+    BatchState(path, clock=lambda: 1.0).begin("night-key", {}, ref="r", **how)
+    path.write_text(path.read_text().replace('"submitted_at": 1.0', f'"submitted_at": {at}'))
+    got = h.spend()
+    assert got.status == WARN and "batches.json is damaged" in got.text
+
+
+@pytest.mark.parametrize(
+    ("state", "hours", "status", "said"),
+    [
+        ("open", 5, OK, "1 open batch since 2026-12-23 04:00, $0.73 booked"),
+        ("open", 49, WARN, "1 open batch since 2026-12-21 08:00, $0.73 booked"),
+        ("ended", 49, WARN, "1 batch not settled since 2026-12-21 08:00, $0.73 booked"),
+        ("unknown", 1, WARN, "1 batch whose answer was lost since 2026-12-23 08:00, $0.73 booked"),
+        ("settled", 49, OK, ""),
+    ],
+)
+def test_the_spend_line_names_a_batch_that_is_not_settled(tmp_path, state, hours, status, said):
+    h, _a = _health(tmp_path, up=set())
+    path = tmp_path / "gateway" / "batches.json"
+    batches = BatchState(path, clock=lambda: NOW.timestamp() - hours * 3600)
+    how = {"purpose": "night", "model": "m", "requests": 1, "reserved_usd": 0.73}
+    batches.begin("night-key", {}, ref="r", **how)
+    if state == "unknown":
+        batches.unclear("r")
+    else:
+        batches.opened("r", "msgbatch_1")
+    if state in ("ended", "settled"):
+        batches.ended("r")
+    if state == "settled":
+        batches.settled("r", 0.04)
+    got = h.spend()
+    assert got.status == status
+    assert said in got.text if said else "batch" not in got.text
+
+
+def test_a_list_of_batches_that_cannot_be_read_is_a_warning(tmp_path):
+    h, _a = _health(tmp_path, up=set())
+    assert "batch" not in h.spend().text and not (tmp_path / "gateway").exists()
+    (tmp_path / "gateway").mkdir()
+    (tmp_path / "gateway" / "batches.json").write_text("{half")
+    got = h.spend()
+    assert got.status == WARN and "batches.json is damaged" in got.text
 
 
 def test_on_demand_ports_and_the_spoken_sentence():

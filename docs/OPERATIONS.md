@@ -156,6 +156,7 @@ gateway, and what it asks is never sent on to a third (§8).
 | `POST /v1/chat/completions`, conversation models | on; may spend money when a chain names a cloud backend | token: for local backends; shareable: never | `server.py` `do_POST`, `Gateway.answer` |
 | the same, coding models | none until `code_models` | token, **and** caller in `gateway.private_from` (loopback), **and** `rag_private` | `server.py` `do_POST` (`trusted`), `passthrough.py` |
 | Claude behind the coding models | off (`cloud_fallback`, `cloud_models`); then only with `X-LLM-Gate-Cloud: allow` and a `budget` | never | `gateway/__main__.py` `_cloud`, `cloud_code.py` |
+| `/v1/messages/batches` (submit, status, results, cancel) | 404 until `gateway.batch.enabled`; then for both tokens, only with `X-LLM-Gate-Cloud: allow`, a `budget` and a cap; **spends money** | never | `gateway/__main__.py`, `batch_door.py`, `batches.py` |
 | `POST /v1/messages`, `/count_tokens` | 404 until there are coding models | as for coding models | `server.py` `do_POST`, `anthropic.py` |
 | `POST /v1/rag/search` | 404 until `rag.yaml enabled` | token and `include_private: true` | `server.py` `do_POST`, `Gateway.rag_search` |
 | `POST /mcp`: `search_knowledge`, `knowledge_status` | answers "off" until `rag.yaml enabled` | never | `server.py` `Gateway._mcp_tool` |
@@ -195,6 +196,7 @@ and **not tried again**: restart the gateway when the link is up. `llm-gate heal
 | **Configuration, environment files** | `~/.config/llm-gate/`, `/etc/llm-gate/`, your units | written again by hand. The files hold secrets: encrypt the backup, or leave `*.env` out and make new tokens |
 | **Project classes** | `<state>/agent/privacy.jsonl`, `<state>/corpus/manifest.jsonl` | a private project can become `unknown`, a class that the cascade and the ladder **may send to Claude**. Always back these up |
 | **Spend ledger** | `<state>/cloud-spend.jsonl` | this month counts as unspent, so up to a second allowance can be spent. `.holds` beside it need not be kept |
+| Batches sent | `<state>/gateway/batches.json` | their ids answer 404, they stay booked at their worst case, and **a key could send a second time**. If it is damaged, no batch is sent until it is repaired or moved away |
 | **Evaluation** | `<state>/eval/`: `heldout.lock.json`, `repos.json`, `tasks/`, `verify/`, `runs/`, `reports/` | the lock and the task sets cannot be made again the same; old runs lose their meaning. `work/` need not be kept |
 | **Datasets** | `<state>/corpus/datasets/` | built again, if the sources and the lock are still the same |
 | Index | `<state>/rag/` | built again (below). Worth keeping: `tuning.json`, `eval/` |
@@ -320,6 +322,10 @@ looks at another state directory. "Log" is
 | `WARN spend` | this month's allowance up to today is used up; the chains go on with the next backend | wait, or raise `budget` |
 | `FAIL spend … Claude is not called` | the ledger or its `.holds` cannot be read or written | owner and mode of the file; is `budget.ledger` in `ReadWritePaths=`? |
 | `spend … open reservation(s)` | calls running now; one left by a crash is booked after 15 minutes | – |
+| `WARN spend … batch whose answer was lost` | the answer to a submit never came: the batch may exist and may be paid. It is not sent again, and its worst case stays booked | the provider's console; the warning goes when `gateway.batch.keep_days` are over |
+| `WARN spend … open batch` / `batch not settled` | it was sent over 48 hours ago and its real cost is not in the ledger | the gateway's log; a status call or a restart looks again |
+| a batch is refused with 503 `state`, "its key is taken" | the provider refused it and nothing was spent, but the list of sent batches could not be written | make room or repair the owner and mode of `<state>/gateway/`, then restart the gateway: that frees the key |
+| `gateway: batch ID was sent, but could not be written down` in the log | it is paid and the gateway does not know its id | the provider's console, with that id |
 | `spend … no ledger yet` | no paid call was ever written down here. After a restore: the ledger is missing | §4 |
 | `FAIL disk` / `WARN disk NOT MOUNTED` | under `health.min_free_gb` / a path in `health.mounts` is not mounted | free space; mount it before the next index |
 | `FAIL units NAME …` | not `active` | `systemctl --user status NAME` |

@@ -102,6 +102,8 @@ Built: `llm-gate health`, a second token without private access, token rotation,
 reservations in the spend ledger, refusal of web pages on the tokenless port,
 hardened systemd units and timers as examples, and a guide to installing, exposure,
 restoring from scratch and upgrading ([OPERATIONS.md](OPERATIONS.md)).
+Also built: a door for Claude's Message Batches (`gateway.batch`, off by default), checked with the real
+SDK against a fake provider; no paid run has been made.
 Open: a first run of the shipped units under systemd, a rehearsed restore, more in
 `llm-gate health` (failed timed jobs, addresses that could not be bound, a ledger
 that cannot be read), and an outside security review.

@@ -479,12 +479,43 @@ class Health:
             text += f", {len(held)} open reservation(s) of ${sum(held):.2f}"
         if not b.path.exists():
             text += ", no ledger yet"
+        batches, odd = self._batches()
+        text += batches
         n = b.today_count(OPENAI)
         return Check(
             "spend",
-            WARN if month >= b.cap_to_date() else OK,
+            WARN if month >= b.cap_to_date() or odd else OK,
             text + (f", {n} OpenAI calls today (not priced)" if n else ""),
         )
+
+    def _batches(self) -> tuple[str, bool]:
+        """What the batches sent through the gateway (``gateway.batch``) hold of the money,
+        and whether somebody should look at one."""
+        from llm_gate.gateway import batch_state as bs
+
+        now = self.now()
+        file = bs.BatchState(self.state / "gateway" / "batches.json", clock=now.timestamp)
+        try:
+            batches = file.batches()
+        except bs.BatchStateError as exc:
+            return f", {exc}: no batch is sent", True
+        text, odd = "", False
+        for states, one in (
+            ((bs.SUBMITTING, bs.OPEN), "open batch"),
+            ((bs.ENDED,), "batch not settled"),
+            ((bs.UNKNOWN,), "batch whose answer was lost"),
+        ):
+            found = [b for b in batches if b.state in states]
+            if not found:
+                continue
+            first = datetime.fromtimestamp(found[0].submitted_at, now.tzinfo)
+            text += f", {len(found)} {one}" if len(found) == 1 else f", {len(found)} × {one}"
+            text += (
+                f" since {first:%Y-%m-%d %H:%M}, ${sum(b.reserved_usd for b in found):.2f} booked"
+            )
+            late = now.timestamp() - found[0].submitted_at > 48 * 3600
+            odd = odd or late or bs.UNKNOWN in states
+        return text, odd
 
     @staticmethod
     def _ledger_problem(path: Path) -> str:

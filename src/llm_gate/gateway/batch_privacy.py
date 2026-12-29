@@ -12,14 +12,27 @@ from private material, and not after a restart. For the rest the caller's word s
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
 from llm_gate.gateway import anthropic
 from llm_gate.gateway.batch_check import BatchLimits, BatchRefused, CheckedBatch, check_batch
 from llm_gate.gateway.cloud_code import CLOUD_HEADER, header_allows
 from llm_gate.gateway.passthrough import Passthrough
-from llm_gate.gateway.private_work import strings
+
+
+def _strings(value: Any) -> Iterator[str]:
+    """Every string inside a JSON value, the names of its fields too: the model reads those
+    of a schema."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for name, inner in value.items():
+            yield name
+            yield from _strings(inner)
+    elif isinstance(value, list):
+        for inner in value:
+            yield from _strings(inner)
 
 
 def _said(params: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -30,7 +43,7 @@ def _said(params: Mapping[str, Any]) -> list[dict[str, Any]]:
         params, model=str(params["model"]), max_tokens_cap=params["max_tokens"]
     )["messages"]
     rest = {k: v for k, v in params.items() if k not in ("model", "system", "messages")}
-    return [{"role": "system", "content": "\n".join(strings(rest))}, *messages]
+    return [{"role": "system", "content": "\n".join(_strings(rest))}, *messages]
 
 
 def check_leaving(

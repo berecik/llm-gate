@@ -921,7 +921,7 @@ class Passthrough:
                 self.sizes.answered(model, up, url)
                 if model.private_weights:
                     reply.remember = self.work.weights.add  # every door looks there
-                elif private and (self.cloud is not None or self.open_gates):
+                elif private:  # also without a cloud model here: a batch may quote it
                     reply.remember = self.remember
                 if 200 <= reply.status < 300:
                     reply.record = record

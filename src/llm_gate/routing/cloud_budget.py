@@ -438,6 +438,13 @@ class CloudBudget:
         except (OSError, UnicodeDecodeError):
             return None
 
+    def is_settled(self, ref: str) -> bool:
+        """Does the ledger say what the batch ``ref`` really cost? False when in doubt."""
+        try:
+            return any(row.get("settles") == ref for row in self._rows())
+        except (OSError, UnicodeDecodeError):
+            return False
+
     def held(self, purpose: str | None = None) -> float:
         """Dollars reserved by calls that are running now."""
         try:

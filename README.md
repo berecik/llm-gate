@@ -104,6 +104,7 @@ Polish is the first language of the built-in sentences; English is included.
 | Claude budget | built, in daily use |
 | Notices and questions | built, in daily use |
 | Named clients with limits, `llm-gate clients` | built; tested with fake model servers, not yet in use |
+| Message Batches door for Claude (`gateway.batch`) | built, off by default; checked with the real SDK against a fake provider, no paid run yet |
 | Anthropic Messages endpoint (`/v1/messages`) onto the local coding models | built; checked with Claude Code 2.1.357 (see below) |
 | Coding agent `llm-gate code` (interactive, sessions, headless, worktree) | built; unit-tested against a fake model server, not yet measured on live models |
 | Claude Code launcher `llm-gate code --claude` | built; unsupported by Anthropic's docs, checked with Claude Code 2.1.357 |

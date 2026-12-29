@@ -150,6 +150,19 @@ gateway:
   anthropic:
     models: {}
     max_tokens_cap: 32768
+  # Message Batches (POST /v1/messages/batches, status, results, cancel): texts go to
+  # Claude for half the price and are answered within a day. Off = the routes do not
+  # exist. Only for the owner's tokens, never for a named client. It needs the budget
+  # block above with a cap for each purpose, a request sent with `X-LLM-Gate-Cloud: allow`,
+  # and every text declared shareable by the caller (docs/PRIVACY.md §2, "A batch").
+  batch:
+    enabled: false
+    purposes: [night]           # each needs budget.daily_caps.<name>
+    models: []                  # real Claude model ids with a price; empty = none
+    max_requests: 2
+    max_tokens: 16000           # per request
+    max_input_bytes: 262144     # all requests of a batch together
+    keep_days: 30               # how long a key is known (state file, no text)
   # The same conversation models over the Ollama protocol, tokenless: private
   # passages only for callers in its private_from.
   ollama:

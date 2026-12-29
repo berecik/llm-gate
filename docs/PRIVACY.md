@@ -29,6 +29,7 @@ Every knowledge source is either shareable or private (`private: true`).
 | `POST /v1/rag/search` (token) | yes | only with `"include_private": true` |
 | MCP `search_knowledge` (token) | yes | **never** (its results go into a cloud agent's context) |
 | Coding models answered by Claude (`cloud_fallback`, `gateway.cloud_models`) | when RAG is on | **never**: see "The cloud fallback" below |
+| Message Batches (`/v1/messages/batches`, off by default) | never added | **never**: see "A batch" below |
 | Any door, with the token of a named client ([CLIENTS.md](CLIENTS.md)) | only with its door `rag` | **never** |
 | Another gateway that asks (kind `peer`) | only with its door `rag` | **never**, whatever it asks for |
 | Ollama port (no token) | yes | only for callers in `gateway.ollama.private_from` |
@@ -207,6 +208,32 @@ client that knows its material. `llm-gate code` judges a command by its program,
 options and paths. **Test, lint and build runs do not end a session**, although the
 project's own code runs in them and may print something from outside the project;
 that is a stated limit, not a check.
+
+### A batch
+
+With `gateway.batch` on, a program of yours can send texts to Claude as a Message Batch
+([CONFIGURATION.md](CONFIGURATION.md) §3). The gateway holds the provider key; the program needs only
+a token of the gateway, best the shareable one. A batch goes out when all of this holds, and one
+request that fails refuses the **whole** batch before anything is sent or booked:
+
+1. it came with one of your two tokens, never with that of a named client;
+2. it has the header `X-LLM-Gate-Cloud: allow`, exactly once;
+3. the caller names every request in `shareable`, one by one;
+4. it is text only: no tools, files or images;
+5. each request passes rules 2 and 3 of the cloud fallback above.
+
+**`shareable` is the caller's word. The door cannot check heard or private text that the gateway has not
+seen.** It recognises only what it answered itself from private material, for about half a day and not
+after a restart. So the program must leave out what is not shareable *before* it submits.
+
+So that it can, the gateway keeps hashes of **every** answer that a coding model made from private
+passages, also where no cloud model is configured (the newest 20,000 hashes, in memory only). The names
+of the fields of an output schema are looked at like any other text.
+
+The gateway adds no passage of the knowledge base to a batch. The provider **stores** the requests and
+the answers of a batch for up to 29 days, and batches are not eligible for zero data retention. The
+gateway keeps neither: its state file has the key, a salted hash of the body, model, number of requests,
+dollars, times and the provider's id. The log has ids and counts.
 
 ### Other gateways
 
@@ -440,6 +467,19 @@ recorded (all of `max_tokens`), because hidden thinking is billed too. A call cu
 off by a stop of the gate is recorded at its reservation, marked `unsettled`, once
 that expires (15 minutes). No call is made while the ledger can't be read and
 appended to.
+
+A batch (`gateway.batch`) says what it cost only when it has ended, so it is **booked at the most it can
+cost** as soon as it is sent: one token per byte of input and all of `max_tokens`, at half price, marked
+`unsettled`. When the gateway sees that it has ended, it adds up the `usage` of the results and writes
+one correcting row, normally below zero, with the date of the booking. The two rows belong together
+by `ref` and `settles`. It looks when the client asks for the status or the results, at the next submit
+and when it starts; nobody has to fetch the results. A batch that was cancelled or expired is corrected
+the same way, for what had finished. The worst case stays in the ledger when the answer to the submit was
+lost, or when the results do not add up beyond doubt; the gateway tries again at a look at least five
+minutes later. A cap in `budget.daily_caps` for its purpose is
+needed, or `X-LLM-Gate-Max-USD` from the caller; a batch whose worst case is over either is refused,
+although it would probably cost much less. If a booking row is damaged after it was corrected, the
+correction still counts: look into an error about a damaged ledger line.
 
 ## 5. What you still decide
 

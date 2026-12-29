@@ -103,7 +103,8 @@ not among its models.
 * a tool that runs commands or reads files on the gateway's machine (`local_generate`,
   `local_fix`, `local_prepare`);
 * a paid model. The cloud backends of a chain are skipped, `cloud_fallback` and
-  `gateway.cloud_models` are closed. There is no key to change that;
+  `gateway.cloud_models` are closed, and the routes of `gateway.batch` do not exist for it (404).
+  There is no key to change that;
 * another gateway that is not marked `private: true`, or a search on another node, unless its
   entry has `peers: true` and the request itself says that it may (§5);
 * the name or address of a model server from the gateway (a passage found on another node

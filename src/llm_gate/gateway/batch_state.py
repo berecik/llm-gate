@@ -12,7 +12,8 @@ batch; is a batch of this purpose still open; is this id of the provider one of 
 
 ``submitting`` is written before the call to the provider. An entry left in it by a process
 that died becomes ``unknown`` (:meth:`BatchState.recover`): the batch may exist and may be
-paid, so its key never sends again.
+paid, so its key never sends again. If the process is alive after all (a second gateway was
+started on the same file), it still writes down what became of its batch.
 
 The file is changed under a lock and replaced as a whole. It holds no text and no
 ``custom_id``, only a salted hash of the body. One that cannot be read or written raises
@@ -42,6 +43,8 @@ SUBMITTING, OPEN, ENDED, SETTLED, UNKNOWN = "submitting", "open", "ended", "sett
 STATES = frozenset({SUBMITTING, OPEN, ENDED, SETTLED, UNKNOWN})
 VERSION = 1
 KEEP_DAYS = 30.0
+BLOCK_S = 48 * 3600.0  # a batch expires after 24 hours; one that seems open longer is lost
+_LAST_S = 32_503_680_000.0  # the year 3000: no time that a clock gave is later
 RESULT_DAYS = 29.0  # so long the provider keeps the results: the last chance to settle
 _DAY_S = 86400.0
 _KEY = re.compile(r"[A-Za-z0-9_-]{8,64}")
@@ -64,6 +67,11 @@ class Batch:
     state: str = SUBMITTING
     batch_id: str = ""  # the provider's
     settled_usd: float | None = None
+
+    def blocks(self, purpose: str, now: float) -> bool:
+        """Does it keep a second batch of ``purpose`` from being sent?"""
+        under_way = self.state in (SUBMITTING, OPEN) and now - self.submitted_at < BLOCK_S
+        return under_way and self.purpose == purpose
 
 
 class BatchConflict(Exception):
@@ -99,6 +107,7 @@ def _batch(row: Any) -> Batch:
         and type(batch.requests) is int
         and _number(batch.reserved_usd)
         and _number(batch.submitted_at)
+        and 0 <= batch.submitted_at < _LAST_S
         and batch.state in STATES
         and (batch.settled_usd is None or _number(batch.settled_usd))
     ):
@@ -223,7 +232,7 @@ class BatchState:
             if (stored := self._stored(file, key, body)) is not None:
                 return stored, False
             for b in file.batches:
-                if b.purpose == purpose and b.state in (SUBMITTING, OPEN):
+                if b.blocks(purpose, self.clock()):
                     raise BatchConflict("open-batch", b)
             batch = Batch(
                 ref=ref,
@@ -240,15 +249,15 @@ class BatchState:
 
     # -- the steps after it ----------------------------------------------------------------
 
-    def _step(self, ref: str, before: str, **changes: Any) -> Batch:
-        """Change the batch ``ref``, which must be in the state ``before``; without
+    def _step(self, ref: str, *before: str, **changes: Any) -> Batch:
+        """Change the batch ``ref``, which must be in one of the states ``before``; without
         ``changes`` it is removed."""
         with self._changed() as file:
             for n, batch in enumerate(file.batches):
                 if batch.ref != ref:
                     continue
-                if batch.state != before:
-                    raise ValueError(f"the batch is {batch.state}, not {before}")
+                if batch.state not in before:
+                    raise ValueError(f"the batch is {batch.state}, not {before[0]}")
                 new = replace(batch, **changes)
                 file.batches[n : n + 1] = [new] if changes else []
                 return new
@@ -256,15 +265,15 @@ class BatchState:
 
     def opened(self, ref: str, batch_id: str) -> Batch:
         """The provider took it."""
-        return self._step(ref, SUBMITTING, state=OPEN, batch_id=batch_id)
+        return self._step(ref, SUBMITTING, UNKNOWN, state=OPEN, batch_id=batch_id)
 
     def refused(self, ref: str) -> None:
         """The provider refused it, or it was never sent: the key is free again."""
-        self._step(ref, SUBMITTING)
+        self._step(ref, SUBMITTING, UNKNOWN)
 
     def unclear(self, ref: str) -> Batch:
         """The answer to the submit was lost: the batch may exist and may be paid."""
-        return self._step(ref, SUBMITTING, state=UNKNOWN)
+        return self._step(ref, SUBMITTING, UNKNOWN, state=UNKNOWN)
 
     def ended(self, ref: str) -> Batch:
         return self._step(ref, OPEN, state=ENDED)
@@ -273,12 +282,16 @@ class BatchState:
         """Its real cost is in the ledger."""
         return self._step(ref, ENDED, state=SETTLED, settled_usd=usd)
 
-    def recover(self) -> list[Batch]:
+    def recover(self, unpaid: Callable[[str], bool] = lambda ref: False) -> list[Batch]:
         """Once, when the gateway starts and before it takes a request: what an earlier
-        process left in ``submitting`` is ``unknown`` from now on. Returns those."""
+        process left in ``submitting`` is ``unknown`` from now on. Returns those.
+        ``unpaid`` says of a ``ref`` that the provider surely refused that batch: such an
+        entry is removed, and its key is free."""
         if not any(b.state == SUBMITTING for b in self._read().batches):
             return []
         with self._changed() as file:
+            free = [b.ref for b in file.batches if b.state == SUBMITTING and unpaid(b.ref)]
+            file.batches = [b for b in file.batches if b.ref not in free]
             cut = [b.ref for b in file.batches if b.state == SUBMITTING]
             file.batches = [replace(b, state=UNKNOWN) if b.ref in cut else b for b in file.batches]
             return [b for b in file.batches if b.ref in cut]
