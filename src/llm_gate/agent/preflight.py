@@ -1,0 +1,377 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""``llm-gate code --check``: would a ladder with these options start and find what it needs
+(docs/LADDER.md §12)? It looks at what a real run reads first, with the same readers. It asks
+no model, runs no check, makes no worktree, takes no slot and writes nothing."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, TextIO
+
+from llm_gate import paths
+from llm_gate.agent import checks as project_checks
+from llm_gate.agent import plainfile
+from llm_gate.agent.branches import check_branch
+from llm_gate.agent.cascade import CascadeConfig
+from llm_gate.agent.cascade_cli import with_result
+from llm_gate.agent.focus import closed
+from llm_gate.agent.gate import find
+from llm_gate.agent.gitrun import filtered
+from llm_gate.agent.headless import RESULT_SCHEMA_VERSION, SetupError
+from llm_gate.agent.ladder import PROTECTED_FILE, Ladder, Rules, Task
+from llm_gate.agent.ladder_cli import ladder_for, load_tasks, parse_deadline
+from llm_gate.agent.permissions import (
+    PROJECT_RULES_FILE,
+    Policy,
+    parse_rule,
+    path_matches,
+)
+from llm_gate.agent.reviewrules import REVIEW_FILE, checked_rules
+from llm_gate.agent.settings import Settings, user_permissions_file
+from llm_gate.agent.setup_run import links_wanted, worktree_links
+from llm_gate.agent.webtext import one_line
+from llm_gate.agent.workspace import WorkspaceError, find_root, git, is_repo
+from llm_gate.slots import LEASE_ENV, Held, Lease
+
+PREFLIGHT_SCHEMA = 1
+#: The exit code when something would stop a run. No other command of ``llm-gate code`` uses it.
+NOT_READY = 8
+_EXIT = {"ok": 0, "error": 1, "usage": 2, "not_ready": NOT_READY, "interrupted": 130}
+_GATE_TIMEOUT_S = 10.0
+#: What git keeps while one of these is not finished.
+_UNFINISHED = {
+    "MERGE_HEAD": "merge",
+    "rebase-merge": "rebase",
+    "rebase-apply": "rebase",
+    "CHERRY_PICK_HEAD": "cherry-pick",
+    "REVERT_HEAD": "revert",
+}
+
+
+@dataclass(frozen=True)
+class Item:
+    item: str
+    status: str  # ok | warn | fail | skipped
+    detail: str
+
+
+def run_preflight(cwd: Path, job: str = "", *, output: str = "text", **options: Any) -> int:
+    """The command, with the options of :func:`.ladder_cli.run_ladder`."""
+    out = options.pop("out", None) or sys.stdout
+    return with_result(
+        lambda: _run(cwd, output=output, out=out, **options),
+        lambda message, status: usage(message, output, out, status=status),
+    )
+
+
+def usage(message: str, output: str, out: TextIO, *, status: str = "usage") -> int:
+    code = _EXIT[status]
+    if output == "json":
+        said = "error" if status == "usage" else status
+        report = {"status": said, "stop_reason": status, "exit_code": code, "error": message}
+        out.write(json.dumps({**_head(), **report}) + "\n")
+    else:
+        print(f"llm-gate code --check: {message}", file=sys.stderr)
+    return code
+
+
+def _head() -> dict[str, Any]:
+    return {"version": RESULT_SCHEMA_VERSION, "kind": "preflight", "schema": PREFLIGHT_SCHEMA}
+
+
+def _run(
+    cwd: Path,
+    *,
+    output: str,
+    out: TextIO,
+    tasks: Path | None = None,
+    branch: str = "",
+    branch_force: bool = False,
+    deadline: str = "",
+    apply: bool = False,
+    max_time: float = 0.0,
+    **options: Any,  # of ladder_for
+) -> int:
+    project = find_root(cwd)
+    try:
+        ladder = ladder_for(cwd, **options)
+    except (SetupError, WorkspaceError, ValueError) as exc:
+        items = [Item("settings", "fail", f"{exc}; nothing else was looked at")]
+    else:
+        items = _Look(project, ladder, options).all(tasks, branch, branch_force)
+        if deadline:
+            items.append(_told("deadline", lambda: _deadline(deadline)))
+    bad = [i for i in items if i.status == "fail"]
+    status = "not_ready" if bad else "ok"
+    code = _EXIT[status]
+    if output == "json":
+        report = {
+            **_head(),
+            "status": status,
+            "exit_code": code,
+            "error": "; ".join(f"{i.item}: {i.detail}" for i in bad),
+            "project": str(project),
+            "items": [asdict(i) for i in items],
+        }
+        out.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+    else:
+        for i in items:
+            word = "FAIL" if i.status == "fail" else i.status
+            out.write(f"{word:<8}{one_line(i.item, 80)}: {one_line(i.detail, 600)}\n")
+    out.flush()
+    return code
+
+
+def _told(item: str, look: Callable[[], Item | str]) -> Item:
+    """What ``look`` says, or the error with which a run would end there."""
+    try:
+        got = look()
+    except (SetupError, WorkspaceError, OSError, ValueError) as exc:
+        return Item(item, "fail", str(exc))
+    return Item(item, "ok", got) if isinstance(got, str) else got
+
+
+def _deadline(text: str) -> str:
+    parse_deadline(text)
+    return f"the next {text.strip()}"
+
+
+class _Look:
+    def __init__(self, project: Path, ladder: Ladder, options: dict[str, Any]) -> None:
+        assert ladder.settings is not None  # ladder_for read them
+        self.project, self.ladder, self.options = project, ladder, options
+        self.s: Settings = ladder.settings
+        self.links: list[str] = []
+        self.policy: Policy | None = None
+        self.never: tuple[str, ...] = ()
+
+    def all(self, tasks: Path | None, branch: str, force: bool) -> list[Item]:
+        out = [
+            Item("settings", "ok", "agent.yaml and the options can be read"),
+            gate(self.s, self.ladder.cascade_cfg),
+            _told("slot", lambda: slot(self.ladder.slot)),
+        ]
+        tree = _told("worktree", self.worktree)
+        out.append(tree)
+        if not is_repo(self.project):
+            rest = ["links", "permissions.yaml", "checks.yaml", "protected.yaml"]
+            rest += ["tasks"] * (tasks is not None) + ["branch"] * bool(branch)
+            return [*out, *(Item(n, "skipped", "there is no working tree") for n in rest)]
+        out.append(_told("links", self.linked))
+        out.append(_told("permissions.yaml", self.permissions))
+        out += self.checks()
+        out.append(_told("protected.yaml", self.protected))
+        if os.path.lexists(self.project / REVIEW_FILE):
+            out.append(_told("review.md", self.review))
+        if tasks is not None:
+            out += self.tasks(tasks)
+        if branch:
+            out.append(_told("branch", lambda: self.branch(branch, force)))
+        return out
+
+    # -- the project ---------------------------------------------------------------------
+    def worktree(self) -> Item | str:
+        root = self.project
+        if not is_repo(root):
+            raise WorkspaceError(f"{root} is not a git repository with a working tree")
+        rows = git(root, "ls-files", "-u", "-z").stdout.split("\0")
+        if left := sorted({r.partition("\t")[2] for r in rows if r}):
+            raise WorkspaceError(
+                "conflicts are not resolved, and their marks would be part of the code: "
+                f"{_some(left)}"
+            )
+        own = Path(git(root, "rev-parse", "--absolute-git-dir").stdout.rstrip("\n"))
+        shared = git(root, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout
+        state = paths.state_root()
+        there = next(p for p in (state, *state.parents) if p.exists())
+        for place in (Path(shared.rstrip("\n")), there):
+            if not os.access(place, os.W_OK | os.X_OK):
+                raise WorkspaceError(f"{place} cannot be written to")
+        if found := [what for name, what in _UNFINISHED.items() if (own / name).exists()]:
+            return Item(
+                "worktree", "warn", f"a {found[0]} is not finished; a run takes it as it is"
+            )
+        return "one can be made"
+
+    def linked(self) -> Item | str:
+        wanted = links_wanted(self.ladder.worktree_link, self.s.worktree_link)
+        self.links, said = worktree_links(self.project, wanted)
+        if said:
+            return Item("links", "warn", "; ".join(said))
+        return f"linked: {', '.join(self.links)}" if self.links else "nothing is linked"
+
+    def seen(self, name: str) -> bool:
+        """Is this file in the state that a run starts from: git tracks it or does not ignore it?"""
+        return name in self.listed(name)
+
+    def listed(self, name: str) -> list[str]:
+        """The files of that state at or below ``name``."""
+        args = ["ls-files", "-coz", "--exclude-standard", "--", f":(literal){name}"]
+        return [n for n in git(self.project, *args).stdout.split("\0") if n]
+
+    def own_text(self, name: str) -> str | None:
+        """As :func:`.reviewrules.tracked_text`, which needs that state as a tree."""
+        if not os.path.lexists(self.project / name):
+            return None
+        if not self.seen(name):
+            raise SetupError(f"{name} is ignored by git, so it cannot be trusted")
+        if not plainfile.is_file(self.project, name):
+            raise SetupError(f"{name} must be a regular file")
+        return plainfile.read_text(self.project, name, errors="surrogateescape")
+
+    def permissions(self) -> Item | str:
+        user = user_permissions_file()
+        links = {n: self.project / n for n in self.links}
+        try:
+            policy = Policy.load(
+                self.project, self.s.permissions, user, links=links, returns_diff=True
+            )
+            for text in self.options.get("allow", ()):
+                policy.grant(*parse_rule(text))
+            for text in self.options.get("deny", ()):
+                policy.forbid(*parse_rule(text))
+        except ValueError as exc:
+            raise SetupError(f"permissions: {exc}") from exc
+        self.policy = policy
+        there = (self.project / PROJECT_RULES_FILE).is_file()
+        if there and not self.seen(PROJECT_RULES_FILE):
+            raise SetupError(f"{PROJECT_RULES_FILE} is ignored by git, so a run does not get it")
+        of_checks = project_checks.unknown_keys(self.project)
+        if said := [x for x in policy.unknown_keys if x not in of_checks]:
+            return Item("permissions.yaml", "warn", "; ".join(said))
+        files = [str(user)] * user.is_file() + [PROJECT_RULES_FILE] * there
+        return f"read: {', '.join(files)}" if files else "none; the rules of agent.yaml hold"
+
+    def checks(self) -> list[Item]:
+        name = project_checks.CHECKS_FILE
+        found: list[project_checks.Check] = []
+
+        def look() -> Item | str:
+            nonlocal found
+            if (self.project / name).is_file() and not self.seen(name):
+                raise SetupError(f"{name} is ignored by git, so a run does not get it")
+            found, source = project_checks.discover(self.project)
+            if not found:
+                return Item("checks.yaml", "warn", "the project has no checks: nothing judges")
+            if said := project_checks.unknown_keys(self.project):
+                return Item("checks.yaml", "warn", "; ".join(said))
+            return f"{len(found)} check(s) from {source}"
+
+        out = [_told("checks.yaml", look)]
+        for c in found:
+            out.append(self.allowed(f"check {c.name}", c))
+        return out
+
+    def allowed(self, item: str, check: project_checks.Check) -> Item:
+        """May a run start this command, where it is to run? It is not started."""
+        if self.policy is None:
+            return Item(item, "skipped", "the permission rules cannot be read")
+        if no := project_checks.not_run(check, self.project, self.policy):
+            return Item(item, "fail", f"{check.shown}: {no.output}")
+        if check.cwd and not self.listed(check.cwd):
+            why = (
+                f"{check.shown}: git has no file in {check.cwd}/, so a run does not get that folder"
+            )
+            return Item(item, "fail", why)
+        return Item(item, "ok", f"allowed: {check.shown}")
+
+    def protected(self) -> str:
+        text = self.own_text(PROTECTED_FILE)
+        if text is None:
+            return "none"
+        rules = Rules.of(text)
+        self.never = rules.never
+        counted = asdict(rules)
+        return ", ".join(f"{k}: {len(v)}" for k, v in counted.items())
+
+    def review(self) -> str:
+        return f"{len(checked_rules(self.own_text(REVIEW_FILE) or ''))} characters"
+
+    # -- the job -------------------------------------------------------------------------
+    def tasks(self, file: Path) -> list[Item]:
+        """The file, and a line for each check that a task brings."""
+        found: list[Task] = []
+
+        def look() -> str:
+            nonlocal found
+            found = load_tasks(file, self.ladder.cfg.max_tasks)
+            for t in found:
+                for f in t.focus:
+                    if why := self.no_focus(f.file):
+                        raise SetupError(f"task {t.id}: focus: {why}")
+            return f"{len(found)} task(s): {', '.join(t.id for t in found)}"
+
+        first = _told("tasks", look)
+        return [first, *(self.allowed(t.check.name, t.check) for t in found if t.check)]
+
+    def no_focus(self, name: str) -> str:
+        if self.policy is None:
+            return "the permission rules cannot be read"
+        root = self.project
+        return closed(
+            name,
+            self.policy,
+            protected=any(path_matches(g, root / name, root) for g in self.never),
+            there=lambda: self.seen(name) and plainfile.is_file(root, name),
+        )
+
+    def branch(self, name: str, force: bool) -> Item | str:
+        check_branch(self.project, name, force)
+        if raw := filtered(self.project):
+            raise SetupError(f"it would not be written: a filter rewrites {_some(raw)}")
+        return name
+
+
+def _some(names: list[str]) -> str:
+    return ", ".join(names[:5]) + (f" and {len(names) - 5} more" if len(names) > 5 else "")
+
+
+def gate(s: Settings, cfg: CascadeConfig) -> Item:
+    """Does it answer now, and serve the models of the local levels? Nobody waits for it."""
+    if not s.token:
+        return Item("gate", "fail", "there is no gate token (LLM_GATE_TOKEN, token_file)")
+    levels = [("1", cfg.fast_model)]
+    if cfg.deep_model and cfg.deep_model != cfg.fast_model:
+        levels.append(("1b", cfg.deep_model))
+    found = find(
+        list(dict.fromkeys([s.url, *s.urls])), s.token, _GATE_TIMEOUT_S, [m for _, m in levels]
+    )
+    hit = found.best or found.other
+    if hit is None:
+        why = "; ".join(
+            f"{p.url}: " + ("the token is refused (401)" if p.status == 401 else p.why)
+            for p in found.probes
+        )
+        return Item("gate", "fail", f"no gate answers: {why}")
+    if hit.names is None:
+        return Item("gate", "warn", f"{hit.url} answers, but not with a list of its models")
+    said = [f"level {lv}: {m!r}" for lv, m in levels]
+    gone = [f"level {lv}: {m!r}" for lv, m in levels if m not in hit.names]
+    if not gone:
+        return Item("gate", "ok", f"{hit.url} serves {', '.join(said)}")
+    why = f"{hit.url} does not serve {', '.join(gone)} (it serves: "
+    why += f"{', '.join(hit.names) or 'nothing'})"
+    return Item("gate", "fail" if len(gone) == len(levels) else "warn", why)
+
+
+def slot(held: Held | None) -> Item | str:
+    if held is None:
+        return "no GPU slot is asked for"
+    state = held.slots.status(held.name)
+    outer, _, lease = os.environ.get(LEASE_ENV, "").partition(":")
+    if outer == held.name and held.slots.holds(Lease(outer, lease)):
+        return f"{held.name}: this job has it"
+    words = f"{held.name}: {held.slots.words(held.name)}"
+    if not state["held"] and not state["wanted"]:
+        return words
+    if held.wait_s > 0:
+        return Item("slot", "warn", f"{words}; a run waits up to {held.wait_s:g} s for it")
+    return Item("slot", "fail", f"{words}, and a run would not wait for it")
+
+
+__all__ = ["NOT_READY", "PREFLIGHT_SCHEMA", "Item", "gate", "run_preflight", "slot", "usage"]

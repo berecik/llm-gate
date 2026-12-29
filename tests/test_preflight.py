@@ -1,0 +1,270 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""``llm-gate code --check``: would a ladder start here? It looks, and changes nothing."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+from agent_fake import FakeModel, text
+from test_cascade import CHECK, GOOD, _env, make_repo  # noqa: F401 — autouse fixture
+from test_ladder import task
+
+from llm_gate.agent import cli
+from llm_gate.agent.cascade import CASCADE_EXIT
+from llm_gate.agent.headless import EXIT_CODES
+from llm_gate.agent.preflight import NOT_READY
+from llm_gate.config import PACKAGE_DEFAULTS
+from llm_gate.slots import Slots
+
+ALLOW = ("--allow", f"bash:{CHECK}")
+Look = Callable[..., tuple[int, dict[str, Any]]]
+
+
+def git(repo: Path, *args: str, code: int = 0) -> None:
+    r = subprocess.run(["git", *args], cwd=repo, capture_output=True, check=False)
+    assert r.returncode == code, r.stderr
+
+
+def everything(*roots: Path) -> dict[str, tuple[int, int]]:
+    """Every file and folder, with what a write would change."""
+    found = [p for r in roots for p in (r, *r.rglob("*")) if p.exists()]
+    return {str(p): (p.lstat().st_mtime_ns, p.lstat().st_size) for p in found}
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Path:
+    return make_repo(tmp_path / "proj", GOOD)
+
+
+@pytest.fixture
+def fake() -> Iterator[FakeModel]:
+    with FakeModel(lambda _body, _idx: text("nobody asks")) as model:
+        model.served = ["fast", "deep"]
+        yield model
+
+
+@pytest.fixture
+def look(
+    repo: Path, fake: FakeModel, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> Look:
+    """``look(*options)``: the command line → exit code and JSON. No model is ever asked and
+    nothing is written."""
+    site = tmp_path / "site"
+    site.mkdir()
+    models = {"fast": "fast", "deep": "deep"}
+    (site / "agent.yaml").write_text(json.dumps({"cascade": {"models": models}}))
+    monkeypatch.setenv("LLM_GATE_CONFIG_ROOT", f"{PACKAGE_DEFAULTS}:{site}")
+    monkeypatch.setenv("LLM_GATE_SLOT_DIR", str(tmp_path / "slots"))
+    monkeypatch.setenv("LLM_GATE_URL", fake.url)
+
+    def run(*options: str) -> tuple[int, dict[str, Any]]:
+        before = everything(tmp_path)
+        code = cli.main(["--check", "-C", str(repo), "--output", "json", *ALLOW, *options])
+        assert everything(tmp_path) == before and fake.bodies == []
+        got = json.loads(capsys.readouterr().out)
+        assert (got["kind"], got["schema"], got["exit_code"]) == ("preflight", 1, code)
+        return code, got
+
+    return run
+
+
+def rows(got: dict[str, Any]) -> dict[str, str]:
+    return {i["item"]: i["status"] for i in got["items"]}
+
+
+def detail(got: dict[str, Any], item: str) -> str:
+    return next(str(i["detail"]) for i in got["items"] if i["item"] == item)
+
+
+def write_tasks(tmp_path: Path, *tasks: dict[str, Any]) -> str:
+    (tmp_path / "tasks.json").write_text(json.dumps(list(tasks)))
+    return str(tmp_path / "tasks.json")
+
+
+def test_all_is_well(look: Look, tmp_path: Path, repo: Path) -> None:
+    (repo / ".llm-gate" / "protected.yaml").write_text("never: [frozen.txt]\n")
+    focus = [{"file": "calc.py", "symbol": "add"}]
+    file = write_tasks(tmp_path, task("a", focus=focus))
+    options = ("--ladder", "--tasks", file, "--slot", "gpu", "--branch", "night/x")
+    code, got = look(*options, "--deadline", "06:00", "-p", "the intent")
+    assert (code, got["status"], got["error"]) == (0, "ok", "")
+    assert rows(got) == dict.fromkeys(
+        ["settings", "gate", "slot", "worktree", "links", "permissions.yaml", "checks.yaml"]
+        + ["check adds", "protected.yaml", "tasks", "branch", "deadline"],
+        "ok",
+    )
+
+
+def test_the_exit_code_is_its_own() -> None:
+    assert NOT_READY not in {*CASCADE_EXIT.values(), *EXIT_CODES.values(), 75}
+
+
+def test_the_text_has_a_line_for_each_item(look: Look, repo: Path, capsys: Any) -> None:
+    write(".llm-gate/checks.yaml", "{adds: sh odd.sh}\n")(repo)
+    assert cli.main(["--check", "-C", str(repo)]) == NOT_READY
+    out = capsys.readouterr().out.splitlines()
+    assert len(out) == len(look()[1]["items"])
+    assert any(x.startswith("FAIL    check adds: sh odd.sh: ") and "--allow" in x for x in out)
+
+
+def write(name: str, content: str) -> Callable[[Path], None]:
+    def do(repo: Path) -> None:
+        (repo / name).parent.mkdir(exist_ok=True)
+        (repo / name).write_text(content)
+
+    return do
+
+
+def ignored(name: str) -> Callable[[Path], None]:
+    def do(repo: Path) -> None:
+        write(f".llm-gate/{name}", "never: []\n")(repo)
+        write(".gitignore", ".llm-gate/\n")(repo)
+
+    return do
+
+
+def conflict(repo: Path) -> None:
+    git(repo, "checkout", "-qb", "other")
+    write("calc.py", "x = 1\n")(repo)
+    git(repo, "commit", "-qam", "other")
+    git(repo, "checkout", "-q", "main")
+    write("calc.py", "x = 2\n")(repo)
+    git(repo, "commit", "-qam", "main")
+    git(repo, "merge", "-q", "other", code=1)
+
+
+@pytest.mark.parametrize(
+    ("spoil", "item", "why"),
+    [
+        (write(".llm-gate/checks.yaml", "checks: 3\n"), "checks.yaml", "a list or a mapping"),
+        (write(".llm-gate/permissions.yaml", "allow: 3\n"), "permissions.yaml", "allow"),
+        (write(".llm-gate/protected.yaml", "nevr: []\n"), "protected.yaml", "unknown keys: nevr"),
+        (ignored("protected.yaml"), "protected.yaml", "ignored by git"),
+        (ignored("permissions.yaml"), "permissions.yaml", "ignored by git"),
+        (write(".llm-gate/review.md", "x" * 5000), "review.md", "at most"),
+        (write(".llm-gate/links.yaml", "links: [../x]\n"), "links", "not a folder below"),
+        (conflict, "worktree", "calc.py"),
+    ],
+    ids=lambda x: x if isinstance(x, str) else "",
+)
+def test_a_project_that_would_stop_a_run(
+    look: Look, repo: Path, spoil: Callable[[Path], None], item: str, why: str
+) -> None:
+    spoil(repo)
+    code, got = look()
+    assert (code, got["status"]) == (NOT_READY, "not_ready")
+    assert rows(got)[item] == "fail" and why in detail(got, item)
+    assert item in got["error"]
+
+
+@pytest.mark.parametrize("bare", [True, False])
+def test_no_repository_to_work_in(look: Look, repo: Path, bare: bool) -> None:
+    shutil.rmtree(repo)
+    repo.mkdir()
+    if bare:
+        git(repo, "init", "-q", "--bare")
+    code, got = look()
+    assert code == NOT_READY and rows(got)["worktree"] == "fail"
+    assert rows(got)["checks.yaml"] == "skipped"
+
+
+def test_what_nobody_reads_or_would_miss_is_a_warning(look: Look, repo: Path) -> None:
+    write(".llm-gate/checks.yaml", f"checks: [{{name: adds, command: '{CHECK}', timeout: 3}}]\n")(
+        repo
+    )
+    write(".llm-gate/permissions.yaml", "alow: {}\n")(repo)
+    code, got = look("--deep-model", "gone")
+    assert code == 0 and got["status"] == "ok"
+    assert {k for k, v in rows(got).items() if v == "warn"} == {
+        "gate",
+        "checks.yaml",
+        "permissions.yaml",
+    }
+    assert "gone" in detail(got, "gate") and "'timeout' is not known" in detail(got, "checks.yaml")
+    assert "'alow' is not known" in detail(got, "permissions.yaml")
+
+
+def test_a_gate_without_the_models_or_away(
+    look: Look, fake: FakeModel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake.served = ["other"]
+    code, got = look()
+    assert (code, rows(got)["gate"]) == (NOT_READY, "fail")
+    assert "fast" in detail(got, "gate") and "other" in detail(got, "gate")
+    monkeypatch.setenv("LLM_GATE_URL", "http://127.0.0.1:9")
+    code, got = look()  # at once: gate_wait_s is not waited for
+    assert (code, rows(got)["gate"]) == (NOT_READY, "fail")
+
+
+def test_a_held_slot_is_seen_and_not_taken(look: Look) -> None:
+    lease = Slots().take("gpu", "trainer")
+    assert lease is not None
+    code, got = look("--slot", "gpu", "--slot-wait", "60")
+    assert (code, rows(got)["slot"]) == (0, "warn") and "trainer" in detail(got, "slot")
+    assert look("--slot", "gpu", "--slot-wait", "0")[0] == NOT_READY  # such a run ends "busy"
+    assert Slots().holds(lease)
+
+
+@pytest.mark.parametrize(
+    ("bad", "why"),
+    [
+        ({"id": "a"}, "no instruction"),
+        (task("a", focus=[{"file": "calc.py"}]), "either symbol or lines"),
+        (task("a", check={"command": ""}), "check needs a command"),
+        (task("a", focus=[{"file": "gone.py", "lines": "1-2"}]), "no file of the project"),
+        (task("a", focus=[{"file": "keep.py", "lines": "1-2"}]), "is protected"),
+    ],
+)
+def test_tasks_that_a_run_refuses(
+    look: Look, repo: Path, tmp_path: Path, bad: dict[str, Any], why: str
+) -> None:
+    write(".llm-gate/protected.yaml", "never: [keep.py]\n")(repo)
+    write("keep.py", "x\n")(repo)
+    code, got = look("--tasks", write_tasks(tmp_path, bad))
+    assert (code, rows(got)["tasks"]) == (NOT_READY, "fail") and why in detail(got, "tasks")
+
+
+def test_the_check_of_a_task_has_a_line_of_its_own(look: Look, repo: Path, tmp_path: Path) -> None:
+    write("out/x", "x\n")(repo)
+    write(".gitignore", "out/\n")(repo)
+    file = write_tasks(
+        tmp_path,
+        task("a", check={"command": "sh odd.sh"}),
+        task("b", check={"command": CHECK}),
+        task("c", check={"command": CHECK, "cwd": "out"}),
+    )
+    code, got = look("--ladder", "--tasks", file)
+    assert (code, rows(got)["tasks"]) == (NOT_READY, "ok")
+    assert [rows(got)[f"check of {t}"] for t in "abc"] == ["fail", "ok", "fail"]
+    assert "--allow 'bash:sh odd.sh'" in detail(got, "check of a")
+    assert look("--tasks", file, "--allow", "bash:sh odd.sh")[1]["error"].startswith("check of c")
+
+
+def test_options_that_a_run_refuses(look: Look) -> None:
+    code, got = look("--branch", "main", "--deadline", "25:00")
+    assert code == NOT_READY
+    assert (rows(got)["branch"], rows(got)["deadline"]) == ("fail", "fail")
+    for bad in (("--link", "nowhere"), ("--max-task-files", "0"), ("--max-task-lines", "-1")):
+        code, got = look(*bad)
+        assert code == NOT_READY and rows(got) == {"settings": "fail"}
+    assert look("--max-task-files", "3", "--max-task-lines", "9")[0] == 0
+
+
+@pytest.mark.parametrize("options", [["--cascade"], ["-p", "x"], ["--background"], ["--nope"]])
+def test_a_line_that_cannot_be_meant_is_a_usage_error(
+    repo: Path, capsys: Any, options: list[str]
+) -> None:
+    line = ["--check", "-C", str(repo), "--output", "json", *options]
+    try:
+        code = cli.main(line)
+    except SystemExit as exc:
+        code = int(str(exc.code))
+    got = json.loads(capsys.readouterr().out)
+    assert (code, got["status"], got["stop_reason"]) == (2, "error", "usage")
+    assert options == ["--background"] or got["kind"] == "preflight"

@@ -97,6 +97,7 @@ Options:
 | `-v, --verbose` | headless: progress on standard error |
 | `--show-reasoning` | show the model's reasoning text |
 | `--cascade` | with `-p`: run the task through the cascade ([CASCADE.md](CASCADE.md)); also `--apply`, `--fix-baseline`, `--plan` / `--no-plan`, `--local-only`, `--deep-model NAME` (`-m` sets level 1) |
+| `--check` | would a ladder with these options start here? One line for each thing it needs; nothing is run or changed; exit code 8 when something would stop it ([LADDER.md](LADDER.md) §12) |
 
 `llm-gate code cost [--days N] [--json]` and `llm-gate code trace [ID] [--list]
 [--json]` summarise what the cascade used.
@@ -1067,7 +1068,8 @@ before any work and the list of `worktree.link` leaves out what `auto` would lin
 `notices` name those folders.
 
 The agent can read them and run what is in them, not write there (§3). A program can: a
-test runner that keeps a cache in `node_modules` keeps it in yours. At the levels
+test runner that keeps a cache in `node_modules` keeps it in yours. A ladder does not take the change of
+a task during which anything else in them changed ([LADDER.md](LADDER.md) §3). At the levels
 `contained` and `open` on Linux it cannot either: a command gets empty folders of its own
 for `.vite-temp`, `.vite`, `.cache`, `.tmp` and `.vitest-cache` of a linked `node_modules`
 (Vite stops without the first, `tsc -b` of its React template without `.tmp`), and nothing of

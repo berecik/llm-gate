@@ -9,6 +9,7 @@ llm-gate code sessions             list sessions
 llm-gate code --cascade -p "task"  local models first, Claude only when needed (docs/CASCADE.md)
 llm-gate code --ladder -p "job"    split a job into tasks, one cascade each (docs/LADDER.md)
 llm-gate code --ladder --tasks F   the same with your own list of tasks
+llm-gate code --check [--tasks F]  would a ladder start here? No model, no change (docs/LADDER.md)
 llm-gate code -p "task" --background   the same as a job (docs/JOBS.md)
 llm-gate code commands [LEVEL]     may workers run commands without a rule in this project?
 llm-gate code cost [--days N]      what cascades and ladders used, per level
@@ -169,6 +170,12 @@ def parser() -> ResultParser:
         action="store_true",
         help="work although the checks fail before any work (else the run stops there)",
     )
+    c.add_argument(
+        "--check",
+        action="store_true",
+        help="with or without --ladder and its options: would such a run start? One line for each "
+        "thing it needs; nothing is run or changed; exit code 8 when something would stop it",
+    )
     n = p.add_argument_group("ladder only (docs/LADDER.md; --max-time bounds a ladder too)")
     n.add_argument("--tasks", metavar="FILE", help="your own tasks (JSON list); nobody splits")
     n.add_argument("--branch", metavar="NAME", help="leave the result as this new git branch")
@@ -229,7 +236,7 @@ def main(argv: list[str] | None = None) -> int:
     only = [("--tasks", a.tasks), ("--branch", a.branch), ("--deadline", a.deadline)]
     flags = [("--branch-force", a.branch_force or None), ("--reproduce", a.reproduce or None)]
     flags += [("--max-task-files", a.max_task_files), ("--max-task-lines", a.max_task_lines)]
-    if not a.ladder and (given := [n for n, v in [*only, *flags] if v is not None]):
+    if not (a.ladder or a.check) and (given := [n for n, v in [*only, *flags] if v is not None]):
         wrong = f"{', '.join(given)} needs --ladder"
     if (a.ladder or a.cascade) and (a.no_memory or a.remember) and not a.background:
         wrong = "--no-memory and --remember are not for --cascade and --ladder (memory.workers)"
@@ -237,12 +244,18 @@ def main(argv: list[str] | None = None) -> int:
         wrong = "--no-memory keeps nothing, so it takes no --remember"
     if a.background:
         return _background(a, task, wrong)
-    if a.ladder:
+    if a.check and not wrong and (a.cascade or (task is not None and not a.ladder)):
+        wrong = "--check is about a ladder: it takes --ladder and its options, and does no task"
+    if a.ladder or a.check:
         from llm_gate.agent.ladder_cli import run_ladder
         from llm_gate.agent.ladder_cli import usage as ladder_usage
 
+        if a.check:
+            from llm_gate.agent.preflight import run_preflight as run_ladder
+            from llm_gate.agent.preflight import usage as ladder_usage
+
         problem = wrong
-        if a.tasks is None and (task is None or not task.strip()):
+        if not a.check and a.tasks is None and (task is None or not task.strip()):
             problem = "--ladder needs a job (-p JOB) or your own tasks (--tasks FILE)"
         elif empty := next((n for n, v in only if v is not None and not v.strip()), ""):
             problem = f"{empty} is empty"
@@ -362,6 +375,7 @@ def _background(a: argparse.Namespace, task: str | None, wrong: str) -> int:
         "--reproduce": a.reproduce,
         "--max-task-files": a.max_task_files is not None,
         "--max-task-lines": a.max_task_lines is not None,
+        "--check": a.check,
     }
     if given := [k for k, v in other.items() if v]:
         wrong = f"--background does not take {', '.join(given)}"
@@ -383,7 +397,11 @@ def _background(a: argparse.Namespace, task: str | None, wrong: str) -> int:
 
 def _report(message: str, argv: list[str]) -> None:
     """The JSON result for a command line argparse refused, of the kind it asked for."""
-    if has_flag(argv, "--ladder", "--la"):
+    if has_flag(argv, "--check", "--ch"):
+        from llm_gate.agent.preflight import usage as check_usage
+
+        check_usage(message, "json", sys.stdout)
+    elif has_flag(argv, "--ladder", "--la"):
         from llm_gate.agent.ladder_cli import usage as ladder_usage
 
         ladder_usage(message, "json", sys.stdout)

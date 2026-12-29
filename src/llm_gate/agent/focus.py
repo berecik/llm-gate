@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Any
 
+from llm_gate.agent.permissions import Policy
 from llm_gate.agent.symbols import (
     NotParsed,
     mentions,
@@ -21,6 +22,7 @@ from llm_gate.agent.symbols import (
     row,
     symbols_of,
 )
+from llm_gate.knowledge.secrets import is_forbidden
 
 #: The most entries of one task.
 MOST = 8
@@ -82,6 +84,19 @@ def _entry(r: Any, where: str) -> Focus:
         if not m or int(m[1]) > int(m[2]):
             raise ValueError(f"{where}: lines must be first-last, such as 120-180, not {lines!r}")
     return Focus(path.as_posix(), symbol, lines)
+
+
+def closed(name: str, policy: Policy, *, protected: bool, there: Callable[[], bool]) -> str:
+    """Why no task can be about this file; ``""`` = one can. ``protected``: a rule of the project
+    keeps every task from it. ``there``: is it a regular file of the state a run starts from?"""
+    if is_forbidden(name):
+        return f"{name} looks like a secret file"
+    if protected or name.startswith(".llm-gate/"):
+        return f"{name} is protected: no task may change it"
+    d = policy.check_read(name)
+    if not d.allowed:
+        return f"{name} may not be read: {d.reason}"
+    return "" if there() else f"{name} is no file of the project (or git ignores it)"
 
 
 # -- what the worker is shown ----------------------------------------------------------------

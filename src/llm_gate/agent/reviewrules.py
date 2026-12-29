@@ -31,7 +31,12 @@ def tracked_text(project: Path, root: Path, tree: str, name: str) -> str | None:
 def review_rules(project: Path, root: Path, tree: str) -> str:
     """What the reviewers of a change get; ``""`` = no rules. A file that is too long is an
     error and not cut: nobody would notice that a rule is missing."""
-    text = (tracked_text(project, root, tree, REVIEW_FILE) or "").strip()
+    return checked_rules(tracked_text(project, root, tree, REVIEW_FILE) or "")
+
+
+def checked_rules(text: str) -> str:
+    """The text of the file, when it can be used; else :class:`SetupError`."""
+    text = text.strip()
     try:
         text.encode("utf-8")
     except UnicodeEncodeError as exc:
@@ -41,4 +46,4 @@ def review_rules(project: Path, root: Path, tree: str) -> str:
     return text
 
 
-__all__ = ["REVIEW_FILE", "review_rules", "tracked_text"]
+__all__ = ["REVIEW_FILE", "checked_rules", "review_rules", "tracked_text"]

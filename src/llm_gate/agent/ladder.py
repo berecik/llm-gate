@@ -86,7 +86,7 @@ from llm_gate.agent.checks import (
     task_baseline_cut,
 )
 from llm_gate.agent.client import ChatClient, GateAway, GateError
-from llm_gate.agent.focus import Focus, read_focus, show_focus
+from llm_gate.agent.focus import Focus, closed, read_focus, show_focus
 from llm_gate.agent.gitrun import run_git
 from llm_gate.agent.headless import (
     RESULT_SCHEMA_VERSION,
@@ -94,6 +94,7 @@ from llm_gate.agent.headless import (
     client_options,
     load_settings,
 )
+from llm_gate.agent.linkmarks import changed, marks
 from llm_gate.agent.localreview import read_review, review_text
 from llm_gate.agent.permissions import path_matches, refused_by_rule
 from llm_gate.agent.procgroup import all_stopped, run_group
@@ -124,7 +125,7 @@ from llm_gate.agent.workspace import (
     snapshot,
     tree_diff,
 )
-from llm_gate.knowledge.secrets import is_forbidden, redact
+from llm_gate.knowledge.secrets import redact
 from llm_gate.limits import amount, count
 from llm_gate.slots import Held, SlotBusy
 
@@ -521,8 +522,11 @@ class Rules:
     def load(cls, project: Path, root: Path, tree: str) -> Rules:
         """From ``tree``, the state every task starts from (never from a
         worktree a task can write to); :class:`SetupError` when malformed."""
-        if (text := tracked_text(project, root, tree, PROTECTED_FILE)) is None:
-            return cls()
+        text = tracked_text(project, root, tree, PROTECTED_FILE)
+        return cls() if text is None else cls.of(text)
+
+    @classmethod
+    def of(cls, text: str) -> Rules:
         known = ("never", "append_only", "owner_review")
         try:
             data = yaml.safe_load(text)
@@ -915,6 +919,7 @@ class _Outcome:
     too_big: bool = False  # it ended for the size of its change
     stat: dict[str, int] = field(default_factory=dict)  # of the last change
     check: dict[str, str] = field(default_factory=dict)  # what its own check said
+    links: list[str] = field(default_factory=list)  # it ended for writing into these
 
     def as_dict(self) -> dict[str, Any]:
         last = self.results[-1] if self.results else {}
@@ -950,6 +955,7 @@ class _Outcome:
             "diff": self.diff if self.status in ("failed", "dropped", OWNER) else "",
             **({"proof": self.proof.to_dict()} if self.proof else {}),
             **({"blocked_by": self.blocked_by} if self.blocked_by else {}),
+            **({"links_changed": self.links} if self.links else {}),
             **({"tests_changed": self.tests_changed()} if self.task.may_change_tests else {}),
             **({"owner_review": self.owner_files} if self.owner_files else {}),
             **({"owner_branch": self.owner_branch} if self.owner_branch else {}),
@@ -964,6 +970,8 @@ class _Outcome:
 
     def no_change_class(self, last: Mapping[str, Any]) -> str:
         """The last cascade's; when a change was there and was not taken, that counts."""
+        if self.links:
+            return "links_changed"
         if self.blocked_by:
             return "blocked_by_test"
         if self.unproved:
@@ -985,6 +993,7 @@ class _Attempt:
     late: bool  # the ladder's time limit ended it
     blocked_by: list[dict[str, Any]] = field(default_factory=list)  # existing tests ended it
     already_green: bool = False  # its own check passed: there was nothing to run
+    links: list[str] = field(default_factory=list)  # linked folders that changed meanwhile
 
 
 class _Run:
@@ -1093,17 +1102,13 @@ class _Run:
     def no_focus(self, name: str) -> str:
         """Why no task can be about this file; ``""`` = one can. The worker is shown it
         without asking, so it is one that ``read`` may open without asking, never a secret one."""
-        if is_forbidden(name):
-            return f"{name} looks like a secret file"
-        if self.matching(self.protected, [name]) or name.startswith(".llm-gate/"):
-            return f"{name} is protected: no task may change it"
-        d = self.policy.check_read(name)
-        if not d.allowed:
-            return f"{name} may not be read: {d.reason}"
-        entry = git(self.wt.path, "ls-tree", "-z", self.wt.base_tree, "--", name).stdout
-        if not entry.startswith("100"):  # none, a folder, a link or a submodule
-            return f"{name} is no file of the project (or git ignores it)"
-        return ""
+
+        def there() -> bool:
+            entry = git(self.wt.path, "ls-tree", "-z", self.wt.base_tree, "--", name).stdout
+            return entry.startswith("100")  # else none, a folder, a link or a submodule
+
+        protected = bool(self.matching(self.protected, [name]))
+        return closed(name, self.policy, protected=protected, there=there)
 
     # -- shared pieces -------------------------------------------------------------------
     def may_ask(self) -> bool:
@@ -1602,8 +1607,10 @@ class _Run:
     def attempt(self, task: Task, note: str = "") -> _Attempt:
         """One cascade for ``task`` from the integration state. Its local
         rounds run under the ladder's GPU slot, when there is one."""
+        links = self.links_at_risk()
+        before = marks(links)  # its own check may write there too
         if (early := self.look_before(task)) is not None:
-            return early
+            return replace(early, links=changed(before, marks(links)))
         done = [o.task for o in self.outcomes if o.status in DONE]
         level = task.start_level or (
             "1b" if self.cfg.large_starts_deep and task.size == "large" else "1"
@@ -1690,7 +1697,14 @@ class _Run:
             res = cascade.run(task_prompt(task, self.tasks, self.job, done, note, focus)).data
         except (SetupError, OSError, ValueError, WorkspaceError, subprocess.SubprocessError) as exc:
             error = f"{type(exc).__name__}: {exc}"[:400]
-        return _Attempt(res, error, self.out_of_time(res), found)
+        late = self.out_of_time(res)
+        return _Attempt(res, error, late, found, links=changed(before, marks(links)))
+
+    def links_at_risk(self) -> dict[str, Path]:
+        """The linked folders that a program of a task could write into. The sandbox of the
+        workers has them read-only, but Claude runs the checks outside it at level 2."""
+        claude = self.ccfg.level2_edit and self.may_ask()
+        return {} if self.policy.box is not None and not claude else self.wt.targets
 
     def show_focus(self, task: Task) -> str:
         """The code that ``task`` is about, from the state that it starts from."""
@@ -1752,6 +1766,13 @@ class _Run:
         repairs = 0
         while True:
             res = a.result
+            wrote = f"files changed in {', '.join(a.links)}" if a.links else ""
+            if wrote:
+                self.notices.append(
+                    f"{wrote} while task {task.id} ran: these are the project's own installed "
+                    "folders, which its worktree only links to. Nothing was put back: if it was "
+                    "not you, install or build them again"
+                )
             if a.already_green:
                 o.status, o.already_green = "no_change", True
                 return o
@@ -1766,6 +1787,10 @@ class _Run:
             o.diff, o.files = res["diff"], res["files_changed"]
             if a.late:
                 o.status, o.error = "dropped", f"stopped: {self.meter.reason}"
+                return o
+            if wrote:  # its checks ran with other packages than the project had
+                o.status, o.links = "failed", a.links
+                o.error = f"{wrote}: the project's own, which a task may not change"
                 return o
             if res["status"] not in DONE:
                 o.status, o.error = "failed", res["error"] or res["stop_reason"]

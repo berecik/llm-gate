@@ -160,6 +160,7 @@ NO_CHANGE_CLASS = {
     "tests_red": "the checks failed with the change, and it was taken back or not taken",
     "not_reproduced": "no new test fails on the code as it was, so the change was not taken",
     "blocked_by_test": "the task needs an existing test changed that the project protects",
+    "links_changed": "a program wrote into the project's installed packages, through a link",
     "already_green": "the task's own check passed before any work, so nothing was done",
     "too_big": "the change was over the limit of files or lines, so it was not taken",
     "out_of_steps": "the worker was cut (steps, time, context, no progress) without a change",

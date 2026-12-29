@@ -16,6 +16,7 @@ llm-gate code --ladder -p "…" -m FAST --deep-model DEEP
 llm-gate code --ladder --tasks tasks.json --branch night/work --deadline 06:00   # §8 – §11
 llm-gate code --ladder --tasks faults.json --reproduce    # repairs: only with a test that shows the fault (§3)
 llm-gate code --ladder --tasks faults.json --max-task-files 5 --max-task-lines 200    # only small changes (§3)
+llm-gate code --ladder --tasks tasks.json --check         # would this run start? Nothing is run (§12)
 llm-gate code trace                             # the last ladder and its tasks
 ```
 
@@ -199,6 +200,28 @@ When it holds, the task ends at once, without another round, level or Claude cal
 * Test files are told by their names and folders, as for the proof above. `llm-gate new` and `add` do not use this: they have a
   judge for such a claim ([NEW-PROJECT.md](NEW-PROJECT.md) §4).
 
+**What is installed stays as it is.** The worktree of a task has only links to `.venv`, `node_modules` and the other folders of
+`worktree.link` and `.llm-gate/links.yaml`, so at the command level `rules` a program that installs or patches something there
+changes your own packages, for every task after it. Each linked folder is looked at before and after a task. When files in it
+are new, gone or others, the change of the task is not taken: it is `failed` at once, without another try, `no_change_class` is
+`links_changed`, and `links_changed` names the folders with their first changed entries (`"web/node_modules (left)"`).
+A line in `notices` says so too. Nothing is put back: install the packages again.
+This is looked at before the size of the change and its proof. A task whose own `check` (§8) passed before any work
+stays `no_change`, and only the notice says what that check wrote.
+
+* It compares inode, size and time of every file, and reads none (about 0.15 s for 30 000 files, twice for each try of a task).
+* Not counted: `.vite-temp`, `.vite`, `.cache`, `.tmp`, `.vitest-cache`, `.vitest`, `__pycache__`, `.pytest_cache` and `.lock` at any
+  depth; in `.dart_tool` all but `package_config.json` and `package_graph.json`; a folder that marks itself as a cache with a
+  `CACHEDIR.TAG` (the `target` of cargo), unless it is a virtual environment.
+* A check that installs or builds in such a folder itself (`npm ci`) fails every task in this way. Take that out of the check, or
+  do not link the folder (`--link`).
+* It cannot tell who wrote. Tasks that ran at the same time (`ladder.parallel`) are all not taken, since their checks ran with other
+  packages too; so is one during which you installed something yourself.
+* At `contained` and `open` the sandbox has these folders read-only, so nothing is looked at, unless Claude may be asked to
+  fix a task (`cascade.supervisor.level2.edit`): it runs the checks outside the sandbox.
+* What the checks write while no task runs (before the first one, on the whole change, for a proof) is not looked at,
+  nor is a plain `--cascade`.
+
 Tasks are not reviewed one by one: a risky line would be paid for twice.
 
 **Review triggers** are the cascade's ([CASCADE.md](CASCADE.md) §2), applied to
@@ -344,6 +367,7 @@ shows the ladder, then its cascades (`--json`: the ladder's records only).
   change), for a failed, dropped or `owner_review` task its `diff`, `proof` (§3: `status`, `new_tests` (files), `tests`
   (`file::name`, those that failed on the old code), `red_before`, `error`, `seconds`; of the last change that was looked at, so not
   there without `reproduce` or without a change), `blocked_by` (§3; only there when existing tests ended the task),
+  `links_changed` (§3; only there when the task ended for writing into linked folders),
   `tests_changed` (§3; only there with `may_change_tests`), `owner_review` (§10: the files that only the owner may accept) and `owner_branch`
   (§10, in the shape of `branch`; both only there for such a task), `focus` (§8; only there when the task has one: each entry with
   `given_lines`, the lines that the worker was given, such as `"120-150"` or `""`, and a `notice` when that is not all that was asked for),
@@ -370,7 +394,7 @@ shows the ladder, then its cascades (`--json`: the ladder's records only).
   read it after the first night to choose your `--allow` options.
 
 `no_change_class` is `""` when the task left a change or no worker answered, else one of these. A `failed` task has one too
-when nothing was changed, its change was not proved or too big, or an existing test stood in the way. All levels and rounds of the task count, not only the last. More values may come.
+when nothing was changed, its change was not proved or too big, an existing test stood in the way or it wrote into linked folders. All levels and rounds of the task count, not only the last. More values may come.
 `no_change_reason` stays `said_done` when the second look (§3) was cut: level 1 did say it.
 
 | `no_change_class` | |
@@ -380,6 +404,7 @@ when nothing was changed, its change was not proved or too big, or an existing t
 | `tests_red` | the checks failed with the change, and it was taken back, or the ladder did not take it beside the other tasks' and the next try changed nothing |
 | `not_reproduced` | with `reproduce` (§3): no new test failed on the code as it was, so the change was not taken; or the next try then changed nothing |
 | `blocked_by_test` | the task needs an existing test changed that the project protects (§3); `blocked_by` names it, and `diff` has what the worker did |
+| `links_changed` | files in a folder that the worktree only links to, such as `node_modules`, changed while the task ran (§3), so its change was not taken; `links_changed` names the folders, and `diff` has what the worker did |
 | `already_green` | the task's own `check` (§8) passed before any work, so nothing was done and no model was asked |
 | `too_big` | the change was over a limit of size (§3), so it was not taken |
 | `out_of_steps` | the last worker was cut before it changed anything: steps, time, context, no progress, or a model server that broke off; `worker_end` says which |
@@ -601,6 +626,8 @@ The rules hold for ladders. A plain `--cascade` does not read them.
 
 ## 11. Running it from a timer
 
+Ask first with `--check` (§12) whether the run would start.
+
 A hardened example of both units ships with the package
 ([OPERATIONS.md](OPERATIONS.md) §2). The shortest form:
 
@@ -647,3 +674,43 @@ protected files. **Not verified**: a real night. That means real models and the
 real `claude` at the deadline, the unit files above, a machine that sleeps in
 between (the clock used here stands still meanwhile, so the deadline comes
 late), and whether the default grace fits your models.
+
+## 12. Would it start? `--check`
+
+```sh
+llm-gate code --check                                      # in the project
+llm-gate code --ladder --tasks tasks.json --branch night/x --check --output json
+```
+
+Add `--check` to the command line of a ladder, with all its options, and it says whether such a run would find what it needs.
+It asks no model, runs no check, makes no worktree, takes no GPU slot and writes nothing. One line for each item, on standard output:
+
+| Item | `ok` when | else |
+|---|---|---|
+| `settings` | `agent.yaml` and the options can be read | `fail`, and nothing else is looked at |
+| `gate` | it answers now (`gate_wait_s` is not waited for) and serves the models of the local levels (`cascade.models`) | `warn`: one of two models is not served, or it gives no list; `fail`: no answer, no token or a refused one, or none of the models |
+| `slot` | none is asked for, or it is free | `warn`: it is held or a person needs the GPU, and a run would wait; `fail`: the same with a wait of 0 |
+| `worktree` | one can be made | `warn`: a merge or rebase is not finished; `fail`: no git repository with a working tree, conflicts that are not resolved, a place that cannot be written to |
+| `links` | what is installed can be linked | `warn`: something is left out; `fail`: `.llm-gate/links.yaml` cannot be used |
+| `permissions.yaml` | yours and the project's can be read | `warn`: a key that nobody knows; `fail`: malformed, or ignored by git |
+| `checks.yaml` | the checks can be read, or were found without the file | `warn`: no checks, or a key that nobody knows; `fail`: malformed, or ignored by git |
+| `check NAME` | the rules allow this command; it is **not** run | `fail`, with the `--allow` that it needs |
+| `protected.yaml` | there is none or it can be read | `fail` |
+| `review.md` | (only when there is one) it can be used | `fail` |
+| `tasks` | (with `--tasks`) the file is valid, `focus` and `check` included | `fail` |
+| `check of ID` | (for a task with a `check`, §8) the rules allow this command; it is **not** run, so whether it is red now is not said | `fail`, with the `--allow` that it needs |
+| `branch`, `deadline` | (when given) they can be used | `fail` |
+
+A check whose `cwd` is a folder that git ignores is a `fail` too: a run does not get that folder. An item is `skipped` when another one has to be mended first.
+
+**Exit code** 0 when nothing would stop a run (read the `warn` lines all the same), **8** when an item is `fail`, 2 for a command line
+that cannot be meant. `--output json` prints `version`, `kind: "preflight"`, `schema: 1`, `status` (`ok` or `not_ready`), `exit_code`,
+`error` (the failed items in one line), `project` and `items`: `[{item, status, detail}]`. A usage error has `status: "error"`,
+`stop_reason: "usage"`, `exit_code` and `error`.
+
+* A run itself does not refuse a project with unresolved conflicts: it takes the files with their marks. `--check` calls it a `fail`
+  because no work comes of it.
+* The rules are asked in the project's folder, not in a worktree of it. A command that names a file in a linked folder may be judged
+  otherwise there.
+* Not looked at: whether the checks pass, whether a model answers well, Claude's login and budget.
+* `llm-gate code --claude --check` is another command: it tests the route of the Claude Code launcher.
