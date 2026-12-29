@@ -393,14 +393,15 @@ def _installation(program: Path, kind: str) -> Path | None:
 
 
 def _link_hops(at: Path) -> list[Path]:
-    """The places that a link leads through, its end left out."""
+    """The places that a link leads through, the last one too: a folder above it may be a
+    link, and it then has another name than the real one."""
     out: list[Path] = []
     for _ in range(20):
         if not at.is_symlink():
             break
         at = Path(os.path.normpath(at.parent / os.readlink(at)))
         out.append(at)
-    return out[:-1]
+    return out
 
 
 def _toolchains(linked: Iterable[Path]) -> tuple[list[tuple[Path, Path]], list[str]]:
@@ -1217,7 +1218,13 @@ class Box:
                     under += ["--ro-bind-try", "/dev/null", str(file)]
         # All mounts are at real places, so that what is closed is closed by every name, and
         # another name of a place is a link here too.
+        # What the sandbox shows with the links that are in it, and what it covers of that.
+        shown = ["/"] if opened else [*(str(v.top) for v in plan.views), *sandbox.SYSTEM_RO]
+        covered = ["/tmp"] if opened else [str(f) for v in plan.views for f in v.folders]
         for what, where in dict.fromkeys((a, _real_home(b)) for a, b in tools):
+            linked = os.path.realpath(where) != str(where)
+            if linked and _under(where, shown) and not _under(where, covered):
+                continue  # nothing can be mounted on a link, and it leads there itself
             under += ["--ro-bind-try", str(what), str(where)]
         for spare in self._spares():
             under += ["--tmpfs", str(spare)]

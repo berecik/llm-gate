@@ -628,6 +628,95 @@ def put(p: Path, text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+def fake_python(home: Path, release: str = "3.15.3") -> Path:
+    """A Python as uv installs it, with the link that uv names it by (``cpython-3.15-…``)."""
+    minor = release.rpartition(".")[0]
+    top = home / "py" / f"cpython-{release}-fake"
+    put(top / "lib" / f"python{minor}" / "os.py", "")
+    program = top / "bin" / f"python{minor}"
+    put(program, "#!/bin/sh\necho it starts\n")
+    program.chmod(0o755)
+    alias = home / "py" / f"cpython-{minor}-fake"
+    alias.symlink_to(top)
+    return alias / "bin" / program.name
+
+
+def link_environment(ctx: ToolContext, python: Path, at: str = ".venv") -> None:
+    """An environment of the project on ``python``, linked into the worktree."""
+    assert ctx.policy.box is not None
+    real = ctx.policy.box.project / at
+    (real / "bin").mkdir(parents=True)
+    (real / "bin" / "python").symlink_to(python)
+    (ctx.root / at).parent.mkdir(exist_ok=True)
+    (ctx.root / at).symlink_to(real)
+    ctx.policy.links = {at: Path(os.path.realpath(real))}
+
+
+@needs_bwrap
+@pytest.mark.parametrize("level", ["contained", "open"])
+@pytest.mark.parametrize("at", [".venv", "api/.venv"])
+def test_a_python_that_uv_installed_starts(make: Make, home: Path, level: str, at: str) -> None:
+    ctx = make(level)
+    link_environment(ctx, fake_python(home), at)
+    command = f"{at}/bin/python"
+    assert "it starts" in run(ctx, command).text
+    ctx.policy.grant("bash", command)
+    res = run_check(Check("starts", command, 30), ctx.root, ctx.policy)
+    assert res.status == "pass" and "it starts" in res.output, res.output
+
+
+@needs_bwrap
+@pytest.mark.parametrize("names", ["~/py", "~"])
+def test_it_starts_beside_a_view_of_its_folder(
+    make: Make, home: Path, monkeypatch: pytest.MonkeyPatch, names: str
+) -> None:
+    """The view shows uv's link itself, or (a large folder) closes the folder that it is in."""
+    if names == "~":
+        monkeypatch.setattr(ct, "_MAX_ENTRIES", 1)
+    ctx = make()
+    link_environment(ctx, fake_python(home))
+    r = run(ctx, f"ls {names} && .venv/bin/python")
+    assert "it starts" in r.text and "sees the project and what the command names" in r.text
+
+
+@needs_bwrap
+def test_the_python_of_an_environment_opens_nothing_else(make: Make, home: Path) -> None:
+    other = Path(os.path.realpath(fake_python(home, "3.14.2")))
+    ctx = make()
+    link_environment(ctx, fake_python(home))
+    said = boxed(ctx, f".venv/bin/python; cat {other}; cat {home}/notes/plan.txt; ls {home}/py")
+    assert "it starts" in said and "the plan" not in said
+    assert said.count("No such file") == 2 and "echo" not in said, said
+    shown = [n for n in said.split() if n.startswith("cpython-")]
+    assert shown == ["cpython-3.15-fake", "cpython-3.15.3-fake"]
+
+
+def test_the_names_of_a_python(tmp_path: Path, home: Path) -> None:
+    python = fake_python(home)
+    alias, top = python.parent.parent, Path(os.path.realpath(python)).parent.parent
+    one, two = tmp_path / "one", tmp_path / "two"
+    for env in (one, two):
+        (env / "bin").mkdir(parents=True)
+    (one / "bin" / "python").symlink_to(python)
+    (two / "bin" / "python").symlink_to(alias / "bin" / "python3")
+    (top / "bin" / "python3").symlink_to(python.name)
+    for env in (one, two):
+        assert ct._toolchains([env])[0][:2] == [(top, top), (top, alias)], env.name
+
+
+@needs_bwrap
+@pytest.mark.parametrize("level", ["contained", "open"])
+def test_a_linked_folder_of_a_project_behind_a_link(make: Make, tmp_path: Path, level: str) -> None:
+    ctx = make(level)
+    assert ctx.policy.box is not None
+    project = ctx.policy.box.project
+    put(project / "node_modules" / "pkg" / "index.js", "a package\n")
+    (tmp_path / "work").symlink_to(project.parent)
+    (ctx.root / "node_modules").symlink_to(tmp_path / "work" / project.name / "node_modules")
+    ctx.policy.links = {"node_modules": Path(os.path.realpath(project / "node_modules"))}
+    assert "a package" in boxed(ctx, "cat node_modules/pkg/index.js", network=level == "open")
+
+
 @needs_bwrap
 def test_packages_that_the_first_commit_does_not_name_are_not_there(make: Make, home: Path) -> None:
     """Of the registry of cargo, the modules of go and the packages of pub only what a lock
