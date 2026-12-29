@@ -198,6 +198,9 @@ def _summary(r: dict[str, Any], err: TextIO, applied: str) -> None:
         err.write(f"  task {t['id']}: {t['status']} (level {end}) {printable(t['title'])}\n")
         if t["error"]:
             err.write(f"    {printable(t['error'])}\n")
+        if own := t.get("owner_branch"):
+            what = own["commit"][:12] if own["written"] else f"not written ({own['error']})"
+            err.write(f"    branch {own['name']}: {what}\n")
         if why := t["no_change_class"]:
             err.write(f"    nothing changed ({why}): {NO_CHANGE_CLASS[why]}\n")
             err.write(f"    levels tried: {', '.join(t['levels_tried'])}\n")
@@ -220,7 +223,10 @@ def _summary(r: dict[str, Any], err: TextIO, applied: str) -> None:
     if applied:
         err.write(f"  {applied}\n")
     elif r["diff"]:
-        partial = " (partial: a failed ladder is never applied)" if r["status"] == "failed" else ""
+        partial = {
+            "failed": " (partial: a failed ladder is never applied)",
+            "owner_review": " (the owner must look first)",
+        }.get(r["status"], "")
         err.write(f"  not applied{partial}\n")
 
 

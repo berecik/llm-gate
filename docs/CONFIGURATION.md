@@ -280,7 +280,8 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   and `reproduce` (false; true: a task's change is taken only with a new test that fails on the code as it was).
   Models, privacy and review thresholds are the cascade's. See
   [LADDER.md](LADDER.md) §5. In a project, `.llm-gate/protected.yaml` (`never`,
-  `append_only`) names files that a ladder's tasks may not change (§10 there).
+  `append_only`, `owner_review`) names files that a ladder's tasks may not change, or whose change only you
+  may accept (§10 there), and `.llm-gate/review.md` has rules for the reviewers of a change (§3 there).
 * **New projects and modules** (`new:`, read by `llm-gate new` and `llm-gate add`):
   `interview` (`adaptive`; `thorough` or `brief`: how far the conversation goes), `max_turns` (12),
   `max_time_s` (21600), `max_supervisor_calls` (12), `judge_rounds` (3),

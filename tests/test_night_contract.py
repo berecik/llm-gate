@@ -29,7 +29,7 @@ from llm_gate.config import PACKAGE_DEFAULTS
 from llm_gate.slots import Slots
 
 #: Every word that ``tasks[].status`` may be. Adding one needs a note to the callers first.
-TASK_STATUS = {"ok", "no_change", "failed", "dropped", "skipped"}
+TASK_STATUS = {"ok", "no_change", "failed", "dropped", "skipped", "owner_review"}
 #: Every ``status`` of the whole run with its exit codes. The same holds here.
 RUN_STATUS = {
     "ok": {0},
@@ -38,6 +38,7 @@ RUN_STATUS = {
     "unreviewed": {3},
     "no_change": {4},
     "busy": {5},
+    "owner_review": {7},  # only with the list of that name in .llm-gate/protected.yaml
     "interrupted": {130},
 }
 SCHEMA = {"schema": 1, "version": 1, "kind": "ladder"}  # `schema` is the ladder's own version
@@ -217,7 +218,8 @@ def words(node: ast.AST | None) -> set[str]:
 
 def test_no_new_status_word() -> None:
     """The words are written where they are set, so the source is read for them."""
-    found = set(ladder_module.DONE)  # `o.status = res["status"]` is one of these
+    # `o.status = res["status"]` is one of DONE; OWNER is set by its name
+    found = {*ladder_module.DONE, ladder_module.OWNER}
     for node in ast.walk(ast.parse(inspect.getsource(ladder_module))):
         if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "_Outcome":
             found |= words(node.args[1]) if len(node.args) > 1 else set()

@@ -94,6 +94,7 @@ from llm_gate.agent.localreview import read_review, review_text
 from llm_gate.agent.permissions import path_matches, refused_by_rule
 from llm_gate.agent.procgroup import all_stopped, run_group
 from llm_gate.agent.proof import Proof, is_test_file, prove
+from llm_gate.agent.reviewrules import review_rules, tracked_text
 from llm_gate.agent.settings import NoGateError, Settings
 from llm_gate.agent.setup_run import Links, links_wanted, unlinked_hint, worktree_links
 from llm_gate.agent.supervisor import (
@@ -129,6 +130,9 @@ LADDER_SCHEMA = 1
 PROTECTED_FILE = ".llm-gate/protected.yaml"
 #: Task statuses after which the tasks that depend on it may start.
 DONE = ("ok", "no_change")
+#: Of a task: its change is there, not taken, and for the owner alone to accept
+#: (:attr:`Rules.owner_review`). Of a ladder: that is all that keeps it from its end.
+OWNER = "owner_review"
 #: Characters of the split prompt for a local planner (a smaller window).
 _LOCAL_SPLIT_CHARS = 24000
 _JOB_CONTEXT_CHARS = 2000
@@ -464,33 +468,30 @@ def judge_triggers(diff: str, files: list[dict[str, str]]) -> list[str]:
 class Rules:
     """``.llm-gate/protected.yaml``: ``never`` = no task changes, adds or
     deletes a matching file; ``append_only`` = a task may add files and lines,
-    and may not delete a file or take away or alter a line."""
+    and may not delete a file or take away or alter a line; ``owner_review`` = a
+    task may change it, and only the owner may accept that."""
 
     never: tuple[str, ...] = ()
     append_only: tuple[str, ...] = ()
+    owner_review: tuple[str, ...] = ()
 
     @classmethod
     def load(cls, project: Path, root: Path, tree: str) -> Rules:
         """From ``tree``, the state every task starts from (never from a
         worktree a task can write to); :class:`SetupError` when malformed."""
-        entry = git(root, "ls-tree", tree, "--", PROTECTED_FILE).stdout.split()
-        if not entry:
-            own = project / PROTECTED_FILE
-            if own.exists() or own.is_symlink():
-                raise SetupError(f"{PROTECTED_FILE} is ignored by git, so it cannot be trusted")
+        if (text := tracked_text(project, root, tree, PROTECTED_FILE)) is None:
             return cls()
-        if not entry[0].startswith("100"):
-            raise SetupError(f"{PROTECTED_FILE} must be a regular file")
+        known = ("never", "append_only", "owner_review")
         try:
-            data = yaml.safe_load(git(root, "cat-file", "blob", entry[2]).stdout)
+            data = yaml.safe_load(text)
         except (yaml.YAMLError, ValueError, RecursionError) as exc:
             raise SetupError(f"{PROTECTED_FILE}: {exc}") from exc
         data = {} if data is None else data
         if not isinstance(data, dict):
-            raise SetupError(f"{PROTECTED_FILE}: a mapping with never and append_only is needed")
-        if unknown := [str(k) for k in data if k not in ("never", "append_only")]:
+            raise SetupError(f"{PROTECTED_FILE}: a mapping with {', '.join(known)} is needed")
+        if unknown := [str(k) for k in data if k not in known]:
             raise SetupError(f"{PROTECTED_FILE}: unknown keys: {', '.join(unknown)}")
-        return cls(cls._globs(data, "never"), cls._globs(data, "append_only"))
+        return cls(*(cls._globs(data, k) for k in known))
 
     @staticmethod
     def _globs(data: dict[Any, Any], key: str) -> tuple[str, ...]:
@@ -850,7 +851,7 @@ class _Outcome:
     """What became of one task, over all its attempts."""
 
     task: Task
-    status: str = "skipped"  # ok | no_change | failed | dropped | skipped
+    status: str = "skipped"  # ok | no_change | owner_review | failed | dropped | skipped
     error: str = ""
     results: list[dict[str, Any]] = field(default_factory=list)
     diff: str = ""  # the last attempt's change
@@ -860,6 +861,9 @@ class _Outcome:
     proof: Proof | None = None  # of the last change that was looked at
     unproved: bool = False  # it ended for want of a proof
     blocked_by: list[dict[str, Any]] = field(default_factory=list)  # it ended for these tests
+    owner_files: list[str] = field(default_factory=list)  # why it is for the owner
+    owner_tree: str = ""  # the integration state with that change, which was not taken
+    owner_branch: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         last = self.results[-1] if self.results else {}
@@ -891,10 +895,12 @@ class _Outcome:
             # in the task's own worktree; the ladder's are those of the whole result
             "checks": baseline_report([CheckResult(**c) for c in last.get("checks", [])]),
             # a change that is part of the result is in the ladder's own diff
-            "diff": self.diff if self.status in ("failed", "dropped") else "",
+            "diff": self.diff if self.status in ("failed", "dropped", OWNER) else "",
             **({"proof": self.proof.to_dict()} if self.proof else {}),
             **({"blocked_by": self.blocked_by} if self.blocked_by else {}),
             **({"tests_changed": self.tests_changed()} if self.task.may_change_tests else {}),
+            **({"owner_review": self.owner_files} if self.owner_files else {}),
+            **({"owner_branch": self.owner_branch} if self.owner_branch else {}),
         }
 
     def tests_changed(self) -> list[str]:
@@ -959,6 +965,10 @@ class _Run:
             raise SetupError(str(exc)) from exc
         self.rules = Rules.load(project, wt.path, wt.base_tree)
         self.protected = (*ladder.protected, *self.rules.never)
+        self.review_rules = review_rules(project, wt.path, wt.base_tree)
+        self.ruled = False  # a reviewer who had them answered
+        self.held: set[str] = set()  # tasks whose change waits for the owner, and what needs them
+        self.rest = ""  # the status without them
         self.privacy = classify_project(project, self.ccfg)
         self.cloud = not ladder.local_only and cloud_allowed(self.privacy[0], self.ccfg)
         limit, why = self.cfg.max_time_s, f"ladder.max_time_s {self.cfg.max_time_s:g} reached"
@@ -1279,9 +1289,15 @@ class _Run:
             status = {o.task.id: o.status for o in self.outcomes}
             for t in list(pending):
                 # (what waits for a dropped task was kept from starting by the time)
-                if bad := [d for d in t.depends_on if status.get(d) in ("failed", "skipped")]:
+                if bad := [
+                    d for d in t.depends_on if status.get(d) in ("failed", "skipped", OWNER)
+                ]:
                     status[t.id] = "skipped"
-                    self.settle(_Outcome(t, "skipped", f"needs {', '.join(bad)}"))
+                    why = f"needs {', '.join(bad)}"
+                    if self.held.issuperset(bad):
+                        self.held.add(t.id)
+                        why += ", which waits for the owner"
+                    self.settle(_Outcome(t, "skipped", why))
                     pending.remove(t)
             if not pending:
                 break  # the last ones waited for a task that failed
@@ -1359,6 +1375,8 @@ class _Run:
             self.dropped.append(o.task.id)
         elif o.status == "ok" and self.ladder.branch:
             o.tree = snapshot(self.wt.path, exclude=self.wt.linked)
+        elif o.status == OWNER:
+            self.held.add(o.task.id)
         self.outcomes.append(o)
         self.trail.append(
             f"task {o.task.id} ({o.task.title}): {o.status}" + (f"; {o.error}" if o.error else "")
@@ -1409,6 +1427,12 @@ class _Run:
             )
             if task is self.mend:
                 keep += " What the change under review added itself you may alter and delete."
+            note = f"{keep}\n\n{note}" if note else keep
+        if globs := self.rules.owner_review:
+            keep = (
+                "Only the owner may accept a change to these files, so change one only when the "
+                f"task cannot be done without it: {', '.join(globs)}."
+            )
             note = f"{keep}\n\n{note}" if note else keep
         if protected := self.protected:
             # An early refusal; the change itself is looked at in integrate().
@@ -1546,7 +1570,17 @@ class _Run:
                 o.status, o.error, o.blocked_by = "failed", blocking.in_words(tests), tests
                 return o
             unproved = "" if touched else self.unproved(o)
-            problem = touched or unproved or self.take(o.diff, moved)
+            mine = [] if touched or unproved else self.for_owner(o.files)
+            problem = touched or unproved or (self.keep(o) if mine else self.take(o.diff, moved))
+            if mine and not problem:
+                quoted = "".join(
+                    f'; {PROTECTED_FILE} says owner_review: "{g}"'
+                    for g in self.rules.owner_review
+                    if self.matching([g], mine)
+                )
+                o.status, o.owner_files = OWNER, mine
+                o.error = f"{', '.join(mine)}: only the owner may accept this change{quoted}"
+                return o
             if not problem:
                 o.status = res["status"]
                 return o
@@ -1574,6 +1608,30 @@ class _Run:
             )
             a = self.attempt(task, note)
             moved = False
+
+    # -- what only the owner may accept ---------------------------------------------------
+    def matching(self, globs: Iterable[str], names: Iterable[str]) -> list[str]:
+        root, globs = self.wt.path, tuple(globs)
+        return [n for n in names if any(path_matches(g, root / n, root) for g in globs)]
+
+    def for_owner(self, files: list[dict[str, str]]) -> list[str]:
+        return self.matching(self.rules.owner_review, [_plain(f["path"]) for f in files])
+
+    def keep(self, o: _Outcome) -> str:
+        """In the place of :meth:`take`: the change never touches the integration worktree,
+        so that nothing after it, not even an interrupted run, can carry it on."""
+        if (trees := self.trees(o.diff)) is None:
+            return "the change does not apply to the project with the other tasks' changes"
+        o.owner_tree = trees[1]
+        return ""
+
+    def waits(self, cut: dict[str, Any] | None) -> tuple[str, str, str, dict[str, Any]]:
+        """The end of a ladder in which all is well but for what only the owner may accept."""
+        listed = "; ".join(
+            f"task {o.task.id} ({', '.join(o.owner_files)})" for o in self.outcomes if o.owner_files
+        )
+        why = f"the owner must look at the change of {listed}"
+        return OWNER, "a change waits for the owner", why, cut or {"kind": OWNER, "why": why}
 
     # -- the proof of a repair -----------------------------------------------------------
     def wants_proof(self, task: Task) -> bool:
@@ -1649,13 +1707,10 @@ class _Run:
     def broken_rules(self, files: list[dict[str, str]], diff: str, task: Task) -> str:
         """The rules about files that a change of ``task`` breaks, however it was made;
         ``""`` when it keeps them all."""
-        root = self.wt.path
-
         names = [_plain(f["path"]) for f in files]
 
         def matching(globs: Iterable[str]) -> list[str]:
-            globs = tuple(globs)
-            return [n for n in names if any(path_matches(g, root / n, root) for g in globs)]
+            return self.matching(globs, names)
 
         out = []
         if hit := matching(self.protected):
@@ -1791,6 +1846,9 @@ class _Run:
         )
         self.run_tasks(self.tasks)
         status, reason, error, cut = self.conclude()
+        self.rest = status
+        if self.held and status in ("ok", "unreviewed", "no_change"):
+            status, reason, error, cut = self.waits(cut)
         return self.finish(status, reason, error, cut)
 
     def finish(
@@ -1799,7 +1857,10 @@ class _Run:
         """What else can fail the run is looked at before the project gets anything."""
         self.change = self.wt.diff()
         self.rules_changed = self.policy.changed_rules(self.guarded)
-        return self.result(status, reason, error, cut, self.write_branch(status))
+        branch = self.write_branch(status)
+        if branch is not None:
+            self.write_owner_branches(branch)
+        return self.result(status, reason, error, cut, branch)
 
     def write_branch(self, status: str) -> dict[str, Any] | None:
         """The integrated tasks as commits on a branch of the project; its
@@ -1821,16 +1882,7 @@ class _Run:
                 return out
             if self.wt.moved():
                 withheld = branches.MOVED
-        steps = [
-            branches.Step(
-                o.task.id,
-                o.tree,
-                o.task.title,
-                f"Task: {o.task.id}\nStatus: {o.status}\n"
-                f"Level: {o.results[-1]['chain_end']['level']}\nLadder: {self.trace.id}",
-            )
-            for o in taken
-        ]
+        steps = [self.step(o, o.tree) for o in taken]
         branches.write(
             self.wt,
             self.snapshot_commit,
@@ -1844,6 +1896,44 @@ class _Run:
         if out["error"] and not withheld:
             self.notices.append(f"the branch {name!r} was not written: {out['error']}")
         return out
+
+    def step(self, o: _Outcome, tree: str) -> branches.Step:
+        level = o.results[-1]["chain_end"]["level"]
+        body = f"Task: {o.task.id}\nStatus: {o.status}\nLevel: {level}\nLadder: {self.trace.id}"
+        return branches.Step(o.task.id, tree, o.task.title, body)
+
+    def write_owner_branches(self, main: dict[str, Any]) -> None:
+        """Each change that waits for the owner as a branch of its own: one commit after those
+        of the tasks that were taken before it."""
+        commits = {c["task"]: c["commit"] for c in main["commits"]}
+        names: list[str] = []
+        onto = ""
+        for o in self.outcomes:
+            onto = commits.get(o.task.id, onto)
+            if not o.owner_tree:
+                continue
+            tid = re.sub(r"[^A-Za-z0-9_]+", "-", o.task.id).strip("-") or "task"
+            names.append(_free(f"{main['name']}-owner-review-{tid}", names))
+            checks = "pass" if o.results[-1]["checks"] else "none"
+            out = o.owner_branch = branches.report(names[-1], [o.task.id], checks)
+            if self.rules_changed or (main["error"] and not main["commit"]):
+                out["error"] = main["error"] or f"not written: {self.rules_changed}"
+                continue
+            if self.ladder.branch_if_good:
+                out["error"] = "not written: its run leaves a branch only for a good result"
+                continue
+            branches.write(
+                self.wt,
+                self.snapshot_commit,
+                [self.step(o, o.owner_tree)],
+                out,
+                kind="ladder",
+                run_id=self.trace.id,
+                force=self.ladder.branch_force,
+                onto=onto,
+            )
+            if out["error"]:
+                self.notices.append(f"the branch {out['name']!r} was not written: {out['error']}")
 
     def replan(self, title: str, instruction: str, *, mend: bool = False) -> bool:
         """One more task from the integration state, when the bounds allow it. ``mend``: it is
@@ -1880,7 +1970,7 @@ class _Run:
             self.final_checks = (
                 "none" if not self.checks else "pass" if all_pass(self.last) else "fail"
             )
-            bad = [o for o in self.outcomes if o.status not in DONE]
+            bad = [o for o in self.outcomes if o.status not in DONE and o.task.id not in self.held]
             if bad:
                 first = bad[0]
                 end = (first.results[-1]["chain_end"] if first.results else None) or {}
@@ -1914,7 +2004,7 @@ class _Run:
                 self.wanted += [
                     f"the planner calls task {t.id} high-risk"
                     for t in self.tasks
-                    if t.risk == "high"
+                    if t.risk == "high" and t.id not in self.held
                 ]
             if not self.wanted:
                 return "ok", "every task done, checks pass", "", None
@@ -1950,14 +2040,23 @@ class _Run:
                     "why": f"max_replans {self.cfg.max_replans} used",
                 }
                 return "failed", reason, f"{reason} that were not made: {asked}", cut
+            if self.outcomes[-1].status == OWNER:  # to ask again would bring the same answer
+                return "unreviewed", "the reviewer's changes wait for the owner", "", None
 
     def review_job(self) -> str:
+        held = [
+            t.title
+            for t in self.tasks
+            if t.id in self.held and not t.id.startswith("replan-")  # no part of the job
+        ]
+        left = "This part is not in the change, because the project's owner looks at it alone; "
+        left += f"do not ask for it: {', '.join(held)}"
         if self.ladder.tasks is None:
-            return self.job
+            return f"{self.job}\n\n{left}" if held else self.job
         lead = [self.intent] if self.intent else []
-        return "\n\n".join(
-            [*lead, "The tasks:", *(f"## {t.title}\n{t.instruction}" for t in self.ladder.tasks)]
-        )
+        tasks = [t for t in self.ladder.tasks if t.id not in self.held]
+        rows = [f"## {t.title}\n{t.instruction}" for t in tasks]
+        return "\n\n".join([*lead, "The tasks:", *rows, *([left] if held else [])])
 
     def review(self, diff: str, files: list[dict[str, str]]) -> tuple[Verdict, bool]:
         req = Request(
@@ -1969,12 +2068,15 @@ class _Run:
             list(self.trail),
             self.wanted,
             model=self.ccfg.level3_model,
+            rules=self.review_rules,
         )
         is_cut = prompt_is_cut(req)
         if is_cut:
             names = ", ".join(f["path"] for f in files)[:4000]
             req.trail.insert(0, f"the diff below is CUT; read the changed files: {names}")
-        return self.ask(req), is_cut
+        v = self.ask(req)
+        self.ruled = bool(self.review_rules) and v.outcome in ("approve", "changes")
+        return v, is_cut
 
     # -- the review by a local model -----------------------------------------------------
     @property
@@ -2030,8 +2132,11 @@ class _Run:
             tests=[f"{n} ({change})" for n, change in names if is_test_file(n)],
             proof=proof,
             said=[
-                f"[{o.task.title}]\n{o.results[-1]['final']}" for o in self.outcomes if o.results
+                f"[{o.task.title}]\n{o.results[-1]['final']}"
+                for o in self.outcomes
+                if o.results and o.task.id not in self.held
             ],
+            rules=self.review_rules,
         )
         return redact(prompt)
 
@@ -2098,6 +2203,7 @@ class _Run:
                     **({"gate_wait_s": wr.gate_wait_s} if wr.gate_wait_s else {}),
                 )
                 if found is not None:
+                    self.ruled = bool(self.review_rules)
                     return {"done": True, "by": "local", "level": level, **asdict(found)}
                 if wr.unavailable:
                     why = (wr.error or why)[:400]
@@ -2110,6 +2216,21 @@ class _Run:
             else:
                 return {"done": False, "why": why}  # it answered, twice not usably
         return {"done": False, "why": why}
+
+    def owner_part(self) -> dict[str, Any]:
+        """What only the owner may accept; nothing when there is nothing."""
+        waiting = [o for o in self.outcomes if o.status == OWNER]
+        if not waiting:
+            return {}
+        part = {
+            "tasks": [o.task.id for o in waiting],
+            "files": list(dict.fromkeys(f for o in waiting for f in o.owner_files)),
+            "skipped": [
+                o.task.id for o in self.outcomes if o.task.id in self.held and o not in waiting
+            ],
+            "rest": self.rest or "interrupted",
+        }
+        return {OWNER: part}
 
     def no_change_reason(self, diff: str) -> str:
         said = [str(o.results[-1].get("no_change_reason")) for o in self.outcomes if o.results]
@@ -2127,7 +2248,8 @@ class _Run:
     ) -> LadderResult:
         diff, files = self.change
         project_moved: dict[str, str] = {}
-        if moved := self.wt.moved(but=str((branch or {}).get("name") or "")):
+        written = [branch, *(o.owner_branch for o in self.outcomes)]
+        if moved := self.wt.moved(but=[str(b["name"]) for b in written if b]):
             project_moved = {"why": moved, "status": status}
             status = status if status == "interrupted" else "failed"
             error = "; ".join(x for x in (error, moved) if x)
@@ -2232,7 +2354,12 @@ class _Run:
             "baseline": baseline_report(self.before),
             "checks_before": [r.as_dict() for r in self.before],
             "checks_source": self.checks_source,
-            "review": {"wanted": self.wanted, "done": self.reviewed, **self.local},
+            "review": {
+                "wanted": self.wanted,
+                "done": self.reviewed,
+                **self.local,
+                **({"rules": True} if self.ruled else {}),
+            },
             "branch": branch,
             "project_moved": project_moved,
             "replans": self.replans,
@@ -2243,6 +2370,7 @@ class _Run:
             "purpose": self.ccfg.ledger_purpose,
             "notices": self.notices,
             "trail": self.trail,
+            **self.owner_part(),
         }
         return LadderResult(data)
 
@@ -2274,6 +2402,7 @@ def _merge_counts(parts: Iterable[dict[str, int]]) -> dict[str, int]:
 
 __all__ = [
     "LADDER_SCHEMA",
+    "OWNER",
     "PROTECTED_FILE",
     "Ladder",
     "LadderConfig",

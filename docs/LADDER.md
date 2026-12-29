@@ -212,7 +212,19 @@ Claude never sees any of this, and where Claude may be asked no local model is.
 `cascade.review.local: false` switches it off. A plain `--cascade` has no local review,
 nor has the work of `llm-gate new` and `add`, which has acceptance tests of its own.
 
-A change that touches `.llm-gate/` (the project's checks and permissions) is
+**The rules of a project for its reviewers.** `.llm-gate/review.md` is plain text, at most 4000 characters: what a change of this
+project must keep, in your words ("What is heard at home never goes to a cloud model"). Every reviewer of a change gets it, Claude
+and the local one, also in a plain `--cascade`, under the heading *Rules of this project that a change must keep*. A change that breaks a rule is
+objected to with the rule quoted, and that goes the way of every objection. It is no trigger: a change that nobody
+reviews is not held against it, so for files that matter use `owner_review` (§10) too.
+
+* The file is read from the state that the run starts from. A task that changes it is refused like any that touches `.llm-gate/`.
+* A file that is too long, that git ignores or that is not UTF-8 text is a usage error before any work. It is never cut: nobody would notice a
+  rule that is missing.
+* `review.rules` is `true` in the result when a reviewer had the rules and answered.
+* The text goes where the diff goes and nowhere else: to Claude when Claude reviews.
+
+A change that touches `.llm-gate/` (the project's checks, permissions and rules) is
 refused and its task fails. The rules are read once, for all tasks and rounds. [`llm-gate new`](NEW-PROJECT.md) protects more files
 (contracts, acceptance tests, lock files, the root `Makefile`): a task that
 changes one, by whatever means, is done again (`ladder.max_repairs`), then fails.
@@ -250,11 +262,13 @@ When a command of one task could read outside the project (`--commands`,
 | `unreviewed` | 3 | the checks pass, a review was wanted but could not be had, or only a local model made it (§3), whatever it said |
 | `no_change` | 4 | nothing was changed |
 | `busy` | 5 | the GPU slot (`--slot`) was not free in time: nothing was run and Claude was not called |
+| `owner_review` | 7 | the owner must look: at least one task changed a file that only the owner may accept (§10), and nothing worse happened. That change is not in the result; the others are |
 | `interrupted` | 130 | stopped by Ctrl-C, SIGTERM or SIGHUP (§7) |
 | `error` | 1 | an error nobody expected; the fields of a usage error, the traceback on standard error |
 
 `--apply` applies `ok` and `unreviewed` results. A failed ladder is **never**
-applied; its result holds the partial diff of the tasks that were done.
+applied; its result holds the partial diff of the tasks that were done. Nor is one that ends `owner_review`, not even
+the part that needs no owner: take that from `diff` or the branch.
 
 An approval through the API does not count when the change was too long to be
 sent whole: that reviewer cannot open files, so the result is `unreviewed`.
@@ -294,17 +308,20 @@ shows the ladder, then its cascades (`--json`: the ladder's records only).
 * `ladder` (the trace id), `planned_by` (`level`, `model`, `route`, `why`; the
   level is `caller` when the tasks were yours);
 * `tasks`: the planner's fields plus `status` (`ok`, `no_change`, `failed`,
-  `dropped`: stopped by the time limit, `skipped`: never started), `error`, `started_at_level`, `chain_end`, `attempts`,
+  `owner_review`: done, and only the owner may accept it (§10), `dropped`: stopped by the time limit, `skipped`: never started), `error`, `started_at_level`, `chain_end`, `attempts`,
   `cascades`, `rounds`, `worker_end` and `no_change_reason` ([CASCADE.md](CASCADE.md) §7;
   the second also of the whole ladder), `no_change_class` (why nothing was changed, below), `levels_tried` (the levels that
   worked on it, in order, such as `["1", "1b"]`; `[]` when none did), `by_level`, `files_changed`, `planner_note` (§2), `final` and
   `final_from` (the worker's last reply and the round it is from,
   [CASCADE.md](CASCADE.md) §7), `wrong_tests` (the `WRONG TEST` lines of all its rounds), `checks` (as they last ran in the task's own worktree,
   in the shape of `baseline`; the ladder's `checks` do not see a failed task's
-  change), for a failed or dropped task its `diff`, `proof` (§3: `status`, `new_tests` (files), `tests`
+  change), for a failed, dropped or `owner_review` task its `diff`, `proof` (§3: `status`, `new_tests` (files), `tests`
   (`file::name`, those that failed on the old code), `red_before`, `error`, `seconds`; of the last change that was looked at, so not
-  there without `reproduce` or without a change), `blocked_by` (§3; only there when existing tests ended the task) and
-  `tests_changed` (§3; only there with `may_change_tests`);
+  there without `reproduce` or without a change), `blocked_by` (§3; only there when existing tests ended the task),
+  `tests_changed` (§3; only there with `may_change_tests`), `owner_review` (§10: the files that only the owner may accept) and `owner_branch`
+  (§10, in the shape of `branch`; both only there for such a task);
+* `owner_review`: only there when a change waits for the owner (§10): `tasks` (their ids), `files`, `skipped` (the ids of the tasks that
+  need them) and `rest`, the status that the ladder would have without them (`ok`, `unreviewed`, `no_change`, `failed`, `interrupted`);
 * `levels` (the ladder's own hops), `by_level`, `cost` and `cost_by_route`
   ([CASCADE.md](CASCADE.md) §7), all with every task's; `purpose`;
 * `chain_end`, `privacy`, `checks`, `checks_before`, `checks_source`,
@@ -312,7 +329,7 @@ shows the ladder, then its cascades (`--json`: the ladder's records only).
   `applied`, `applied_without_review`;
 * `review`: `wanted` (the triggers) and `done`. After a local review (§3) also `by: "local"`, `level`,
   `verdict` (`accept` or `object`), `objections` (a list of lines) and `sentences` (what it said of each
-  sentence of the task: `{sentence, done, line}`): `done: true` alone does not say that Claude
+  sentence of the task: `{sentence, done, line}`). `rules: true` when the reviewer had the project's rules (§3). `done: true` alone does not say that Claude
   approved, `status: ok` does. When a local review could not be had: `done: false` and `why`;
 * `baseline`: the checks before any work, `[{name, status, output_tail}]` (at most
   2000 characters each), also when they passed;
@@ -465,6 +482,8 @@ never:            # no task changes, adds or deletes these
   - contracts/**
 append_only:      # a task may add files and lines here, and take nothing away
   - tests/scenarios/**
+owner_review:     # a task may change these, and only you may accept that
+  - src/cloud/**
 ```
 
 The globs are relative to the project: `*` and `?` stay inside a folder, `**`
@@ -483,6 +502,23 @@ too. A task that breaks a rule is done again with the rule quoted
 the ladder starts from, and `.llm-gate/` stays closed to every task. A malformed
 file, or one that git ignores, is a usage error before any work.
 
+**`owner_review`** is for what an unattended run must never decide, such as the code that chooses what leaves the
+device. The worker is told these globs, and to change such a file only when the task cannot be done without it. A task that changes one is neither
+refused nor done again for it. It ends `owner_review`:
+
+* Its change is **not** taken into the integration worktree, so no other task sees it and it is not in the
+  `diff` of the ladder, not on `--branch`, and `--apply` never applies it. The whole change of the task waits, also its other files:
+  give such work a task of its own.
+* The task has the `diff`, `files_changed` and `owner_review`, the files that it is for. With `--branch NAME` the change is also a
+  branch of its own, `NAME-owner-review-<task id>` (characters other than letters, digits and `_` become `-`): one commit after those of the
+  tasks that were taken before it. `owner_branch` says whether it was written.
+* What depends on it is `skipped` (`needs a, which waits for the owner`). Independent tasks go on.
+* No model reviews it: you do. The final checks and the review look at the rest, and are told what is not in it. The ladder then ends
+  `owner_review` (exit code 7), or `failed` or `interrupted` when that happened too; `owner_review.rest` says how the rest ended.
+* The checks have passed on the change alone, not together with the other tasks of its wave or later ones: run them after you merge it.
+* A file that `never` names too is refused; where `append_only` names it too, both hold.
+* As a background job (`--background`) such a ladder is `failed` and leaves no branch; the changes are in its result.
+
 The rules hold for ladders. A plain `--cascade` does not read them.
 
 ## 11. Running it from a timer
@@ -499,7 +535,7 @@ EnvironmentFile=/path/to/gate.env
 ExecStart=/bin/sh -c 'exec llm-gate code --ladder --tasks /path/to/tasks.json \
   --branch "night/$(date +%%F)" --deadline 06:00 --max-time 25200 --output json \
   > /path/to/result.json'
-SuccessExitStatus=3 4
+SuccessExitStatus=3 4 7
 
 # ladder-night.timer
 [Timer]

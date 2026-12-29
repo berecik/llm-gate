@@ -90,6 +90,7 @@ from llm_gate.agent.headless import (
 from llm_gate.agent.loop import Events
 from llm_gate.agent.openings import NOT_OPEN_FORM
 from llm_gate.agent.permissions import Policy, parse_rule, refused_by_rule
+from llm_gate.agent.reviewrules import review_rules
 from llm_gate.agent.settings import Settings, user_permissions_file
 from llm_gate.agent.setup_run import Links, links_wanted, unlinked_hint, worktree_links
 from llm_gate.agent.stubs import stub_added
@@ -126,6 +127,7 @@ CASCADE_EXIT = {
     "unreviewed": 3,
     "no_change": 4,
     "busy": 5,
+    "owner_review": 7,  # of a ladder alone; 6 is taken by the headless agent
     "interrupted": 130,
 }
 
@@ -1140,6 +1142,8 @@ class Cascade:
             raise SetupError(str(exc)) from exc
         known = {(c.command, c.cwd) for c in checks}
         checks = checks + [c for c in self.extra_checks if (c.command, c.cwd) not in known]
+        # The change of a ladder's task is reviewed by the ladder.
+        own_rules = "" if parent else review_rules(project, root, wt.base_tree)
         privacy, privacy_why = parent.privacy if parent else classify_project(project, cfg)
         cloud = not self.local_only and cloud_allowed(privacy, cfg)
         tuned = parent.private_weights if parent else False
@@ -1283,8 +1287,10 @@ class Cascade:
                     list(st.trail),
                     triggers,
                     model=cfg.level3_model,
+                    rules=own_rules,
                 ),
             )
+            st.ruled = bool(own_rules) and v.outcome in ("approve", "changes")
             if v.outcome == "approve":
                 st.reviewed = True
                 raise _End("3", "approved by the reviewer")
@@ -1783,7 +1789,11 @@ class Cascade:
             "project_moved": project_moved,
             "branch": branch,
             "plan": st.steps,
-            "review": {"wanted": st.review_wanted, "done": st.reviewed},
+            "review": {
+                "wanted": st.review_wanted,
+                "done": st.reviewed,
+                **({"rules": True} if st.ruled else {}),
+            },
             "rounds": st.rounds,
             "supervisor_calls": st.supervisor_calls,
             "cost": {
@@ -1921,6 +1931,7 @@ class _State:
     last_checks: list[CheckResult] = field(default_factory=list)
     review_wanted: list[str] = field(default_factory=list)
     reviewed: bool = False
+    ruled: bool = False  # a reviewer who had the rules of the project answered
     workers: int = 0
     worked: int = 0  # worker runs whose model answered
     fixed_by_supervisor: bool = False

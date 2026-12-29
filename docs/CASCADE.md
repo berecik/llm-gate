@@ -195,7 +195,8 @@ The fixed prompt asks for **one JSON verdict**: `{"verdict": "approve"}`, or
 `{"verdict": "changes", "changes": ["…"]}` (each item an instruction a
 smaller model can carry out), or in plan mode `{"verdict": "plan", "steps":
 ["…"]}`. It carries the task, why a review was triggered, the trail of earlier
-rounds, the checks with their failing output and the diff — all passed through
+rounds, the checks with their failing output and the diff, and in a review the project's own rules from
+`.llm-gate/review.md` ([LADDER.md](LADDER.md) §3) — all passed through
 the secret redactor first. The answer is read from `structured_output`, else
 from the last JSON object in the text (code fences and prose around it are
 tolerated); anything else is `garbage`. `is_error` with a usage-limit message
@@ -388,7 +389,7 @@ as they were before any work; `null` when no worker gave a last reply),
 `no_change_class` (why nothing was changed) and `levels_tried` ([LADDER.md](LADDER.md) §6),
 `chain_end`, `privacy`, `fetched` (a worker's command had the network: the change may contain
 fetched files), `checks`, `baseline`, `checks_before`, `checks_source`, `plan`,
-`review` (`wanted` triggers, `done`), `rounds`, `supervisor_calls`, `cost`
+`review` (`wanted` triggers, `done`, `rules: true` when the reviewer had the project's rules), `rounds`, `supervisor_calls`, `cost`
 (`usd`, `usd_notional`), `cost_by_route` (`subscription`: `calls`,
 `usd_notional`; `api`: `calls`, `usd` and `usd_unsettled`, the part of `usd`
 that is an upper estimate), `purpose`, `notices`, `trail`, `applied` and

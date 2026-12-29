@@ -19,7 +19,7 @@ import re
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath
 from typing import Self
@@ -489,18 +489,20 @@ class Worktree:
             self.broken = str(exc)
             raise WorkspaceError(f"the changes in {self.path} cannot be shown: {exc}") from exc
 
-    def moved(self, but: str = "") -> str:
+    def moved(self, but: str | Collection[str] = "") -> str:
         """What the worktree shares with the owner's repository, or its index, and is not
         what it was when the worktree was made; ``""`` = all is. No run may change it.
-        ``but``: the branch that llm-gate wrote itself. New tags, which a fetch brings, and
+        ``but``: the branches that llm-gate wrote itself. New tags, which a fetch brings, and
         the refs of other tools go into ``notices``."""
         try:
             now = shared_state(self.project)
         except (WorkspaceError, OSError, ValueError, subprocess.SubprocessError) as exc:
             return f"cannot tell whether the project's branches are as they were: {exc}"
-        own = f"refs/heads/{but}" if but else ""
+        own = {f"refs/heads/{b}" for b in ([but] if isinstance(but, str) else but)}
         names = [
-            n for n in sorted({*now, *self.shared}) if n != own and now.get(n) != self.shared.get(n)
+            n
+            for n in sorted({*now, *self.shared})
+            if n not in own and now.get(n) != self.shared.get(n)
         ]
         harmless = [
             n

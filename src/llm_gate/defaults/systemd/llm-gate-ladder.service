@@ -13,8 +13,8 @@ WorkingDirectory=%h/projects/my-app
 # --deadline ends the run, not the service manager; --max-time bounds it as well.
 ExecStart=%h/.local/bin/llm-gate code --ladder --tasks %h/.config/llm-gate/night-tasks.json --branch night/${INVOCATION_ID} --deadline 06:00 --max-time 19800 --slot gpu-box --slot-wait 3600 --purpose nightly --output json
 StandardOutput=truncate:%h/.local/share/llm-gate/last-ladder.json
-# 3 = done but not reviewed, 4 = nothing to change.
-SuccessExitStatus=3 4
+# 3 = done but not reviewed, 4 = nothing to change, 7 = a change waits for the owner.
+SuccessExitStatus=3 4 7
 # agent.env holds LLM_GATE_TOKEN and nothing else, mode 0600: commands of the
 # agents run here, and they must not find the gateway's other tokens and keys.
 EnvironmentFile=-%h/.config/llm-gate/site.env

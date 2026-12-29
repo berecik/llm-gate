@@ -90,10 +90,12 @@ def write(
     run_id: str,
     force: bool = False,
     withheld: str = "",
+    onto: str = "",
 ) -> None:
     """``steps`` as commits on top of the project's ``HEAD`` of the start, and the branch
     ``out["name"]`` on the last one. ``start``: the worktree's own first commit, a snapshot
     on top of that ``HEAD``. ``withheld``: why there are only the commits and no branch.
+    ``onto``: a commit that an earlier call made; ``steps`` follow it.
     What goes wrong is in ``out["error"]``."""
     root, project = wt.path, wt.project
     try:
@@ -113,12 +115,14 @@ def write(
         head = out["base"] = tip.stdout.strip()
         if not head or git(root, "rev-parse", f"{head}^{{tree}}").stdout.strip() != wt.base_tree:
             out["includes_uncommitted"] = True
-            head = commit(
-                wt.base_tree,
-                head,
-                f"Uncommitted changes the {kind} started from",
-                f"Not made by the {kind} {run_id}: the project had them already.",
-            )
+            if not onto:
+                head = commit(
+                    wt.base_tree,
+                    head,
+                    f"Uncommitted changes the {kind} started from",
+                    f"Not made by the {kind} {run_id}: the project had them already.",
+                )
+        head = onto or head
         for s in steps:
             subject = "".join(c for c in " ".join(s.title.split()) if c.isprintable())
             head = commit(s.tree, head, subject or s.task, s.body)

@@ -133,6 +133,7 @@ class Request:
     outline: str = ""  # split mode: the project's files
     max_tasks: int = 0  # split mode: the most tasks to return
     undone: bool = False  # fix mode: the checks pass, but nobody did the task
+    rules: str = ""  # review mode: the project's own (:mod:`.reviewrules`)
 
 
 @dataclass
@@ -238,6 +239,14 @@ _UNDONE_RULE_YES = (
 )
 
 
+#: Over the project's own rules, in ``review`` mode.
+_RULES = (
+    "# Rules of this project that a change must keep\n"
+    "They come from the project's owner. A change that breaks one of them is not approved, also "
+    "when it does the task: answer with `changes` and quote the rule."
+)
+
+
 def build_prompt(req: Request, *, max_chars: int = PROMPT_CHARS) -> str:
     """The supervisor's prompt: the fixed instruction, then the material. Every
     piece of material is passed through the secret redactor."""
@@ -263,7 +272,10 @@ def _prompt_text(req: Request) -> str:
         )
         head = head.replace("{edit_rule}", rule)
         head = head.replace("{state}", _STATE_UNDONE if req.undone else _STATE_RED)
-    parts = [head, f"# Task\n{req.task.strip()}"]
+    parts = [head]
+    if req.rules and req.mode == "review":  # at the front, where nothing is cut
+        parts.append(f"{_RULES}\n\n{req.rules}")
+    parts.append(f"# Task\n{req.task.strip()}")
     if req.risks:
         parts.append("# Why this review\n" + "\n".join(f"- {r}" for r in req.risks))
     if req.trail:
