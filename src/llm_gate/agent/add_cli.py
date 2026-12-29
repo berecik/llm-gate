@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import os
 import shlex
 import shutil
 import sys
@@ -18,7 +19,7 @@ from typing import Any, TextIO
 
 import yaml
 
-from llm_gate.agent import djangoapp, owned, plainfile, plainyaml, starts
+from llm_gate.agent import djangoapp, owned, plainfile, plainyaml, setup_run, starts
 from llm_gate.agent import recipes as rec
 from llm_gate.agent.addmodule import (
     AddGenerator,
@@ -225,7 +226,7 @@ def parser() -> ResultParser:
         metavar="IDS",
         help="approve these commands that rewrite whole folders or files of the project: ids of the plan "
         "with commas, or all, only of a plan from --spec (default: none; --allow-setup does not "
-        "approve them)",
+        "approve them, and all does not approve one with `network: database`)",
     )
     p.add_argument(
         "--allow",
@@ -937,9 +938,21 @@ class AddCommand(NewCommand):
         other = None if had else self.words.last(kind, entry)
         what, now = f"{kind} {entry.id}", json.dumps(row_of(entry))
         if not self.fixed:
-            if said is None and (named or "all" in given):
+            by_id = isinstance(entry, owned.TreeGenerator) and entry.databases
+            if by_id:  # `all` was said without this one in mind, also where an id is "all"
+                yes = named and entry.id != "all"
+            else:
+                yes = named or "all" in given
+            if said is None and yes:
                 return True, False, ""
             note = f"\nThe {what} was changed since you were asked." if other else ""
+            if said is None and "all" in given:
+                note = (
+                    f"\nThe {what} reaches the databases of this computer, and `{flag} all` does not "
+                    f"approve that: read it, then name its id ({flag} {entry.id})."
+                )
+                if not (self.interactive or self.dry):
+                    raise Usage(note.strip())
             return said, said is None and self.interactive, note
         if other:
             word = {True: "yes", False: "no", None: "nothing"}[other["approved"]]
@@ -1002,7 +1015,16 @@ class AddCommand(NewCommand):
         for g in spec.generators:
             word, ask, note = self.word(GENERATOR, g, "--allow-generators", given)
             say(note)
-            for line in owned.shown(g, spec.path, sandbox=sandbox, patches=patches, places=places):
+            here = setup_run.database_sockets() if g.databases else ()
+            for line in owned.shown(
+                g,
+                spec.path,
+                sandbox=sandbox,
+                patches=patches,
+                places=places,
+                # /run and /var/run are often one folder
+                sockets=dict.fromkeys(os.path.realpath(s) for s in here),
+            ):
                 say(line)
             for line in self.origin(spec, g):
                 say(f"  {line}")

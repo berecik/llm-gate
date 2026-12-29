@@ -33,6 +33,8 @@ from llm_gate.knowledge.secrets import is_forbidden
 #: scaffold whose folder they install into).
 WHEN = ("before_setup", "setup", "after_build")
 _DEFAULT_WHEN = ("setup", "after_build")
+#: ``network: database``: the sockets of local database servers and never the network.
+DATABASE = "database"
 #: Files at the root that llm-gate itself writes a section in.
 _SHARED = frozenset({"makefile", "gnumakefile", "readme.md", "agents.md"})
 #: Installed packages in an owned folder are not the project's own files.
@@ -95,10 +97,20 @@ class TreeGenerator:
     owns: list[str] = field(default_factory=list)
     check: str = ""  # exits 0 when the folders are current
     when: list[str] = field(default_factory=lambda: list(_DEFAULT_WHEN))
-    network: bool = False  # also after the build, and for the check
+    #: ``True``: also after the build, and for the check. :data:`DATABASE` is true as a word,
+    #: so nothing asks this field: :attr:`online` and :attr:`databases` do.
+    network: bool | str = False
     why: str = ""
     approved: bool | None = None
     owns_files: list[str] = field(default_factory=list)  # single files, beside the folders
+
+    @property
+    def online(self) -> bool:
+        return self.network is True
+
+    @property
+    def databases(self) -> bool:
+        return self.network == DATABASE
 
     def step(self) -> SetupStep:
         return SetupStep(self.command, self.cwd, self.why)
@@ -195,8 +207,8 @@ def parse(rows: Any, where: str = "generators") -> list[TreeGenerator]:
         if bad := [w for w in words if w not in WHEN]:
             raise SpecError(f"{at}.when: {bad[0]!r} is not one of {', '.join(WHEN)}")
         network = r.get("network", False)
-        if not isinstance(network, bool):
-            raise SpecError(f"{at}.network must be true or false")
+        if not (isinstance(network, bool) or network == DATABASE):
+            raise SpecError(f"{at}.network must be true or false, or the word {DATABASE}")
         single = r.get("owns_files")
         for key, said in (("owns", owns), ("owns_files", single)):
             each = said if isinstance(said, list) else [said]
@@ -563,9 +575,11 @@ def shown(
     sandbox: bool,
     patches: Iterable[str] = (),
     places: Iterable[str] = (),
+    sockets: Iterable[str] = (),
 ) -> list[str]:
     """What the person says yes or no to. Command, check and folders are whole and as they
-    run (:func:`parse` lets nothing invisible through); the reason is a model's, one line."""
+    run (:func:`parse` lets nothing invisible through); the reason is a model's, one line.
+    ``sockets``: those of the database servers that are here now."""
     out = [f"Generator {g.id}: [{g.cwd}] {g.command}"]
     out += escaped("the command", g.command) + escaped("its folder", g.cwd)
     folders = ", ".join(f"{o}/" for o in g.owns)
@@ -584,7 +598,9 @@ def shown(
     for o in g.owns_files:
         out += escaped("a file", o)
     online = ", with the network"
-    offline = online if g.network else ", without the network"
+    offline = online if g.online else ", without the network"
+    if g.databases:
+        online = offline = ", without the network, with the databases of this computer"
     if not sandbox:  # then nothing keeps it from the network
         online = offline = ""
     runs = []
@@ -600,6 +616,22 @@ def shown(
         out += escaped("its check", g.check)
     if line := runs_agents_code(g, module, patches, places):
         out.append(f"  {line}")
+    if g.databases and sandbox:
+        found = ", ".join(sockets)
+        out.append(
+            "  It may read, change and delete what your user can in "
+            + (f"these databases: {found}" if found else "the databases of this computer")
+        )
+        if not found:
+            out.append(
+                "  no socket of a database server is here now; one over TCP cannot be reached"
+            )
+        out.append(
+            "  llm-gate cannot take back what it does there. A superuser of the server can start "
+            "programs outside the sandbox"
+        )
+        if "after_build" in g.when or g.check:
+            out.append("  After the build this holds for code that the agents wrote, too")
     if not sandbox:
         out.append("  new.setup.sandbox is false: it has all of your rights, and the network")
     if g.why:
@@ -661,6 +693,7 @@ def note_of(name: str, owned: Mapping[str, str]) -> str:
 
 
 __all__ = [
+    "DATABASE",
     "WHEN",
     "Tracked",
     "TreeGenerator",

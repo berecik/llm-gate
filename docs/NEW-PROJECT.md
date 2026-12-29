@@ -547,7 +547,8 @@ stage, and names the folder to put in `new.setup.tool_dirs`.
 
 **A database on this computer.** The sandbox does not open the Unix socket of a database
 server (`new.setup.database_sockets: false`): give the command the address over TCP, for
-PostgreSQL `PGHOST=localhost`. The setting and its risk: docs/CONFIGURATION.md.
+PostgreSQL `PGHOST=localhost`. The setting and its risk: docs/CONFIGURATION.md. A generator can have
+these sockets without the network: `network: database` (§9).
 
 **Programs that cargo installed.** `~/.cargo/bin` can be read and is last on the PATH when
 cargo is there; the rest of `~/.cargo` stays closed.
@@ -811,7 +812,7 @@ tool or a library. The project must be a git repository with a commit and a clea
 | `--interview MODE` | how far the conversation goes (§1) |
 | `--plan-only` | print the map, the specification and the plan; write nothing in the project |
 | `--allow-patches IDS` | approve changes to existing services: ids with commas, only together with `--spec` or `--resume` (a plan you have seen; `--spec-only` prints one), or `all`: whatever the plan of this run asks for, unseen (default: none). With `-p` that is the one exception to "you approve what you have seen": a model drafts these patches in this run. What they change is on a branch that you read before you take it. With `--resume`, `all` is an error, and an id is a yes only to a patch that nobody has said yes or no to ("Your word" below) |
-| `--allow-generators IDS` | approve commands that own folders or files (below): ids with commas, only together with `--spec` or `--resume`, or `all`, only together with `--spec` (default: none). A generator that a model drafts in this run must be seen first: answer the questions in a terminal, or use `--spec-only` and then name the ids. With `--resume` the same holds as for patches. `--allow-setup` does not approve them |
+| `--allow-generators IDS` | approve commands that own folders or files (below): ids with commas, only together with `--spec` or `--resume`, or `all`, only together with `--spec` (default: none). `all` does not approve one with `network: database`: name its id. A generator that a model drafts in this run must be seen first: answer the questions in a terminal, or use `--spec-only` and then name the ids. With `--resume` the same holds as for patches. `--allow-setup` does not approve them |
 | `--allow KIND:PATTERN` | a permission for this run, for a check of the project that would be refused: `'bash:make verify'`. It counts for the project's checks in every stage and for the builders. A rule is a prefix, so they may add words to it. It is not stored: give it again with `--resume` (the command that is printed has it, unless it looks like it holds a secret) |
 | `--spec FILE --resume` | go on, and `FILE` as it is now takes the place of the specification on the branch (same id, same folder). When that one was edited since you last gave a file, and `FILE` does not say the same, the run stops and names both: go on without `--spec` to keep the edit, or copy the branch's over `FILE` first |
 | `--allow-dirty` | start although the tree has changes. The branch begins at the last commit, *without* them |
@@ -1175,7 +1176,7 @@ must not write them. Such a command goes under `generators`:
 | `owns_files` | single files that it alone writes, for a generated file that lies among others: `[front/core/src/bridge.rs]`. One of `owns` and `owns_files` is needed |
 | `check` | a command of the same form that exits 0 when these folders are current |
 | `when` | any of `before_setup` (in the setup stage, ahead of the setup commands: a scaffold that they install into), `setup` (after them) and `after_build` (after every build round). Default: `[setup, after_build]` |
-| `network` | `true` = with the network after the build and for `check` as well; default `false` |
+| `network` | `true` = with the network after the build and for `check` as well; `database` = never the network, in no stage, but the sockets of the database servers of this computer ("A generator that needs a database", below); default `false` |
 | `why` | for you |
 
 **Several commands** run in the order of the list. A step that needs two commands is two generators, also in the same service: one that writes a folder of
@@ -1283,11 +1284,39 @@ that the project has installed (`.venv`, `node_modules`) and the folders of `.ll
 commands do. After the build it has none unless you approved `network: true`. With
 `new.setup.sandbox: false` it has all of your rights and the network, always.
 
+**A generator that needs a database** (one that reads the tables, for example) gets `network: database`. It then
+reaches the socket files of local PostgreSQL and MySQL servers, at the usual places that
+[CONFIGURATION.md](CONFIGURATION.md) lists under `new.setup.database_sockets`, whatever that setting says, and never the network. This is what
+runs with what:
+
+| What runs | `network` | The network | The sockets of databases |
+|---|---|---|---|
+| a setup command | (has no such key) | yes | only with `new.setup.database_sockets: true` |
+| a generator in the setup stage | `false` or `true` | yes | only with `new.setup.database_sockets: true` |
+| | `database` | no | yes |
+| a generator after the build | `false` | no | no |
+| | `true` | yes | no |
+| | `database` | no | yes |
+| a `check` | `false` | no | no |
+| | `true` | yes | no |
+| | `database` | no | yes |
+
+* **A database that listens only on TCP is not reachable**, also not on `localhost`. The usual container with a
+  published port is one. The program has to be told the socket: for PostgreSQL the folder is the host (`PGHOST=/run/postgresql`).
+* **"No network" does not mean that nothing gets out.** Many servers let you in at the socket without a password, as your
+  user. A superuser of the database can start programs on the server, outside the sandbox and with its network. After the
+  build this holds for code that agents wrote, when the generator or its `check` runs such code.
+* **What a generator did in a database is not taken back**, also not when its run fails and its files are. It can read, change and
+  delete whatever your user can there, not only the database of this project.
+* The question names the sockets that are there now. The yes holds for those that are there when it runs.
+* `--allow-generators all` does not approve such a generator, only its id does. A yes to `false` or `true` is none to `database`.
+* `network: database` was never tried on a Mac.
+
 **After the build it may run what agents wrote.** A generator that reads your models often imports them, and
 with them the new module or a file of a patch. A `check` does the same. That code then runs inside the
 generator, with its rights: it can decide what is written in the owned folders, and it can make the `check`
 pass. So "only the command writes there" does not mean "no model has a say in it": read these folders in the
-result as you read the module. What llm-gate does about it: no network, the package cache and
+result as you read the module. What llm-gate does about it: no network (unless you approved `network: true`), the package cache and
 `new.setup.writable_dirs` can only be read (a cache for this run alone is in `/tmp`), and nothing outside the owned folders
 and the module changes. A tool that must write in the package cache to start fails after the build; use `when: [setup]` for it.
 

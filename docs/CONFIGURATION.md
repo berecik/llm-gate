@@ -343,11 +343,16 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   may write (a generator of `llm-gate add` only reads them after the build), with a warning in
   NEW-PROJECT.md §4; `database_sockets` false). With `database_sockets: true` a setup command that has
   the network can also connect to the Unix socket of a local PostgreSQL (`.s.PGSQL.<port>` in `/tmp`,
-  `/run/postgresql`, `/var/run/postgresql`) or MySQL (`/tmp/mysql.sock`), and to no other. **The
+  `/run/postgresql`, `/var/run/postgresql`) or MySQL (`/tmp/mysql.sock`, and `mysqld.sock` in
+  `/run/mysqld` and `/var/run/mysqld`), and to no other; a link, also a hard one, does not count.
+  `cascade.worker.database_sockets` opens the same places, so the two folders `mysqld`, which were
+  added later, widen both settings (on macOS they are not opened). **The
   risk:** many servers let you in there without a password, as your user. The command, and any
   package it installs, can then read, change and delete all of your databases, and as a superuser
   of the server run programs outside the sandbox. A command that may run code written by agents
-  (a generator's `check`) never gets it. Without it use TCP (`PGHOST=localhost`): the sandbox does
+  (a generator after the build, and its `check`) does not get the sockets by this setting, only when
+  you approve that generator with `network: database` (NEW-PROJECT.md §9; it needs no setting).
+  Without it use TCP (`PGHOST=localhost`): the sandbox does
   not close that, and the server usually asks for a password there; one that is set to trust
   `localhost` does not. `~/.cargo/bin` is readable and last
   on the `PATH` when cargo is there for the commands (rustup's folder in `tool_dirs`, or a cargo of

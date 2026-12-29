@@ -158,6 +158,16 @@ def test_a_bad_file_is_a_problem_and_no_recipe(tmp_path: Path, text: str, said: 
     assert said in problem
 
 
+def test_a_recipe_may_propose_the_database_but_no_folder() -> None:
+    text = (
+        "---\nname: x\nkind: web\ngenerators: [{command: sh a.sh, owns: x, network: %s}]\n---\nT.\n"
+    )
+    assert '"network": "database"' in rec.parse(text % "database").text()
+    for bad in ("/run/postgresql", "[database]"):
+        with pytest.raises(rec.RecipeError, match="the word database"):
+            rec.parse(text % bad)
+
+
 def test_a_link_out_of_its_place_is_not_read(tmp_path: Path) -> None:
     other = put(tmp_path / "elsewhere.md", "own")
     f = places(tmp_path)["project"]

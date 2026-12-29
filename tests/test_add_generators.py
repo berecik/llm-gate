@@ -158,6 +158,19 @@ def test_what_cannot_be_read_is_an_error(change: dict[str, Any], said: str) -> N
         owned.parse([{**GEN, **change}])
 
 
+def test_network_is_true_false_or_database() -> None:
+    for said, online, databases in (
+        (True, True, False),
+        (False, False, False),
+        ("database", False, True),
+    ):
+        (g,) = owned.parse([{**GEN, "network": said}])
+        assert (g.network, g.online, g.databases) == (said, online, databases)
+    for bad in ("Database", "true", "", 1, 0, None, ["database"], {"database": True}, "/run/x"):
+        with pytest.raises(SpecError, match="true or false, or the word database"):
+            owned.parse([{**GEN, "network": bad}])
+
+
 @pytest.mark.parametrize(
     ("path", "said"),
     [
@@ -585,6 +598,60 @@ def test_a_red_check_fails_the_final_gate_and_goes_to_the_builders(tmp_path: Pat
     assert code == 1 and "generated files are not current" in r["error"], r
     assert "the check of the generator codegen" in r["error"] and "stale" in r["error"]
     assert "What is wrong:" in told and r["generators"][0]["current"] is False
+
+
+@pytest.mark.parametrize("network", [False, True, "database"])
+def test_a_database_generator_never_gets_the_network(tmp_path: Path, network: bool | str) -> None:
+    root, tree, seen = make_project(tmp_path / "p"), Tree(), []
+
+    def runner(*a: Any, **kw: Any) -> sr.SetupResult:
+        what = "check" if "--check" in a[0].command else "run"
+        seen.append((what, kw["after_agents"], kw["network"], kw.get("databases")))
+        return tree(*a, **{k: v for k, v in kw.items() if k != "databases"})
+
+    spec = spec_with({**GEN, "check": f"{GEN['command']} --check", "network": network})
+    argv = ("--allow-setup", "--allow-generators", "codegen")
+    with FakeModel(script()) as fake:
+        _, r = add(fake, root, tmp_path, *argv, spec=spec, tree_runner=runner)
+    assert r["error"] == "", r
+    first, late = {False: (True, False), True: (True, True)}.get(network, (False, False))
+    word = True if network == "database" else None  # not said at all for the others
+    assert seen[:3] == [
+        ("run", False, first, word),
+        ("run", True, late, word),
+        ("check", True, late, word),
+    ]
+    assert set(seen[3:]) <= {seen[2]}
+
+
+def test_the_question_names_the_databases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    where = "without the network, with the databases of this computer"
+    row = {**GEN, "network": "database", "check": "python3 tools/gen.py --check"}
+    (g,) = owned.parse([row])
+    lines = owned.shown(g, "apps/mobile", sandbox=True, sockets=["/run/x/.s.PGSQL.1"])
+    assert (
+        f"  it runs: after the setup commands, {where}; after every build round, {where}" in lines
+    )
+    assert f"  its check, {where}: {g.check}" in lines
+    text = "\n".join(lines)
+    assert (
+        "read, change and delete what your user can in these databases: /run/x/.s.PGSQL.1" in text
+    )
+    assert "cannot take back" in text and "outside the sandbox" in text
+    assert "After the build this holds for code that the agents wrote, too" in text
+    (early,) = owned.parse([{**row, "when": "setup", "check": ""}])
+    text = "\n".join(owned.shown(early, "apps/mobile", sandbox=True))
+    assert "code that the agents wrote" not in text
+    assert "no socket of a database server is here now; one over TCP cannot be reached" in text
+    # The command line looks for them.
+    monkeypatch.setattr(sr, "database_sockets", lambda: [tmp_path / ".s.PGSQL.7"])
+    root = make_project(tmp_path / "p")
+    with FakeModel([]) as fake:
+        raw = {"setup": {"sandbox": True}}
+        add(fake, root, tmp_path, "--plan-only", spec=spec_with(row), raw=raw)
+    assert f"in these databases: {tmp_path / '.s.PGSQL.7'}" in capsys.readouterr().err
 
 
 def test_every_build_round_is_followed_by_the_generators(tmp_path: Path) -> None:

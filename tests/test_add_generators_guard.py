@@ -582,11 +582,53 @@ def test_a_reason_cannot_look_like_a_question(
     assert not [x for x in lines if x == "  approved"]
 
 
-@pytest.mark.parametrize("network", [False, True])
-def test_without_the_sandbox_nothing_is_said_to_be_offline(network: bool) -> None:
+@pytest.mark.parametrize("network", [False, True, "database"])
+def test_without_the_sandbox_nothing_is_said_to_be_offline(network: bool | str) -> None:
     (g,) = owned.parse([{**GEN, "check": "a --check", "network": network}])
     text = "\n".join(owned.shown(g, "m", sandbox=False))
     assert "without the network" not in text and "all of your rights, and the network" in text
+
+
+@pytest.mark.parametrize("before", [False, True])
+def test_a_yes_to_no_network_is_none_to_the_database(tmp_path: Path, before: bool) -> None:
+    root, tree = make_project(tmp_path / "p"), Tree()
+
+    def broken(step: SetupStep, *_a: Any) -> sr.SetupResult:
+        return sr.SetupResult(step.command, step.cwd, "failed", 1)
+
+    yes = ("--allow-generators", "codegen")
+    kw: dict[str, Any] = {"tree_runner": tree, "setup_runner": broken}
+    with FakeModel([]) as fake:
+        spec = spec_with({**GEN, "network": before})
+        _, r = add(fake, root, tmp_path, "--allow-setup", *yes, spec=spec, **kw)
+        assert r["generators"][0]["status"] == "approved"
+        spec = spec_with({**GEN, "network": "database"})
+        for argv in ((), yes):
+            code, r = add(fake, root, tmp_path, "--resume", *argv, spec=spec, **kw)
+            assert code == 2 and "needs your approval" in r["error"], r
+            assert 'network is: "database"' in r["error"]
+        _, r = add(fake, root, tmp_path, "--resume", spec=spec, answers=["no"], **kw)
+    assert r["generators"][0]["status"] == "refused" and tree.calls == [], r
+
+
+def test_all_does_not_allow_a_database(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    root, tree = make_project(tmp_path / "p"), Tree()
+    other = {**GEN, "id": "other", "command": "python3 tools/new.py", "owns": ["crates/x"]}
+    spec = spec_with({**GEN, "network": "database"}, other)
+    with FakeModel([]) as fake:
+        code, r = add(fake, root, tmp_path, *ALL, spec=spec, tree_runner=tree)
+        assert code == 2 and "--allow-generators codegen" in r["error"] and tree.calls == [], r
+        capsys.readouterr()
+        _, r = add(fake, root, tmp_path, *ALL, "--plan-only", spec=spec)
+        assert [g["status"] for g in r["generators"]] == ["not approved", "approved"]
+        assert "--allow-generators codegen" in capsys.readouterr().err
+        argv = ("--plan-only", "--allow-generators", "all,codegen")
+        _, r = add(fake, root, tmp_path, *argv, spec=spec)
+        assert [g["status"] for g in r["generators"]] == ["approved", "approved"]
+        # Also not one that is called so.
+        named = spec_with({**GEN, "id": "all", "network": "database"})
+        _, r = add(fake, root, tmp_path, *ALL, "--plan-only", spec=named)
+        assert r["generators"][0]["status"] == "not approved"
 
 
 # -- the word on what changed --------------------------------------------------------------------

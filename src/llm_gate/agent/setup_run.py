@@ -59,15 +59,25 @@ PROBED = (*INSTALLERS, "npx", "poetry", "composer", "dotnet", "mvn", "gradle", "
 )
 SANDBOX_PATH = ("/usr/local/bin", "/usr/bin", "/bin")
 #: Where a local database server listens: (folder, name of the socket). As in the profile
-#: for macOS.
+#: for macOS, but for the folders of Linux distributions.
 DATABASE_SOCKETS = (
     ("/tmp", r"\.s\.PGSQL\.[0-9]+|mysql\.sock"),
     ("/run/postgresql", r"\.s\.PGSQL\.[0-9]+"),
     ("/var/run/postgresql", r"\.s\.PGSQL\.[0-9]+"),
+    ("/run/mysqld", r"mysqld\.sock"),
+    ("/var/run/mysqld", r"mysqld\.sock"),
 )
 _NO_SOCKET = re.compile(
     r"(?:\.s\.PGSQL\.|mysqld?\.sock)[^\n]{0,300}"
     r"(?:operation not permitted|no such file|\([12]\))",
+    re.IGNORECASE,
+)
+#: A database over TCP that a command without the network did not reach.
+_NO_TCP = re.compile(
+    r"(?:postgres|mysql|mariadb|connection to server|\b(?:5432|3306)\b)[^\n]{0,300}"
+    r"(?:refused|unreachable|\((?:101|111)\))"
+    r"|(?:refused|unreachable|connect call failed)[^\n]{0,100}\b(?:5432|3306)\b"
+    r"|could not translate host name",
     re.IGNORECASE,
 )
 _BUILTINS = frozenset({"cd", "echo", "true", "false", "test", "[", "export", "set", "pwd"})
@@ -279,8 +289,8 @@ def _sandbox_env(cache: Path, cfg: SetupConfig) -> dict[str, str]:
 
 
 def database_sockets() -> list[Path]:
-    """The sockets of local database servers that are there now. No link counts: it could
-    lead to another service's."""
+    """The sockets of local database servers that are there now. No link counts, also no hard
+    one: it could lead to another service's."""
     out = []
     for folder, names in DATABASE_SOCKETS:
         try:
@@ -290,11 +300,32 @@ def database_sockets() -> list[Path]:
         for name in found:
             p = Path(folder, name)
             try:
-                if re.fullmatch(names, name) and stat.S_ISSOCK(p.lstat().st_mode):
+                if not re.fullmatch(names, name):
+                    continue
+                st = p.lstat()
+                if stat.S_ISSOCK(st.st_mode) and st.st_nlink == 1:
                     out.append(p)
             except OSError:
                 continue
     return out
+
+
+def _one_of(network: bool, databases: bool) -> None:
+    """``databases`` is for a command without the network, never something beside it."""
+    if network and databases:
+        raise ValueError("databases=True is for a command without the network")
+
+
+def _offline_database_hint(output: str) -> str:
+    """For a command that has the sockets of databases and no network."""
+    if not (_NO_SOCKET.search(output) or _NO_TCP.search(output)):
+        return ""
+    socks = ", ".join(str(s) for s in database_sockets())
+    return (
+        "the command has no network, so a database over TCP cannot be reached, also not on "
+        "localhost. "
+        + (f"Open are these sockets: {socks}" if socks else "No socket of a database is here now")
+    )
 
 
 def sandbox_argv(
@@ -306,11 +337,14 @@ def sandbox_argv(
     network: bool = True,
     ro: Iterable[Path] = (),
     after_agents: bool = False,
+    databases: bool = False,
 ) -> list[str]:
     """The bwrap command line: the harness's sandbox with the network (and, when
     the setting says so, the sockets of local database servers), plus the
     package cache and ``writable_dirs`` (writable) and the project's own rules and git
-    (read-only). ``ro``: more folders it may read. ``after_agents``: see :func:`run_step`."""
+    (read-only). ``ro``: more folders it may read. ``after_agents`` and ``databases``: see
+    :func:`run_step`."""
+    _one_of(network, databases)
     root = root.resolve()
     cache = _cache()
     dirs = cfg.dirs()
@@ -339,8 +373,8 @@ def sandbox_argv(
     resolv = os.path.realpath("/etc/resolv.conf")
     if resolv.startswith("/run/") and os.path.exists(resolv):  # systemd-resolved
         more += ["--ro-bind", resolv, resolv]
-    databases = network and cfg.database_sockets and not after_agents
-    for sock in database_sockets() if databases else ():
+    opened = databases or (network and cfg.database_sockets and not after_agents)
+    for sock in database_sockets() if opened else ():
         more += ["--ro-bind-try", str(sock), str(sock)]  # to connect to, nothing else
     at = argv.index("--")
     return [*argv[:at], *more, *argv[at:]]
@@ -355,11 +389,15 @@ def run_step(
     network: bool = True,
     ro: Sequence[Path] = (),
     after_agents: bool = False,
+    databases: bool = False,
 ) -> SetupResult:
     """``network`` and ``ro`` (more folders it may read) are the sandbox's: without one the
     command has all rights of the user. ``after_agents``: it may run code that agents wrote,
     so it only reads the package cache and ``writable_dirs``; what it left there would run in
-    other projects and with the network later. It gets no socket of a database either."""
+    other projects and with the network later. The setting ``database_sockets`` does not hold for it either. ``databases``: only
+    without the network; it reaches the sockets of local database servers, whatever the setting
+    and ``after_agents`` say."""
+    _one_of(network, databases)
     cwd = root / step.cwd
     if not cwd.resolve().is_relative_to(root.resolve()):
         return SetupResult(step.command, step.cwd, "refused", output="cwd is outside the project")
@@ -368,6 +406,8 @@ def run_step(
     cwd.mkdir(parents=True, exist_ok=True)
 
     def hint(output: str) -> str:
+        if databases and (more := _offline_database_hint(output)):
+            return more
         if network and _NO_SOCKET.search(output):
             tcp = (
                 "the sandbox has no Unix socket of a local database: use TCP on localhost "
@@ -400,11 +440,19 @@ def run_step(
                 network=network,
                 cache_writable=not after_agents,
                 databases=cfg.database_sockets and not after_agents,
+                databases_only=databases,
             )
             return _execute(step, cwd, argv, _own_env(), cfg, deadline, hint)
     if cfg.sandbox:
         argv = sandbox_argv(
-            root, cwd, step.command, cfg, network=network, ro=ro, after_agents=after_agents
+            root,
+            cwd,
+            step.command,
+            cfg,
+            network=network,
+            ro=ro,
+            after_agents=after_agents,
+            databases=databases,
         )
         return _execute(step, cwd, argv, _own_env(), cfg, deadline, hint)
     # As in the sandbox: no compiled Python beside the project's own files.

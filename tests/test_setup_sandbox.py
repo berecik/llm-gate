@@ -5,9 +5,11 @@ text only: nothing here runs on a Mac."""
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import socket
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -63,6 +65,19 @@ def test_the_macos_profile_opens_the_sockets_of_databases_only_when_told() -> No
     assert "PGSQL" not in offline and "mysql" not in offline and "network" not in offline
 
 
+def test_the_macos_profile_opens_databases_without_the_network(tmp_path: Path) -> None:
+    text = mac.profile(1, 1, network=False, databases_only=True)
+    rules = [ln for ln in text.splitlines() if "network" in ln]
+    assert len(rules) == 3 and all("PGSQL" in r or "mysql" in r for r in rules)
+    for word in ("remote ip", "network-bind", "network-inbound", "mDNSResponder"):
+        assert word not in text
+    assert text.count("(") == text.count(")")
+    # It never adds the network, and the command line hands it on.
+    assert mac.profile(1, 1, databases_only=True) == text
+    line = mac.argv(tmp_path, tmp_path, tmp_path, "true", network=False, databases_only=True)
+    assert "PGSQL" in line[2] and "remote ip" not in line[2]
+
+
 @pytest.fixture
 def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     """Two sockets in a folder that stands for ``/tmp``: a database's, and another one."""
@@ -84,6 +99,17 @@ def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
 
 
 ON = sr.SetupConfig(database_sockets=True)
+
+
+def test_the_usual_places_of_databases() -> None:
+    def known(path: str) -> bool:
+        folder, _, name = path.rpartition("/")
+        return any(folder == f and re.fullmatch(names, name) for f, names in sr.DATABASE_SOCKETS)
+
+    for run in ("/run", "/var/run"):
+        assert known(f"{run}/postgresql/.s.PGSQL.5432") and known(f"{run}/mysqld/mysqld.sock")
+        assert not known(f"{run}/mysqld/mysqlx.sock") and not known(f"{run}/docker.sock")
+    assert known("/tmp/.s.PGSQL.5433") and known("/tmp/mysql.sock")
 
 
 def test_the_setting_is_off_by_default() -> None:
@@ -109,6 +135,31 @@ def test_bubblewrap_binds_them_only_when_told(server: Path, tmp_path: Path) -> N
         assert not any("PGSQL" in a for a in off)
 
 
+def test_sockets_without_the_network_also_after_agents(server: Path, tmp_path: Path) -> None:
+    root, sock = tmp_path / "p", str(server / ".s.PGSQL.5432")
+    root.mkdir()
+    off = sr.SetupConfig()
+    for late in (False, True):
+        argv = sr.sandbox_argv(
+            root, root, "true", off, network=False, databases=True, after_agents=late
+        )
+        at = argv.index(sock)
+        assert "--unshare-net" in argv and argv[at - 1 : at + 2] == ["--ro-bind-try", sock, sock]
+        assert not any("engine.sock" in a or a == str(server) for a in argv)
+        argv = sr.sandbox_argv(root, root, "true", off, network=False, after_agents=late)
+        assert not any("PGSQL" in a for a in argv)
+    with pytest.raises(ValueError, match="databases"):
+        sr.sandbox_argv(root, root, "true", off, network=True, databases=True)
+    with pytest.raises(ValueError, match="databases"):  # also where there is no sandbox
+        plain = sr.SetupConfig(sandbox=False)
+        sr.run_step(SetupStep("true"), root, plain, time.monotonic() + 60, databases=True)
+
+
+def test_a_hard_link_is_no_database_socket(server: Path) -> None:
+    os.link(server / "engine.sock", server / ".s.PGSQL.5435")
+    assert sr.database_sockets() == [server / ".s.PGSQL.5432"]
+
+
 @needs_bwrap
 def test_a_command_connects_to_the_database_alone(server: Path, tmp_path: Path) -> None:
     root = tmp_path / "p"
@@ -132,6 +183,81 @@ def test_a_command_connects_to_the_database_alone(server: Path, tmp_path: Path) 
     ):
         r = sr.run_step(step, root, cfg, time.monotonic() + 60, **more)
         assert r.status == "failed" and "connected" not in r.output
+
+
+@needs_bwrap
+def test_a_command_without_the_network_reaches_the_database_alone(
+    server: Path, tmp_path: Path
+) -> None:
+    root = tmp_path / "p"
+    root.mkdir()
+    (root / "c.py").write_text(
+        "import os, socket, sys\n"
+        "folder, port, name = sys.argv[1:]\n"
+        "for kind, at in ((socket.AF_INET, ('127.0.0.1', int(port))), (socket.AF_UNIX, '\\0' + name)):\n"
+        "    try:\n"
+        "        socket.socket(kind).connect(at)\n"
+        "        print('OPEN', at)\n"
+        "    except OSError:\n"
+        "        print('shut')\n"
+        "os.chdir(folder)\n"
+        "s = socket.socket(socket.AF_UNIX)\n"
+        "s.connect('.s.PGSQL.5432')\n"
+        "print(s.recv(5).decode())\n"
+    )
+    (server / ".s.PGSQL.5432").unlink()
+    name = f"llm-gate-test-{os.getpid()}"
+    with (
+        socket.socket(socket.AF_UNIX) as database,
+        socket.socket() as tcp,
+        socket.socket(socket.AF_UNIX) as abstract,
+    ):
+        database.bind("sockets/.s.PGSQL.5432")
+        tcp.bind(("127.0.0.1", 0))
+        abstract.bind(f"\0{name}")
+        for s in (database, tcp, abstract):
+            s.listen()
+        database.settimeout(60)
+
+        def answer() -> None:
+            c, _ = database.accept()
+            with c:
+                c.sendall(b"hello")
+
+        thread = threading.Thread(target=answer, daemon=True)
+        thread.start()
+        step = SetupStep(f"python3 c.py {server} {tcp.getsockname()[1]} {name}")
+
+        def run(**kw: Any) -> sr.SetupResult:
+            end = time.monotonic() + 60
+            return sr.run_step(
+                step, root, sr.SetupConfig(), end, network=False, after_agents=True, **kw
+            )
+
+        r = run(databases=True)
+        if r.status != "ok" and "namespace" in r.output:
+            pytest.skip("no user namespaces here")
+        assert (r.status, r.output.splitlines()) == ("ok", ["shut", "shut", "hello"])
+        thread.join(60)
+        r = run(databases=False)
+        assert r.status == "failed" and "hello" not in r.output and "OPEN" not in r.output
+
+
+@needs_bwrap
+def test_without_the_network_the_hint_names_the_open_sockets(server: Path, tmp_path: Path) -> None:
+    end = time.monotonic() + 60
+    for says in (
+        'socket "/tmp/.s.PGSQL.5432" failed: No such file or directory',
+        'connection to server at "127.0.0.1", port 5432 failed: Connection refused',
+        "Can not connect to MySQL server on 127.0.0.1:3306 (101)",
+    ):
+        step = SetupStep(f"echo '{says}'; false")
+        r = sr.run_step(step, tmp_path, sr.SetupConfig(), end, network=False, databases=True)
+        if "namespace" in r.output:
+            pytest.skip("no user namespaces here")
+        hint = r.output.splitlines()[-1]
+        assert str(server / ".s.PGSQL.5432") in hint and "TCP cannot be reached" in hint, says
+        assert "PGHOST=localhost" not in r.output
 
 
 @needs_bwrap

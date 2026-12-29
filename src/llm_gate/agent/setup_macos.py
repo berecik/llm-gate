@@ -17,7 +17,8 @@ The profile denies everything, then allows what a package manager needs:
 * TCP and UDP to anywhere. Of the Unix sockets only the resolver's: a container
   engine listens on one, and whoever reaches it has all of the user's files. With
   ``new.setup.database_sockets`` also those of a local PostgreSQL or MySQL, by their usual
-  names, to connect to.
+  names, to connect to. A generator with ``network: database`` gets these and nothing else of
+  the network; that was never tried on a Mac.
 
 A rule the system does not know makes ``sandbox-exec`` fail, so nothing runs
 outside the sandbox by mistake. Everything here is a pure function of its
@@ -80,6 +81,7 @@ def profile(
     network: bool = True,
     cache_writable: bool = True,
     databases: bool = False,
+    databases_only: bool = False,
     n_kept: int = 0,
     n_closed: int = 0,
     n_hidden: int = 0,
@@ -87,7 +89,8 @@ def profile(
     whole: bool = False,
 ) -> str:
     """The profile's text. Paths come in as parameters (``-D``), never as text.
-    The last rule that matches wins, so the order counts."""
+    The last rule that matches wins, so the order counts. ``databases_only``: the sockets of
+    databases and no network, whatever ``network`` says."""
     readonly = "".join(f' (subpath (param "RO_{i}"))' for i in range(n_readonly))
     writable = "".join(f' (subpath (param "RW_{i}"))' for i in range(n_writable))
     kept = "".join(f' (literal (param "RW_{i}"))' for i in range(n_writable))
@@ -95,6 +98,7 @@ def profile(
     hidden = " ".join(f'(subpath "{p}")' for p in HIDDEN)
     services = " ".join(f'(global-name "{s}")' for s in _SERVICES)
     online = _NETWORK + (_DATABASES if databases else "") if network else ""
+    online = _DATABASES if databases_only else online
     own = "CACHE" if cache_writable else "TMP"  # the second lies in the first
     hide = "" if whole else f'(deny file-read* {hidden} (subpath (param "HOME_DIR")))'
     hide += "".join(f'\n(deny file-read* (subpath (param "HIDDEN_{i}")))' for i in range(n_hidden))
@@ -141,6 +145,7 @@ def argv(
     network: bool = True,
     cache_writable: bool = True,
     databases: bool = False,
+    databases_only: bool = False,
     kept: Sequence[Path] = (),
     closed: Sequence[Path] = (),
     hidden: Sequence[Path] = (),
@@ -152,7 +157,7 @@ def argv(
     real paths: the sandbox compares paths after links are followed. ``ro`` and ``rw`` are
     more folders it may read, and read and write. ``cache_writable=False``: of the cache
     only ``tmp`` is writable. ``databases``: it may connect to a local database server's
-    socket, if it has the network. ``kept``: not writable, ``closed``: not readable either,
+    socket, if it has the network; ``databases_only``: to that and to nothing else. ``kept``: not writable, ``closed``: not readable either,
     wherever they are. ``hidden``: not readable, but for what of them ``ro``, ``rw``, ``root``
     and ``cache`` name. ``fixed``: folders that cannot be renamed or removed. ``whole``: it reads all files but those."""
     readonly = [p.resolve() for p in ro]
@@ -180,6 +185,7 @@ def argv(
         network=network,
         cache_writable=cache_writable,
         databases=databases,
+        databases_only=databases_only,
         n_kept=len(kept),
         n_closed=len(closed),
         n_hidden=len(hidden),

@@ -403,7 +403,8 @@ class AddGenerator(KitJudge):
     map: ProjectMap = field(default_factory=ProjectMap)
     allow: tuple[str, ...] = ()  # rules for this run, as of --allow
     resume: bool = False
-    #: Runs a generator or its check; ``network`` and ``ro`` as for :func:`.run_step`.
+    #: Runs a generator or its check; ``network``, ``ro`` and ``databases`` as for
+    #: :func:`.run_step`, the last one only when it is true.
     tree_runner: Callable[..., SetupResult] = run_step
     #: The recipes that the model which wrote the plan was given (:meth:`.Recipe.row`).
     recipes_given: list[dict[str, Any]] = field(default_factory=list)
@@ -940,7 +941,9 @@ class AddGenerator(KitJudge):
         def runner(s: SetupStep, root: Path, cfg: Any, deadline: float) -> SetupResult:
             if why := refusal(line, root, self.settings.permissions, user, s.cwd):
                 return SetupResult(s.command, s.cwd, "refused", output=why)
-            kw = {"network": network, "ro": ro, "after_agents": after_agents}
+            kw: dict[str, Any] = {"network": network, "ro": ro, "after_agents": after_agents}
+            if g.databases:
+                kw["databases"] = True
             r = self.tree_runner(replace(s, command=line), root, cfg, deadline, **kw)
             return replace(r, command=s.command)
 
@@ -1033,7 +1036,8 @@ class AddGenerator(KitJudge):
         links = [d for d in self.links if (self.root / d).is_symlink()]
         nested = set(nested_repositories(self.root, guard.before, links))
         late = when == "after_build"
-        r = self.tree_step(g, g.step(), network=g.network or not late, after_agents=late)
+        network = g.online or (not late and not g.databases)
+        r = self.tree_step(g, g.step(), network=network, after_agents=late)
         row.update({"status": r.status, "seconds": r.seconds})
         now, wrong = scan(self.root), []
         self.tree_fault = ""
@@ -1338,7 +1342,7 @@ class AddGenerator(KitJudge):
             more = ""
             try:
                 step = SetupStep(g.check, g.cwd)
-                r = self.tree_step(g, step, network=g.network, after_agents=True)
+                r = self.tree_step(g, step, network=g.online, after_agents=True)
             finally:
                 more = self.take_back(guard)
             if more:
