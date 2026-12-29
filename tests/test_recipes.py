@@ -10,6 +10,8 @@ from pathlib import Path
 import pytest
 
 from llm_gate.agent import recipes as rec
+from llm_gate.agent.settings import agent_config
+from llm_gate.agent.setup_run import refusal
 from llm_gate.gateway.__main__ import main as gate_main
 
 GOOD = """\
@@ -65,6 +67,43 @@ def test_the_shipped_ones_are_good() -> None:
     assert not found.problems and all(not r.ignored for r in found.recipes)
     names = {r.name for r in found.recipes}
     assert {"fastapi", "django", "react-vite", "flutter", "go-service", "library-cli"} <= names
+    assert "django-orm-bridge" in names
+
+
+def test_the_bridge_is_chosen_where_it_is_named() -> None:
+    found = rec.load(None)
+
+    def names(stack: str = "", deps: tuple[str, ...] = ()) -> list[str]:
+        return [r.name for r in found.select(stack=stack, dependencies=deps)]
+
+    assert names("Python, Django, pytest") == ["django"]
+    assert names(deps=("django",)) == ["django"]
+    assert names(deps=("django-orm-bridge",)) == ["django-orm-bridge"]  # pyproject.toml
+    assert names(deps=("django_orm_bridge",)) == ["django-orm-bridge"]  # Cargo.toml
+    # All parts of a project with several: it comes first, and no kind is pushed out.
+    got = names("Python, Django, django-orm-bridge; Rust, axum; React, vitest; Flutter")
+    assert got[0] == "django-orm-bridge"
+    assert set(got) == {"django-orm-bridge", "django", "react-vite", "flutter"}
+
+
+def test_the_bridge_says_its_gate_and_what_is_read_only(tmp_path: Path) -> None:
+    r = rec.load(None).get("django-orm-bridge")
+    assert r is not None
+    text = r.text()
+    assert text == r.text(whole=True)  # a model gets all of it
+    for command in (
+        "makemigrations --check --dry-run",
+        "generate … --check",
+        "export --output models.json --check",
+        "cargo test --features seaorm",
+        "cargo check --target wasm32-unknown-unknown",
+    ):
+        assert command in text
+    (rule,) = [t for t in r.traps if "read-only" in t]
+    assert all(x in rule for x in ("src/generated/", "lib/generated/", "src/custom/"))
+    base = agent_config()["permissions"]
+    for command in r.setup:  # each can run once the person said yes
+        assert refusal(command, tmp_path, base, tmp_path / "none.yaml") == ""
 
 
 def test_a_strangers_text_is_wrapped_and_cut(tmp_path: Path) -> None:

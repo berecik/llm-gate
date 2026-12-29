@@ -72,8 +72,13 @@ as well (the `name` in it when that can be read, else the name of the file): no 
      project;
    * npm: `<package>/llm-gate/recipes/*.md` in a `node_modules`.
 3. Your own: `~/.config/llm-gate/recipes/*.md` (beside `permissions.yaml`).
-4. Those of llm-gate: `fastapi`, `django`, `react-vite`, `flutter`, `go-service`,
-   `library-cli`.
+4. Those of llm-gate: `fastapi`, `django`, `django-orm-bridge`, `react-vite`, `flutter`,
+   `go-service`, `library-cli`.
+
+`django-orm-bridge` is for projects on [django-orm-bridge](https://pypi.org/project/django-orm-bridge/) 0.6:
+Django owns the schema, and a Rust service and React or Flutter fronts are generated from it. It is chosen
+only when the stack or a manifest names the bridge, and comes before `django`, `react-vite` and `flutter`, which are
+read beside it. It drives the bridge's own commands.
 
 `llm-gate new` starts without a project, so it reads 3 and 4 only.
 
@@ -122,4 +127,7 @@ run lists the recipes it used, with source and path, under `recipes`.
 
 * Packages of Go, Rust, Dart, Ruby and PHP are not searched, nor a Python environment
   that is not a `.venv` in the project.
+* A recipe can name generated files and checks, but not enforce them: it writes neither `.llm-gate/protected.yaml`
+  nor `.llm-gate/checks.yaml`. For `django-orm-bridge` the bridge's own `generate --check` finds a generated file that was
+  changed by hand, once it is part of the project's checks.
 * How much recipes improve a result has not been measured.
