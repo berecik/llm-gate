@@ -21,6 +21,7 @@ clients (``POST /v1/messages``) — see ``anthropic.py``.
 
 ``llm-gate code …`` is the coding agent (:mod:`llm_gate.agent.cli`),
 ``llm-gate do …`` does a small job in the current folder (:mod:`llm_gate.agent.do_cli`),
+``llm-gate fix "…"`` mends what a person says is wrong here (:mod:`llm_gate.agent.fix_cli`),
 ``llm-gate job …`` works in the background (:mod:`llm_gate.agent.job_cli`),
 ``llm-gate memory …`` shows and changes the agent's notes (:mod:`llm_gate.agent.memory_cli`),
 ``llm-gate new …`` makes a new project (:mod:`llm_gate.agent.new_cli`),
@@ -28,6 +29,7 @@ clients (``POST /v1/messages``) — see ``anthropic.py``.
 ``llm-gate clients …`` gives other machines tokens of their own (:mod:`llm_gate.gateway.clients_cli`),
 ``llm-gate recipes …`` shows what both know about stacks (:mod:`llm_gate.agent.recipes`) and
 ``llm-gate health`` (or ``doctor``) is the health check (:mod:`llm_gate.health`), not the gateway;
+``llm-gate --help`` shows this text, and
 every other invocation starts the gateway as before.
 """
 
@@ -74,6 +76,9 @@ def main(argv: list[str] | None = None) -> int:
     if argv is None:  # a process of its own, which may hold the gateway's token
         shield_process()
     args = sys.argv[1:] if argv is None else argv
+    if args[:1] in (["-h"], ["--help"]):  # not a gateway that nobody asked for
+        print(__doc__)
+        return 0
     if args[:1] == ["code"]:  # `llm-gate code …` — the coding agent, not the gateway
         from llm_gate.agent.cli import main as code_main
 
@@ -82,6 +87,10 @@ def main(argv: list[str] | None = None) -> int:
         from llm_gate.agent.do_cli import main as do_main
 
         return do_main(list(args[1:]))
+    if args[:1] == ["fix"]:  # `llm-gate fix "…"` — mend what a person says is wrong here
+        from llm_gate.agent.fix_cli import main as fix_main
+
+        return fix_main(list(args[1:]))
     if args[:1] == ["job"]:  # `llm-gate job start …` — work in the background
         from llm_gate.agent.job_cli import main as job_main
 

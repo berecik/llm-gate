@@ -43,7 +43,10 @@ def parse_deadline(text: str, now: datetime | None = None) -> float:
     return (at if at > now else at + timedelta(days=1)).timestamp()
 
 
-def load_tasks(path: Path, max_tasks: int) -> list[Task]:
+def load_tasks(path: Path | list[Task], max_tasks: int) -> list[Task]:
+    """The tasks of a file, or those that a command of llm-gate's own has read already."""
+    if isinstance(path, list):
+        return path
     try:
         raw = json.loads(path.read_text(encoding="utf-8-sig"))
         return read_tasks(raw, max_tasks)
@@ -121,7 +124,7 @@ def _run(
     *,
     output: str = "text",
     apply: bool = False,
-    tasks: Path | None = None,
+    tasks: Path | list[Task] | None = None,
     branch: str = "",
     branch_force: bool = False,
     deadline: str = "",

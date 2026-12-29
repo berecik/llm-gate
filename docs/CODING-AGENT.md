@@ -19,7 +19,8 @@ Everything below is about llm-gate's own agent.
 For a small job in any folder ("rename every txt file …") there is `llm-gate do WORDS…`:
 the same agent for one request, held to the current folder, with undo ([DO.md](DO.md)).
 `llm-gate job start -- TASK…`, or `-p TASK --background`, works without the terminal and
-leaves a branch ([JOBS.md](JOBS.md)).
+leaves a branch ([JOBS.md](JOBS.md)). `llm-gate fix '…'` takes a complaint about the project and
+mends it (§12).
 
 ## 1. Use
 
@@ -1410,3 +1411,58 @@ redacted; the cascade's trace has none of it.
 * `git clone`, `git fetch` and `git pull` are commands, not web tools: they reach the network
   whether `web` is on or not, so they ask, and `--allow 'bash:git fetch'` or an `allow` rule
   lets them run (§3).
+
+## 12. Say what is wrong: `llm-gate fix`
+
+```sh
+cd my-project
+llm-gate fix 'the export leaves out the last row'
+llm-gate fix '`make export-test` fails since the new column'      # the command is the judge, when it is red now
+llm-gate fix 'the total ignores refunds' --file src/report.py:Report.total --check 'make report-test'
+llm-gate fix 'the total ignores refunds' --plan-only              # show the task, ask no model
+```
+
+The words become **one task** of a [ladder](LADDER.md), marked as a person's complaint. The task is shown, then the ladder
+runs with it. What it leaves is a new branch; your files are not touched. The fix is taken only with a new test that
+fails on the old code (`reproduce`, [LADDER.md](LADDER.md) §3). Levels, privacy class, budget, review and permission rules are
+the ladder's, and nothing here changes them.
+
+**Quote the words with `'…'`.** Inside `"…"` the shell itself runs what stands in backticks, before llm-gate sees it.
+
+| Option | |
+|---|---|
+| `--check COMMAND` | a command that fails now and has to pass at the end (`check`, [LADDER.md](LADDER.md) §8). When it passes already, nothing is done (exit code 4) |
+| `--file PATH`, `PATH:SYMBOL`, `PATH:FIRST-LAST` | where the fault is (repeatable). With a symbol (Python) or lines the worker gets that code with the task (`focus`), at most 8 of them; a path alone is a hint (`files`) |
+| `--branch NAME` | default `fix/<first words>-<short id>` |
+| `--apply` | also apply the change to your working tree, by the ladder's rules: `ok` and `unreviewed` results only |
+| `--plan-only` | show the task and stop, exit code 0: no model, no preflight. The commands below are still tried |
+| `--no-reproduce` | take a change without such a test |
+| `--may-change-tests` | the fix may change existing tests that the project keeps `append_only` (`may_change_tests`) |
+| `--max-usd X`, `--local-only`, `--commands LEVEL` | as for `llm-gate code` |
+| `--output json` | the ladder's result ([LADDER.md](LADDER.md) §6) with `fix` beside it |
+
+**A command in backticks** becomes the check when it is red now. To find out, it is **run once**, in an unchanged worktree and under
+the rules of every check, just as the ladder tries a task's `check`. So quote no command that must not run. One that the rules
+refuse is not run. One that passes is named and not used. The first red one is taken.
+
+* A name in the code or on a page may also be the name of a program (`` `sort order` ``). So these are never run from the words: a single
+  word, and programs that only read (`grep`, `cat`, `git log`, …). A check of the project to the letter always counts, and
+  `--check` takes any command that the rules allow.
+* In a folder below the project's root the commands run in that folder, and `--file` paths begin there.
+
+**Before the run** it looks whether a ladder would start ([LADDER.md](LADDER.md) §12). When something would stop it, it prints those lines
+and ends with exit code 8, before any command is tried or a model asked. There is no `--allow` here: a rule that is missing goes into
+`.llm-gate/permissions.yaml` or your own `permissions.yaml` (§3).
+
+**At the end** it says in a paragraph whether the fault is mended, which test proves it, what the check said before and after, and
+which files changed; then the commands to look at the change and to take it. When you had changes that were not
+committed, the branch begins with them, so the command to take the fix applies only what comes after them. When nothing was mended it says why
+and what to try. Any other exit code is the ladder's ([LADDER.md](LADDER.md) §4): 0 `ok`, 3 `unreviewed`, 4 nothing changed, 1 `failed`.
+
+`fix` in the JSON is `{task, check_tried}`: the task as a tasks file has it, and for each command that was tried `{command, status, used, why}`, where
+`status` is `red`, `green`, `refused` or `error`. When the preflight stops it, the result is that of `--check` (`kind: "preflight"`) with `fix`;
+`--plan-only` gives `kind: "fix"`, `status: "planned"`, `exit_code`, `error`, `branch` and `fix`.
+
+* When a check of the project is red before any work the ladder does not start, unless that very command is the check of the fix.
+* The commands are tried before the ladder takes its GPU slot, and the check runs again in the ladder.
+* Tested with a fake model server only, not yet with live models.

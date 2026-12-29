@@ -37,6 +37,9 @@ the end of the output; `chain_end.cut.where` is `task`, and `baseline` and `chec
 run of the project's checks for each ladder, however many tasks it has, and is a second hop `baseline` in `levels`. A fault of
 this kind that begins while the tasks run is not told from a fault of the work.
 
+For one fault that you can describe in a sentence, `llm-gate fix '…'` writes the task and starts the ladder
+([CODING-AGENT.md](CODING-AGENT.md) §12).
+
 `--allow`, `--deny`, `--keep-worktree`, `--link` and `-C` work as for `--cascade`.
 `--plan` / `--no-plan` do not apply: a ladder always plans, unless you bring
 the tasks yourself (§8). Your working tree

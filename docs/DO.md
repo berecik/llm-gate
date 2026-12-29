@@ -57,11 +57,14 @@ other commands by the same name, let their first words through:
 ```sh
 ai() {
   case "$1" in
-    code|job|health|doctor|clients) llm-gate "$@" ;;
+    code|fix|job|health|doctor|clients) llm-gate "$@" ;;
     *) llm-gate do "$@" ;;
   esac
 }
 ```
+
+With `fix` in that list, `ai fix …` is [`llm-gate fix`](CODING-AGENT.md) (its §12), which mends a git project on a branch of
+its own. Leave it out when your small jobs often begin with that word.
 
 `do` alone cannot be the name: it is a reserved word of bash and zsh (`for … do`).
 

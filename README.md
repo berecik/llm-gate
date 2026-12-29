@@ -47,6 +47,9 @@ product: one maintainer, no stability promises yet.
   request in the current folder, asks before a command that no rule allows,
   lists what changed, and takes it back with `llm-gate do --undo`. See
   [docs/DO.md](docs/DO.md).
+* **Say what is wrong.** `llm-gate fix 'the export leaves out the last row'` makes one task of
+  your words, shows it, and lets the ladder mend the project on a new branch, with a test that
+  fails on the old code. See [docs/CODING-AGENT.md](docs/CODING-AGENT.md), section 12.
 * **Work in the background.** `llm-gate job start -- TASK…` returns at once, works in a
   git worktree of its own, and leaves a new local branch when the checks pass. See
   [docs/JOBS.md](docs/JOBS.md).
@@ -110,6 +113,7 @@ Polish is the first language of the built-in sentences; English is included.
 | Claude Code launcher `llm-gate code --claude` | built; unsupported by Anthropic's docs, checked with Claude Code 2.1.357 |
 | Cascade `llm-gate code --cascade` and the MCP worker tools | built; unit-tested with a fake model server and a fake `claude`, not yet run live |
 | Ladder `llm-gate code --ladder` | built; unit-tested with a fake model server and scripted supervisors, not yet run live |
+| `llm-gate fix`: a complaint in words → one task of the ladder | built; unit-tested with a fake model server, not yet run live |
 | Evaluation harness `llm-gate-eval` (held-out lock, mined tasks, sandboxed tests) | built; runners for Python, Rust, Go and JavaScript/TypeScript commits, function and question tasks Python only, cloud reference arm and the benchmark of generated projects (`generate`) built but not yet run; an example timer |
 | New projects `llm-gate new` | built; unit-tested with a fake model server on two tiny specifications, not yet run live |
 | New modules `llm-gate add`, recipes | built; tested with a fake model server on a small two-service project, not yet run live |
@@ -177,7 +181,7 @@ read. Hardened example units, backup and upgrades:
 
 * [docs/CONFIGURATION.md](docs/CONFIGURATION.md) — files, layering, environment, every section
 * [docs/KNOWLEDGE.md](docs/KNOWLEDGE.md) — the knowledge base, compute pool, IDE doors, coding models
-* [docs/CODING-AGENT.md](docs/CODING-AGENT.md) — `llm-gate code`: use, tools, permissions, sessions, headless output
+* [docs/CODING-AGENT.md](docs/CODING-AGENT.md) — `llm-gate code`: use, tools, permissions, sessions, headless output; `llm-gate fix`: say what is wrong
 * [docs/DO.md](docs/DO.md) — `llm-gate do`: a small job in the current folder, dry run, undo
 * [docs/JOBS.md](docs/JOBS.md) — `llm-gate job`: work in the background, on a branch of its own
 * [docs/MEMORY.md](docs/MEMORY.md) — `llm-gate memory`: the notes the agent keeps about the machine, the project and the folder

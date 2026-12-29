@@ -89,7 +89,7 @@ def _run(
     *,
     output: str,
     out: TextIO,
-    tasks: Path | None = None,
+    tasks: Path | list[Task] | None = None,
     branch: str = "",
     branch_force: bool = False,
     deadline: str = "",
@@ -120,11 +120,15 @@ def _run(
         }
         out.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     else:
-        for i in items:
-            word = "FAIL" if i.status == "fail" else i.status
-            out.write(f"{word:<8}{one_line(i.item, 80)}: {one_line(i.detail, 600)}\n")
+        out.writelines(f"{shown(i)}\n" for i in items)
     out.flush()
     return code
+
+
+def shown(i: Item) -> str:
+    """Its line for a person."""
+    word = "FAIL" if i.status == "fail" else i.status
+    return f"{word:<8}{one_line(i.item, 80)}: {one_line(i.detail, 600)}"
 
 
 def _told(item: str, look: Callable[[], Item | str]) -> Item:
@@ -150,7 +154,7 @@ class _Look:
         self.policy: Policy | None = None
         self.never: tuple[str, ...] = ()
 
-    def all(self, tasks: Path | None, branch: str, force: bool) -> list[Item]:
+    def all(self, tasks: Path | list[Task] | None, branch: str, force: bool) -> list[Item]:
         out = [
             Item("settings", "ok", "agent.yaml and the options can be read"),
             gate(self.s, self.ladder.cascade_cfg),
@@ -293,8 +297,8 @@ class _Look:
         return f"{len(checked_rules(self.own_text(REVIEW_FILE) or ''))} characters"
 
     # -- the job -------------------------------------------------------------------------
-    def tasks(self, file: Path) -> list[Item]:
-        """The file, and a line for each check that a task brings."""
+    def tasks(self, file: Path | list[Task]) -> list[Item]:
+        """The list, and a line for each check that a task brings."""
         found: list[Task] = []
 
         def look() -> str:
@@ -374,4 +378,13 @@ def slot(held: Held | None) -> Item | str:
     return Item("slot", "fail", f"{words}, and a run would not wait for it")
 
 
-__all__ = ["NOT_READY", "PREFLIGHT_SCHEMA", "Item", "gate", "run_preflight", "slot", "usage"]
+__all__ = [
+    "NOT_READY",
+    "PREFLIGHT_SCHEMA",
+    "Item",
+    "gate",
+    "run_preflight",
+    "shown",
+    "slot",
+    "usage",
+]
