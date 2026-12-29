@@ -1029,9 +1029,24 @@ the cascade and the ladder, by `worktree.link` in `agent.yaml`:
 * `auto` (the default): each `.venv` and `node_modules` of the project, and `.dart_tool` of a
   Dart package, as `llm-gate new` and `add` do. Left out, with a line in `notices`, is one in
   which the project itself is installed (editable mode, npm workspaces): it leads to the
-  *original* sources, so tests in the worktree would test the wrong code.
+  *original* sources, so tests in the worktree would test the wrong code. The folders that the
+  project names are linked too (below).
 * a list, e.g. `[.venv]`: exactly these, also with that risk; `[]`: none. It holds for every
   project on the machine.
+
+**Folders that a project names.** A build that git ignores is in no worktree. A project whose
+tests need one names it in `.llm-gate/links.yaml`, by its path from the root:
+
+```yaml
+links: [web/src/wasm]
+```
+
+`auto` links these folders as well, here, in the cascade and the ladder and in `llm-gate add`; a
+list, `[]` and `--link FOLDER` do not (`add` has neither setting nor option and always links them).
+llm-gate does not build them: they are linked as they are, old or new. One that is not there is a
+line in `notices`. The run stops with an error that names the entry when it is absolute or has `..`,
+is or goes through a link, is no folder, is in `.git` or `.llm-gate`, holds a file that git tracks or does
+not ignore, or holds a file for secrets (`.env`, a key); and when the file has another key.
 
 `--link WHAT` replaces the setting for one run (`--cascade`, `--ladder`, `-p --worktree`, and a
 [job](JOBS.md)): `auto`, `none`, or a folder as seen from the project's root, repeatable

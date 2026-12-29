@@ -6,6 +6,7 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+import pytest
 from test_cascade import _env  # noqa: F401 — autouse fixture
 
 from llm_gate.agent.projectmap import inspect_project
@@ -56,3 +57,45 @@ def test_a_root_that_is_a_service_stays_one(tmp_path: Path) -> None:
     assert services(tmp_path / "b", {"pyproject.toml": "", "vendor/x/setup.py": ""}) == [
         ("app", ".")
     ]
+
+
+def found(root: Path, files: dict[str, str]) -> list[tuple[str, str, str]]:
+    services(root, files)
+    return [(s.path, s.kind, s.stack) for s in inspect_project(root).services]
+
+
+#: A Django project at the root whose manifest names only a package that brings Django.
+BRIDGED = {
+    "manage.py": "",
+    "shop/settings.py": "",
+    "requirements.txt": "django-orm-bridge\n",
+    "api/Cargo.toml": "[package]\n",
+}
+
+
+@pytest.mark.parametrize(
+    "more",
+    [{}, {"Cargo.toml": "[workspace]\n"}, {"package.json": REACT}],
+    ids=["a requirements.txt", "beside a Rust workspace", "beside packages of npm"],
+)
+def test_a_manage_py_at_the_root_means_django(tmp_path: Path, more: dict[str, str]) -> None:
+    assert found(tmp_path, {**BRIDGED, **more})[0] == (".", "backend", "Python, Django")
+
+
+def test_the_service_of_a_manage_py_at_the_root_is_called_app(tmp_path: Path) -> None:
+    assert services(tmp_path, BRIDGED) == [("app", "."), ("api", "api")]
+
+
+def test_a_workspace_without_a_manage_py_is_no_service(tmp_path: Path) -> None:
+    files = {k: v for k, v in BRIDGED.items() if k != "manage.py"}
+    assert found(tmp_path, files) == [("api", "", "Rust")]
+
+
+def test_a_manage_py_below_the_root_means_django_too(tmp_path: Path) -> None:
+    files = {"backend/manage.py": "", "backend/requirements.txt": "django-orm-bridge\n"}
+    assert found(tmp_path, files) == [("backend", "backend", "Python, Django")]
+
+
+def test_a_manage_py_of_another_framework_does_not_mean_django(tmp_path: Path) -> None:
+    files = {"manage.py": "", "requirements.txt": "flask\nflask-script\n"}
+    assert found(tmp_path, files) == [(".", "backend", "Python, Flask")]

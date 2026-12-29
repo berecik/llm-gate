@@ -19,7 +19,7 @@ import yaml
 from agent_fake import FakeModel
 from test_cascade import FakeSup, _env, settings_for  # noqa: F401 — autouse fixture
 from test_ladder import rules
-from test_new_project import UNIT, files, git, reply
+from test_new_project import UNIT, files, git, needs_bwrap, reply
 
 from llm_gate.agent import add_cli, gitrun, procgroup
 from llm_gate.agent import privacy_registry as reg
@@ -821,6 +821,38 @@ def test_the_module_recipe_comes_before_those_of_the_project(tmp_path: Path) -> 
     assert [r.name for r in rec.load(root).select(stack="Flutter")] == ["flutter"]
 
 
+#: Recipes of a project: name -> kind, the stack it fits and the file that names it.
+OWN_RECIPES = {
+    "orm": ("backend", "django", "manage.py"),
+    "orm-access": ("backend", "orm-kit", "manage.py"),
+    "orm-phone": ("mobile", "flutter", "phone/pubspec.yaml"),
+    "orm-web": ("web", "react", "apps/web/package.json"),
+}
+WITH_RECIPES = {
+    "manage.py": "",
+    "phone/pubspec.yaml": "dependencies: {flutter: {sdk: flutter}}\n",
+    **{
+        f".llm-gate/recipes/{name}.md": f"---\nname: {name}\nkind: {kind}\n"
+        f"applies_when: {{stack: [{stack}], files: [{file}]}}\n---\nBody.\n"
+        for name, (kind, stack, file) in OWN_RECIPES.items()
+    },
+}
+
+
+@pytest.mark.parametrize(
+    ("kind", "stack"),
+    [("backend", "Python, Django"), ("web", "TypeScript, React"), ("mobile", "Flutter, Dart")],
+)
+def test_a_module_gets_all_four_recipes_of_the_project(
+    tmp_path: Path, kind: str, stack: str
+) -> None:
+    root = make_project(tmp_path / "p", **WITH_RECIPES)
+    module = {**SPEC["module"], "kind": kind, "stack": stack}
+    with FakeModel([]) as fake:
+        _, r = add(fake, root, tmp_path, "--plan-only", spec={**SPEC, "module": module})
+    assert {x["name"] for x in r["recipes"]} == set(OWN_RECIPES), r
+
+
 def test_a_live_test_is_asked_for_once_when_the_service_can_start(tmp_path: Path) -> None:
     known = {"apps/api/pyproject.toml": '[project]\nname = "api"\n'}
     root = make_project(tmp_path / "p", **known)
@@ -903,3 +935,101 @@ def test_the_projects_checks_stay_beside_those_of_the_module(tmp_path: Path) -> 
     commands = [c["command"] for c in checks]
     assert commands[0] == "python3 tools/own.py --fast"
     assert "make -f acceptance/mobile.mk acceptance" in commands
+
+
+# -- folders that the project names ---------------------------------------------------------------
+
+BUILT_FILE = "apps/web/src/built/x.js"
+READS_IT = PROJECT["Makefile"] + f"\tgrep -q built {BUILT_FILE}\n"
+NAMES = ".llm-gate/links.yaml"
+
+
+def project_with_a_build(root: Path, *folders: str, **more: str) -> Path:
+    """Its check reads a build that git ignores; ``folders``: what the project names."""
+    named = yaml.safe_dump({"links": list(folders or ["apps/web/src/built"])})
+    ignored = PROJECT[".gitignore"] + "**/src/built/\n"
+    given = {"Makefile": READS_IT, ".gitignore": ignored, NAMES: named, **more}
+    make_project(root, **given)
+    (root / BUILT_FILE).parent.mkdir()
+    (root / BUILT_FILE).write_text("as built\n")
+    return root
+
+
+def test_the_agents_of_a_module_read_a_named_build_and_do_not_change_it(tmp_path: Path) -> None:
+    root = project_with_a_build(tmp_path / "p")
+    build = {BUILT_FILE: "changed", "apps/mobile/client.py": BUILT}
+    with FakeModel(script(build=build)) as fake:
+        _, r = add(fake, root, tmp_path, "--allow-setup", spec=SPEC)
+    assert r["error"] == "" and r["status"] in ("ok", "unreviewed"), r
+    assert (root / BUILT_FILE).read_text() == "as built\n"
+    assert "built" not in git(root, "ls-tree", "-r", "--name-only", "add/mobile")
+
+
+TRIES_TO_WRITE = f"""\
+import pathlib
+built = pathlib.Path("{BUILT_FILE}")
+out = pathlib.Path("front/generated/said.txt")
+out.parent.mkdir(parents=True, exist_ok=True)
+try:
+    built.write_text("changed")
+except OSError:
+    out.write_text("closed: " + built.read_text())
+"""
+
+
+@needs_bwrap
+def test_a_generator_reads_a_named_build_and_does_not_change_it(tmp_path: Path) -> None:
+    root = project_with_a_build(tmp_path / "p", **{"tools/gen.py": TRIES_TO_WRITE})
+    gen = {"id": "g", "command": "python3 tools/gen.py", "owns": ["front/generated"], "why": "x"}
+    spec = {**SPEC, "patches": [], "generators": [{**gen, "when": ["after_build"]}]}
+    argv = ("--allow-setup", "--allow-generators", "g")
+    with FakeModel(script()) as fake:
+        _, r = add(fake, root, tmp_path, *argv, spec=spec, raw={"setup": {"sandbox": True}})
+    assert r["error"] == "", r
+    assert git(root, "show", "add/mobile:front/generated/said.txt") == "closed: as built\n"
+    assert (root / BUILT_FILE).read_text() == "as built\n"
+
+
+def test_a_folder_named_no_more_is_not_linked_when_the_run_goes_on(tmp_path: Path) -> None:
+    root = project_with_a_build(tmp_path / "p")
+
+    def broken(step: SetupStep, *_a: Any) -> sr.SetupResult:
+        return sr.SetupResult(step.command, step.cwd, "failed", 1)
+
+    with FakeModel([]) as fake:
+        kw: dict[str, Any] = {"setup_runner": broken}
+        _, r = add(fake, root, tmp_path, "--allow-setup", spec=SPEC, **kw)
+        link = Path(r["branch"]["worktree"]) / "apps/web/src/built"
+        assert link.is_symlink(), r
+        (root / NAMES).write_text("links: []\n")
+        add(fake, root, tmp_path, "--resume", "--allow-setup", **kw)
+    assert not link.is_symlink() and (root / BUILT_FILE).exists()
+
+
+@pytest.mark.parametrize("argv", [["--allow-setup"], ["--plan-only"]], ids=["build", "plan"])
+def test_a_tracked_folder_that_is_named_stops_before_anything_is_made(
+    tmp_path: Path, argv: list[str]
+) -> None:
+    root = project_with_a_build(tmp_path / "p", "apps/api")
+    with FakeModel([]) as fake:
+        code, r = add(fake, root, tmp_path, *argv, spec=SPEC)
+    assert code == 2 and r["error"].startswith(f"{NAMES}: 'apps/api'"), r
+    assert git(root, "branch", "--format=%(refname:short)").split() == ["main"]
+
+
+def test_a_named_folder_that_is_missing_is_said_with_the_plan(tmp_path: Path) -> None:
+    root = project_with_a_build(tmp_path / "p", "apps/web/src/later")
+    with FakeModel([]) as fake:
+        _, r = add(fake, root, tmp_path, "--plan-only", spec=SPEC)
+    assert len([n for n in r["notices"] if n.startswith("apps/web/src/later is not in")]) == 1
+
+
+def test_a_module_cannot_go_into_a_named_folder(tmp_path: Path) -> None:
+    ignored = {".gitignore": PROJECT[".gitignore"] + "built/\n"}
+    root = project_with_a_build(tmp_path / "p", "built", **ignored)
+    (root / "built").mkdir()
+    module = {**SPEC["module"], "path": "built/mobile"}
+    with FakeModel([]) as fake:
+        code, r = add(fake, root, tmp_path, "--allow-setup", spec={**SPEC, "module": module})
+    assert code != 0 and "is in built, which" in r["error"], r
+    assert git(root, "branch", "--format=%(refname:short)").split() == ["main"]

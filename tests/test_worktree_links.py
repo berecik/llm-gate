@@ -14,14 +14,25 @@ from typing import Any
 import pytest
 import yaml
 from agent_fake import FakeModel, text, tools
-from test_cascade import FIX, _env, by_model, cascade, make_repo  # noqa: F401 — autouse fixture
+from test_cascade import (
+    FIX,
+    _env,  # noqa: F401 — autouse fixture
+    by_model,
+    cascade,
+    make_repo,
+    settings_for,
+)
 
-from llm_gate.agent import cli, jobs
+from llm_gate.agent import cli, contained, jobs
 from llm_gate.agent import setup_run as sr
+from llm_gate.agent.checks import Check, run_check
 from llm_gate.agent.job_cli import main as job_main
+from llm_gate.agent.permissions import Policy
 from llm_gate.agent.settings import GateConfigError, Settings, agent_config
+from llm_gate.agent.webtools import WebJob
 from llm_gate.agent.workspace import WorkspaceError, Worktree, git
 from llm_gate.config import PACKAGE_DEFAULTS
+from llm_gate.eval import sandbox
 
 
 def project(root: Path, ignore: str = ".venv/\nnode_modules/\n") -> Path:
@@ -278,6 +289,158 @@ def test_a_run_that_does_not_stop_at_its_baseline_has_no_hint(run: Run) -> None:
     res, _ = run([".venv"], "--cascade", "--fix-baseline", "--local-only")
     assert res["stop_reason"] != "baseline_failed"
     assert not any("--link" in n for n in res["notices"])
+
+
+# -- folders that the project names ------------------------------------------------------------
+
+
+NAMES = ".llm-gate/links.yaml"
+
+
+@pytest.fixture
+def named(two_envs: Path) -> Path:
+    """``two_envs`` with a build that git ignores, named in the project's file."""
+    (two_envs / ".gitignore").write_text(".venv/\nbuilt/\n")
+    (two_envs / "sub" / "built").mkdir()
+    (two_envs / "sub" / "built" / "x.js").write_text("as built\n")
+    (two_envs / "kept").mkdir()
+    (two_envs / "kept" / "a.py").write_text("")
+    git(two_envs, "add", "kept/a.py")
+    name(two_envs, "sub/built")
+    return two_envs
+
+
+def name(repo: Path, *folders: str) -> None:
+    (repo / ".llm-gate").mkdir(exist_ok=True)
+    (repo / NAMES).write_text(yaml.safe_dump({"links": list(folders)}))
+
+
+@pytest.mark.parametrize("how", RUNS.values(), ids=RUNS)
+def test_a_named_folder_is_linked_beside_what_is_installed(
+    run: Run, named: Path, monkeypatch: pytest.MonkeyPatch, how: list[str]
+) -> None:
+    seen: list[list[str]] = []
+    create = Worktree.create
+
+    def watched(*args: Any, **kw: Any) -> Worktree:
+        wt = create(*args, **kw)
+        seen.append(wt.linked)
+        assert (wt.path / "sub/built/x.js").read_text() == "as built\n"
+        assert "built" not in git(wt.path, "status", "--short").stdout
+        return wt
+
+    monkeypatch.setattr(Worktree, "create", watched)
+    run("auto", *how)
+    assert seen[0] == [".venv", "sub/.venv", "sub/built"]
+
+
+@pytest.mark.parametrize("given", [["--link", ".venv"], ["--link", "none"]], ids=["list", "none"])
+def test_a_choice_for_one_run_leaves_the_named_folders_out(named: Path, given: list[str]) -> None:
+    wanted = sr.links_wanted(sr.links_given(named, given[1:]), None)
+    assert "sub/built" not in sr.worktree_links(named, wanted)[0]
+
+
+def test_an_agent_cannot_write_into_a_named_folder(named: Path) -> None:
+    wt = Worktree.create(named, "one", sr.worktree_links(named, None)[0])
+    rules = Policy.load(wt.path, agent_config()["permissions"], Path("/none"), links=wt.targets)
+    file = wt.path / "sub" / "built" / "x.js"
+    assert (rules.check_read(file).verdict, rules.check_write(file).verdict) == ("allow", "deny")
+    wt.remove()
+    assert (named / "sub/built/x.js").read_text() == "as built\n"
+
+
+@pytest.mark.skipif(not sandbox.available(), reason="bubblewrap is not installed")
+def test_a_program_in_the_box_cannot_write_into_a_named_folder(named: Path) -> None:
+    wt = Worktree.create(named, "one", sr.worktree_links(named, None)[0])
+    rules = Policy.load(wt.path, agent_config()["permissions"], Path("/none"), links=wt.targets)
+    contained.attach(rules, settings_for("http://127.0.0.1:9"), named, "contained", WebJob())
+    rules.grant("bash", "sh *")
+    (wt.path / "w.sh").write_text("cat sub/built/x.js; echo changed > sub/built/x.js")
+    r = run_check(Check("w", "sh w.sh"), wt.path, rules)
+    wt.remove()
+    assert "as built" in r.output and "Read-only file system" in r.output, r.output
+    assert (named / "sub/built/x.js").read_text() == "as built\n"
+
+
+@pytest.mark.parametrize(
+    ("folder", "why"),
+    [
+        ("/opt/built", "not a folder below the project's root"),
+        ("sub/../sub/built", "not a folder below the project's root"),
+        (".", "not a folder below the project's root"),
+        (".git/hooks", "not a folder below the project's root"),
+        (".llm-gate/built", "not a folder below the project's root"),
+        ("linked", "is a link"),
+        ("out/built", "out is a link"),
+        ("kept", "git tracks files in it"),
+        ("new", "git does not ignore"),
+        ("sub/built/x.js", "is no folder"),
+        ("private", "private/.env, a file for secrets"),
+    ],
+)
+def test_a_folder_that_may_not_be_named_is_refused(
+    named: Path, tmp_path: Path, folder: str, why: str
+) -> None:
+    (named / ".gitignore").write_text("built/\nlinked\nout\nprivate/\n")
+    for d in (tmp_path / "elsewhere" / "built", named / "new", named / "private"):
+        d.mkdir(parents=True)
+    (named / "new" / "a.js").write_text("")
+    (named / "private" / ".env").write_text("")
+    (named / "linked").symlink_to(named / "sub" / "built")
+    (named / "out").symlink_to(tmp_path / "elsewhere")
+    name(named, folder)
+    with pytest.raises(WorkspaceError) as exc:
+        sr.worktree_links(named, None)
+    assert str(exc.value).startswith(NAMES) and why in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    ("content", "why"),
+    [
+        ("links: built", "a list of folders"),
+        ("links: [1]", "a list of folders"),
+        ("- built", "a mapping with the key links"),
+        ("link: [built]", "unknown keys: link"),
+        ("links: [", "no YAML"),
+    ],
+)
+def test_a_file_of_names_that_cannot_be_read_is_refused(
+    named: Path, content: str, why: str
+) -> None:
+    (named / NAMES).write_text(content)
+    with pytest.raises(WorkspaceError, match=why):
+        sr.worktree_links(named, None)
+
+
+def test_a_file_of_names_behind_a_link_is_refused(named: Path, tmp_path: Path) -> None:
+    (named / NAMES).rename(tmp_path / "links.yaml")
+    (named / NAMES).symlink_to(tmp_path / "links.yaml")
+    with pytest.raises(WorkspaceError, match="regular file"):
+        sr.worktree_links(named, None)
+
+
+@pytest.mark.parametrize("how", RUNS.values(), ids=RUNS)
+def test_a_refused_name_stops_the_run_with_its_reason(
+    run: Run, named: Path, how: list[str]
+) -> None:
+    name(named, "kept")
+    res, had = run("auto", *how)
+    assert res["exit_code"] != 0 and res["error"].startswith(f"{NAMES}: 'kept'") and not had
+
+
+def test_a_named_folder_that_is_missing_is_a_notice(named: Path) -> None:
+    name(named, "sub/built", "web/built")
+    links, (said,) = sr.worktree_links(named, None)
+    assert "sub/built" in links and "web/built" not in links
+    assert said.startswith("web/built is not in the worktree") and NAMES in said
+
+
+def test_a_folder_whose_own_ignore_file_hides_all_of_it_can_be_named(named: Path) -> None:
+    """As some builds leave it: nothing in the project's file, `*` in the folder's own."""
+    (named / "pkg").mkdir()
+    (named / "pkg" / ".gitignore").write_text("*\n")
+    name(named, "pkg")
+    assert "pkg" in sr.worktree_links(named, None)[0]
 
 
 # -- the interpreter of an environment ---------------------------------------------------------

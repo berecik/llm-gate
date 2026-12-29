@@ -232,20 +232,38 @@ class Catalog:
         """Those that fit: a file of the project, a dependency, or a word of the stack.
         At most :data:`MAX_SELECTED`: the first of every kind in the order of their places,
         then the second of every kind, and so on. So the recipes of one package do not
-        push out the only one of another kind."""
+        push out the only one of another kind. A shipped one steps back for one of the
+        project or of a dependency that has the same kind and fits the same stack."""
         names, deps = list(files), {d.lower() for d in dependencies}
 
-        def fits(r: Recipe) -> bool:
+        def in_stack(r: Recipe) -> bool:
             words = (rf"(?<![\w.-]){re.escape(w.lower())}(?![\w-])" for w in r.stack)
+            return any(re.search(w, stack.lower()) for w in words)
+
+        def fits(r: Recipe) -> bool:
             return (
                 any(d.lower() in deps for d in r.dependencies)
-                or any(re.search(w, stack.lower()) for w in words)
+                or in_stack(r)
                 or any(fnmatch.fnmatchcase(n, g) for g in r.files for n in names)
             )
 
+        def about(r: Recipe) -> set[str]:
+            return {x.lower() for x in (*r.stack, *r.dependencies)}
+
+        fitting = [r for r in self.recipes if fits(r)]
+        theirs = [r for r in fitting if r.untrusted]
+
+        def steps_back(r: Recipe) -> bool:
+            # The files and dependencies are those of a whole project, which may have several
+            # stacks of one kind: there both recipes must name the same one.
+            return r.source == "shipped" and any(
+                o.kind == r.kind and ((in_stack(o) and in_stack(r)) or about(o) & about(r))
+                for o in theirs
+            )
+
         by_kind: dict[str, list[Recipe]] = {}
-        for r in self.recipes:
-            if fits(r):
+        for r in fitting:
+            if not steps_back(r):
                 by_kind.setdefault(r.kind, []).append(r)
         rounds = itertools.zip_longest(*by_kind.values())
         return [r for row in rounds for r in row if r is not None][:MAX_SELECTED]

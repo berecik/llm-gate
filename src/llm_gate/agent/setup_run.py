@@ -34,7 +34,7 @@ from typing import Any, Literal
 import yaml
 
 from llm_gate import paths
-from llm_gate.agent import setup_macos, setup_writable, shellparse
+from llm_gate.agent import plainfile, plainyaml, setup_macos, setup_writable, shellparse
 from llm_gate.agent.permissions import Policy, RuleSet
 from llm_gate.agent.procgroup import start_group, stop_group
 from llm_gate.agent.spec import SetupStep
@@ -42,6 +42,7 @@ from llm_gate.agent.tools import _cap, _kill, _shell, child_env
 from llm_gate.agent.workspace import WorkspaceError, git, is_repo
 from llm_gate.config import PACKAGE_DEFAULTS
 from llm_gate.eval import sandbox
+from llm_gate.knowledge.secrets import is_forbidden
 from llm_gate.limits import amount
 
 #: Package managers whose shipped deny rules an approved command lifts.
@@ -608,6 +609,82 @@ def dependency_dirs(root: Path) -> list[str]:
     return sorted(out)
 
 
+#: Where a project names folders that git ignores and that its worktrees need: ``links: [web/built]``.
+LINKS_FILE = ".llm-gate/links.yaml"
+
+
+def named_links(project: Path) -> tuple[list[str], list[str]]:
+    """The folders that :data:`LINKS_FILE` names, to be linked like what is installed, and
+    what to say about those that are not there. :class:`WorkspaceError`: the file, or a folder
+    in it, cannot be meant. A project may be somebody else's: what it names gets no further
+    than its own folder, and holds nothing that git shows or that looks like a secret."""
+    if not os.path.lexists(project / LINKS_FILE):
+        return [], []
+    links, said = [], []
+    for text in _named(project):
+        p = PurePosixPath(text)
+        try:
+            if why := _not_linkable(project, p):
+                raise WorkspaceError(f"{LINKS_FILE}: {text!r} {why}")
+        except OSError as exc:
+            raise WorkspaceError(f"{LINKS_FILE}: {text!r} cannot be read: {exc}") from exc
+        if (project / p).is_dir():
+            links.append(p.as_posix())
+        else:
+            said.append(
+                f"{p} is not in the worktree: {LINKS_FILE} names it, and there is no such folder "
+                "in the project. A check that needs it fails; build it first"
+            )
+    # One that lies in another comes with it.
+    links = [d for d in links if not {x.as_posix() for x in PurePosixPath(d).parents} & {*links}]
+    return list(dict.fromkeys(links)), list(dict.fromkeys(said))
+
+
+def _named(project: Path) -> list[str]:
+    try:
+        data = plainyaml.load(plainfile.read_text(project, LINKS_FILE))
+    except OSError as exc:
+        raise WorkspaceError(f"{LINKS_FILE} must be a regular file, behind no link") from exc
+    except ValueError as exc:  # also what is not UTF-8
+        raise WorkspaceError(f"{LINKS_FILE}: {exc}") from exc
+    data = {} if data is None else data
+    if not isinstance(data, dict):
+        raise WorkspaceError(f"{LINKS_FILE}: a mapping with the key links is needed")
+    if unknown := [str(k) for k in data if k != "links"]:
+        raise WorkspaceError(f"{LINKS_FILE}: unknown keys: {', '.join(unknown)}")
+    names = data.get("links")
+    names = [] if names is None else names
+    if not isinstance(names, list) or not all(isinstance(x, str) for x in names):
+        raise WorkspaceError(f"{LINKS_FILE}: links must be a list of folders")
+    return names
+
+
+def _not_linkable(project: Path, p: PurePosixPath) -> str:
+    """Why the project may not name the folder ``p``; ``""`` = it may, if it is there."""
+    kept = {".git", ".llm-gate"} & {x.casefold() for x in p.parts}
+    if p.is_absolute() or not p.parts or ".." in p.parts or kept:
+        return "is not a folder below the project's root"
+    for step in (*reversed(p.parents), p):
+        if (project / step).is_symlink():
+            return "is a link" if step == p else f"cannot be linked: {step} is a link"
+    folder = project / p
+    if not os.path.lexists(folder):
+        return ""
+    if not folder.is_dir():
+        return "is no folder"
+    inside = ("-z", "--", f":(literal){p}")
+    if git(project, "ls-files", "-c", *inside).stdout:
+        return "cannot be linked: git tracks files in it"
+    if git(project, "ls-files", "-o", "--exclude-standard", *inside).stdout:
+        return "cannot be linked: git does not ignore what is in it"
+    for at, dirs, files in os.walk(folder):
+        for n in (*dirs, *files):
+            name = (Path(at) / n).relative_to(project)
+            if is_forbidden(name):
+                return f"cannot be linked: it holds {name.as_posix()}, a file for secrets"
+    return ""
+
+
 #: What one run links: folders, ``auto``, or ``None`` = by the setting ``worktree.link``.
 Links = list[str] | Literal["auto"] | None
 
@@ -647,7 +724,10 @@ def unlinked_hint(project: Path, given: Links, configured: list[str] | None) -> 
     if given is not None or configured is None:
         return ""
     named = {PurePosixPath(c) for c in configured}
-    auto = [PurePosixPath(d) for d in worktree_links(project, None)[0]]
+    try:
+        auto = [PurePosixPath(d) for d in worktree_links(project, None)[0]]
+    except WorkspaceError:  # of the project's own list, which this run did not ask for
+        return ""
     missing = [d.as_posix() for d in auto if not named & {d, *d.parents}]
     if not missing:
         return ""
@@ -662,17 +742,19 @@ def worktree_links(project: Path, configured: list[str] | None) -> tuple[list[st
     """The folders to link into a worktree of ``project``, and what to say about those that
     are not. ``configured``: ``worktree.link``; ``None`` = auto, by the rule of ``llm-gate
     new`` and ``add``: what is installed (:func:`dependency_dirs`), but nothing that would
-    make tests run the project's own sources instead of the worktree's."""
+    make tests run the project's own sources instead of the worktree's, and what the project
+    names (:func:`named_links`)."""
     if configured is not None or not is_repo(project):
         return list(configured or []), []
     names = git(project, "ls-files", "-coz", "--exclude-standard").stdout.split("\0")
     # Not below what git leaves out, nor in another repository: a worktree has none of it.
     there = {p.as_posix() for n in names if n for p in PurePosixPath(n).parents}
-    links, said = [], []
+    links, said, stale_ones = list[str](), list[str](), set[str]()
     for d in dependency_dirs(project):
         if PurePosixPath(d).parent.as_posix() not in there:
             continue
         if stale := stale_sources(project, [d]):
+            stale_ones.add(d)
             said.append(
                 f"{d} is not in the worktree: the project itself is installed in it ({stale[0]}), "
                 "so tests would run the old code. A check that needs it fails; install the "
@@ -680,7 +762,9 @@ def worktree_links(project: Path, configured: list[str] | None) -> tuple[list[st
             )
         else:
             links.append(d)
-    return links, said
+    named, missing = named_links(project)
+    links += [d for d in named if d not in stale_ones and d not in links]
+    return links, [*said, *missing]
 
 
 def stale_sources(root: Path, linked: list[str]) -> list[str]:
@@ -716,6 +800,7 @@ def stale_sources(root: Path, linked: list[str]) -> list[str]:
 
 __all__ = [
     "INSTALLERS",
+    "LINKS_FILE",
     "PROBED",
     "Links",
     "SetupConfig",
@@ -726,6 +811,7 @@ __all__ = [
     "links_given",
     "links_wanted",
     "missing_programs",
+    "named_links",
     "programs",
     "refusal",
     "run_offline",

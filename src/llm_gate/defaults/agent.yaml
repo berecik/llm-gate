@@ -137,8 +137,9 @@ web:
 # symlink into it from the project, read-only for the agent (.venv, node_modules).
 # auto = those that are installed, as `llm-gate new` and `add` do; one in which the
 # project itself is installed (editable mode, npm workspaces) is left out, with a
-# notice: it would run the ORIGINAL sources, not the worktree's. A list links
-# exactly what it names; [] = nothing.
+# notice: it would run the ORIGINAL sources, not the worktree's. With them go the
+# folders that the project names in .llm-gate/links.yaml. A list links exactly
+# what it names; [] = nothing.
 worktree:
   link: auto
 

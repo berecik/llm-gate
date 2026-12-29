@@ -126,9 +126,11 @@ from llm_gate.agent.projectmap import Found, ProjectMap, env_key, is_example_env
 from llm_gate.agent.rulesfile import Rules, with_rules
 from llm_gate.agent.settings import parse_env, user_permissions_file
 from llm_gate.agent.setup_run import (
+    LINKS_FILE,
     SetupResult,
     dependency_dirs,
     drop_nested_repos,
+    named_links,
     refusal,
     run_setup,
     run_step,
@@ -424,6 +426,7 @@ class AddGenerator(KitJudge):
         mk = f"acceptance/{self.module.id}.mk"
         self.place = Place(mk, f"acceptance/{self.module.id}", f"make -f {mk}", self.module.id)
         self.existing: list[Check] = []
+        self.of_project: list[str] = []  # folders that the project names (:func:`.named_links`)
         self.opened: list[str] = []  # what the agents of this stage may change
         self.before: dict[str, str] = {}
         self.shared: list[str] = []  # files of all that got a marked section
@@ -463,6 +466,12 @@ class AddGenerator(KitJudge):
         path = self.module.path
         if why := path_problem(path) or _through(link_in(self.project, path)):
             raise SetupError(f"module.path: {path} {why}")
+        named, _ = named_links(self.project)  # what is missing the command has said
+        if home := next((d for d in named if owned.within(path, d)), ""):
+            raise SetupError(
+                f"module.path: {path} is in {home}, which {LINKS_FILE} names: that is linked for "
+                "reading only"
+            )
         self.before = shared_state(self.project)
         if self.resume:
             kept = branch_worktree(self.project, self.branch)
@@ -470,6 +479,7 @@ class AddGenerator(KitJudge):
                 raise SetupError(f"no run on the branch {self.branch!r} is kept")
             self.root = kept
             state = _state(kept)
+            self.of_project = list(state.get("of_project") or [])  # what the run has linked so far
             self.base = str(state["base"])
             self.runs = list(state.get("generator_runs") or [])
             self.recover()
@@ -502,7 +512,31 @@ class AddGenerator(KitJudge):
             here = self.root / d
             if here.parent.is_dir() and not here.exists() and not here.is_symlink():
                 here.symlink_to(self.project / d, target_is_directory=True)
+        self.link_named(named)
         self.values = secret_values(self.project, self.map.secret_keys(), self.notices)
+
+    def link_named(self, named: list[str]) -> None:
+        """Link the folders that the project names, and take away a link of an earlier run to
+        one that it names no more: it would become a part of the branch."""
+        for d in set(self.of_project) - {*named}:
+            here = self.root / d
+            if here.is_symlink() and os.readlink(here) == str(self.project / d):
+                here.unlink()
+        self.of_project = named
+        self.save({"of_project": named})
+        for d in named:
+            here = self.root / d
+            if link_in(self.root, d):
+                continue  # it is there, or in a folder that is a link
+            if here.exists():
+                self.notices.append(f"{d} is not linked: the branch has a folder of its own there")
+                continue
+            here.parent.mkdir(parents=True, exist_ok=True)
+            here.symlink_to(self.project / d, target_is_directory=True)
+
+    def linked(self) -> list[str]:
+        mine = [d for d in self.of_project if (self.root / d).is_symlink()]
+        return list(dict.fromkeys([*super().linked(), *mine]))
 
     def commit_spec(self) -> None:
         """The person may have changed the specification of a kept run: that is no change of
@@ -885,7 +919,7 @@ class AddGenerator(KitJudge):
         project's ``.venv`` as they do in the worktree of an agent."""
         return {
             d: (self.root / d).resolve()
-            for d in dependency_dirs(self.project)
+            for d in dict.fromkeys([*dependency_dirs(self.project), *self.of_project])
             if (self.root / d).is_symlink()
             and os.readlink(self.root / d) == str(self.project / d)
             and not link_in(self.root, str(PurePosixPath(d).parent))
@@ -1160,7 +1194,7 @@ class AddGenerator(KitJudge):
         self.still_runs()
 
     def revert(self, gid: str, commits: list[str]) -> None:
-        links = [d for d in dependency_dirs(self.root) if (self.root / d).is_symlink()]
+        links = [d for d in self.linked() if (self.root / d).is_symlink()]
         guard = Guard.start(
             self.root,
             self.guard_folder(),
@@ -1485,7 +1519,7 @@ class AddGenerator(KitJudge):
                 "or put a code generator in a script, commit it, and list that under `generators`"
             )
         self.run_trees("setup")
-        self.links = dependency_dirs(self.root)
+        self.links = self.linked()
         # What a patch may still mend is asked again in `accept`.
         patched = {p.service for p in self.approved_patches()}
         if red := self.neighbours_broken(but=patched):
@@ -2801,7 +2835,11 @@ This starts it, on a port that the test chooses:
         used = [s for s in self.map.services if s.id in self.module.services[0].depends_on]
         more = [
             f"- {s.id} is in {s.path}/ ({s.stack})"
-            + "".join(f", its environment is {d}" for d in self.links if d.startswith(f"{s.path}/"))
+            + "".join(
+                f", its environment is {d}"
+                for d in dependency_dirs(self.root)
+                if d.startswith(f"{s.path}/")
+            )
             for s in used
         ]
         return "\n".join([found, *more])

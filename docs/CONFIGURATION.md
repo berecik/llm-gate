@@ -273,7 +273,8 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   `web_search`, `web_fetch`, `download`: off; provider, hosts, caps, `allow_private`,
   `project_rules`, `mcp_workers`;
   CODING-AGENT.md §11); `worktree.link` (`auto`: the installed `.venv` and
-  `node_modules` are linked into worktrees; or a list; CODING-AGENT.md §7); and
+  `node_modules` are linked into worktrees; and the folders in the
+  project's `.llm-gate/links.yaml` (`links`); or a list; CODING-AGENT.md §7); and
   `permissions`, the base allow / ask / deny rules (CODING-AGENT.md §3).
   Per-user rules live in a separate `~/.config/llm-gate/permissions.yaml`,
   per-project rules in the project's `.llm-gate/permissions.yaml`.

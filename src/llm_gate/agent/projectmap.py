@@ -347,9 +347,14 @@ def _services(root: Path, files: _Files) -> list[Found]:
             continue  # android/ of a Flutter app
         deps = _dependencies(files, folder)
         known = [(label, kind) for dep, label, kind in _FRAMEWORKS if dep in deps]
+        language = folders[folder]
+        manage = "manage.py" if folder == "." else f"{folder}/manage.py"
+        if manage in files.names and not any(kind == "backend" for _, kind in known):
+            # Django may come with a package that builds on it, and no manifest names it then.
+            known.insert(0, ("Django", "backend"))
+            language = "Python"
         if folder == "." and below and not (known and code_at_root()):
             continue  # a workspace, or tools or requirements for all of them
-        language = folders[folder]
         if any(n.endswith((".ts", ".tsx")) for n in files.below(folder)):
             language = "TypeScript" if language == "JavaScript" else language
         try:

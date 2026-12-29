@@ -77,7 +77,7 @@ from llm_gate.agent.permissions import Policy, parse_rule
 from llm_gate.agent.procgroup import orderly_stop
 from llm_gate.agent.projectmap import ProjectMap, inspect_project, look, verified_routes
 from llm_gate.agent.settings import Settings, user_permissions_file
-from llm_gate.agent.setup_run import PROBED, interpreter_problem
+from llm_gate.agent.setup_run import PROBED, interpreter_problem, named_links
 from llm_gate.agent.spec import ProjectSpec, SpecError
 from llm_gate.agent.toolchain import missing_toolchain
 from llm_gate.agent.topics import INTERVIEWS
@@ -466,6 +466,7 @@ class AddCommand(NewCommand):
             for n in git(self.root, "ls-files", "-coz", "--exclude-standard").stdout.split("\0")
             if n
         ]
+        self.notes += named_links(self.root)[1]
         self.catalog = rec.load(self.root)
         self.notes += [f"no recipe: {x}" for x in self.catalog.problems]
         own = self.catalog.select(

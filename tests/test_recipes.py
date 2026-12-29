@@ -6,6 +6,7 @@ from __future__ import annotations
 import io
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -207,3 +208,46 @@ def test_the_recipes_of_one_package_do_not_push_out_another_kind() -> None:
     assert len(got) == rec.MAX_SELECTED
     one_kind = [r.name for r in rec.Catalog(theirs).select(stack="django")]
     assert one_kind == ["pkg-0", "pkg-1", "pkg-2", "pkg-3"]
+
+
+def fitting(name: str, kind: str, source: str, **when: list[str]) -> rec.Recipe:
+    text = f"---\nname: {name}\nkind: {kind}\napplies_when: {json.dumps(when)}\n---\nBody.\n"
+    return rec.parse(text, source=source, path=name)
+
+
+def chosen(own: rec.Recipe, **project: Any) -> list[str]:
+    """Which recipes fit when ``own`` stands before the shipped ones."""
+    return [r.name for r in rec.Catalog([own, *rec.load(None).recipes]).select(**project)]
+
+
+@pytest.mark.parametrize(
+    ("source", "kind", "names"),
+    [
+        ("project", "backend", ["own"]),
+        ("dependency", "backend", ["own"]),
+        ("user", "backend", ["own", "django"]),
+        ("project", "library", ["own", "django"]),
+    ],
+)
+def test_a_shipped_recipe_steps_back_for_one_of_the_same_kind_and_stack(
+    source: str, kind: str, names: list[str]
+) -> None:
+    own = fitting("own", kind, source, stack=["orm-kit"])
+    assert chosen(own, stack="Python, Django, orm-kit") == names
+
+
+def test_a_shipped_recipe_stays_where_the_other_one_does_not_fit() -> None:
+    own = fitting("own", "backend", "project", stack=["orm-kit", "django"])
+    assert chosen(own, stack="FastAPI") == ["fastapi"]
+
+
+def test_a_shipped_recipe_steps_back_in_a_project_chosen_by_its_files() -> None:
+    own = fitting("own", "backend", "project", files=["orm.toml"], stack=["django"])
+    assert chosen(own, files=["orm.toml", "manage.py"], dependencies=["django"]) == ["own"]
+
+
+def test_the_shipped_recipe_of_another_service_of_the_same_kind_stays() -> None:
+    """A project with a Django and a FastAPI service, and a recipe of its own for the first."""
+    own = fitting("own", "backend", "project", files=["orm.toml"], stack=["django"])
+    got = chosen(own, files=["orm.toml", "manage.py"], dependencies=["django", "fastapi"])
+    assert got == ["own", "fastapi"]

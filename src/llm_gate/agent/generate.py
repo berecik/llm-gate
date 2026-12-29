@@ -1237,7 +1237,7 @@ class Generator:
             try:
                 if self.remaining() <= 0:
                     raise StageError(f"new.max_time_s {self.cfg.max_time_s:g} reached")
-                self.links = dependency_dirs(self.root)
+                self.links = self.linked()
                 getattr(self, f"stage_{name}")(stage)
                 stage.commit = self.commit(name)
             except (
@@ -1430,6 +1430,10 @@ class Generator:
         if not isinstance(self.worker, LocalWorker):  # somebody's own
             return self.worker
         return replace(self.worker, rules=self.rules())
+
+    def linked(self) -> list[str]:
+        """The folders that the worktrees of the agents get as links."""
+        return dependency_dirs(self.root)
 
     def targets(self) -> dict[str, Path]:
         """The folders of installed packages that are links here → where they lead."""
@@ -1791,7 +1795,7 @@ class Generator:
             raise StageError(f"`{r.command}` in {r.cwd}: {r.status}\n{r.output[-2000:]}")
         for where in self.drop_repositories():
             self.notices.append(f"a generator started its own git repository in {where}; removed")
-        self.links = dependency_dirs(self.root)
+        self.links = self.linked()
         if stale := stale_sources(self.root, self.links):
             raise StageError(
                 "the project itself is installed into its dependencies, so tests in a worktree "

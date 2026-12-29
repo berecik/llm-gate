@@ -58,7 +58,7 @@ Put handlers in `handlers/`, one file for each resource. …
 | the text | how the framework wants to be used |
 
 Needed besides are a text or `traps`. A file has at most 32 000 bytes; a model gets at
-most 4000 characters of a recipe and four recipes at a time: the first of every kind in the order of the places below, then the second of every kind, so that one package with several recipes does not push out the only one of another kind. An SPDX comment may stand
+most 4000 characters of a recipe and four recipes at a time: the first of every kind in the order of the places below, then the second of every kind (without the shipped ones that step back, §2), so that one package with several recipes does not push out the only one of another kind. An SPDX comment may stand
 before the first `---`.
 
 ## 2. Where they are found
@@ -79,6 +79,11 @@ as well (the `name` in it when that can be read, else the name of the file): no 
 Django owns the schema, and a Rust service and React or Flutter fronts are generated from it. It is chosen
 only when the stack or a manifest names the bridge, and comes before `django`, `react-vite` and `flutter`, which are
 read beside it. It drives the bridge's own commands.
+
+A shipped recipe also **steps back** for one of the first two places with another name, when both have the same `kind` and fit the
+same stack: both have a word of `stack` in the stack of the module, or both fit the project and share a name under `stack` or
+`dependencies`. So the recipes of a framework that builds on Django are not pushed out by llm-gate's own `django`, and in a
+project with a FastAPI service besides `fastapi` stays. Name the common framework (`stack: [django]`) for that. Your own recipes (3) replace a shipped one by its name only.
 
 `llm-gate new` starts without a project, so it reads 3 and 4 only.
 

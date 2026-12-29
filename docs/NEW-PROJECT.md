@@ -828,6 +828,20 @@ targets, checks, instruction files. Then a local agent that can only read adds h
 reach the backend and log in. Values of a `.env` are never in the map. The conversation, the judge and the builders get it, and nobody
 asks you what it answers. A YAML file with aliases (`*name`) is not read; it is listed under
 `unread` and in the notices. The map is kept as `.llm-gate/modules/<id>.map.yaml`.
+A folder with a `manage.py` is a Django service, also when no manifest names `django` because it comes with a package that builds
+on it; not when a manifest names another backend framework, such as Flask. At the root of the project its id is `app`.
+
+**Builds that the work needs.** The run works in a git worktree, which has nothing that git ignores. What is installed is linked into it.
+A build that git ignores (WebAssembly for a page, say) is linked when the project names its folder in `.llm-gate/links.yaml`:
+
+```yaml
+links: [front/web/src/wasm, front/web/src/wasm-node]
+```
+
+It is linked for reading, as `.venv` and `node_modules` are; what may be named and what is refused is in
+[CODING-AGENT.md](CODING-AGENT.md) §7. A folder that may not be named stops the command before anything is made, one that is not
+there is a notice, and a new module cannot go into one. llm-gate **does not build it again**: the folder is linked as it is, so a build of
+older generated code stays old in the run, also after a generator has written new code.
 
 **The specification** is like §3, with one `module` in place of `services`:
 
@@ -1260,7 +1274,7 @@ A model that drafts the plan may only propose such scripts that are there. Anoth
 notice gives you the line for your script.
 
 **How it runs.** As a setup command does (§4: the sandbox, your deny rules, `new.setup.timeout_s`), and it can read the packages
-that the project has installed (`.venv`, `node_modules`). In the setup stage it has the network, as setup
+that the project has installed (`.venv`, `node_modules`) and the folders of `.llm-gate/links.yaml`. In the setup stage it has the network, as setup
 commands do. After the build it has none unless you approved `network: true`. With
 `new.setup.sandbox: false` it has all of your rights and the network, always.
 
