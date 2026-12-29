@@ -35,7 +35,7 @@ from llm_gate.agent import contained as ct
 from llm_gate.agent.checks import Check, run_check
 from llm_gate.agent.cli import main as code_main
 from llm_gate.agent.cli import parser
-from llm_gate.agent.permissions import Policy
+from llm_gate.agent.permissions import Policy, RuleSet
 from llm_gate.agent.settings import agent_config
 from llm_gate.agent.tools import ToolContext, ToolError, ToolResult, _bash, _check_bash
 from llm_gate.agent.webtools import WebJob
@@ -175,6 +175,19 @@ def test_the_state_and_the_configuration_cannot_be_written(
     assert "kept" in run(ctx, "python3 t.py").text
     assert run_check(Check("t", "python3 t.py"), ctx.root, ctx.policy).output.startswith("kept")
     assert (conf / "agent.yaml").read_text() == "cascade: {}\n"
+
+
+@needs_bwrap
+def test_a_variable_that_the_project_names_is_refused(make: Make) -> None:
+    ctx = make()
+    ctx.policy.project = RuleSet.of({"ask_assignments": ["DATABASE_URL"]})
+    for command in (
+        "DATABASE_URL=x ls",
+        "export DATABASE_URL=x; npm ci",
+        "for i in 1; do DATABASE_URL=x ls; done",
+    ):
+        assert "DATABASE_URL" in refused(ctx, command)
+    run(ctx, "RUSTFLAGS=x ls")  # the sandbox bounds one of the built-in list
 
 
 @needs_bwrap

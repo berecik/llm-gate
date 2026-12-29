@@ -644,7 +644,7 @@ class Box:
             gone = set(self.lifted())
             held = [p for p in rules.get("deny", {}).get("bash", []) if p not in gone]
             rules.setdefault("deny", {})["bash"] = held
-            free.base = RuleSet(rules, free.base.source)
+            free.base = replace(free.base, rules=rules)
             again = free.check_bash(command, self.root)
             if again.verdict == "deny":
                 return d, None
@@ -680,6 +680,9 @@ class Box:
             for p in pats
             if layer != "base" or p not in gone
         ]
+        for name in sorted(self.policy.ask_assignments):
+            if re.search(rf"(?<![\w${{]){name}(?!\w)|\$\{{{name}:?=", command):
+                return f"it may set {name}, which the rules ask about (ask_assignments)"
         for w in _pieces(command):
             for i in range(len(w)):
                 rest = [PurePath(w[i]).name or w[i], *w[i + 1 :]]

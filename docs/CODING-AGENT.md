@@ -298,7 +298,7 @@ confidence **asks** — here-documents (headless, the refusal says to put the te
 file with the `write` tool and to run the command on it), `if`/`for`/`case`, arithmetic, an
 unbalanced quote, `eval`, `source`, `xargs`, a program name or a path that
 is only known when the shell runs (`$CMD`, `~/x`, `$HOME`), assignments that
-change what runs (`PATH=…`, `LD_PRELOAD=…`, `GIT_EXTERNAL_DIFF=…`; `PAGER=…` and
+change what runs (the list is below; `PAGER=…` and
 `GIT_PAGER=…` whatever the value, also `cat`: use `git --no-pager`), also in front of
 `sh -c '…'`, and git options that run other programs (`-c`, `--exec-path`). So does every
 `GIT_…=` that is not known to be harmless (`GIT_TRACE=1` is, `GIT_TRACE=/x` writes a
@@ -309,6 +309,50 @@ shipped list do not hold when an option, shortened or not, turns a read-only com
 into one that writes or runs another program (`find -delete/-exec`, `sort -o`,
 `sort --compress-program`, `wc --files0-from`, `git branch -D`, `git diff --output`, `git blame --output`,
 `rg --pre`, …).
+
+**Variables that change what a command runs** ask, whatever rule allows the command, and the
+reason names the variable (`sets RUSTC_WRAPPER, which changes what runs`). Headless, that is a
+refusal; at `contained` the command runs in the sandbox instead. They are:
+
+* the shell and the loader: `PATH`, `CDPATH`, `IFS`, `ENV`, `BASH_ENV`, `SHELLOPTS`, `BASHOPTS`, `PS4`,
+  `SHELL`, `ZDOTDIR`, `PROMPT_COMMAND`, `BASH_FUNC_*`, `LD_*`, `DYLD_*`, `GCONV_PATH`, `OPENSSL_CONF` and its
+  modules and engines;
+* programs that others start: `EDITOR`, `VISUAL`, `PAGER`, `MANPAGER`, `LESSOPEN`, `LESSCLOSE`, `BROWSER`,
+  `SSH_ASKPASS`, and git's own (above);
+* make and C: `MAKEFLAGS`, `GNUMAKEFLAGS`, `MFLAGS`, `MAKEFILES`, `CC`, `CXX` (also `CC_*`, `CXX_*`, `HOST_…`,
+  `TARGET_…`), `CPP`, `LD`, `AR`, `AS`, `FC`, `CFLAGS`, `CXXFLAGS`, `CPPFLAGS`, `LDFLAGS`, `PKG_CONFIG`,
+  `PKG_CONFIG_PATH`, `COMPILER_PATH`, `GCC_EXEC_PREFIX`;
+* Python: `PYTHON`, `PYTHONPATH`, `PYTHONHOME`, `PYTHONUSERBASE`, `PYTHONSTARTUP`, `PYTHONINSPECT`,
+  `PYTHONBREAKPOINT`, `PYTHONWARNINGS` (it can import a module), `PYTHONPYCACHEPREFIX`, `PYTHONPLATLIBDIR`,
+  `PYTHONEXECUTABLE`, `PYTEST_ADDOPTS`, `PYTEST_PLUGINS`, `COVERAGE_PROCESS_START`, `TOX_*`; for pip and uv another index, configuration, project or interpreter
+  (`PIP_INDEX_URL`, `PIP_CONFIG_FILE`, `UV_INDEX*`, `UV_DEFAULT_INDEX`, `UV_PYTHON`, `UV_PROJECT`, …);
+* Node: `NODE_OPTIONS`, `NODE_PATH`, `NODE_REPL_EXTERNAL_MODULE`, `BUN_OPTIONS`, `TS_NODE_COMPILER`,
+  `TS_NODE_PROJECT`, `ESBUILD_BINARY_PATH`, `NAPI_RS_NATIVE_LIBRARY_PATH`, `COREPACK_*`, and in any case
+  `npm_config_*`, `pnpm_config_*`, `yarn_*`;
+* Rust: `RUSTC`, `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, `RUSTDOC`, `RUSTFMT`, `RUSTFLAGS`,
+  `RUSTDOCFLAGS`, `RUSTUP_HOME`, `RUSTUP_TOOLCHAIN`, `CARGO`, `CARGO_HOME`, `CARGO_ENCODED_…FLAGS`,
+  `CARGO_TARGET_*` (also `CARGO_TARGET_DIR`), `CARGO_BUILD_*`, `CARGO_ALIAS_*`, `CARGO_REGISTRY_*`,
+  `CARGO_REGISTRIES_*`;
+* Go: `GOFLAGS`, `GOPATH`, `GOROOT`, `GOENV`, `GOWORK`, `GOTOOLCHAIN`, `GOTOOLDIR`, `GOPROXY`, `GOSUMDB`,
+  `GONOSUMDB`, `GOPRIVATE`, `GOINSECURE`, `GOMODCACHE`, `GOCACHEPROG`, `GOAUTH`, `GCCGO`, and the four
+  `CGO_…FLAGS`;
+* others: `PERL5OPT`, `PERL5LIB`, `PERLLIB`, `PERL5DB`, `RUBYOPT`, `RUBYLIB`, `JAVA_TOOL_OPTIONS`,
+  `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`.
+
+Every form counts the same: `X=1 cmd`, `env X=1 cmd`, `X=1; cmd`, `export X=1 && cmd` (also where a
+rule allows `export`), `X+=1`, `${X:=1}`, `read X`, `printf -v X`. `export` of a name that is only known
+when the shell runs asks, too. The list cannot be complete: what a Makefile takes from a
+variable of its own only the project knows, so a rules file can name more (`ask_assignments`,
+below).
+
+The owner's own lines are not held to all of it: a command of the project's
+`.llm-gate/checks.yaml` (as it was when the run read its rules), also when a worker runs it to
+the letter from the same folder, and an approved setup command. In them only these ask, as `X=1 cmd` or behind
+`env`: `PATH`, `CDPATH`, `IFS`, `ENV`, `BASH_ENV`, `PROMPT_COMMAND`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`,
+`DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH`, `GCONV_PATH`, `PYTHONPATH`, `PYTHONSTARTUP`, `NODE_OPTIONS`,
+`RIPGREP_CONFIG_PATH`, `PAGER`, `EDITOR`, `VISUAL`, `SSH_ASKPASS`, git's own and make's four. So
+`RUSTFLAGS=-Dwarnings cargo test` runs as a check. It still needs its allow rule, and deny
+rules hold.
 
 ### git
 
@@ -658,7 +702,14 @@ deny:
     - git commit
   write:
     - vendor/**
+ask_assignments:
+  - DATABASE_URL
 ```
+
+`ask_assignments` names variables that make a command ask when it sets them, like those of the
+list above. It only adds: no file can take a name off the built-in list, and what is no plain
+name of a variable (`*`, `-PATH`) is an error. The names of all files count. As with an `ask` rule, such a
+command is refused in an unattended run, at `contained` and `open` too.
 
 The layers, and who may lift a deny:
 

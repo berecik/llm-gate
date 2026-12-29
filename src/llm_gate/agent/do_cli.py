@@ -280,11 +280,13 @@ def rules_for(root: Path, s: Settings, *, dry_run: bool) -> tuple[Policy, list[s
     top = found[0] if found is not None else root
     base = RuleSet.of(s.permissions, "agent.yaml permissions")
     tight: dict[str, dict[str, list[str]]] = {"ask": {}, "deny": {}}
+    asked: list[str] = []
     notes: list[str] = []
     user = RuleSet()
     for place in dict.fromkeys((root, top)):
         policy = Policy.load(place, s.permissions, user_permissions_file())
         user, given = policy.user, policy.project.as_dict()
+        asked += policy.project.ask_assignments
         if given.pop("allow", None) or policy.ignored_web:
             notes.append(f"what {policy.project.source} allows does not count in a job")
         for verdict, kinds in given.items():
@@ -304,8 +306,10 @@ def rules_for(root: Path, s: Settings, *, dry_run: bool) -> tuple[Policy, list[s
     out = Policy(
         root,
         base=base,
-        user=RuleSet(mine, user.source),
-        project=RuleSet(tight, "the permissions files of the folder and its repository"),
+        user=RuleSet(mine, user.source, user.ask_assignments),
+        project=RuleSet(
+            tight, "the permissions files of the folder and its repository", tuple(asked)
+        ),
     )
     return out, notes
 
@@ -318,7 +322,7 @@ def _reading(rules: RuleSet) -> RuleSet:
     allow["bash"] = [
         p for p in allow.get("bash", []) if any(command_matches(r, p.split()) for r in READS)
     ]
-    return RuleSet(data, rules.source)
+    return RuleSet(data, rules.source, rules.ask_assignments)
 
 
 def may_have_changed(commands: Sequence[Mapping[str, Any]], root: Path, s: Settings) -> list[str]:

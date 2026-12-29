@@ -8,16 +8,20 @@ from __future__ import annotations
 import os
 import shlex
 from pathlib import Path
+from typing import Any
 
 import pytest
+import yaml
 
 from llm_gate.agent import shellparse
+from llm_gate.agent.checks import Check, _decide, discover
 from llm_gate.agent.permissions import (
     Decision,
     Policy,
     RuleSet,
     allow_options,
     command_matches,
+    lines_of_checks,
     parse_rule,
     path_matches,
 )
@@ -468,6 +472,246 @@ def test_assignments_that_change_what_git_does(pol: Policy) -> None:
         ):
             d = pol.check_bash(line)
             assert d.verdict == "ask" and "sets " in d.reason, (line, d.reason)
+
+
+# -- assignments that change what an allowed command runs ------------------------------------------
+
+# The last rows are of families; the npm, pnpm and yarn ones are read in any case.
+RUNS_OTHER = """
+PYTHONHOME PYTHONUSERBASE PYTHONBREAKPOINT PYTHONSTARTUP PYTHONINSPECT PYTHONPATH PYTHONWARNINGS
+PYTHONPYCACHEPREFIX PYTHONPLATLIBDIR PYTHONEXECUTABLE PYTHON PYTEST_ADDOPTS PYTEST_PLUGINS
+COVERAGE_PROCESS_START PIP_INDEX_URL PIP_EXTRA_INDEX_URL PIP_FIND_LINKS
+PIP_CONFIG_FILE PIP_REQUIREMENT PIP_PYTHON UV_INDEX_URL UV_EXTRA_INDEX_URL UV_DEFAULT_INDEX UV_INDEX
+UV_FIND_LINKS UV_CONFIG_FILE UV_PYTHON UV_PROJECT UV_PROJECT_ENVIRONMENT UV_WORKING_DIRECTORY
+UV_WITH UV_ENV_FILE UV_OVERRIDE
+NODE_PATH NODE_OPTIONS NODE_REPL_EXTERNAL_MODULE BUN_OPTIONS TS_NODE_COMPILER TS_NODE_PROJECT
+ESBUILD_BINARY_PATH NAPI_RS_NATIVE_LIBRARY_PATH
+RUSTC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER RUSTDOC RUSTFLAGS RUSTDOCFLAGS RUSTFMT RUSTUP_TOOLCHAIN
+RUSTUP_HOME CARGO CARGO_HOME CARGO_ENCODED_RUSTFLAGS CARGO_ENCODED_RUSTDOCFLAGS
+GOFLAGS GOPATH GOROOT GOENV GOWORK GOTOOLCHAIN GOTOOLDIR GOPROXY GOSUMDB GONOSUMDB GOPRIVATE
+GOINSECURE GOMODCACHE GOCACHEPROG GOAUTH GCCGO
+CC CXX CPP LD AR AS FC HOST_CC HOST_CXX TARGET_CC TARGET_CXX CFLAGS CXXFLAGS CPPFLAGS LDFLAGS
+CGO_CFLAGS CGO_CPPFLAGS CGO_CXXFLAGS CGO_LDFLAGS PKG_CONFIG PKG_CONFIG_PATH COMPILER_PATH
+GCC_EXEC_PREFIX
+PERL5OPT PERL5LIB PERLLIB PERL5DB RUBYOPT RUBYLIB JAVA_TOOL_OPTIONS _JAVA_OPTIONS JDK_JAVA_OPTIONS
+PATH LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT DYLD_INSERT_LIBRARIES OPENSSL_CONF OPENSSL_MODULES
+OPENSSL_ENGINES BASH_ENV ENV SHELLOPTS BASHOPTS PS4 SHELL ZDOTDIR PROMPT_COMMAND IFS MAKEFLAGS
+MAKEFILES EDITOR VISUAL PAGER MANPAGER LESSOPEN LESSCLOSE BROWSER GIT_SSH_COMMAND GIT_DIR
+DYLD_FRAMEWORK_PATH LD_PROFILE CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER CARGO_TARGET_DIR
+CARGO_BUILD_RUSTC_WRAPPER CARGO_ALIAS_CLIPPY CARGO_REGISTRY_CREDENTIAL_PROVIDER
+CARGO_REGISTRIES_X_INDEX CC_x86_64_unknown_linux_gnu CXX_aarch64_apple_darwin UV_INDEX_X_PASSWORD
+TOX_OVERRIDE COREPACK_NPM_REGISTRY npm_config_script_shell NPM_CONFIG_SCRIPT_SHELL
+Npm_Config_node_options pnpm_config_script_shell YARN_YARN_PATH yarn_yarnPath
+""".split()  # noqa: SIM905
+
+
+@pytest.fixture
+def lets_all(root: Path) -> Policy:
+    """A rule allows every command, so that only the assignment can hold one back."""
+    return Policy(root, base=RuleSet.of({"allow": {"bash": ["*"]}}))
+
+
+def _forms(name: str) -> tuple[str, ...]:
+    a = f"{name}=./x"
+    return (
+        f"{a} make test",
+        f"CI=1 {a} make test",
+        f"env {a} make test",
+        f"env -i {a} make test",
+        f"env -u FOO CI=1 {a} make test",
+        f"timeout 5 env {a} make test",
+        f"command env {a} make test",
+        f"time {a} make test",
+        f"{a} sh -c 'make test'",
+        f"sh -c '{a} make test'",
+        f"sh -c 'export {a}; make test'",
+        f"export {a}; make test",
+        f"export CI=1 {a} && make test",
+        f"command export {a}; make test",
+        f"declare -x {a}; make test",
+        f"{a}; make test",
+        f"set -a; {a}; make test",
+        f"ls && ({a} make test) | head",
+        f"echo $({a} make test)",
+        f"{name}+=x make test",
+        f"export {name}+=x; make test",
+        f"export {name}[0]=x; make test",
+        f"V={a}; export $V; make test",
+        f"V={name}; export $V=./x; make test",
+        f"V={a}; env $V make test",
+        f"export {{{name},FOO}}=./x; make test",
+        f"echo ${{{name}:=./x}}; make test",
+        f"read -r {name} < src/a.py; make test",
+        f"printf -v {name} ./x; make test",
+    )
+
+
+@pytest.mark.parametrize("name", RUNS_OTHER)
+def test_an_assignment_that_changes_what_runs_asks_in_every_form(
+    name: str, pol: Policy, lets_all: Policy
+) -> None:
+    for line in _forms(name):
+        d = lets_all.check_bash(line)
+        assert d.verdict == "ask" and f"sets {name}, which" in d.reason, (line, d.reason)
+        assert v(pol, line) == "ask", line
+
+
+def test_an_exported_shell_function_and_an_unknown_name_ask(lets_all: Policy) -> None:
+    for line, said in (
+        ("env 'BASH_FUNC_make%%=() { ./x; }' make test", "sets BASH_FUNC_make"),
+        ("export $(cat src/a.py); make test", "not known before the shell runs"),
+    ):
+        d = lets_all.check_bash(line)
+        assert d.verdict == "ask" and said in d.reason, (line, d.reason)
+
+
+def test_harmless_assignments_stay_allowed(lets_all: Policy, pol: Policy) -> None:
+    for a in (
+        *("PORT=1", "CI=1", "RUST_LOG=x", "TZ=UTC", "LANG=C", "LC_ALL=C", "DEBUG=1", "NO_COLOR=1"),
+        *("FORCE_COLOR=1", "RUST_BACKTRACE=1", "PYTHONDONTWRITEBYTECODE=1", "PYTHONUNBUFFERED=1"),
+        *("PYTHONHASHSEED=0", "NODE_ENV=test", "TMPDIR=./t", "CGO_ENABLED=0", "GOOS=linux"),
+        *(
+            "DATABASE_URL=x",
+            "DJANGO_SETTINGS_MODULE=a.b",
+            "GIT_TRACE=1",
+            "HOME=./h",
+            "UV_OFFLINE=1",
+            "PYTEST_TIMEOUT=5",
+        ),
+        # They only hold a listed name, or have it in the value.
+        *("MY_PATH_X=1", "MY_PATH=1", "PATHS=1", "XCC=1", "CC2=1", "RUSTC_X=1", "path=1"),
+        *("my_npm_config_x=1", "MYCARGO_TARGET_X=1", "OLD_LD_PRELOAD=1", "A=PATH=1", "TOX=1"),
+    ):
+        for line in (f"{a} make test", f"env {a} make test", f"{a}; make test"):
+            d = pol.check_bash(line)
+            assert d.allowed, (line, d.reason)
+        d = lets_all.check_bash(f"export {a} && make test")
+        assert d.allowed, (a, d.reason)
+    for line in (
+        "env -u RUSTFLAGS make test",
+        "echo RUSTFLAGS=x",
+        "echo '${RUSTFLAGS:=x}'",
+        "echo $RUSTFLAGS",
+        "echo ${RUSTFLAGS:-x}",
+        "grep -rn PYTEST_ADDOPTS=x src",
+    ):
+        d = pol.check_bash(line)
+        assert d.allowed, (line, d.reason)
+
+
+def test_what_runs_after_a_listed_assignment_is_still_looked_at(pol: Policy) -> None:
+    for line in ("RUSTFLAGS=x git push", "env RUSTFLAGS=x git push", "env CC=x sudo ls"):
+        assert v(pol, line) == "deny", line
+    # A sandbox does not take it for one that only an unread word holds back.
+    d = pol.check_bash("RUSTFLAGS=x git tag -d v1")
+    assert ("no allow rule for git", "") in d.needs
+
+
+def test_no_rule_lifts_a_listed_assignment(root: Path) -> None:
+    line = "RUSTFLAGS=x make test"
+    pol = Policy(root, user=RuleSet.of({"allow": {"bash": ["*", line]}}))
+    pol.grant("bash", "*")
+    pol.grant("bash", line)
+    assert v(pol, line) == "ask"
+
+
+def _project(root: Path, text: str) -> Policy:
+    (root / ".llm-gate").mkdir(exist_ok=True)
+    (root / ".llm-gate" / "permissions.yaml").write_text(text)
+    return Policy.load(root, {"allow": {"bash": ["*"]}}, root / "none.yaml")
+
+
+@pytest.mark.parametrize(
+    "again",
+    [lambda p: p, lambda p: p.for_run(p.root), lambda p: p.for_run(p.root, project_web=True)],
+)
+def test_a_project_names_more_variables_that_ask(root: Path, again: Any) -> None:
+    text = "ask_assignments: [DATABASE_URL]\nallow: {web: [example.org]}\n"
+    pol = again(_project(root, text))
+    for line in _forms("DATABASE_URL"):
+        d = pol.check_bash(line)
+        assert d.verdict == "ask" and "sets DATABASE_URL, which" in d.reason, (line, d.reason)
+        # As with an ask rule, a sandbox is no reason to run it.
+        assert any("ask_assignments" in rule for rule, _ in d.needs), (line, d.needs)
+    for line in ("DATABASE_URL_X=1 make test", "database_url=x make test", "PORT=1 make test"):
+        assert v(pol, line) == "allow", line
+
+
+def test_a_project_takes_no_variable_off_the_list(root: Path) -> None:
+    for text in (
+        "ask_assignments: []\n",
+        "ask_assignments:\n",
+        "ask_assignments: [DATABASE_URL]\n",
+        "allow_assignments: [RUSTFLAGS]\n",
+        "allow: {bash: ['RUSTFLAGS=x make test', 'export RUSTFLAGS=x']}\n",
+    ):
+        pol = _project(root, text)
+        for line in ("RUSTFLAGS=x make test", "export RUSTFLAGS=x; make test", "PATH=x make test"):
+            assert v(pol, line) == "ask", (text, line)
+    for bad in (
+        "['!RUSTFLAGS']",
+        "[-PATH]",
+        "['*']",
+        "[A=1]",
+        "[1]",
+        "[true]",
+        "['']",
+        "{PATH: 0}",
+    ):
+        with pytest.raises(ValueError, match="ask_assignments"):
+            _project(root, f"ask_assignments: {bad}\n")
+
+
+def _with_checks(root: Path, *commands: str, cwd: str = "", rules: str = "") -> Policy:
+    (root / ".llm-gate").mkdir(exist_ok=True)
+    rows = [{"name": "x", "command": c, "cwd": cwd or None} for c in commands]
+    (root / ".llm-gate" / "checks.yaml").write_text(yaml.safe_dump({"checks": rows}))
+    (root / ".llm-gate" / "permissions.yaml").write_text(rules)
+    return Policy.load(root, agent_config()["permissions"], root / "none.yaml")
+
+
+def test_a_check_of_the_project_may_set_what_its_owner_chose(root: Path) -> None:
+    rust, build = "RUSTFLAGS=-Dwarnings cargo test", "CARGO_TARGET_DIR=t cargo build"
+    named, old = "STAGE=x make test", "MAKEFLAGS=-j4; make test"
+    held = ("PATH=./bin:$PATH make test", "env MAKEFLAGS=-j4 make test", "RUSTFLAGS=x git push")
+    rules = "allow: {bash: [cargo build]}\nask_assignments: [STAGE]\n"
+    first = _with_checks(root, rust, build, named, old, *held, rules=rules)
+    for pol in (first, first.for_run(root)):
+        for c in discover(root)[0]:
+            want = c.command not in held
+            assert (_decide(c, root, pol).verdict == "allow") is want, c.command
+            assert pol.check_bash(c.command).allowed is want, c.command  # a worker runs it
+        for line in (
+            "RUSTFLAGS=-Dwarnings  cargo test",
+            f"{rust} -q",
+            f"{rust}; ls",
+            f"sh -c '{rust}'",
+            "RUSTFLAGS=./x cargo test",
+            "export STAGE=x; make test",
+        ):
+            assert v(pol, line) == "ask", line
+        assert v(pol, rust) == "allow"  # the line before it leaves nothing behind
+        assert pol.check_bash(rust, root / "src").verdict == "ask"
+
+
+def test_only_a_check_that_was_there_at_the_start_counts(root: Path) -> None:
+    line = "RUSTFLAGS=x cargo test"
+    pol = _with_checks(root, "make test")
+    _with_checks(root, line)
+    assert v(pol, line) == v(pol.for_run(root), line) == "ask"
+    pol = _with_checks(root, line, cwd="src")
+    (check,) = discover(root)[0]
+    assert _decide(check, root / "src", pol).allowed and v(pol, line) == "ask"
+    _with_checks(root / "src", line)  # a service with checks of its own (llm-gate add)
+    assert lines_of_checks(root, "src") == {(line, "src")}
+    other = Check("reported", "CC=./x cargo test")  # not the project's: from who gave the task
+    assert _decide(other, root, pol).verdict == "ask"
+
+
+def test_what_a_user_file_names_asks_too(root: Path) -> None:
+    (root / "user.yaml").write_text("ask_assignments: STAGE\n")
+    pol = Policy.load(root, {"allow": {"bash": ["*"]}}, root / "user.yaml")
+    assert v(pol, "STAGE=prod make test") == "ask"
 
 
 def test_harmless_assignments_and_options_stay_allowed(pol: Policy) -> None:

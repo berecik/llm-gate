@@ -81,8 +81,8 @@ the whole repository; a job in `photos/2024/` does not reach `photos/2023/`.
 * **Below the top of a repository every git command asks**, because git acts on the whole
   repository. At its top git works as in `llm-gate code`.
 * **Permissions files of the folder and of the repository around it**
-  (`.llm-gate/permissions.yaml`) only make the rules tighter: `ask` and `deny` hold, with
-  paths taken from where the file is; `allow` does not count, and the run says so. Your
+  (`.llm-gate/permissions.yaml`) only make the rules tighter: `ask`, `ask_assignments` and
+  `deny` hold, with paths taken from where the file is; `allow` does not count, and the run says so. Your
   own rules (`~/.config/llm-gate/permissions.yaml`) count.
 * `AGENTS.md` and `CLAUDE.md` are read from the folder itself only.
 

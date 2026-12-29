@@ -28,13 +28,12 @@ from typing import Any
 
 from llm_gate.agent import shellparse
 from llm_gate.agent.permissions import (
-    _GIT_ASSIGNS,
-    DANGEROUS_VARS,
     DEVICES,
     SYSTEM_BIN,
     Policy,
     _unwrap,
     by_proc,
+    sets_what_runs,
 )
 from llm_gate.knowledge.secrets import is_forbidden
 
@@ -334,12 +333,10 @@ def bash_stays_inside(command: str, policy: Policy) -> bool:
         cmds = shellparse.parse(command)
     except shellparse.ParseError:
         return False
-    cwd = policy.root
+    cwd, owned = policy.root, policy.owners_line(command)
     moved = any(c.words and c.words[0].value == "cd" for c in cmds)
     for n, c in enumerate(cmds):
-        if any(a.partition("=")[0] in DANGEROUS_VARS for a in c.assigns):
-            return False
-        if any(a.startswith("GIT_") and _GIT_ASSIGNS.fullmatch(a) for a in c.assigns):
+        if any(sets_what_runs(a, owned=owned) for a in c.assigns):
             return False
         for r in c.redirects:
             t = r.target
@@ -354,6 +351,9 @@ def bash_stays_inside(command: str, policy: Policy) -> bool:
         words, why = _unwrap(list(c.words))
         if why or any(w.dynamic for w in words):
             return False
+        front = c.words[: len(c.words) - len(words)]
+        if any(sets_what_runs(w.value, owned=owned) for w in front):
+            return False  # behind `env`
         if not words:
             continue
         prog = words[0].value

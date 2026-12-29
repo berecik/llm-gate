@@ -335,6 +335,7 @@ def test_the_rules_of_the_repository_hold_below_its_top(tmp_path: Path) -> None:
         "allow:\n  bash: [make thumbs]\n  write: ['photos/**']\n"
         "ask:\n  write: [photos/slow/**]\n"
         "deny:\n  bash: [wc]\n  write: [photos/originals/**, '**/*.raw']\n"
+        "ask_assignments: [STAGE]\n"
     )
     (tmp_path / "permissions.yaml").write_text(f"allow:\n  write: ['{tmp_path}/**']\n")
     s = Settings.from_config(agent_config())
@@ -353,6 +354,7 @@ def test_the_rules_of_the_repository_hold_below_its_top(tmp_path: Path) -> None:
     }
     ran = {c: policy.check_bash(c).verdict for c in ("wc a", "make thumbs", "git log", "ls")}
     assert ran == {"wc a": "deny", "make thumbs": "ask", "git log": "ask", "ls": "allow"}
+    assert policy.check_bash("STAGE=x ls").verdict == "ask"
     assert len(notes) == 2 and "does not count" in notes[0]
     # at the top git runs as in `llm-gate code`
     top, notes = rules_for(repo, s, dry_run=False)

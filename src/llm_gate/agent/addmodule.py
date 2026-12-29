@@ -121,7 +121,7 @@ from llm_gate.agent.modulespec import (
     spec_mark,
 )
 from llm_gate.agent.openings import NOT_OPEN_FORM, blamed, not_open, patch_entry
-from llm_gate.agent.permissions import Policy, parse_rule, path_matches
+from llm_gate.agent.permissions import Policy, lines_of_checks, parse_rule, path_matches
 from llm_gate.agent.projectmap import Found, ProjectMap, env_key, is_example_env
 from llm_gate.agent.rulesfile import Rules, with_rules
 from llm_gate.agent.settings import parse_env, user_permissions_file
@@ -552,6 +552,8 @@ class AddGenerator(KitJudge):
                 self._rules = Policy.load(self.project, base, user)
             except ValueError as exc:
                 raise SetupError(f"permissions: {exc}") from exc
+            for s in self.map.services:  # those of one service are the owner's, too
+                self._rules.own_lines |= lines_of_checks(self.project, s.path)
             self.settle_commands(self._rules, self.project)
         self.start_of_packages(self._rules)
         return self._rules

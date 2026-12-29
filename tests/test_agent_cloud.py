@@ -377,6 +377,8 @@ def test_commands_that_stay_inside(root: Path, command: str) -> None:
         "ls | xargs cat",
         "bash -c 'cat x'",
         "PYTHONPATH=/x pytest",
+        "PYTEST_ADDOPTS=/x pytest",
+        "env CARGO_HOME=/x cargo test",
         "for f in a; do cat $f; done",
         # recursive or following links
         "grep -rn secret src",
@@ -413,6 +415,14 @@ def test_commands_that_may_read_elsewhere(root: Path, tmp_path: Path, command: s
     (root / "other").mkdir()
     (root / "src" / "a.py").write_text("x = 1\n")
     assert not bash_stays_inside(command, Policy(root))
+
+
+def test_a_check_of_the_project_stays_inside(root: Path) -> None:
+    line = "RUSTFLAGS=-Dwarnings cargo test"
+    pol = Policy(root)
+    assert not bash_stays_inside(line, pol)
+    pol.own_lines = frozenset({(line, "")})
+    assert bash_stays_inside(line, pol) and not bash_stays_inside(f"{line}; ls", pol)
 
 
 def test_an_answer_from_the_cloud_is_said(root: Path, tmp_path: Path) -> None:

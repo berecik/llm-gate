@@ -185,12 +185,12 @@ def refusal(
     held = [p for p in rules.patterns("deny", "bash") if p not in liftable]
     rules.rules.setdefault("deny", {})["bash"] = held
     policy = Policy(root, base=rules, user=RuleSet.from_file(user_file))
-    d = policy.check_bash(command, at)
+    d = policy.check_bash(command, at, approved=True)
     if d.verdict == "deny":
         return d.reason
     for part in d.parts:
         policy.grant_command(part)
-    d = policy.check_bash(command, at)
+    d = policy.check_bash(command, at, approved=True)
     if d.verdict != "allow":  # the person's word does not make it readable for the deny rules
         return f"{d.reason}; write it as a plain command that stays inside the project"
     return ""

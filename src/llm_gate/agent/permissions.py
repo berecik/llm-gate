@@ -172,6 +172,48 @@ _PROGRAM_VARS = frozenset(
         "MAKEFILES",
     }
 )
+# These too, for the tools that a project's allowed commands start. Not in DANGEROUS_VARS, as
+# behind `env` that would hide the command that they stand before from the deny rules.
+_TOOL_VARS = frozenset(
+    # Python: where its modules come from, and code or options that it starts with
+    "PYTHONHOME PYTHONUSERBASE PYTHONBREAKPOINT PYTHONINSPECT PYTHONWARNINGS "  # noqa: SIM905
+    "PYTHONPLATLIBDIR "
+    "PYTHONPYCACHEPREFIX PYTHONEXECUTABLE PYTHON PYTEST_ADDOPTS PYTEST_PLUGINS "
+    "COVERAGE_PROCESS_START "
+    # pip and uv: another index, configuration, project or interpreter
+    "PIP_INDEX_URL PIP_EXTRA_INDEX_URL PIP_FIND_LINKS PIP_CONFIG_FILE PIP_REQUIREMENT PIP_PYTHON "
+    "UV_INDEX UV_DEFAULT_INDEX UV_EXTRA_INDEX_URL UV_FIND_LINKS UV_CONFIG_FILE UV_PYTHON "
+    "UV_PROJECT UV_PROJECT_ENVIRONMENT UV_WORKING_DIRECTORY UV_WITH UV_ENV_FILE UV_OVERRIDE "
+    # Node and Bun: modules, options, and the programs that packages start
+    "NODE_PATH NODE_REPL_EXTERNAL_MODULE BUN_OPTIONS TS_NODE_COMPILER TS_NODE_PROJECT "
+    "ESBUILD_BINARY_PATH NAPI_RS_NATIVE_LIBRARY_PATH "
+    # Rust: the programs, their options (a linker, a plugin) and Cargo's configuration
+    "RUSTC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER RUSTDOC RUSTFMT RUSTFLAGS RUSTDOCFLAGS "
+    "RUSTUP_TOOLCHAIN RUSTUP_HOME CARGO CARGO_HOME CARGO_ENCODED_RUSTFLAGS "
+    "CARGO_ENCODED_RUSTDOCFLAGS "
+    # Go: options (-toolexec), the toolchain, and where modules come from unchecked
+    "GOFLAGS GOPATH GOROOT GOENV GOWORK GOTOOLCHAIN GOTOOLDIR GOPROXY GOSUMDB GONOSUMDB GOPRIVATE "
+    "GOINSECURE GOMODCACHE GOCACHEPROG GOAUTH GCCGO "
+    # C, which make, Cargo's build scripts and cgo start: programs, and options that name some
+    "CC CXX CPP LD AR AS FC HOST_CC HOST_CXX TARGET_CC TARGET_CXX CFLAGS CXXFLAGS CPPFLAGS "
+    "LDFLAGS CGO_CFLAGS CGO_CPPFLAGS CGO_CXXFLAGS CGO_LDFLAGS PKG_CONFIG PKG_CONFIG_PATH "
+    "COMPILER_PATH GCC_EXEC_PREFIX "
+    # other languages: options and modules
+    "PERL5OPT PERL5LIB PERLLIB PERL5DB RUBYOPT RUBYLIB "
+    "JAVA_TOOL_OPTIONS _JAVA_OPTIONS JDK_JAVA_OPTIONS "
+    # shells, and programs that others start; OpenSSL loads libraries that its file names
+    "SHELLOPTS BASHOPTS PS4 SHELL ZDOTDIR MANPAGER LESSOPEN LESSCLOSE BROWSER "
+    "OPENSSL_CONF OPENSSL_MODULES OPENSSL_ENGINES".split()
+)
+# Whole families. npm, pnpm and yarn take any of their settings so, in any case.
+_TOOL_FAMILIES = re.compile(
+    r"(?:LD|DYLD|CARGO_(?:TARGET|BUILD|ALIAS|REGISTRY|REGISTRIES)|CC|CXX|UV_INDEX|TOX|COREPACK"
+    r"|BASH_FUNC|(?i:npm_config|pnpm_config|yarn))_.+",
+    re.DOTALL,
+)
+# `NAME=`, `NAME+=`, `NAME[0]=`, and the `NAME%%=` of an exported shell function.
+_ASSIGNED = re.compile(r"([A-Za-z_][^=+\[\]/$`\s%]*)(?:\[[^\]]*\]|%%)?\+?=")
+_SETS_IF_UNSET = re.compile(r"\$\{(\w+):?=")
 # Assignments that do so for git: another configuration (which names programs),
 # repository or index, a file that git reads or writes. Every GIT_ variable counts that
 # is not known to be harmless; GIT_TRACE=1 is, a trace written to a file is not.
@@ -472,10 +514,12 @@ def merge_by_rule(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
 
 @dataclass(slots=True)
 class RuleSet:
-    """``{verdict: {kind: [pattern, …]}}``."""
+    """``{verdict: {kind: [pattern, …]}}``. ``ask_assignments``: variables that make a command
+    ask when it sets them, besides the built-in ones; no file can take one of those off."""
 
     rules: dict[str, dict[str, list[str]]] = field(default_factory=dict)
     source: str = ""
+    ask_assignments: tuple[str, ...] = ()
 
     @classmethod
     def of(cls, data: Any, source: str = "") -> RuleSet:
@@ -500,7 +544,13 @@ class RuleSet:
                 out.setdefault(verdict, {})[str(kind)] = [str(p) for p in pats if str(p).strip()]
             for pat in (out.get(verdict) or {}).get("web", []):
                 check_host_pattern(pat, f"{source}: {verdict}.web")
-        return cls(out, source)
+        names = data.get("ask_assignments")
+        names = [] if names is None else [names] if isinstance(names, str) else names
+        if not isinstance(names, list) or not all(
+            isinstance(n, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", n) for n in names
+        ):
+            raise ValueError(f"{source}: ask_assignments must be a list of names of variables")
+        return cls(out, source, tuple(names))
 
     @classmethod
     def from_file(cls, path: Path) -> RuleSet:
@@ -735,6 +785,10 @@ class Policy:
         #: that runs a worker's commands asks it, ``None`` = they are refused.
         self.box: Box | None = None
         self.box_settled = False  # decided for the whole job, before any worker ran
+        #: The commands of the project's ``checks.yaml`` as it was when the rules were read,
+        #: each with its folder: the owner's own lines (:meth:`owners_line`).
+        self.own_lines: frozenset[tuple[str, str]] = frozenset()
+        self._owned = False  # is the line checked now one of the owner's?
 
     @classmethod
     def load(
@@ -767,6 +821,7 @@ class Policy:
             returns_diff=returns_diff,
             own_history=own_history,
         )
+        policy.own_lines = lines_of_checks(Path(root))
         policy._project_hosts = hosts
         policy._open_web(project_web)
         return policy
@@ -776,11 +831,19 @@ class Policy:
         if project_web and self._project_hosts:
             rules = self.project.as_dict()
             rules.setdefault("allow", {})["web"] = list(self._project_hosts)
-            self.project = RuleSet(rules, self.project.source)
+            self.project = replace(self.project, rules=rules)
+
+    @property
+    def ask_assignments(self) -> frozenset[str]:
+        """The variables that the rules of any layer add to those that ask."""
+        layers = (self.base, self.user, self.project)
+        return frozenset(n for layer in layers for n in layer.ask_assignments)
 
     def without_rules(self) -> Policy:
         """The built-in checks alone, for the same project as it was at the start."""
-        return self._with_state(Policy(self.root, links=self.links))
+        out = Policy(self.root, links=self.links)
+        out.own_lines = self.own_lines
+        return self._with_state(out)
 
     def _with_state(self, other: Policy) -> Policy:
         other._repository, other._registered = self._repository, self._registered
@@ -807,6 +870,7 @@ class Policy:
             returns_diff=returns_diff,
             own_history=own_history,
         )
+        out.own_lines = self.own_lines
         out._project_hosts = self._project_hosts
         out._open_web(project_web)
         out.box_settled = self.box_settled
@@ -1171,7 +1235,21 @@ class Policy:
         )
 
     # -- commands ----------------------------------------------------------------------
-    def check_bash(self, command: str, cwd: Path | None = None) -> Decision:
+    def owners_line(self, command: str, cwd: Path | None = None) -> bool:
+        """Is this, to the letter and in its folder, a command of the project's ``checks.yaml``?"""
+        at = Path(os.path.realpath(cwd or self.root))
+        if not self.own_lines or not self.inside(at):
+            return False
+        folder = at.relative_to(self.root).as_posix()
+        return (command.strip(), "" if folder == "." else folder) in self.own_lines
+
+    def check_bash(
+        self, command: str, cwd: Path | None = None, *, approved: bool = False
+    ) -> Decision:
+        """``approved``: a person approved this very line. For it, and for a check of the
+        project, the variables of _TOOL_VARS, _TOOL_FAMILIES and ``ask_assignments`` are the
+        owner's own choice; all other rules hold."""
+        self._owned = approved or self.owners_line(command, cwd)
         if not command.strip():
             return Decision("deny", "empty command", [], "bash", command)
         try:
@@ -1299,9 +1377,24 @@ class Policy:
             if hard is None:
                 hard = Decision("ask", why)
 
-        for a in c.assigns:
-            if a.partition("=")[0] in DANGEROUS_VARS:
-                ask(f"sets {a.partition('=')[0]}, which changes what runs")
+        owned = self._owned
+        more = frozenset[str]() if owned else self.ask_assignments
+
+        def look_at_sets(texts: Iterable[str]) -> None:
+            for a in texts:
+                if why := sets_what_runs(a):
+                    ask(why)
+                m = _ASSIGNED.match(a) if more else None
+                if m is not None and m[1] in more:
+                    say = f"sets {m[1]}, which the rules ask about (ask_assignments)"
+                    extra.append(self._unseen(say, rule=f"ask_assignments: {m[1]}"))
+
+        if owned:
+            look_at_sets(a for a in c.assigns if a.partition("=")[0] in DANGEROUS_VARS)
+        else:
+            look_at_sets(c.assigns)
+            dynamic = (*c.assigns, *_dynamic(c))
+            look_at_sets(f"{n}=" for a in dynamic for n in _SETS_IF_UNSET.findall(a))
         for r in c.redirects:
             t = r.target
             if r.op in (">&", "<&") and (t.value.isdigit() or t.value == "-"):
@@ -1331,17 +1424,20 @@ class Policy:
                 return _Part(["<redirect>"], c.text() or "<redirect>", hard), cwd
             return None, cwd
         words, why = _unwrap(words)
+        before = c.words[: len(c.words) - len(words)]  # `env F=x sh -c …`
+        sets = [*c.assigns, *(w.value for w in before)]
+        look_at_sets(a for a in sets if not (owned and _changes_tools(a)))
+        for a in sets:
+            if a in _PROGRAM_VARS:  # `env -u MAKEFLAGS`
+                ask(f"sets {a}, which changes what runs")
         if why:
             ask(why)
         if not words:
             return _Part(["<empty>"], c.text(), hard or Decision("ask", "nothing to run")), cwd
-        before = c.words[: len(c.words) - len(words)]  # `env F=x sh -c …`
-        sets = [*c.assigns, *(w.value for w in before)]
-        for a in sets:
-            if a.partition("=")[0] in _PROGRAM_VARS:
-                ask(f"sets {a.partition('=')[0]}, which changes what runs")
-            elif a.startswith("GIT_") and _GIT_ASSIGNS.fullmatch(a):
-                ask(f"sets {a.partition('=')[0]}, which changes what git runs, reads or writes")
+        given, unknown = ([], "") if owned else _set_by(words)
+        look_at_sets(given)
+        if unknown:
+            ask(f"the variable that {unknown} sets is not known before the shell runs")
         name = words[0]
         if name.dynamic:
             ask(f"the program name {name.value!r} is not known before the shell runs")
@@ -1406,6 +1502,9 @@ class Policy:
             if argv[1:2] == ["remote"] and argv[2:] and gitwrites.addresses_hold_secrets(at):
                 say = "the address of a remote may hold a password or token"
                 extra.append(self._unseen(say, rule=_GIT_PRINTS))
+            if hard is not None and not owned and any(_changes_tools(a) for a in sets):
+                # It may be one that asks by itself, too: a sandbox looks at that by this rule.
+                hard = replace(hard, needs=[(UNREADABLE, ""), ("no allow rule for git", "")])
             if not why:
                 changes = self._git_changes(argv, words, at, sets, known)
                 extra.extend(changes.extra)
@@ -2429,6 +2528,75 @@ def _unwrap(words: list[Word]) -> tuple[list[Word], str]:
     return words, "too many wrappers"
 
 
+def lines_of_checks(root: Path, folder: str = "") -> frozenset[tuple[str, str]]:
+    """The commands of ``checks.yaml`` in ``root``, or in a ``folder`` of it, each with the
+    folder that it runs in."""
+    from llm_gate.agent.checks import CHECKS_FILE, ChecksError, discover  # it imports this one
+
+    try:
+        checks, source = discover(root, folder)
+    except ChecksError:  # who runs the checks says so
+        return frozenset()
+    if source != CHECKS_FILE:
+        return frozenset()
+    places = (PurePath(folder, c.cwd).as_posix() for c in checks)
+    return frozenset(
+        (c.command, "" if at == "." else at) for c, at in zip(checks, places, strict=True)
+    )
+
+
+def _changes_tools(a: str) -> bool:
+    m = _ASSIGNED.match(a)
+    return m is not None and (m[1] in _TOOL_VARS or bool(_TOOL_FAMILIES.fullmatch(m[1])))
+
+
+def sets_what_runs(a: str, *, owned: bool = False) -> str:
+    """Why a command asks that ``a`` stands before, or that sets it: ``NAME=value`` for one of
+    the variables that change what a command runs. ``""`` = it is none.
+    ``owned``: in a line of the owner's, where those of the tools are none."""
+    m = _ASSIGNED.match(a)
+    if m is None:
+        return ""
+    name = m[1]
+    if name.startswith("GIT_") and name not in DANGEROUS_VARS | _PROGRAM_VARS:
+        if _GIT_ASSIGNS.fullmatch(f"{name}={a[m.end() :]}"):
+            return f"sets {name}, which changes what git runs, reads or writes"
+        return ""
+    if name in DANGEROUS_VARS | _PROGRAM_VARS or (not owned and _changes_tools(a)):
+        return f"sets {name}, which changes what runs"
+    return ""
+
+
+def _dynamic(c: SimpleCommand) -> list[str]:
+    return [w.value for w in (*c.words, *(r.target for r in c.redirects)) if w.dynamic]
+
+
+def _set_by(words: list[Word]) -> tuple[list[str], str]:
+    """The assignments that a command makes itself, as ``NAME=…``: those of ``export`` and its
+    like, ``read`` and ``printf -v``, and those that `_unwrap` left in front (``time X=1 make``).
+    And the program, when the name of a variable that it sets is not known."""
+    out: list[str] = []
+    for w in words:
+        if not _ASSIGNED.match(w.value) and not (w.brace and "=" in w.value):
+            break
+        out += [w.value, *_braces(w.value)]
+    prog, rest = words[0].value, words[1:]
+    names: list[Word] = []
+    if prog in _SETS_VARS:
+        for w in rest:
+            out += [w.value, *_braces(w.value)]
+        names = [w for w in rest if not _ASSIGNED.match(w.value)]
+    elif prog == "read":
+        names = rest
+    elif prog == "printf" and rest and rest[0].value.startswith("-v"):
+        first = rest[0]
+        glued = Word(first.value[2:], first.dynamic)
+        names = [glued] if glued.value else rest[1:2]
+    if prog not in _SETS_VARS:  # there a name alone sets nothing
+        out += [f"{w.value}=" for w in names]
+    return out, prog if any(w.dynamic for w in names) else ""
+
+
 def _value_of(values: Mapping[str, str], m: re.Match[str]) -> str:
     return values.get(m[1] or m[2], m[0])
 
@@ -2677,10 +2845,12 @@ __all__ = [
     "check_host_pattern",
     "command_matches",
     "host_matches",
+    "lines_of_checks",
     "merge_by_rule",
     "parse_rule",
     "path_matches",
     "refused_by_rule",
+    "sets_what_runs",
     "tree",
     "worst",
 ]

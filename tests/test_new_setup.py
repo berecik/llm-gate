@@ -98,6 +98,9 @@ def _user(tmp_path: Path, text: str = "") -> Path:
         "cargo add serde",
         "go get example.com/x",
         "python3 -m venv .venv && .venv/bin/pip install pytest",
+        "RUSTFLAGS=-Dwarnings cargo add serde",
+        "env CARGO_TARGET_DIR=t cargo build",
+        "export UV_INDEX_URL=https://example.com/x; uv sync",
     ],
 )
 def test_an_approved_install_may_run(tmp_path: Path, command: str) -> None:
@@ -112,6 +115,8 @@ def test_an_approved_install_may_run(tmp_path: Path, command: str) -> None:
         "git push origin main",
         "apt-get install x",
         "npm install && git push",
+        "PATH=./bin:$PATH npm install",
+        "RUSTFLAGS=x git push",
         "dd if=/dev/zero of=x",
         "echo x > /etc/passwd",
         "eval $X",
