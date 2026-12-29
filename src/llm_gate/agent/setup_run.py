@@ -401,15 +401,22 @@ def run_step(
                 cache_writable=not after_agents,
                 databases=cfg.database_sockets and not after_agents,
             )
-            return _execute(step, cwd, argv, None, cfg, deadline, hint)
+            return _execute(step, cwd, argv, _own_env(), cfg, deadline, hint)
     if cfg.sandbox:
         argv = sandbox_argv(
             root, cwd, step.command, cfg, network=network, ro=ro, after_agents=after_agents
         )
-        return _execute(step, cwd, argv, None, cfg, deadline, hint)
+        return _execute(step, cwd, argv, _own_env(), cfg, deadline, hint)
     # As in the sandbox: no compiled Python beside the project's own files.
     env = {**child_env(), "PYTHONDONTWRITEBYTECODE": "1"}
     return _execute(step, cwd, [*_shell(), step.command], env, cfg, deadline)
+
+
+def _own_env() -> dict[str, str]:
+    """What the sandbox's own program starts with: nothing of the caller's shell. The sandbox
+    hands on only what it is told to, but its first process keeps the environment that it was
+    started with, and a command inside can read that in ``/proc/1/environ``."""
+    return {"PATH": os.environ.get("PATH", os.defpath)}
 
 
 def run_offline(
@@ -432,7 +439,7 @@ def run_offline(
         if own.exists():
             more += ["--ro-bind", str(own), str(own)]
     at = argv.index("--")
-    return _execute(step, root, [*argv[:at], *more, *argv[at:]], None, cfg, deadline)
+    return _execute(step, root, [*argv[:at], *more, *argv[at:]], _own_env(), cfg, deadline)
 
 
 def _execute(

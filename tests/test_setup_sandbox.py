@@ -284,3 +284,28 @@ def test_the_macos_profile_closes_what_a_worker_may_not_see_or_change() -> None:
     assert "HOME_DIR" in text and "network-outbound" not in text
     assert "HOME_DIR" not in mac.profile(0, 0, whole=True)
     assert mac.profile(0, 0).rstrip() == mac.profile(0, 0, n_kept=0).rstrip()
+
+
+@needs_bwrap
+def test_a_command_cannot_read_the_environment_of_its_caller(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The sandbox clears what it hands on; its own first process must not hold it either.
+    monkeypatch.setenv("LLM_GATE_TOKEN", "canary-of-the-gate")
+    monkeypatch.setenv("SOME_PASSWORD", "canary-of-the-shell")
+    root = tmp_path / "p"
+    root.mkdir()
+    reads = "cat /proc/1/environ /proc/self/environ | tr '\\0' '\\n'"
+    end = time.monotonic() + 60
+    ran = [
+        sr.run_step(SetupStep(reads), root, sr.SetupConfig(), end),
+        sr.run_step(
+            SetupStep(reads), root, sr.SetupConfig(), end, network=False, after_agents=True
+        ),
+        sr.run_offline(reads, root, sr.SetupConfig(), end),
+    ]
+    alone = sandbox.run(root, ["/bin/sh", "-c", reads], timeout_s=60)
+    if ran[0].status != "ok" and "namespace" in ran[0].output:
+        pytest.skip("no user namespaces here")
+    for output in (*(r.output for r in ran), alone.output):
+        assert "PATH=" in output and "canary" not in output

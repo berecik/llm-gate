@@ -125,6 +125,8 @@ def run(
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         start_new_session=True,
+        # Not the caller's: a command inside can read /proc/1/environ, which is bwrap's own.
+        env={"PATH": os.environ.get("PATH", os.defpath)},
     )
     try:
         raw, _ = proc.communicate(stdin, timeout=timeout_s)
