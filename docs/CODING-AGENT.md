@@ -1071,7 +1071,8 @@ test runner that keeps a cache in `node_modules` keeps it in yours. At the level
 `contained` and `open` on Linux it cannot either: a command gets empty folders of its own
 for `.vite-temp`, `.vite`, `.cache`, `.tmp` and `.vitest-cache` of a linked `node_modules`
 (Vite stops without the first, `tsc -b` of its React template without `.tmp`), and nothing of
-them stays. They are no part of the
+them stays. That holds as well in the worktree of a ladder's task, whose link leads through
+the ladder's own worktree. They are no part of the
 diff, and git does not show them in the worktree, also where `.gitignore` says `.venv/`, which
 does not match a link (not when the repository sets a `core.excludesFile` of its own).
 

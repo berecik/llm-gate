@@ -39,6 +39,7 @@ from llm_gate.agent.permissions import Policy, RuleSet
 from llm_gate.agent.settings import agent_config
 from llm_gate.agent.tools import ToolContext, ToolError, ToolResult, _bash, _check_bash
 from llm_gate.agent.webtools import WebJob
+from llm_gate.agent.workspace import Worktree
 from llm_gate.eval import sandbox
 
 BASE: dict[str, Any] = agent_config()["permissions"]
@@ -450,6 +451,27 @@ def test_a_build_tool_has_its_spare_folders_in_linked_packages(make: Make) -> No
     assert (real / ".cache" / "kept").exists() and not (real / ".tmp" / "made").exists()
     check = Check("spare", "python3 spare.py", 30)
     assert run_check(check, ctx.root, ctx.policy).status == "pass"
+
+
+@needs_bwrap
+@pytest.mark.parametrize("level", ["contained", "open"])
+def test_the_spare_folders_are_there_in_a_worktree_of_a_worktree(make: Make, level: str) -> None:
+    """As a task of a ladder has it: its link leads to the link of the ladder's worktree."""
+    ctx = make(level)
+    assert ctx.policy.box is not None
+    project, name = ctx.policy.box.project, "web/node_modules"
+    put(project / name / "pkg" / "index.js", "old\n")
+    put(project / ".gitignore", "node_modules/\n")
+    ladder = Worktree.create(project, "ladder-1", [name])
+    task = Worktree.create(ladder.path, "cascade-1", [name])
+    assert os.readlink(task.path / name) == str(ladder.path / name)
+    put(task.path / "spare.py", WRITES_SPARE)
+    policy = ctx.policy.for_run(task.path, links=task.targets, returns_diff=True)
+    policy.grant("bash", "python3 *")
+    r = run_check(Check("spare", "python3 spare.py", 30), task.path, policy)
+    assert "spare: ['settings.mjs'] []" in r.output and "packages: " in r.output, r.output
+    assert (project / name / "pkg" / "index.js").read_text() == "old\n"
+    assert not any(p.is_file() for p in (project / name).glob(".*/*"))  # nothing of it stays
 
 
 ASKS_GIT = "git rev-parse HEAD; git log --all --format=%s; git ls-files; git status --short\n"

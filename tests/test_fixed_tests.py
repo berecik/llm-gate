@@ -524,15 +524,23 @@ def test_the_page_and_the_service_on_one_port(tmp_path: Path, language: str) -> 
     code, out = run(tmp_path, t)
     assert code != 0 and "api is not up" in out
     if language == "node":
-        (tmp_path / "api/main.mjs").write_text(JS_SERVICE.replace("@BAD@", "false"))
-        assert run(tmp_path, t)[0] == 0
+        good = JS_SERVICE.replace("@BAD@", "false")
+        # As a server with static files does, it looks for the page once, when it starts.
+        once = good.replace("const bad", 'const built = existsSync("../web/dist");\nconst bad')
+        once = 'import { existsSync } from "node:fs";\n' + once
+        once = once.replace('url.pathname === "/"', 'url.pathname === "/" && built')
+        (tmp_path / "api/main.mjs").write_text(once)
+        code, out = run(tmp_path, t)
+        assert code == 0, out
         lost = JS_SERVICE.replace("@BAD@", "false").replace('"text/html"', '"text/plain"')
         (tmp_path / "api/main.mjs").write_text(lost)
         code, out = run(tmp_path, t)
         assert code != 0 and "not the page that was built" in out, out
         return
     main = next((tmp_path / "api").glob("*/__main__.py"))
-    main.write_text(py_service())
+    # As a framework that mounts a folder does, it looks for the page once, when it starts.
+    once = 'DIST = pathlib.Path("web/dist" if os.path.isdir("web/dist") else "not-built")'
+    main.write_text(py_service().replace('DIST = pathlib.Path("web/dist")', once))
     code, out = run(tmp_path, t)
     assert code == 0, out
     main.write_text(py_service().replace('"web/dist"', '"dist"'))  # it does not find the page

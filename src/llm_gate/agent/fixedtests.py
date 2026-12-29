@@ -656,12 +656,16 @@ def get(url, **headers):
         return 0, "", str(e), {}
 
 
-def one_port(url):
+def one_port(service):
     """What is wrong when the service is to give the page out too."""
     command = ["npm", "run", "--silent", "build"]
     built = subprocess.run(command, cwd=PAGE, capture_output=True, text=True, timeout=100)
     if built.returncode:
         return [f"`npm run build` fails in {PAGE}/: {(built.stdout + built.stderr)[-1500:]}"]
+    # As the owner starts it, after the build: it may look for the page once, when it starts.
+    service.stop()
+    service.start()
+    url = service.url
     status, kind, text, _ = get(url + "/")
     if status != 200 or "html" not in kind:
         return [f"GET / of the service gives {status} {kind!r}, not the page that was built"]
@@ -709,8 +713,9 @@ def dev_server(url):
             p.wait()
 
 
-def two_ports(url):
+def two_ports(service):
     """What is wrong when the page has a server of its own."""
+    url = service.url
     config = "".join(p.read_text("utf-8", "replace") for p in sorted(PAGE.glob("vite.config.*")))
     port = (re.findall(r"\\bport\\s*:\\s*(\\d+)", config) or ["5173"])[0]
     out = []
@@ -744,7 +749,7 @@ def test__kit_together(service):
     ways = {"one": [one_port], "two": [two_ports], "any": [two_ports, one_port]}[SAID["ports"]]
     bad = []
     for way in ways:
-        found = way(service.url)
+        found = way(service)
         if not found:
             return
         bad += found
@@ -785,12 +790,16 @@ const get = async (url, headers = {}) => {
 };
 
 /** What is wrong when the service is to give the page out too. */
-const onePort = async (url) => {
+const onePort = async (service) => {
   const command = ["run", "--silent", "build"];
   const built = spawnSync("npm", command, { cwd: folder, encoding: "utf8", timeout: 100000 });
   if (built.status !== 0) {
     return [`\\`npm run build\\` fails in ${said.page}/: ${`${built.stdout}${built.stderr}`.slice(-1500)}`];
   }
+  // As the owner starts it, after the build: it may look for the page once, when it starts.
+  await service.stop();
+  await service.start();
+  const { url } = service;
   const page = await get(`${url}/`);
   if (page.status !== 200 || !page.kind.includes("html")) {
     return [`GET / of the service gives ${page.status} "${page.kind}", not the page that was built`];
@@ -816,7 +825,7 @@ const onePort = async (url) => {
 };
 
 /** What is wrong when the page has a server of its own. */
-const twoPorts = async (url) => {
+const twoPorts = async ({ url }) => {
   const configs = readdirSync(folder).filter((n) => n.startsWith("vite.config."));
   const config = configs.map((n) => readFileSync(join(folder, n), "utf8")).join("");
   const own = /\\bport\\s*:\\s*(\\d+)/.exec(config)?.[1] ?? "5173";
@@ -877,7 +886,7 @@ test("_kit_together", @LIMIT@() =>
     await service.start();
     const bad = [];
     for (const way of { one: [onePort], two: [twoPorts], any: [twoPorts, onePort] }[said.ports]) {
-      const found = await way(service.url);
+      const found = await way(service);
       if (!found.length) return;
       bad.push(...found);
     }
@@ -973,7 +982,7 @@ def together_test(
     data = {"page": page.path, "service": s.id, "ports": ports, "key": key, "routes": routes}
     file, files = _made(kit, TOGETHER, _PY_TOGETHER, _JS_TOGETHER, data)
     one = (
-        f"`npm run build` in {page.path}/ is run, then {s.id} itself answers `GET /` with that page "
+        f"`npm run build` in {page.path}/ is run, then {s.id} is started and itself answers `GET /` with that page "
         "and gives out its scripts and styles, and its own routes still answer JSON on the same port"
     )
     two = (

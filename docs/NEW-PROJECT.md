@@ -257,7 +257,8 @@ is not looked at, and where a login is needed most answers are 401, so little is
 *Together* (`_kit_together`), for a page and the service over HTTP that it uses (the first one). The real service is started with an empty store:
 
 * **One port** (the specification says "one port", "same origin", that the service serves the page, or that `GET /` gives the page, at no address or at the only
-  one it names): `npm run build` must work, `GET /` of the
+  one it names): `npm run build` must work, the service is started again after it (it may look for the page
+  only when it starts), `GET /` of the
   service must be that page, the scripts and styles it names must be there, and up to five plain `GET` requests of the service must still
   answer JSON and not the page.
 * **Two ports**: the page is started with `vite`, which gets the address of the service in a setting (`API_URL`, by the service's id, or

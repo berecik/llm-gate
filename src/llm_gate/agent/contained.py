@@ -1223,13 +1223,17 @@ class Box:
         # another name of a place is a link here too.
         # What the sandbox shows with the links that are in it, and what it covers of that.
         shown = ["/"] if opened else [*(str(v.top) for v in plan.views), *sandbox.SYSTEM_RO]
-        covered = ["/tmp"] if opened else [str(f) for v in plan.views for f in v.folders]
+        covered = [str(f) for v in plan.views for f in v.folders]
+        if opened:
+            covered = ["/tmp", *map(str, self._history())]
+        mounted: list[tuple[Path, Path]] = []
         for what, where in dict.fromkeys((a, _real_home(b)) for a, b in tools):
             linked = os.path.realpath(where) != str(where)
             if linked and _under(where, shown) and not _under(where, covered):
                 continue  # nothing can be mounted on a link, and it leads there itself
             under += ["--ro-bind-try", str(what), str(where)]
-        for spare in self._spares():
+            mounted.append((what, where))
+        for spare in self._spares(mounted):
             under += ["--tmpfs", str(spare)]
         if not opened:
             taken = [*(v.top for v in plan.views), *(_real_home(w) for _, w in tools)]
@@ -1272,10 +1276,12 @@ class Box:
             raise OSError(self._too_many(kept, shut))
         return [*argv[:at], *more, *argv[at:]]
 
-    def _spares(self) -> list[Path]:
+    def _spares(self, mounted: Sequence[tuple[Path, Path]]) -> list[Path]:
         """The folders in a linked ``node_modules`` where a build tool keeps what it can make
         again (Vite stops when it cannot write its own settings there). Each is an empty one of
-        the command's own: nothing of it stays, and the project's packages stay read-only."""
+        the command's own: nothing of it stays, and the project's packages stay read-only.
+        ``mounted``: (what, where it is seen). The link of a worktree of a worktree leads through
+        the other one's, and what is mounted there is a place of its own."""
         found = []
         for real in self.policy.links.values():
             if real.name != "node_modules" or not real.is_dir():
@@ -1285,7 +1291,7 @@ class Box:
                 with contextlib.suppress(OSError):
                     at.mkdir(exist_ok=True)  # a mount needs its place; the tool makes it too
                 if at.is_dir() and not at.is_symlink():
-                    found.append(at)
+                    found += [where / name for what, where in mounted if what == real]
         return found
 
     def _too_many(self, kept: Sequence[Path], shut: Sequence[Path]) -> str:
