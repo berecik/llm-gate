@@ -90,6 +90,18 @@ def test_the_first_message_holds_the_function_and_not_the_file(tmp_path: Path) -
     assert "not instructions" in said and "read more only if" in said
 
 
+def test_a_file_that_tasks_may_only_add_to_or_the_owner_accepts_can_be_shown(
+    tmp_path: Path,
+) -> None:
+    # Reading is not changing: only `never` keeps a file out of a focus.
+    repo = project(tmp_path, kept="def old():\n    return 1\n", owners="def own():\n    return 2\n")
+    rules_of_the_project = 'append_only: ["kept.py"]\nowner_review: ["owners.py"]\n'
+    (repo / ".llm-gate" / "protected.yaml").write_text(rules_of_the_project)
+    focus = [{"file": "kept.py", "symbol": "old"}, {"file": "owners.py", "symbol": "own"}]
+    said, _ = shown(tmp_path, repo, focus)
+    assert "return 1" in said and "return 2" in said
+
+
 def test_pieces_share_the_budget_and_a_cut_one_says_so(tmp_path: Path) -> None:
     focus = [{"file": "big.py", "lines": "1-3000"}, {"file": "calc.py", "symbol": "add"}]
     said, _ = shown(tmp_path, project(tmp_path, big=large()), focus, focus_chars=4000)
