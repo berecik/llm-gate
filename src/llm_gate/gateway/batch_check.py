@@ -24,7 +24,7 @@ from typing import Any
 # What the API puts around the text of a request, in tokens.
 REQUEST_OVERHEAD_TOKENS = 100
 # The provider adds a system prompt of its own that explains an output schema. Its size is
-# not documented ("slightly"); this is a generous guess.
+# not documented ("slightly"): THIS NUMBER IS A GUESS, meant to be generous.
 SCHEMA_OVERHEAD_TOKENS = 1000
 
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
@@ -75,6 +75,14 @@ class CheckedBatch:
     input_tokens: int
     cache_write_tokens: int
     output_tokens: int
+
+    def worst_case(self) -> dict[str, int]:
+        """The same as a ``usage``, for ``CloudBudget.cost(..., batch=True)``."""
+        return {
+            "input_tokens": self.input_tokens,
+            "cache_creation_input_tokens": self.cache_write_tokens,
+            "output_tokens": self.output_tokens,
+        }
 
 
 class _At:

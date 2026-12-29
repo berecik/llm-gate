@@ -343,6 +343,11 @@ def first_user_index(messages: Sequence[Any]) -> int | None:
     return None
 
 
+def conversation_key(query: str) -> str:
+    """What :class:`PrivateSeen` knows a conversation by: its first user message."""
+    return hashlib.sha256(query.encode()).hexdigest()
+
+
 def with_block(message: dict[str, Any], block: str) -> dict[str, Any]:
     """``message`` with ``block`` appended to its content (string or parts)."""
     content = message.get("content")
@@ -660,7 +665,7 @@ class Passthrough:
         # One under way that is not remembered (a restart, eviction, an edited first
         # message) may hold private passages, whatever the models are set to now.
         unknown = trusted and sum(r not in ("system", "developer") for r in roles) > 1
-        conv = hashlib.sha256(query.encode()).hexdigest()
+        conv = conversation_key(query)
         # A tuned model's part in it is known by the answers, not by the first message:
         # two sessions may begin with the same words.
         tuned = model.private_weights or self.work.unvouched(messages)
@@ -701,9 +706,37 @@ class Passthrough:
         no private passage and no answer of a model with ``private_weights``, and it
         quotes no answer made from one, also not in a tool result or in a tool call's
         arguments."""
-        if (self.cloud is None and not self.open_gates) or private or not header_allows(headers):
+        if self.cloud is None and not self.open_gates:
             return False
-        if why := self.work.why_local(body.get("messages"), code=True):
+        return self._allowed(headers, body.get("messages"), private)
+
+    def conversation_may_leave(
+        self,
+        headers: Any,
+        messages: Sequence[dict[str, Any]],
+        *,
+        trusted: bool,
+        query_of: Callable[[Any], str],
+    ) -> bool:
+        """:meth:`may_leave` for a request that no coding model answers and that gets no
+        passage here (one of a batch): the same question, with what :meth:`prepare` noted
+        about its first user message. It changes nothing in the memory."""
+        idx = first_user_index(messages)
+        if idx is None:
+            return False  # nothing to know the conversation by
+        conv = conversation_key(query_of(messages[idx].get("content")))
+        private = self._private_seen.private(conv)
+        if not trusted:
+            with self._others_lock:
+                others = self._others_seen.get("")
+            private = private or (others is not None and others.private(conv))
+        return self._allowed(headers, messages, private)
+
+    def _allowed(self, headers: Any, messages: Any, private: bool) -> bool:
+        """The rule for one conversation, whatever door it came through."""
+        if private or not header_allows(headers):
+            return False
+        if why := self.work.why_local(messages, code=True):
             log.info("gateway: %s — it stays on the owner's machines", why)
             return False
         return True

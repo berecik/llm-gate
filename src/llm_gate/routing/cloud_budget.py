@@ -24,6 +24,12 @@ across threads and processes; one left behind by a crash expires. A reservation 
 with ``book=model`` is then written to the ledger at its full amount, marked
 ``unsettled``, because the call may have been billed.
 
+A **batch** says what it cost hours later, so its reservation is booked at the full amount
+as soon as it is sent (:meth:`CloudBudget.charge`): a row does not expire. When the batch
+has ended, :meth:`CloudBudget.settle` writes one correcting row, normally below zero, with
+the date of the booking. The two belong together by ``ref`` and ``settles``. A batch that
+is never settled stays at its worst case.
+
 OpenAI calls are recorded too (purpose ``openai``, tokens only, ``usd`` 0): they
 are visible, but not part of Claude's allowance and not capped.
 
@@ -317,24 +323,37 @@ class CloudBudget:
 
     def _book(self, hold: Mapping[str, Any]) -> None:
         """A call that never said what it cost, as spent, on the day it was made."""
+        ref = hold.get("ref")
+        if ref and self._has_booking(ref):
+            return  # a process died after it wrote the row, before it dropped the hold
         self._append(
             {
                 "ts": hold.get("ts") or self.clock().isoformat(timespec="seconds"),
                 "purpose": hold.get("purpose"),
                 "who": f"{hold.get('purpose')} (unsettled)",
                 "model": hold["book"],
-                "batch": False,
+                "batch": bool(hold.get("batch")),
                 "usd": float(hold.get("usd", 0.0)),
                 "unsettled": True,
                 **_usage_dict({}),
+                **({"ref": ref} if ref else {}),
             }
         )
 
-    def reserve(self, purpose: str, usd: float, *, book: str = "") -> str | None:
+    def _has_booking(self, ref: str) -> bool:
+        try:
+            return any(r.get("ref") == ref for r in self._rows())
+        except UnicodeDecodeError:
+            return False  # not known: rather booked twice than not at all
+
+    def reserve(
+        self, purpose: str, usd: float, *, book: str = "", ref: str = "", batch: bool = False
+    ) -> str | None:
         """Set ``usd`` aside for a call about to be made; ``None`` when it does
         not fit (or cannot be written down: money that can't be counted isn't
         spent). Release it after :meth:`record`. With ``book`` (the model's
-        name), one never released becomes a ledger row when it expires."""
+        name), one never released becomes a ledger row when it expires. ``ref`` (an id of
+        the caller's, for :meth:`settle`) and ``batch`` go into that row."""
         try:
             with self._holds() as holds:
                 # The ledger must be there to append to, and readable to the end:
@@ -350,6 +369,10 @@ class CloudBudget:
                 if book:
                     ts = self.clock().isoformat(timespec="seconds")
                     holds[key] |= {"book": book, "ts": ts}
+                    if ref:
+                        holds[key]["ref"] = ref
+                    if batch:
+                        holds[key]["batch"] = True
                 return key
         except (OSError, UnicodeDecodeError):
             return None
@@ -371,6 +394,49 @@ class CloudBudget:
                     del holds[key]
         except OSError:
             pass  # it is booked when it expires
+
+    def settle(self, ref: str, purpose: str, model: str, usage: Any) -> float | None:
+        """Correct the booking ``ref`` of a batch to what its ``usage`` costs (that of all
+        its results, added up). Returns the cost, or ``None`` when the ledger cannot be read
+        or written: try again later. Only the first call writes; another gets the cost that
+        was settled then.
+
+        The correction has the date of the booking, so it changes the day and the month in
+        which the batch was sent. Without a booking (a lost ledger) the cost is written as
+        an ordinary row of today: nothing is given back that was not booked. The API reports
+        the ``usage`` of a refusal also when it is free, so the cost is an upper bound."""
+        try:
+            with self._holds() as holds:  # its lock: one settles at a time
+                for key in [k for k, h in holds.items() if h.get("ref") == ref]:
+                    self._book(holds[key])
+                    del holds[key]
+                # Not _rows(): that takes a ledger it can't open for an empty one.
+                with self.path.open("a+", encoding="utf-8") as f:
+                    f.seek(0)
+                    rows = [row for line in f.read().split("\n") for row in _parse(line)[0]]
+                booked = [row for row in rows if row.get("ref") == ref]
+                done = [row for row in rows if row.get("settles") == ref]
+                before = sum(float(row.get("usd", 0.0)) for row in booked + done)
+                if done:
+                    return round(before, 6)
+                usd = max(0.0, self.cost(model, usage, batch=True))
+                self._append(
+                    {
+                        "ts": booked[0]["ts"]
+                        if booked
+                        else self.clock().isoformat(timespec="seconds"),
+                        "purpose": purpose,
+                        "who": f"{purpose} (settled)",
+                        "model": model,
+                        "batch": True,
+                        "usd": round(usd - before, 6),
+                        **_usage_dict(usage),
+                        "settles": ref,
+                    }
+                )
+                return round(usd, 6)
+        except (OSError, UnicodeDecodeError):
+            return None
 
     def held(self, purpose: str | None = None) -> float:
         """Dollars reserved by calls that are running now."""
