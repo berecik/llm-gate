@@ -71,6 +71,7 @@ from llm_gate.agent.cascade import (
 from llm_gate.agent.checks import (
     _MAKE_TARGET,
     CHECKS_FILE,
+    DEFAULT_TIMEOUT_S,
     Check,
     CheckResult,
     ChecksError,
@@ -94,7 +95,7 @@ from llm_gate.agent.setup_run import (
     run_step,
     stale_sources,
 )
-from llm_gate.agent.spec import SPEC_FILE, ProjectSpec, decided, needs_all
+from llm_gate.agent.spec import SPEC_FILE, ProjectSpec, Service, decided, needs_all
 from llm_gate.agent.supervisor import Supervisor
 from llm_gate.agent.testguard import (
     WRONG_TEST_FORM,
@@ -222,6 +223,7 @@ class NewConfig:
     judge_review_s: float = 300.0
     accept_repairs: int = 1
     service_repair_s: float = 900.0
+    neighbour_test_s: float = DEFAULT_TIMEOUT_S
     repair_tests: str = "off"
     repair_max_tests: int = 3
     page_kit: str = "off"
@@ -253,6 +255,9 @@ class NewConfig:
             accept_repairs=count(c.get("accept_repairs", cls.accept_repairs), "new.accept_repairs"),
             service_repair_s=amount(
                 c.get("service_repair_s", cls.service_repair_s), "new.service_repair_s"
+            ),
+            neighbour_test_s=amount(
+                c.get("neighbour_test_s", cls.neighbour_test_s), "new.neighbour_test_s"
             ),
             repair_tests=repair_mode(c.get("repair_tests", cls.repair_tests)),
             repair_max_tests=count(
@@ -1283,6 +1288,16 @@ class Generator:
         text = rec.for_model(self.recipes)
         return f"\n\nAbout the stack:\n{text}" if text else ""
 
+    def judged_now(self) -> list[Service]:
+        """The services whose tests a model writes just now."""
+        return self.spec.services
+
+    def testing(self, services: Iterable[Service]) -> str:
+        """What the recipes that fit the stack of ``services`` say to the writer of tests."""
+        stack = " ".join(f"{s.stack} {s.role}" for s in services)
+        text = rec.for_tests(rec.Catalog(self.recipes).select(stack=stack))
+        return f"\n\n{text}" if text else ""
+
     def judge_jobs(self) -> list[tuple[str, str]]:
         names = [name for name, _ in _judge_parts(self.spec)]
         return list(zip(names, judge_steps(self.spec), strict=True))
@@ -1402,6 +1417,7 @@ class Generator:
                 )
             except ValueError as exc:
                 raise SetupError(f"permissions: {exc}") from exc
+            self.notices += self._rules.unknown_keys
             self.settle_commands(self._rules, self.root)
         self.start_of_packages(self._rules)
         return self._rules
@@ -2002,7 +2018,8 @@ class Generator:
 
     def judge_part(self, name: str, job: str, stage: Stage) -> bool:
         """One cascade of the judge; False = its change was not taken."""
-        job += f"{self.advice()}\n\n{self.facts()}"
+        testing = "" if name == _CONTRACTS else self.testing(self.judged_now())
+        job += f"{self.advice()}{testing}\n\n{self.facts()}"
         res = self.cascade(job, stage, judged=False, task=name)
         rules = any(f["path"].startswith(".llm-gate/") for f in res["files_changed"])
         rules = rules or bool(self.outside(res["files_changed"]))

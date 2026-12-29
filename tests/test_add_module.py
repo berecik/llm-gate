@@ -1024,6 +1024,22 @@ def test_a_named_folder_that_is_missing_is_said_with_the_plan(tmp_path: Path) ->
     assert len([n for n in r["notices"] if n.startswith("apps/web/src/later is not in")]) == 1
 
 
+def test_a_mistyped_rule_is_said_with_the_plan(tmp_path: Path) -> None:
+    root = make_project(
+        tmp_path / "p", **{".llm-gate/permissions.yaml": "denies: {bash: [make]}\n"}
+    )
+    with FakeModel([]) as fake:
+        _, r = add(fake, root, tmp_path, "--plan-only", spec=SPEC)
+    assert len([n for n in r["notices"] if "'denies'" in n]) == 1, r["notices"]
+
+
+def test_rules_that_cannot_be_read_do_not_stop_the_plan(tmp_path: Path) -> None:
+    root = make_project(tmp_path / "p", **{".llm-gate/permissions.yaml": "deny: [\n"})
+    with FakeModel([]) as fake:
+        _, r = add(fake, root, tmp_path, "--plan-only", spec=SPEC)
+    assert r["status"] == "plan", r
+
+
 def test_a_module_cannot_go_into_a_named_folder(tmp_path: Path) -> None:
     ignored = {".gitignore": PROJECT[".gitignore"] + "built/\n"}
     root = project_with_a_build(tmp_path / "p", "built", **ignored)

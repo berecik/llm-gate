@@ -1106,6 +1106,7 @@ class Cascade:
             for text in given:
                 kind, pattern = parse_rule(text)
                 (policy.grant if verdict == "allow" else policy.forbid)(kind, pattern)
+        self.said = list(policy.unknown_keys)
         job = getattr(self.worker, "web", None)
         if isinstance(job, WebJob) and not policy.box_settled:
             whose = self.parent.project if self.parent else find_root(self.project)
@@ -1113,7 +1114,7 @@ class Cascade:
                 said = contained.attach(policy, s, whose, getattr(self.worker, "commands", ""), job)
             except ValueError as exc:
                 raise SetupError(str(exc)) from exc
-            self.said = [said] if said else []
+            self.said += [said] if said else []
         return policy
 
     def read_outside(self) -> bool:

@@ -1226,7 +1226,8 @@ def test_a_repository_cannot_switch_it_on(tmp_path: Path, home: Path) -> None:
         c = cascade(fake, repo, tmp_path)
         c.settings = s
         res = c.run("fix add").data
-    assert res["status"] == "ok" and not c.said
+    # Nothing about a box; the keys in its rules file are named as meaning nothing.
+    assert res["status"] == "ok" and all("is not known and has no effect" in n for n in c.said)
     assert level_in(tmp_path, repo) == "rules"
 
 

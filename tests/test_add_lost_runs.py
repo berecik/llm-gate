@@ -254,7 +254,13 @@ def test_the_checks_of_a_module_run_in_later_runs(tmp_path: Path) -> None:
     root, r = with_a_module(tmp_path, **{RULES: MINE})
     now = (root / RULES).read_text()
     assert [x for x in now.splitlines() if x in MINE.splitlines()] == MINE.splitlines()
-    assert "the checks of the module table" in now
+    # Other programs look for these lines: docs/NEW-PROJECT.md §9 promises them.
+    marker, makefile = "# llm-gate add: the checks of the module table", root / "Makefile"
+    assert [x.strip() for x in now.splitlines() if "llm-gate add" in x] == [marker] * 2
+    assert [x for x in makefile.read_text().splitlines() if "llm-gate add" in x] == [
+        "# >>> llm-gate add: table >>>",
+        "# <<< llm-gate add: table <<<",
+    ]
     kept = r["permissions"]
     commands = [f"{MAKE} {t}" for t in ("check", "smoke", "acceptance")]
     assert kept["written"] and kept["rules"] == {

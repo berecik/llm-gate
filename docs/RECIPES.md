@@ -37,6 +37,8 @@ generators:
     owns: [contract/generated]
     why: the clients follow the models
 test: .venv/bin/python -m pytest -q
+testing:
+  - "Start the app with `acme.testing.client()`; it needs no server."
 topics:
   - "One database for each tenant, or one for all?"
 traps:
@@ -53,6 +55,7 @@ Put handlers in `handlers/`, one file for each resource. …
 | `setup` | commands to propose; you approve each one as always |
 | `generators` | commands that own folders or single files, to propose for `llm-gate add`: a list of mappings with `command`, `owns` or `owns_files` and, when needed, `id`, `cwd`, `check`, `when`, `network`, `why` ([NEW-PROJECT.md](NEW-PROJECT.md) §9). **It only proposes**: you see it with the recipe's name, and it runs only when it is in the specification and you say yes there. Five are the most. An entry that a specification could not have makes the file no recipe; an `approved` is ignored. A specification takes only a script of the project (`sh tools/gen.sh`). Any other line, as in the example, is for the person: the plan says to commit a script with that line and to add it as a generator |
 | `test` | the usual test command |
+| `testing` | up to three sentences for the model that writes the acceptance tests, each cut at 400 characters: how a test starts or replaces a part of the framework. It gets those of the recipes whose `stack` has a word in the stack or the role of the module that is tested. The models that build do not get them. The writer of one feature's test gets nothing else of a recipe; only a test against a running service, and a judge that a model writes as a whole, have the whole text besides |
 | `topics` | questions for the second round of the conversation |
 | `traps` | what goes wrong, one sentence each. The most useful part |
 | the text | how the framework wants to be used |

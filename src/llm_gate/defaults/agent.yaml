@@ -477,6 +477,8 @@ new:
   accept_repairs: 1           # ladders to mend red acceptance tests
   service_repair_s: 900       # llm-gate add: the time of such a ladder when only the project's own try
                               # or tests of another service are red: the cause may be out of its reach
+  neighbour_test_s: 600       # llm-gate add: each test command of a service in which a generator wrote (a cold
+                              # Rust build may need more); a checks.yaml in its folder has its own limits
   repair_tests: "off"         # who may correct a wrong acceptance test: off | local | supervised
   repair_max_tests: 3         # tests and helpers that one correction may change
   page_kit: "off"             # EXPERIMENTAL. auto: a page with React and vitest gets a list of its names and a

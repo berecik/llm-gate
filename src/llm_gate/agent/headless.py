@@ -145,7 +145,7 @@ class Built:
     session: Session
     resumed: bool
     memory: RunMemory | None = None
-    said: tuple[str, ...] = ()  # about the sandbox of its commands
+    said: tuple[str, ...] = ()  # about the sandbox of its commands, and keys of no meaning
 
 
 def build(
@@ -214,16 +214,18 @@ def build(
             except ValueError as exc:
                 raise SetupError(str(exc)) from exc
             (policy.grant if verdict == "allow" else policy.forbid)(kind, pattern)
-    said = ""
+    said = list(policy.unknown_keys)
     if opts.returns_diff and not policy.box_settled:
         try:
-            said = contained.attach(
+            told = contained.attach(
                 policy, s, project or root, opts.commands, web_job if web_job else WebJob()
             )
         except ValueError as exc:
             raise SetupError(str(exc)) from exc
-        if said and events is not None:
-            events.notice(said)
+        said += [told] if told else []
+    if events is not None:
+        for note in said:
+            events.notice(note)
     job = "\n\n".join(x for x in (job, contained.guidance(policy.box)) if x)
     # In a project that holds llm-gate's state (a home folder under git) the notes are still
     # no project files: written there by hand they would pass every question.
@@ -285,7 +287,7 @@ def build(
         agent.tools.update(memory.tools())
         if memory.recalled.private:
             agent.holds_private_notes()
-    return Built(agent, s, policy, ctx, session, resumed, memory, (said,) if said else ())
+    return Built(agent, s, policy, ctx, session, resumed, memory, tuple(said))
 
 
 def _uses_memory(opts: Options, s: Settings) -> bool:
@@ -504,7 +506,7 @@ def result_json(
         # only where there are any: what happened to the project meanwhile
         **(
             {"notices": said}
-            if wt is not None and (said := [*built.said, *wt.unlinked, *wt.notices])
+            if (said := [*built.said, *([*wt.unlinked, *wt.notices] if wt is not None else ())])
             else {}
         ),
     }

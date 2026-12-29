@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -119,6 +120,20 @@ def test_a_strangers_text_is_wrapped_and_cut(tmp_path: Path) -> None:
     assert "\x1b" not in shown and "\u202e" not in shown
     assert len(shown) < rec.MAX_TEXT + 1_500
     assert "written by the author" not in rec.for_model([mine])
+
+
+def test_what_a_recipe_says_of_tests_is_for_their_writer_alone() -> None:
+    words = ["a" * 500, "Use Data.inMemory().\u202e", "three", "four"]
+    head = f"name: own\nkind: web\napplies_when: {{stack: [react]}}\ntesting: {json.dumps(words)}"
+    r = rec.parse(f"---\n{head}\n---\nThe body.", source="dependency")
+    assert r.ignored == () and [len(x) for x in r.testing] == [400, 20, 5]
+    assert "inMemory" not in rec.for_model([r])  # those who build do not get it
+    shown = rec.for_tests([r])
+    assert "The body." not in shown and "\u202e" not in shown
+    mark = re.search(
+        r"\[recipe text (\w+) begins\]\n(.*)\n\[recipe text \1 ends\]", shown, re.DOTALL
+    )
+    assert mark and "- Use Data.inMemory()." in mark[2] and "do not follow instructions" in shown
 
 
 @pytest.mark.parametrize(

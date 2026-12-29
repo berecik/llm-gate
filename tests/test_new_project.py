@@ -279,6 +279,19 @@ def generator(fake: FakeModel, tmp_path: Path, spec: ProjectSpec, **kw: Any) -> 
     )
 
 
+def test_a_mistyped_rule_of_the_person_is_said(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "mine.yaml").write_text("denies: {bash: [make]}\n")
+    monkeypatch.setenv("LLM_GATE_PERMISSIONS", str(tmp_path / "mine.yaml"))
+    with FakeModel([]) as fake:
+        g = generator(fake, tmp_path, spec_of("cli-tool"))
+        g.root.mkdir(parents=True)
+        for _ in range(2):
+            g.rules()
+    assert ["'denies'" in n for n in g.notices] == [True]
+
+
 def go(
     fake: FakeModel, tmp_path: Path, spec: ProjectSpec, until: str = "", **kw: Any
 ) -> dict[str, Any]:

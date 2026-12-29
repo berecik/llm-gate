@@ -333,7 +333,8 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   `judge_review` (true: a second local model compares each such test with the
   specification) and `judge_review_s` (300: its time for each test, also in the middle of an answer; added to the stage's),
   `accept_repairs` (1), `service_repair_s` (900: `llm-gate add`, the time of such a ladder when only the project's own try or
-  tests of another service are red, NEW-PROJECT.md §9), `repair_tests` (`"off"`; `local` or `supervised`: who may correct
+  tests of another service are red, NEW-PROJECT.md §9), `neighbour_test_s` (600: `llm-gate add`, each test command of a
+  service in which a generator wrote, §9 there), `repair_tests` (`"off"`; `local` or `supervised`: who may correct
   an acceptance test that contradicts the specification), `repair_max_tests` (3),
   `page_kit` (`"off"`; experimental: with `auto` the names on a page and a test kit for it are written before
   its tests, NEW-PROJECT.md §4) and

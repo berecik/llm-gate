@@ -53,6 +53,7 @@ checks:
 
 With `cwd` the rules see the command as it runs in that folder, and a program of that folder's
 `.venv/bin/` by its bare name, as at the root. A `cwd` outside the project or behind a link is refused.
+Any other key of a check, or beside `checks`, has no effect; a notice names it.
 
 YAML aliases (`*name`) are not read in this file: it may come from a stranger, and a few lines
 of them can stand for gigabytes.

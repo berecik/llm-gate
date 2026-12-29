@@ -57,6 +57,7 @@ import yaml
 from llm_gate.agent import gitindex, gitplaces, gitwrites, searches, shellparse
 from llm_gate.agent.shellparse import SimpleCommand, Word
 from llm_gate.agent.webclient import WebError, clean_host, inner_address
+from llm_gate.agent.webtext import one_line
 from llm_gate.knowledge.secrets import is_forbidden
 
 if TYPE_CHECKING:
@@ -64,6 +65,8 @@ if TYPE_CHECKING:
 
 Verdict = Literal["allow", "ask", "deny"]
 KINDS = ("bash", "read", "write", "web")
+PROJECT_RULES_FILE = ".llm-gate/permissions.yaml"
+_RULE_KEYS = ("allow", "ask", "deny", "ask_assignments")
 _MAX_GLOB = 5000  # files of one glob that are looked at
 _RANK: dict[str, int] = {"allow": 0, "ask": 1, "deny": 2}
 
@@ -515,11 +518,13 @@ def merge_by_rule(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
 @dataclass(slots=True)
 class RuleSet:
     """``{verdict: {kind: [pattern, …]}}``. ``ask_assignments``: variables that make a command
-    ask when it sets them, besides the built-in ones; no file can take one of those off."""
+    ask when it sets them, besides the built-in ones; no file can take one of those off.
+    ``unknown``: other keys at the top, which mean nothing (``denies``)."""
 
     rules: dict[str, dict[str, list[str]]] = field(default_factory=dict)
     source: str = ""
     ask_assignments: tuple[str, ...] = ()
+    unknown: tuple[str, ...] = ()
 
     @classmethod
     def of(cls, data: Any, source: str = "") -> RuleSet:
@@ -550,7 +555,8 @@ class RuleSet:
             isinstance(n, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", n) for n in names
         ):
             raise ValueError(f"{source}: ask_assignments must be a list of names of variables")
-        return cls(out, source, tuple(names))
+        other = tuple(str(k) for k in data if k not in _RULE_KEYS)
+        return cls(out, source, tuple(names), other)
 
     @classmethod
     def from_file(cls, path: Path) -> RuleSet:
@@ -570,6 +576,14 @@ class RuleSet:
     def as_dict(self) -> dict[str, dict[str, list[str]]]:
         rules = ((v, self.rules[v]) for v in ("allow", "ask", "deny") if v in self.rules)
         return {v: {k: list(p) for k, p in kinds.items()} for v, kinds in rules}
+
+
+def unknown_key(where: str, key: str, known: Iterable[str]) -> str:
+    """The notice for a key in a file of the owner that nobody reads."""
+    return (
+        f"{where}: the key {one_line(key, 80)!r} is not known and has no effect "
+        f"(known: {', '.join(known)})"
+    )
 
 
 def parse_rule(text: str) -> tuple[str, str]:
@@ -789,6 +803,9 @@ class Policy:
         #: each with its folder: the owner's own lines (:meth:`owners_line`).
         self.own_lines: frozenset[tuple[str, str]] = frozenset()
         self._owned = False  # is the line checked now one of the owner's?
+        #: Notices about keys in the files of :meth:`load` that mean nothing. Who starts a
+        #: run says them; :meth:`for_run` does not hand them on, so each is said once.
+        self.unknown_keys: list[str] = []
 
     @classmethod
     def load(
@@ -822,6 +839,7 @@ class Policy:
             own_history=own_history,
         )
         policy.own_lines = lines_of_checks(Path(root))
+        policy.unknown_keys = _unknown_keys(Path(root), policy)
         policy._project_hosts = hosts
         policy._open_web(project_web)
         return policy
@@ -2543,6 +2561,14 @@ def lines_of_checks(root: Path, folder: str = "") -> frozenset[tuple[str, str]]:
     return frozenset(
         (c.command, "" if at == "." else at) for c, at in zip(checks, places, strict=True)
     )
+
+
+def _unknown_keys(root: Path, policy: Policy) -> list[str]:
+    from llm_gate.agent.checks import unknown_keys  # it imports this one
+
+    files = ((PROJECT_RULES_FILE, policy.project), (policy.user.source, policy.user))
+    out = [unknown_key(f, k, _RULE_KEYS) for f, layer in files for k in layer.unknown]
+    return [*unknown_keys(root), *out]
 
 
 def _changes_tools(a: str) -> bool:

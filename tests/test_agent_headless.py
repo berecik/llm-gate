@@ -135,6 +135,16 @@ def test_json_result_in_a_git_repo(proj: Path) -> None:
     assert p.returncode == 0
 
 
+def test_a_mistyped_rule_is_said_without_a_worktree_too(proj: Path) -> None:
+    (proj / ".llm-gate").mkdir()
+    (proj / ".llm-gate/permissions.yaml").write_text("denies: {bash: [make]}\n")
+    git_repo(proj)
+    for worktree in (False, True):
+        with FakeModel([text("ok")]) as fake:
+            _, res = headless(fake, proj, worktree=worktree)
+        assert ["'denies'" in n for n in res["notices"]] == [True], res
+
+
 def test_diff_outside_git_comes_from_the_agents_edits(proj: Path) -> None:
     with FakeModel([tools(EDIT), text("ok")]) as fake:
         code, res = headless(fake, proj)

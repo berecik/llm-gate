@@ -45,9 +45,10 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 from llm_gate.agent import plainfile, plainyaml
-from llm_gate.agent.permissions import Decision, Policy, allow_options
+from llm_gate.agent.permissions import Decision, Policy, allow_options, unknown_key
 from llm_gate.agent.procgroup import start_group, stop_group
 from llm_gate.agent.tools import _cap, _kill, _shell, child_env
+from llm_gate.agent.webtext import one_line
 from llm_gate.knowledge.secrets import redact
 from llm_gate.limits import amount
 
@@ -57,6 +58,7 @@ if TYPE_CHECKING:
 CHECKS_FILE = ".llm-gate/checks.yaml"
 DEFAULT_TIMEOUT_S = 600.0
 DEFAULT_OUTPUT_CHARS = 6000
+_KEYS = ("name", "command", "timeout_s", "cwd")
 
 
 class _MakeTargets:
@@ -128,17 +130,44 @@ class ChecksError(ValueError):
     """``.llm-gate/checks.yaml`` cannot be read."""
 
 
-def _from_file(path: Path) -> list[Check]:
+def _items(path: Path) -> tuple[Any, list[str]]:
+    """The entries of the file, and the keys beside ``checks`` that mean nothing."""
     try:
         data = plainyaml.load(plainfile.read_text(path.parent, path.name)) or {}
     except (OSError, ValueError) as exc:
         raise ChecksError(f"{CHECKS_FILE}: {exc}") from exc
-    items = data.get("checks", data) if isinstance(data, dict) else data
-    out: list[Check] = []
+    items: Any = data
+    other: list[str] = []
+    if isinstance(data, dict) and "checks" in data:
+        items, other = data["checks"], [str(k) for k in data if k != "checks"]
     if isinstance(items, dict):
         items = [
             {"name": k, **(v if isinstance(v, dict) else {"command": v})} for k, v in items.items()
         ]
+    return items, other
+
+
+def unknown_keys(root: Path) -> list[str]:
+    """A notice for each key in the ``checks.yaml`` of ``root`` that nobody reads, such as
+    ``timeout``. Nothing about a file that is not there or no good: who runs the checks says so."""
+    path = root / CHECKS_FILE
+    if not path.is_file():
+        return []
+    try:
+        _from_file(path)
+        items, other = _items(path)
+    except ChecksError:
+        return []
+    out = [unknown_key(CHECKS_FILE, k, ("checks",)) for k in other]
+    for i, it in enumerate(items):
+        where = f"{CHECKS_FILE}: check {one_line(str(it.get('name') or i + 1), 80)}"
+        out += [unknown_key(where, str(k), _KEYS) for k in it if k not in _KEYS]
+    return out
+
+
+def _from_file(path: Path) -> list[Check]:
+    items, _ = _items(path)
+    out: list[Check] = []
     if not isinstance(items, list):
         raise ChecksError(f"{CHECKS_FILE}: checks must be a list or a mapping")
     for i, it in enumerate(items):

@@ -491,6 +491,15 @@ def test_a_linked_folder_stays_out_of_nested_worktrees(tmp_path: Path, rule: str
     assert worktrees(repo) == 1
 
 
+def test_a_mistyped_rule_is_said_once(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj", GOOD)
+    (repo / ".llm-gate/permissions.yaml").write_text("denies: {bash: [make]}\n")
+    with FakeModel(rules(("DO-a", write("a.txt", "a\n")), ("DO-b", write("b.txt", "b\n")))) as fake:
+        res = ladder(fake, repo, tmp_path, top=[split(task("a"), task("b"))]).run("job").data
+    assert statuses(res) == {"a": "ok", "b": "ok"}, res
+    assert len([n for n in res["notices"] if "'denies'" in n]) == 1, res["notices"]
+
+
 def test_parallel_tasks_run_at_the_same_time(tmp_path: Path) -> None:
     repo = make_repo(tmp_path / "proj", GOOD)
     barrier = threading.Barrier(2, timeout=20)

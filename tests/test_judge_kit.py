@@ -493,6 +493,26 @@ def test_a_file_that_ends_well_is_taken(tmp_path: Path, capsys: pytest.CaptureFi
 
 
 @pytest.mark.usefixtures("judge_only")
+def test_the_writer_of_a_test_reads_what_a_fitting_recipe_says_of_tests(tmp_path: Path) -> None:
+    recipe = (
+        "---\nname: {0}\nkind: {0}\napplies_when: {1}\ntesting: Take the {0} fixture.\n"
+        "traps: [a trap]\n---\nThe body.\n"
+    )
+    cli = recipe.format("cli", "{stack: [python]}")
+    web = recipe.format("web", "{files: ['apps/api/*']}")  # fits the project, not the module
+    own = {f".llm-gate/recipes/{n}.md": x for n, x in (("cli", cli), ("web", web))}
+    root = make_project(tmp_path / "p", **own)
+    with FakeModel(script(one(F1, test_of("f1")), one(F2, test_of("f2")))) as fake:
+        _, r = run(fake, root, tmp_path)
+        jobs = tasks(fake)
+    assert r["error"] == "" and {"cli", "web"} <= {x["name"] for x in r["recipes"]}, r
+    assert len(jobs) == 2
+    for job in jobs:
+        assert "Take the cli fixture." in job and "Take the web" not in job
+        assert "a trap" not in job and "The body." not in job
+
+
+@pytest.mark.usefixtures("judge_only")
 def test_a_stage_whose_time_is_used_up_goes_on_with_what_is_good(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

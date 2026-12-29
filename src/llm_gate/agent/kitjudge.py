@@ -49,7 +49,7 @@ from llm_gate.agent.judgekit import (
     without_target,
 )
 from llm_gate.agent.judgereview import Findings, assertions, read_review, review_text
-from llm_gate.agent.spec import Feature
+from llm_gate.agent.spec import Feature, Service
 from llm_gate.agent.webtext import one_line
 from llm_gate.agent.workspace import Diff, git
 from llm_gate.knowledge.secrets import redact
@@ -142,6 +142,10 @@ class KitJudge(Generator):
     def folders_of(self, name: str) -> tuple[str, list[str]]:
         """The folder of what is tested, and those of the project's other services."""
         raise NotImplementedError
+
+    def tested(self, part: TestPart) -> Service:
+        """The service that ``part`` looks at."""
+        return self.spec.services[0]
 
     def all_parts(self) -> list[TestPart]:
         """Every test file that llm-gate asks for."""
@@ -390,7 +394,8 @@ class KitJudge(Generator):
                 problem = f"the time of the judge stage is used up\n{problem}".strip()
                 break
             self.need_judge_time(left)
-            # What recipes say is about building; only the live test starts something real.
+            # What recipes say is about building, but for `testing`, which is in the job; only
+            # the live test starts something real.
             advice = self.advice() if part.live else ""
             job = self.test_job(part, problem) + advice
             try:
@@ -596,7 +601,7 @@ make up is one that no builder can know. A result that comes later than its caus
 
 A whole file for another feature, `hello`, as a pattern:
 ```
-{example}```
+{example}```{self.testing([self.tested(part)])}
 
 {self.facts_of(part)}
 

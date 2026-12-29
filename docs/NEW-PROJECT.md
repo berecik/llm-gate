@@ -728,6 +728,7 @@ agent.
 | `judge_review_s` | 300 | for so long for each test at most, also in the middle of an answer; the judge stage gets as much more |
 | `accept_repairs` | 1 | ladders to mend red acceptance tests |
 | `service_repair_s` | 900 | `add`: the time of such a ladder when only the project's own try or tests of another service are red (§9) |
+| `neighbour_test_s` | 600 | `add`: the time of each test command of a service in which a generator wrote (§9) |
 | `repair_tests` | `"off"` | who may correct a wrong acceptance test: `off`, `local`, `supervised` (§4) |
 | `repair_max_tests` | 3 | tests and helpers that one correction may change |
 | `page_kit` | `"off"` | experimental: `auto` fixes the names on a page and writes a test kit for it before its tests; `off` (§4, *The names on a page*) |
@@ -748,6 +749,7 @@ bounds the `ladder:` keys.
 | keep house rules in the templates | the knowledge base finds them in your projects; add what must hold to `constraints` |
 | ask a service's own agent | `llm-gate code -C DIR/api`, or `llm-gate code --cascade -p "…"` |
 | add a service | `llm-gate add` in the project (§9) |
+| let a framework make the base itself (`django-admin startproject`, its own scaffold) | run its commands first and commit the result, then `llm-gate add` for each module (§9) |
 | keep a framework's know-how in its generator | ship a recipe with the framework ([RECIPES.md](RECIPES.md)) |
 | upgrade a project to a newer template | there is no template to follow: `llm-gate code --ladder -p "bring the project to …"` |
 | carry a change back into the template | nothing to do: once indexed, the project is an example for the next one |
@@ -947,7 +949,9 @@ tests that do not fit it. So before the first generator runs, llm-gate runs the 
 target `test`, else `check`, in the `Makefile` of its folder; `test-<id>`, `<id>-test`, `check-<id>` or `<id>-check` in the root one; else
 what llm-gate would take as the checks of that folder ([CASCADE.md](CASCADE.md) §1), and for Flutter and Dart `flutter test` or `dart test`. When the generator changed something
 there, they run again at the end of `setup`, in `accept` and at the end. Green before and red after fails the stage. In `setup` this waits
-when an approved patch changes that service, because the builders may still mend it; in `accept` the next ladder gets the output first. Each command has the time limit of a check, and runs only when your rules
+when an approved patch changes that service, because the builders may still mend it; in `accept` the next ladder gets the output first. Each command may take `new.neighbour_test_s` (§6, 600 seconds): raise it when a cold
+build, of Rust for example, needs longer. `--resume` takes the new value for the tests that were green before. A service with a
+`.llm-gate/checks.yaml` in its folder has the limits of that file instead. A command runs only when your rules
 or `--allow` permit it. Where there is no such command, no rule, or it was red before, a notice names the generator, the service and
 the reason, and says that its tests were not run. Tests that are already among the project's checks are not run twice.
 
@@ -1246,12 +1250,13 @@ command may leave the file out or replace it, by a plain file only: no link, no 
 **What the command may be.** `command` and `check` have one form, and everything else is refused:
 
 ```
-INTERPRETER FILE [ARG…]        sh tools/gen.sh     python backend/manage.py makemigrations shop
+INTERPRETER FILE [ARG…]        sh tools/gen.sh     python3 tools/gen.py shop
 ./FILE [ARG…]                  ./tools/gen --all
 ```
 
 * `INTERPRETER` is `sh`, `bash`, `python`, `python3` or `node`: the bare name, and no option before the file. No `VAR=value`, no
-  other program (`npx`, `make`, `dart`, `go`, `env`, …), no `python -m`, no `sh -c`.
+  other program (`npx`, `make`, `dart`, `go`, `env`, …), no `python -m`, no `sh -c`. `python` is the system's Python there, without
+  the packages of your project; a script can call `.venv/bin/python` (for `manage.py makemigrations`, say).
 * `FILE` is code that you have already: a plain file, no link, that git tracks at the commit which the run begins with, outside
   everything that agents of this run may write (the new module's folder, `acceptance/ID/`, `acceptance/ID.mk`, a contract that the module
   provides, the files of patches, approved or not). It is named **from the root of the project, not from `cwd`**, and llm-gate starts the copy
@@ -1340,6 +1345,16 @@ at its top like *This app was created by …*.
 `Makefile` (its `check`, else `test`, runs the module too, and its `install` installs it), `.env.example`, `README.md`,
 `AGENTS.md` and `.llm-gate/checks.yaml`. A compose file is changed only by a patch you
 approved.
+
+**Stable marks.** Your own tools may look for these lines; they stay as they are, each alone on its line. `<id>` is the id of the module.
+
+| Where | Line |
+|---|---|
+| start and end of a section in the `Makefile`, the example environment file and `.llm-gate/checks.yaml` | `# >>> llm-gate add: <id> >>>` and `# <<< llm-gate add: <id> <<<` |
+| the same in `README.md` and `AGENTS.md` | `<!-- >>> llm-gate add: <id> >>> -->` and `<!-- <<< llm-gate add: <id> <<< -->` |
+| above the rules added to a list in `.llm-gate/permissions.yaml`, indented as they are | `# llm-gate add: the checks of the module <id>` |
+
+What stands between the marks is not promised. A `checks.yaml` that llm-gate creates or has to write anew has no marks.
 
 **Secrets and clients.** Whoever has a web or mobile app can read all of it. So for these
 kinds only keys marked `public` may be in the module. After `judge`, `build` and `accept` the

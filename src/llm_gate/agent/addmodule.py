@@ -2148,18 +2148,22 @@ class AddGenerator(KitJudge):
 
     def service_tests(self, s: Found) -> list[Check]:
         """The project's own tests of one service: a target of a Makefile by its name, else
-        what llm-gate would find in that folder. Not those that are the project's checks."""
+        what llm-gate would find in that folder. Not those that are the project's checks. A
+        ``checks.yaml`` there has its own time limits; else it is ``new.neighbour_test_s``."""
+        limit = self.cfg.neighbour_test_s
         names = (f"test-{s.id}", f"{s.id}-test", f"check-{s.id}", f"{s.id}-check")
         for folder, wanted in ((s.path, ("test", "check")), (".", names)):
             text = plainfile.text(self.root, Path(folder, "Makefile"))
             have = _MAKE_TARGET.findall(text)
             if target := next((t for t in wanted if t in have), ""):
                 cwd = "" if folder == "." else folder
-                return [Check(f"{s.id} {target}", f"make {target}", cwd=cwd)]
+                return [Check(f"{s.id} {target}", f"make {target}", limit, cwd)]
         try:
-            found = discover(self.root, s.path)[0]
+            found, source = discover(self.root, s.path)
         except ChecksError:
-            found = []
+            found, source = [], ""
+        if source != CHECKS_FILE:
+            found = [replace(c, timeout_s=limit) for c in found]
         here = self.root / s.path
         if (
             not found
@@ -2167,7 +2171,9 @@ class AddGenerator(KitJudge):
             and (here / "test").is_dir()
         ):
             text = plainfile.text(self.root, here / "pubspec.yaml")
-            found = [Check("test", "flutter test --no-pub" if "flutter:" in text else "dart test")]
+            found = [
+                Check("test", "flutter test --no-pub" if "flutter:" in text else "dart test", limit)
+            ]
         return [
             replace(c, name=f"{s.id} {c.name}", cwd=str(PurePosixPath(s.path) / c.cwd))
             for c in found
@@ -2217,6 +2223,9 @@ class AddGenerator(KitJudge):
                 continue
             wrote = "; ".join(f"{g} ({', '.join(x)})" for g, x in by.items())
             s = self.map.service(sid)
+            # A run that goes on takes the limits of now.
+            now = {(c.command, c.cwd): c.timeout_s for c in (self.service_tests(s) if s else ())}
+            rows = [replace(c, timeout_s=now.get((c.command, c.cwd), c.timeout_s)) for c in rows]
             for c, r in zip(rows, self.checks(rows, grant=False, allow=self.allow), strict=True):
                 if r.ok:
                     continue

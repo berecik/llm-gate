@@ -716,6 +716,11 @@ list above. It only adds: no file can take a name off the built-in list, and wha
 name of a variable (`*`, `-PATH`) is an error. The names of all files count. As with an `ask` rule, such a
 command is refused in an unattended run, at `contained` and `open` too.
 
+**A key that llm-gate does not know has no effect, and a notice names it**: a mistyped `denies:` denies nothing. That
+holds for the project's and the user's file, and for an unknown key in `.llm-gate/checks.yaml` (`timeout` instead of `timeout_s`).
+You see it at the start of a session of `llm-gate code`, and in the summary and under `notices` in the JSON of a single run, `--cascade`,
+`--ladder`, `llm-gate new` and `llm-gate add` (there with the plan already). A kind that is not known is an error, as before.
+
 The layers, and who may lift a deny:
 
 | Layer | Where | |

@@ -662,6 +662,36 @@ def test_a_project_takes_no_variable_off_the_list(root: Path) -> None:
             _project(root, f"ask_assignments: {bad}\n")
 
 
+def test_a_key_that_means_nothing_is_said(root: Path, tmp_path: Path) -> None:
+    """A mistyped `deny` denies nothing; it is said, and changes no answer."""
+    (root / ".llm-gate").mkdir(exist_ok=True)
+    checks, rules = (root / ".llm-gate" / f"{n}.yaml" for n in ("checks", "permissions"))
+    user = tmp_path / "mine.yaml"
+
+    def said(rows: str, project: str, own: str = "") -> list[str]:
+        for f, content in ((checks, rows), (rules, project), (user, own)):
+            f.write_text(content)
+        return Policy.load(root, {}, user).unknown_keys
+
+    good = "allow: {bash: [make x]}\nask: {}\ndeny: {}\nask_assignments: [STAGE]\n"
+    whole = "{command: make x, timeout_s: 5, cwd: .}"
+    for rows in (
+        f"checks:\n- {{name: a, {whole[1:]}\n",
+        f"checks: {whole}\n",
+        f"timeout: {whole}\n",
+    ):
+        assert said(rows, good) == []
+    (c, d, p, u) = said(
+        "check: []\nchecks:\n- {name: a, command: make x, timeout: 5}\n",
+        "denies: {bash: [make x]}\n",
+        '"Deny\\e[2J": {bash: [make x]}\n',
+    )
+    assert "checks.yaml" in c and "'check'" in c
+    assert "checks.yaml" in d and "check a" in d and "'timeout'" in d and "timeout_s" in d
+    assert ".llm-gate/permissions.yaml" in p and "'denies'" in p and "ask_assignments" in p
+    assert str(user) in u and "'Deny" in u and "\x1b" not in u
+
+
 def _with_checks(root: Path, *commands: str, cwd: str = "", rules: str = "") -> Policy:
     (root / ".llm-gate").mkdir(exist_ok=True)
     rows = [{"name": "x", "command": c, "cwd": cwd or None} for c in commands]

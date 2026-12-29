@@ -467,6 +467,11 @@ class AddCommand(NewCommand):
             if n
         ]
         self.notes += named_links(self.root)[1]
+        try:
+            rules = Policy.load(self.root, self.settings.permissions, user_permissions_file())
+            self.notes += rules.unknown_keys
+        except (OSError, ValueError, yaml.YAMLError):
+            pass  # who needs the rules says what is wrong with them
         self.catalog = rec.load(self.root)
         self.notes += [f"no recipe: {x}" for x in self.catalog.problems]
         own = self.catalog.select(

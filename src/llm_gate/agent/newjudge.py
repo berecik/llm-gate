@@ -384,6 +384,12 @@ class NewGenerator(KitJudge):
     def one_test(self, name: str) -> str:
         return f"{self.place.acceptance.command} ONLY={name}"
 
+    def tested(self, part: TestPart) -> Service:
+        return self.owner(part.file)
+
+    def judged_now(self) -> list[Service]:
+        return [self.by_model] if self.by_model else super().judged_now()
+
     def all_parts(self) -> list[TestPart]:
         return [
             TestPart(f, kit.test_file(f.id))
