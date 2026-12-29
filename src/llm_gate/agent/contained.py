@@ -1511,6 +1511,7 @@ def attach(policy: Policy, settings: Settings, project: Path, asked: str, job: W
     cfg = replace(
         setup_run.SetupConfig.from_config((settings.raw.get("new") or {}).get("setup")),
         sandbox=True,
+        pass_env=[],  # for setup commands and generators, never for a worker
     )
     if why := problem(level, cfg, Path(os.path.realpath(project))):
         return f"{SETTING}: {level} is not possible ({why}); commands run by the rules only"

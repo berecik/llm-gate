@@ -185,6 +185,15 @@ class Mesh:
         """Every resource of a category (``llm`` / ``embed``) across nodes."""
         return list(self._iter(category))
 
+    def token_names(self) -> set[str]:
+        """The variables that hold a token by a ``token_env``, in every category."""
+        found = set()
+        for ndata in self._nodes.values():
+            for category in (ndata.get("resources") or {}) if ndata else ():
+                rows = ndata["resources"][category] or {}
+                found |= {str((r or {}).get("token_env") or "") for r in rows.values()}
+        return found - {""}
+
     def resource(self, category: str, name: str) -> Resource | None:
         """A specific resource by category + name (e.g. ``llm``/``ollama-11b``)."""
         return next((r for r in self._iter(category) if r.name == name), None)

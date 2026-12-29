@@ -19,7 +19,7 @@ from typing import Any, TextIO
 
 import yaml
 
-from llm_gate.agent import djangoapp, owned, plainfile, plainyaml, setup_run, starts
+from llm_gate.agent import djangoapp, owned, plainfile, plainyaml, setup_env, setup_run, starts
 from llm_gate.agent import recipes as rec
 from llm_gate.agent.addmodule import (
     AddGenerator,
@@ -70,6 +70,7 @@ from llm_gate.agent.new_cli import (
     Terminal,
     Usage,
     _Events,
+    _more,
     _put,
     _usage,
     setup_line,
@@ -701,6 +702,7 @@ class AddCommand(NewCommand):
         new += [c.path for c in spec.contracts if c.path not in have]
         new += [spec_file(spec.id)]
         new += [] if has_readme(self.root) else ["README.md"]
+        gets = bool(spec.setup) or any(g.passed for g in spec.generators)
         return {
             "version": RESULT_VERSION,
             "schema": NEW_SCHEMA,
@@ -722,10 +724,16 @@ class AddCommand(NewCommand):
             "generators": [self.generator_row(g) for g in spec.generators],
             "proposals": self.proposals(spec),
             "setup": [f"[{s.cwd}] {s.command}" for s in spec.setup],
+            "pass_env": self.passed() if gets else [],
             "toolchain": self.lacking(spec),
             "recipes": [r.row() for r in self.module_recipes(spec)],
             "recipes_given": self.recipes_given(),
-            "notices": [*self.notes, *self.setup_notes(spec.setup), *self.likely(spec)],
+            "notices": [
+                *self.notes,
+                *self.setup_notes(spec.setup),
+                *(self.cfg.setup.pass_env_notices() if gets and not spec.setup else []),
+                *self.likely(spec),
+            ],
             "plan": spec.as_dict(),
             "map": self.map.as_dict(),
         }
@@ -937,6 +945,15 @@ class AddCommand(NewCommand):
         said = had["approved"] if had else None
         other = None if had else self.words.last(kind, entry)
         what, now = f"{kind} {entry.id}", json.dumps(row_of(entry))
+        gets = self.passed() if isinstance(entry, owned.TreeGenerator) and entry.passed else []
+        more = setup_env.added(gets, had.get("pass_env") or []) if self.fixed and had else []
+        if said and more:
+            note = _more(", ".join(more), f"The {what}")
+            if not self.interactive:
+                raise Usage(
+                    f"{note} It needs your approval again, and {flag} does not give it. {_ANSWER}"
+                )
+            return None, True, f"\n{note}"
         if not self.fixed:
             by_id = isinstance(entry, owned.TreeGenerator) and entry.databases
             if by_id:  # `all` was said without this one in mind, also where an id is "all"
@@ -1024,8 +1041,11 @@ class AddCommand(NewCommand):
                 places=places,
                 # /run and /var/run are often one folder
                 sockets=dict.fromkeys(os.path.realpath(s) for s in here),
+                passed=self.passed(),
             ):
                 say(line)
+            for n in self.cfg.setup.pass_env_notices() if g.passed else ():
+                say(f"  note: {n}")
             for line in self.origin(spec, g):
                 say(f"  {line}")
             for warning in self.warnings(g):
@@ -1040,7 +1060,7 @@ class AddCommand(NewCommand):
                 answer = self.term.choose("  May it run and own them? [yes | no = without it] > ")
                 word = answer.lower() in ("y", "yes")
                 left_out = word and bool(problems) and not self.args.plan_only
-            self.words.add(GENERATOR, g, word)
+            self.words.add(GENERATOR, g, word, pass_env=self.passed() if g.passed else [])
             g = replace(g, approved=word)
             say(f"  {g.status}" + ("" if word is not None else " (see --allow-generators)"))
             self.cannot_run.pop(g.mark(), None)

@@ -67,11 +67,18 @@ Generate = Callable[[list[str]], dict[str, Any]]
 
 def run_new(argv: list[str], settings: Callable[[], Settings]) -> dict[str, Any]:
     """The real one, through the entry of the command line. ``settings`` hold
-    for its local agents too, ``knowledge.enabled`` among them."""
+    for its local agents too, ``knowledge.enabled`` among them; only the variables of the
+    person's shell (``new.setup.pass_env``) are for their own projects, not for these."""
     from llm_gate.agent import new_cli
 
+    def without() -> Settings:
+        s = settings()
+        new = dict(s.raw.get("new") or {})
+        new["setup"] = {**(new.get("setup") or {}), "pass_env": []}
+        return replace(s, raw={**s.raw, "new": new})
+
     out = io.StringIO()
-    if new_cli.main(argv, out=out, settings=settings) == 130:
+    if new_cli.main(argv, out=out, settings=without) == 130:
         raise Interrupted
     data = json.loads(out.getvalue())
     if not isinstance(data, dict):
@@ -507,7 +514,7 @@ def rebuild(
     results = run_setup(
         case.rebuild,
         root,
-        replace(place.o.setup, sandbox=True),
+        replace(place.o.setup, sandbox=True, pass_env=[]),
         approved=[step_key(s) for s in case.rebuild] if place.o.allow_setup else [],
         base=place.o.permissions,
         user_file=user_permissions_file(),

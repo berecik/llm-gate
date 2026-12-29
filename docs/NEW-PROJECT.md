@@ -560,7 +560,8 @@ stage, and names the folder to put in `new.setup.tool_dirs`.
 
 **A database on this computer.** The sandbox does not open the Unix socket of a database
 server (`new.setup.database_sockets: false`): give the command the address over TCP, for
-PostgreSQL `PGHOST=localhost`. The setting and its risk: docs/CONFIGURATION.md. A generator can have
+PostgreSQL `PGHOST=localhost`. The setting and its risk: docs/CONFIGURATION.md. A user and a password come from your shell
+with `new.setup.pass_env` (§9). A generator can have
 these sockets without the network: `network: database` (§9).
 
 **Programs that cargo installed.** `~/.cargo/bin` can be read and is last on the PATH when
@@ -706,6 +707,7 @@ SIGHUP; the JSON then has only `version`, `schema`, `kind`, `status`, `stop_reas
 * `refused_by_rule`: the refused calls counted by rule
   ([CODING-AGENT.md](CODING-AGENT.md) §7);
 * `refused_installs`: the packages among them, each once.
+* `pass_env`: the names of the variables of your shell that setup commands or generators got (§9), else `[]`.
 * `fetched`: a worker's command had the network in this run or in one that it resumes, so the
   project may contain files that nobody approved. A notice says so too.
 
@@ -751,6 +753,7 @@ agent.
 | `setup.sandbox` | true | false = with all of your own rights |
 | `setup.tool_dirs` | `[]` | toolchains outside `/usr`, read-only in the sandbox |
 | `setup.writable_dirs` | `[]` | folders outside the project that setup commands may write (§4: what that opens) |
+| `setup.pass_env` | `[]` | names of variables of your shell that setup commands and generators get (§9: when code of agents can read them) |
 
 Models, privacy and review thresholds are the `cascade:` keys, the ladder's
 bounds the `ladder:` keys.
@@ -1216,7 +1219,7 @@ thing, and compares each patch and generator with the last one that had its id. 
 
 | Your last word | The entry now | No option | Its id in `--allow-patches` or `--allow-generators` |
 |---|---|---|---|
-| yes | the same | it holds | it holds |
+| yes | the same | it holds (but see `new.setup.pass_env`, below) | the same |
 | no | the same | it holds: the run goes on without it | you are asked again, and told when you said no |
 | nobody was asked | the same | you are asked; with nobody to ask, the run goes on without a patch and stops for a generator | a yes |
 | any | changed | you are asked, and see the old and the new | the same: the option is no yes |
@@ -1302,17 +1305,17 @@ reaches the socket files of local PostgreSQL and MySQL servers, at the usual pla
 [CONFIGURATION.md](CONFIGURATION.md) lists under `new.setup.database_sockets`, whatever that setting says, and never the network. This is what
 runs with what:
 
-| What runs | `network` | The network | The sockets of databases |
-|---|---|---|---|
-| a setup command | (has no such key) | yes | only with `new.setup.database_sockets: true` |
-| a generator in the setup stage | `false` or `true` | yes | only with `new.setup.database_sockets: true` |
-| | `database` | no | yes |
-| a generator after the build | `false` | no | no |
-| | `true` | yes | no |
-| | `database` | no | yes |
-| a `check` | `false` | no | no |
-| | `true` | yes | no |
-| | `database` | no | yes |
+| What runs | `network` | The network | The sockets of databases | The passed variables (`new.setup.pass_env`) |
+|---|---|---|---|---|
+| a setup command | (has no such key) | yes | only with `new.setup.database_sockets: true` | yes |
+| a generator in the setup stage | `false` or `true` | yes | only with `new.setup.database_sockets: true` | yes |
+| | `database` | no | yes | yes |
+| a generator after the build | `false` | no | no | no |
+| | `true` | yes | no | yes |
+| | `database` | no | yes | yes |
+| a `check` | `false` | no | no | no |
+| | `true` | yes | no | yes |
+| | `database` | no | yes | yes |
 
 * **A database that listens only on TCP is not reachable**, also not on `localhost`. The usual container with a
   published port is one. The program has to be told the socket: for PostgreSQL the folder is the host (`PGHOST=/run/postgresql`).
@@ -1324,6 +1327,32 @@ runs with what:
 * The question names the sockets that are there now. The yes holds for those that are there when it runs.
 * `--allow-generators all` does not approve such a generator, only its id does. A yes to `false` or `true` is none to `database`.
 * `network: database` was never tried on a Mac.
+
+**Variables of your shell** (`new.setup.pass_env: [PGUSER, PGPASSWORD]`, in your own configuration only;
+[CONFIGURATION.md](CONFIGURATION.md) says which names and values are refused). The last column says what gets them.
+
+* **The risk: your password reaches code that agents wrote** when a generator with `network: true` or `database`, or its
+  `check`, runs after the build. With the network that code can send it away. The question says so for each such generator.
+  Without network and database no command gets the variables after the build.
+* A worker's command in the sandbox (`contained`, `open`) never gets them by this setting, nor does llm-gate's own run without the network
+  (`make format`, `uv lock`). At the level `rules` the commands of the workers have the variables of your shell anyway, but for
+  llm-gate's own keys, whether you name them here or not.
+* The questions about setup commands and generators name the variables, never a value. The result and the plan have the names in
+  `pass_env`. When you name more of them later, `--resume` asks again about every setup command, and about every generator that gets them; fewer ask nothing.
+* In the output of these commands the values are replaced by `[REDACTED]`, of an address also its password alone. Not hidden are
+  values of under four characters and those of names that only say where the database is and who asks: `PGUSER`, `PGHOST`, `PGHOSTADDR`,
+  `PGPORT`, `PGDATABASE`, `PGSSLMODE`, `POSTGRES_` with `USER`, `HOST`, `PORT` or `DB`, `MYSQL_` with `USER`, `HOST`, `PORT`, `TCP_PORT` or
+  `DATABASE`, and `DB_` with `USER`, `HOST`, `PORT` or `NAME`.
+* A setup command or a generator that writes a hidden value of eight characters or more into a file fails the stage. The message names
+  the file and the variable. llm-gate looks before git gets a copy and before any model reads the file: at every file that is new or changed and
+  that git does not ignore, also at its name and at where a link leads. `add` then takes back what the commands did; `new` leaves the file, uncommitted,
+  and `--resume` fails again until the value is out of it.
+* The runs of the benchmark (`llm-gate-eval generate`) get none of these variables.
+* **Limits.** A value in another form (base64, escaped, compressed, in pieces) is not found, neither in an output nor in a file. Files that git
+  ignores (an installed package, a cache) and the package cache are not searched. When you take a variable out of the setting before `--resume`, its value
+  is not looked for any more.
+* A program that crashes may leave its variables in the crash records of your system. While a command runs, other programs of your own user can read
+  the values in `/proc/PID/environ`. When a command is stopped by its time limit in the middle of printing a value, the first part of the value stays in the output.
 
 **After the build it may run what agents wrote.** A generator that reads your models often imports them, and
 with them the new module or a file of a patch. A `check` does the same. That code then runs inside the
@@ -1414,7 +1443,7 @@ searched for as well, whatever the key is called. A value that is as a whole a p
 besides `branch` (`name`, `base`, `commit`, `files`, `worktree`, `written`), `plan`, `patches`
 (with `status`), `recipes_given` (those that the model which wrote the plan had read), `generators` (the keys above with `status` `approved`, `refused`, `not approved` or `cannot run`, and `problem`, why it cannot; `runs`, each
 with `when`, `status`, `seconds`, `files` and `commit`; `files_changed`, the sum of the runs that are `ok`, not of those `taken back`; `current`, what its `check` said last, or null), `shared`, `permissions` (the rules for later runs, above: `file`, `written`, `rules`), `map`, `recipes`, `applied` and `follow_ups` (`service`, `command`). `--plan-only` prints `status:
-"plan"` with `new`, `shared`, `patches`, `generators`, `proposals`, `setup`, `toolchain`, `recipes`, `recipes_given`, `notices`, `plan`
+"plan"` with `new`, `shared`, `patches`, `generators`, `proposals`, `setup`, `pass_env`, `toolchain`, `recipes`, `recipes_given`, `notices`, `plan`
 and `map`. A failed run keeps its worktree for `--resume`; one that finished no stage leaves
 nothing. `--apply` is `git merge --ff-only`; it does nothing when your tree or branch
 changed, or when a file that git ignores is in the way.

@@ -341,7 +341,7 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   `setup` (`timeout_s` 900, `sandbox` true: bubblewrap, on
   macOS `sandbox-exec`; `tool_dirs` `[]`; `writable_dirs` `[]`: folders outside the project that setup
   may write (a generator of `llm-gate add` only reads them after the build), with a warning in
-  NEW-PROJECT.md §4; `database_sockets` false). With `database_sockets: true` a setup command that has
+  NEW-PROJECT.md §4; `database_sockets` false; `pass_env` `[]`, below). With `database_sockets: true` a setup command that has
   the network can also connect to the Unix socket of a local PostgreSQL (`.s.PGSQL.<port>` in `/tmp`,
   `/run/postgresql`, `/var/run/postgresql`) or MySQL (`/tmp/mysql.sock`, and `mysqld.sock` in
   `/run/mysqld` and `/var/run/mysqld`), and to no other; a link, also a hard one, does not count.
@@ -354,7 +354,19 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   you approve that generator with `network: database` (NEW-PROJECT.md §9; it needs no setting).
   Without it use TCP (`PGHOST=localhost`): the sandbox does
   not close that, and the server usually asks for a password there; one that is set to trust
-  `localhost` does not. `~/.cargo/bin` is readable and last
+  `localhost` does not.
+  `pass_env` names variables of your shell that setup commands and the generators of `llm-gate add` get,
+  for example `[PGUSER, PGPASSWORD]`; without it they get none. It is read from your own configuration only: a project, a
+  specification or a recipe cannot name one. **The risk:** a setup command runs code from the network,
+  and any package it installs can read these variables and send them away; NEW-PROJECT.md §9 says when code that
+  agents wrote can read them. Use a database user for this purpose alone. Refused with an error are llm-gate's own
+  variables (`LLM_GATE_*`, `BLAZEN_*`), those of model providers (`ANTHROPIC_*`, `OPENAI_*`, `CLAUDE_*`, …),
+  those that your configuration gives to keys (`web.search.key_env`, `token_env` of the mesh), those that change which programs run
+  (`LD_PRELOAD`, `MAKEFLAGS`, `GIT_*`, …) and those that the sandbox sets (`HOME`, `PATH`, …). Before anything runs,
+  a value that looks like a known key or token, or is one of llm-gate's, is refused too; the message names the variable
+  only. One that is not set is left out with a notice. It does not work on macOS yet and is refused there: the values would be
+  visible to other users of the computer. With `sandbox: false` it changes nothing: commands then have your shell's variables.
+  `~/.cargo/bin` is readable and last
   on the `PATH` when cargo is there for the commands (rustup's folder in `tool_dirs`, or a cargo of
   the system); the rest of `~/.cargo` is not. The classes chosen there are kept in
   `<state>/agent/privacy.jsonl`, the setup commands' downloads in

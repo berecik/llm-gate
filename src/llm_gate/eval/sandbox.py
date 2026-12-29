@@ -25,6 +25,17 @@ SYSTEM_LINKS = (
     ("usr/bin", "/sbin"),
 )
 OUTPUT_LIMIT = 64_000
+#: What every command in the sandbox has, unless the caller says otherwise.
+BASE_ENV = {
+    "PATH": "/usr/local/bin:/usr/bin:/bin",
+    "HOME": "/tmp",
+    "LANG": "C.UTF-8",
+    "PYTHONDONTWRITEBYTECODE": "1",
+    "PYTHONHASHSEED": "0",
+    "TZ": "UTC",
+    "CARGO_NET_OFFLINE": "true",
+    "PIP_NO_INDEX": "1",
+}
 
 
 @dataclass(frozen=True)
@@ -86,17 +97,7 @@ def argv(
             out += ["--ro-bind", str(rp), str(Path(p).absolute())]
     wd = workdir.resolve()
     out += ["--bind", str(wd), str(wd), "--chdir", str((cwd or workdir).resolve()), "--clearenv"]
-    base = {
-        "PATH": "/usr/local/bin:/usr/bin:/bin",
-        "HOME": "/tmp",
-        "LANG": "C.UTF-8",
-        "PYTHONDONTWRITEBYTECODE": "1",
-        "PYTHONHASHSEED": "0",
-        "TZ": "UTC",
-        "CARGO_NET_OFFLINE": "true",
-        "PIP_NO_INDEX": "1",
-    }
-    for k, v in {**base, **(env or {})}.items():
+    for k, v in {**BASE_ENV, **(env or {})}.items():
         out += ["--setenv", k, v]
     out += ["--", *cmd]
     return out

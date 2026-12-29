@@ -19,6 +19,7 @@ from agent_fake import FakeModel
 from test_cascade import _env, settings_for  # noqa: F401 — autouse fixture
 from test_new_project import CLI, FIXTURES
 
+from llm_gate.agent import new_cli
 from llm_gate.agent.generate import STAGES
 from llm_gate.agent.spec import SetupStep
 from llm_gate.eval import blackbox, cli, generate, sandbox
@@ -591,6 +592,24 @@ def test_the_real_generator_with_a_fake_model(tmp_path: Path) -> None:
 
 
 # -- runs and the report --------------------------------------------------------------------------
+
+
+def test_a_run_of_the_benchmark_gets_no_variable_of_the_shell(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = settings_for("http://127.0.0.1:9")
+    s.raw["new"] = {"setup": {"pass_env": ["PGUSER"], "timeout_s": 7}}
+    seen: list[Any] = []
+
+    def run(self: new_cli.NewCommand) -> None:
+        seen.append(self.cfg.setup)
+        raise new_cli.Usage("enough")
+
+    monkeypatch.setattr(new_cli.NewCommand, "run", run)
+    argv = [str(tmp_path / "p"), "--spec", "x.yaml", "--output", "json"]
+    assert generate.run_new(argv, lambda: s)["error"] == "enough"
+    assert seen[0].pass_env == [] and seen[0].timeout_s == 7
+    assert s.raw["new"]["setup"]["pass_env"] == ["PGUSER"]  # the caller's stay as they are
 
 
 def rows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **kw: Any) -> list[dict[str, Any]]:

@@ -145,6 +145,21 @@ def test_commands_without_a_rule_run_contained(make: Make) -> None:
 
 
 @needs_bwrap
+@needs_bwrap
+def test_a_passed_variable_does_not_reach_a_worker(
+    make: Make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PGPASSWORD", "made-up-pass-4711")
+    ctx = make()
+    ctx.settings.raw["new"] = {"setup": {"pass_env": ["PGPASSWORD"]}}
+    assert "not possible" not in ct.attach(
+        ctx.policy, ctx.settings, ctx.root, "contained", WebJob()
+    )
+    assert ctx.policy.box is not None and ctx.policy.box.cfg.pass_env == []
+    out = run(ctx, "env; cat /proc/1/environ; for x in 1; do echo end; done").text
+    assert "end" in out and "PGPASSWORD" not in out and "4711" not in out
+
+
 def test_what_a_rule_allows_runs_contained_too(make: Make, home: Path) -> None:
     """A test runs what the worker wrote, and a reader finds more than its words say."""
     ctx = make()

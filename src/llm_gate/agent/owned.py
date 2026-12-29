@@ -112,6 +112,16 @@ class TreeGenerator:
     def databases(self) -> bool:
         return self.network == DATABASE
 
+    @property
+    def passed_late(self) -> bool:
+        """Does a line of it get the variables of ``new.setup.pass_env`` after the build?"""
+        return (self.online or self.databases) and ("after_build" in self.when or bool(self.check))
+
+    @property
+    def passed(self) -> bool:
+        """… or at any time? As :func:`.sandbox_call` hands them on."""
+        return self.passed_late or any(w != "after_build" for w in self.when)
+
     def step(self) -> SetupStep:
         return SetupStep(self.command, self.cwd, self.why)
 
@@ -576,10 +586,12 @@ def shown(
     patches: Iterable[str] = (),
     places: Iterable[str] = (),
     sockets: Iterable[str] = (),
+    passed: Sequence[str] = (),
 ) -> list[str]:
     """What the person says yes or no to. Command, check and folders are whole and as they
     run (:func:`parse` lets nothing invisible through); the reason is a model's, one line.
-    ``sockets``: those of the database servers that are here now."""
+    ``sockets``: those of the database servers that are here now. ``passed``: the names of the
+    variables of ``new.setup.pass_env``."""
     out = [f"Generator {g.id}: [{g.cwd}] {g.command}"]
     out += escaped("the command", g.command) + escaped("its folder", g.cwd)
     folders = ", ".join(f"{o}/" for o in g.owns)
@@ -616,6 +628,9 @@ def shown(
         out += escaped("its check", g.check)
     if line := runs_agents_code(g, module, patches, places):
         out.append(f"  {line}")
+    if passed and g.passed:
+        late = ". After the build code that agents wrote can read them" if g.passed_late else ""
+        out.append(f"  It gets these variables of your shell: {', '.join(passed)}{late}")
     if g.databases and sandbox:
         found = ", ".join(sockets)
         out.append(

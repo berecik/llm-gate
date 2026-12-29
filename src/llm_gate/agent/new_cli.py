@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from llm_gate.agent import recipes as rec
+from llm_gate.agent import setup_env
 from llm_gate.agent.cascade import (
     CASCADE_EXIT,
     CascadeConfig,
@@ -214,6 +215,14 @@ def _apart(old: Any, new: Any) -> tuple[str, str, int]:
         tag != "equal" and max(ends[0][i], ends[1][j]) > until for tag, _, i, _, j in changes
     )
     return part(a), part(b), more
+
+
+def _more(names: str, who: str) -> str:
+    verb = "get" if who == "They" else "gets"
+    return (
+        f"{who} now {verb} more variables of your shell than you were told: {names} "
+        f"({setup_env.SETTING})."
+    )
 
 
 def setup_line(cwd: str, command: str) -> str:
@@ -479,6 +488,10 @@ class NewCommand:
         setup = self.cfg.setup
         return [*setup.notices(), *closed_sdk(steps, setup)] if steps else []
 
+    def passed(self) -> list[str]:
+        """The names of the variables that commands get from the person's shell."""
+        return list(self.cfg.setup.passed())
+
     def approve(self, spec: ProjectSpec, already: list[str]) -> tuple[ProjectSpec, list[str]]:
         """The setup commands, shown in full; only what the person approves runs."""
         while True:
@@ -489,6 +502,10 @@ class NewCommand:
                 for s in new:
                     why = one_line(s.why, 600)  # a model's; it may not look like our own lines
                     self.term.say(f"  [{s.cwd}] {s.command}" + (f"    # {why}" if why else ""))
+                if names := ", ".join(self.passed()):
+                    self.term.say(
+                        f"They get these variables of your shell: {names} ({setup_env.SETTING})"
+                    )
             for p in problems:
                 self.term.say(f"  ! {p}")
             for n in self.setup_notes(new):
@@ -521,9 +538,16 @@ class NewCommand:
         # What an older llm-gate kept has no folder, so it is no key and asked again.
         approved = [k for k in approved if k in {step_key(s) for s in spec.setup}]
         self.args.allow_setup = False
+        shown = read_state(self.where or self.root)["pass_env"]
+        more = ", ".join(setup_env.added(self.passed(), shown)) if approved else ""
+        if more:
+            approved = []  # a yes to a command that gets less
         if fresh := [s for s in spec.setup if step_key(s) not in approved]:
             now = [setup_line(s.cwd, s.command) for s in spec.setup]
             said = "" if had is None else self.compared({"commands": had}, {"commands": now})
+            changed = bool(said)
+            if more:
+                said = f"{said} {_more(more, 'They')}".strip()
             if not self.interactive:
                 new = ", ".join(setup_line(s.cwd, s.command) for s in fresh)
                 said = said or "No approval of these commands in these folders is kept."
@@ -531,9 +555,10 @@ class NewCommand:
                     f"the setup commands need your approval, and --allow-setup gives none to what "
                     f"was not approved before: {new}. {said} {_ANSWER}"
                 )
-            if said:
+            if changed:
                 self.term.say("\nThe setup commands were changed since you were asked.")
-                self.term.say(said)
+            if said:
+                self.term.say(said if changed else f"\n{said}")
         return self.approve(spec, approved)
 
     def compared(self, old: Mapping[str, Any], new: Mapping[str, Any]) -> str:
@@ -550,7 +575,8 @@ class NewCommand:
     def approved(self, keys: list[str]) -> list[str]:
         """Hears of every yes to a setup command; a run that goes on keeps it at once."""
         if self.where:
-            write_state(self.where, {**read_state(self.where), "approved": keys})
+            state = {"approved": keys, "pass_env": self.passed()}
+            write_state(self.where, {**read_state(self.where), **state})
         return keys
 
     def one_by_one(self, spec: ProjectSpec, already: list[str]) -> tuple[ProjectSpec, list[str]]:

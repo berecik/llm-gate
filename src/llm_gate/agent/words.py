@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import date
 from typing import Any
@@ -69,12 +69,20 @@ def rows_problem(rows: Any) -> str:
 @dataclass
 class Words:
     """Rows of ``kind``, ``id``, ``mark`` (the digest of the entry), ``entry``, ``approved`` (``None`` =
-    nobody was asked) and ``when``, the oldest first. ``keep`` is told after each change."""
+    nobody was asked) and ``when``, the oldest first; ``pass_env`` has the variables that the
+    person was told a generator gets. ``keep`` is told after each change."""
 
     rows: list[dict[str, Any]] = field(default_factory=list)
     keep: Callable[[list[dict[str, Any]]], None] = lambda _rows: None
 
-    def add(self, kind: str, entry: Any, approved: bool | None, when: str | None = None) -> None:
+    def add(
+        self,
+        kind: str,
+        entry: Any,
+        approved: bool | None,
+        when: str | None = None,
+        pass_env: Sequence[str] = (),
+    ) -> None:
         row = row_of(entry)
         mark = mark_of(row)
         if when is None:  # the day of the word, not of the run that found it again
@@ -85,6 +93,7 @@ class Words:
         self.rows.append(
             {"kind": kind, "id": entry.id, "mark": mark, "entry": row, "approved": approved}
             | {"when": when}
+            | ({"pass_env": list(pass_env)} if pass_env else {})
         )
         self.keep(self.rows)
 

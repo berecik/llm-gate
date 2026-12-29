@@ -5,19 +5,30 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
+from dataclasses import replace
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
+from agent_fake import FakeModel
+from test_add_generators import GEN, RECIPE, Tree, spec_with
+from test_add_module import _quick_git, add, make_project  # noqa: F401 — autouse fixture
+from test_add_words import new_in_setup, stops
 from test_cascade import _env  # noqa: F401 — an autouse fixture
+from test_new_project import cli, generator, git, needs_bwrap, objects, spec_of
 
+from llm_gate.agent import owned, setup_env
 from llm_gate.agent import privacy_registry as reg
+from llm_gate.agent import recipes as rec
 from llm_gate.agent import setup_macos as mac
 from llm_gate.agent import setup_run as sr
 from llm_gate.agent.cascade import CascadeConfig, classify_project, cloud_allowed
+from llm_gate.agent.generate import NewConfig
 from llm_gate.agent.settings import agent_config
 from llm_gate.agent.spec import ProjectSpec, SetupStep, SpecError, load_spec, missing, parse_spec
 from llm_gate.eval import sandbox
@@ -291,6 +302,279 @@ def test_macos_uses_its_own_backend(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 def test_missing_programs(tmp_path: Path) -> None:
     steps = [SetupStep("cd x && no-such-tool-1 init"), SetupStep("ls"), SetupStep("./own.sh")]
     assert sr.missing_programs(steps, sr.SetupConfig(sandbox=False)) == ["no-such-tool-1"]
+
+
+# -- variables of the person's shell (new.setup.pass_env) ----------------------------------------
+
+#: Made up here; no test prints one.
+PW = "made-up-pass-4711"
+
+
+def _cfg(*names: str, **kw: Any) -> sr.SetupConfig:
+    return replace(sr.SetupConfig.from_config({"pass_env": list(names)}), **kw)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        *("PGUSER", {"PGUSER": "x"}, [1], ["PG USER"], ["1A"], ["A=b"], [""]),
+        *(["LLM_GATE_TOKEN"], ["LLM_GATE_ANYTHING"], ["BLAZEN_X"], ["BRAVE_API_KEY"]),
+        *(["AWS_BEARER_TOKEN_BEDROCK"], ["ANTHROPIC_X"], ["OPENAI_X"], ["CLAUDE_X"]),
+        *(["MY_SEARCH_KEY"], ["LAPTOP_GATE_TOKEN"]),
+        *(["LD_PRELOAD"], ["MAKEFLAGS"], ["PIP_INDEX_URL"], ["npm_config_registry"]),
+        *(["GIT_TRACE"], ["GIT_AUTHOR_NAME"]),
+        *(["HOME"], ["TMPDIR"], ["CI"], ["XDG_CACHE_HOME"], ["PATH"], ["LANG"], ["UV_CACHE_DIR"]),
+    ],
+)
+def test_pass_env_refuses_what_is_not_the_persons_to_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: Any
+) -> None:
+    mesh = tmp_path / "mesh.yaml"
+    row = {"kind": "gate", "url": "http://laptop:1", "token_env": "LAPTOP_GATE_TOKEN"}
+    mesh.write_text(yaml.safe_dump({"nodes": {"laptop": {"resources": {"llm": {"g": row}}}}}))
+    monkeypatch.setenv("LLM_GATE_MESH", str(mesh))
+    site = {"web": {"search": {"key_env": "MY_SEARCH_KEY"}}}
+    monkeypatch.setattr(setup_env, "agent_config", lambda: site)
+    with pytest.raises(ValueError, match=r"new\.setup\.pass_env"):
+        sr.SetupConfig.from_config({"pass_env": value})
+    fine = ["PGUSER", "PGPASSWORD", "DATABASE_URL", "MYSQL_PWD"]
+    assert sr.SetupConfig.from_config({"pass_env": fine}).pass_env == fine
+    assert agent_config()["new"]["setup"]["pass_env"] == []
+
+
+def test_a_value_that_is_a_key_is_refused_without_showing_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sandbox, "available", lambda: True)
+    monkeypatch.setattr(sr, "_execute", lambda *_: pytest.fail("it ran"))
+    token_file = tmp_path / "token"
+    token_file.write_text("LLM_GATE_TOKEN=token-of-the-file\n")
+    monkeypatch.setattr(setup_env, "agent_config", lambda: {"token_file": str(token_file)})
+    monkeypatch.setenv("LLM_GATE_TOKEN_OTHER", "one-of-the-gates-own")
+    step = SetupStep("true")
+    for value in ("ghp_" + "a" * 36, "one-of-the-gates-own", "token-of-the-file"):
+        monkeypatch.setenv("PGPASSWORD", value)
+        cfg = _cfg("PGPASSWORD", "NOT_SET_HERE")
+        for got in (
+            _run(tmp_path, [step], cfg)[0],
+            sr.run_step(step, tmp_path / "p", cfg, time.monotonic() + 9),
+        ):
+            assert got.status == "refused" and "PGPASSWORD" in got.output
+            assert value not in got.output
+    monkeypatch.setenv("PGPASSWORD", PW)
+    assert sr.sandbox_problem(cfg) == "" and cfg.passed() == {"PGPASSWORD": PW}
+    assert any("NOT_SET_HERE" in n for n in cfg.notices())
+    assert _cfg("PGPASSWORD", sandbox=False).passed() == {}
+
+
+def test_a_project_cannot_name_a_variable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    setting = {"new": {"setup": {"pass_env": ["PGPASSWORD"]}}}
+    (tmp_path / ".llm-gate" / "recipes").mkdir(parents=True)
+    for name in ("agent.yaml", ".llm-gate/agent.yaml", ".llm-gate/permissions.yaml"):
+        (tmp_path / name).write_text(yaml.safe_dump(setting))
+    recipe = RECIPE.replace("approved: all", "pass_env: [PGPASSWORD]")
+    (tmp_path / ".llm-gate/recipes/acme.md").write_text(recipe)
+    monkeypatch.chdir(tmp_path)
+    assert not any(hasattr(r, "pass_env") for r in rec.load(tmp_path).recipes)
+    for more in ({"pass_env": ["PGPASSWORD"]}, {"setup": [{"command": "ls", "pass_env": ["A"]}]}):
+        with pytest.raises(SpecError, match="unknown keys"):
+            parse_spec({"name": "x", **more})
+    with pytest.raises(SpecError, match="unknown keys"):
+        owned.parse([{**GEN, "pass_env": ["PGPASSWORD"]}])
+    assert sr.SetupConfig.from_config(agent_config()["new"]["setup"]).pass_env == []
+
+
+@needs_bwrap
+def test_a_named_variable_is_there_and_no_other(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "p"
+    root.mkdir()
+    monkeypatch.setenv("PGPASSWORD", PW)
+    monkeypatch.setenv("OTHER_VALUE", "canary-of-the-shell")
+    test = f'test "$PGPASSWORD" = {PW} && test "$HOME" = /tmp && echo same; '
+    step = SetupStep(test + "cat /proc/1/environ /proc/self/environ | tr '\\0' '\\n'")
+    got = sr.run_step(step, root, _cfg("PGPASSWORD"), time.monotonic() + 60)
+    if got.status != "ok" and "namespace" in got.output:
+        pytest.skip("no user namespaces here")
+    assert "same" in got.output and "PGPASSWORD=" in got.output, got
+    assert "canary" not in got.output and "OTHER_VALUE" not in got.output
+    argv, env = sr.sandbox_call(root, root, "true", _cfg("PGPASSWORD"))
+    assert not any(PW in a for a in argv) and "--clearenv" not in argv
+    assert env == {"PATH": os.environ["PATH"], "PGPASSWORD": PW}
+    argv, env = sr.sandbox_call(root, root, "true", _cfg())
+    assert "--clearenv" in argv and set(env) == {"PATH"}
+
+
+def test_after_the_build_only_with_network_or_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PGPASSWORD", PW)
+    for network, databases, late, gets in (
+        *((True, False, False, True), (False, False, False, True), (False, True, False, True)),
+        *((True, False, True, True), (False, True, True, True), (False, False, True, False)),
+    ):
+        argv, env = sr.sandbox_call(
+            *(tmp_path, tmp_path, "true", _cfg("PGPASSWORD")),
+            network=network,
+            databases=databases,
+            after_agents=late,
+        )
+        assert ("PGPASSWORD" in env) is gets and ("--clearenv" in argv) is not gets
+
+
+def test_run_offline_gets_none(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PGPASSWORD", PW)
+    monkeypatch.setattr(sandbox, "available", lambda: True)
+    seen: list[Any] = []
+    monkeypatch.setattr(sr, "_execute", lambda *a: seen.append(a))
+    sr.run_offline("true", tmp_path, _cfg("PGPASSWORD"), time.monotonic() + 9)
+    ((_, _, argv, env, *_),) = seen
+    assert "--clearenv" in argv and set(env) == {"PATH"}
+
+
+def test_the_output_has_no_passed_value(tmp_path: Path) -> None:
+    url = "postgresql://someone:p%40ss-4711@localhost/db"
+    passed = {"PGPASSWORD": PW, "PGUSER": "someone", "DATABASE_URL": url, "SHORT": "abc"}
+    # The second one stands across the place where a long output is cut.
+    long = "x" * (sr._OUTPUT * 2 // 3 - 5) + PW + "y" * sr._OUTPUT
+    seen: list[str] = []
+    for text in (f"{PW} {url} p%40ss-4711 p@ss-4711 someone abc", long):
+        (tmp_path / "said").write_text(text)
+        step, end = SetupStep("cat said; false"), time.monotonic() + 30
+        argv = ["/bin/sh", "-c", step.command]
+        got = sr._execute(
+            *(step, tmp_path, argv, {"PATH": os.environ["PATH"]}, sr.SetupConfig(), end),
+            *(lambda said: seen.append(said) or "", passed),  # type: ignore[func-returns-value]
+        )
+        for shown in (got.output, *seen):
+            assert not any(x in shown for x in (PW, PW[:5], "ss-4711")), shown
+    assert len(seen) == 2
+    (tmp_path / "said").write_text("someone abc")
+    got = sr._execute(step, tmp_path, argv, None, sr.SetupConfig(), end, lambda _s: "", passed)
+    assert got.output == "someone abc"
+
+
+def _passing(monkeypatch: pytest.MonkeyPatch, *names: str) -> None:
+    """The person's settings name these; the sandbox is there and nothing runs in it."""
+    cfg = sr.SetupConfig(pass_env=list(names))
+    monkeypatch.setattr(sr.SetupConfig, "from_config", lambda _c: replace(cfg))
+    monkeypatch.setattr(sandbox, "available", lambda: True)
+
+
+def test_the_question_names_the_variables_and_no_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("PGUSER", "made-up-user")
+    monkeypatch.setenv("PGPASSWORD", PW)
+    _passing(monkeypatch, "PGUSER", "PGPASSWORD")
+    new_in_setup(tmp_path)  # with --allow-setup
+    with FakeModel([]) as fake:
+        spec = ("--spec", str(tmp_path / "new.yaml"), "--output", "json", "--allow-setup")
+        (tmp_path / "work").rename(tmp_path / "before")
+        capsys.readouterr()
+        _, out = cli(fake, tmp_path, *spec, **stops([]))
+    said = capsys.readouterr().err
+    line = "They get these variables of your shell: PGUSER, PGPASSWORD (new.setup.pass_env)"
+    assert line in said and json.loads(out)["pass_env"] == ["PGUSER", "PGPASSWORD"]
+    assert PW not in said + out and "made-up-user" not in said + out
+
+    after = "After the build code that agents wrote can read them"
+    for change, gets, late in (
+        ({}, True, False),
+        ({"when": ["after_build"]}, False, False),
+        ({"network": True}, True, True),
+        ({"network": "database", "when": ["after_build"]}, True, True),
+        ({"network": True, "when": ["setup"]}, True, False),
+        ({"network": True, "when": ["setup"], "check": "python3 tools/gen.py --check"}, True, True),
+    ):
+        (g,) = owned.parse([{**GEN, **change}])
+        text = "\n".join(owned.shown(g, "m", sandbox=True, passed=["PGUSER", "PGPASSWORD"]))
+        assert ("It gets these variables of your shell: PGUSER, PGPASSWORD" in text) is gets
+        assert (after in text) is late, change
+
+
+def test_more_variables_ask_again_on_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("PGUSER", "made-up-user")
+    monkeypatch.setenv("PGPASSWORD", PW)
+    _passing(monkeypatch, "PGUSER")
+    new_in_setup(tmp_path)
+    ran: list[tuple[str, str]] = []
+    with FakeModel([]) as fake:
+        _passing(monkeypatch, "PGUSER", "PGPASSWORD")
+        for _ in range(2):  # a refused run keeps nothing that would count as a yes
+            capsys.readouterr()
+            code, out = cli(fake, tmp_path, "--resume", "--allow-setup", **stops(ran))
+            said = out + capsys.readouterr().err
+            assert code == 2 and ran == [] and "PGPASSWORD" in said and PW not in said, said
+        cli(fake, tmp_path, "--resume", answers=["all"], **stops(ran))
+        for fewer in (["PGPASSWORD"], ["PGPASSWORD"]):
+            _passing(monkeypatch, *fewer)
+            assert cli(fake, tmp_path, "--resume", **stops(ran))[0] == 1
+        assert len(ran) == 3
+
+        # The same for a generator of `llm-gate add`.
+        root, tree = make_project(tmp_path / "q"), Tree()
+        kw: dict[str, Any] = {"tree_runner": tree}
+        broken = {**kw, "setup_runner": stops([])["generator"]["setup_runner"]}
+        argv = ("--allow-setup", "--allow-generators", "codegen")
+        _passing(monkeypatch, "PGUSER")
+        _, r = add(fake, root, tmp_path, *argv, spec=spec_with(), **broken)
+        assert r["pass_env"] == ["PGUSER"] and tree.calls == [], r
+        _passing(monkeypatch, "PGUSER", "PGPASSWORD")
+        argv = ("--resume", "--allow-generators", "codegen")
+        code, r = add(fake, root, tmp_path, *argv, **kw)
+        assert code == 2 and "codegen" in r["error"] and "PGPASSWORD" in r["error"], r
+        _, r = add(fake, root, tmp_path, "--resume", answers=["yes", "all"], **broken)
+        assert r["error"].startswith("setup:") and tree.calls == [], r
+        _passing(monkeypatch, "PGPASSWORD")
+        _, r = add(fake, root, tmp_path, "--resume", **kw)
+        assert r["error"].startswith("judge:") and len(tree.calls) == 1, r
+
+
+def test_new_commits_no_file_with_a_passed_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PGPASSWORD", PW)
+    monkeypatch.setattr(sandbox, "available", lambda: True)
+
+    def setup(step: SetupStep, root: Path, *_a: Any) -> sr.SetupResult:
+        (root / "web" / ".git").mkdir(parents=True, exist_ok=True)  # a scaffold's own repository
+        (root / "web" / "db.toml").write_text(f"password = '{PW}'\n")
+        (root / "login").symlink_to(PW)
+        return sr.SetupResult(step.command, step.cwd, "ok", 0)
+
+    spec = replace(spec_of("cli-tool"), setup=[SetupStep("git init -q web")])
+    cfg = NewConfig(setup=sr.SetupConfig(pass_env=["PGPASSWORD"]))
+    with FakeModel([]) as fake:
+        for _ in range(2):  # the run that goes on does not take it either
+            r = generator(fake, tmp_path, spec, cfg=cfg, setup_runner=setup).run().data
+            root = Path(r["project"])
+            for name in ("web/db.toml", "login"):
+                assert f"{name} holds the value of the secret PGPASSWORD" in r["error"], r
+            assert r["error"].startswith("setup:") and PW not in json.dumps(r) and not fake.bodies
+            assert "web/db.toml" not in git(root, "ls-tree", "-r", "--name-only", "HEAD")
+            assert PW.encode() not in objects(root)
+        (root / "web/db.toml").unlink()
+        (root / "login").unlink()
+        r = generator(fake, tmp_path, spec, cfg=cfg, setup_runner=setup).run().data
+    assert not r["error"].startswith("setup:"), r
+
+
+def test_macos_refuses_pass_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PGUSER", "made-up-user")
+    monkeypatch.setattr(sandbox, "available", lambda: False)
+    monkeypatch.setattr(mac, "available", lambda: True)
+    monkeypatch.setattr(sr, "_execute", lambda *_: pytest.fail("it ran"))
+    said = "new.setup.pass_env does not work on macOS yet"
+    assert said in sr.sandbox_problem(_cfg("PGUSER"))
+    for got in (
+        _run(tmp_path, [SetupStep("true")], _cfg("PGUSER"))[0],
+        sr.run_step(SetupStep("true"), tmp_path / "p", _cfg("PGUSER"), time.monotonic() + 9),
+    ):
+        assert got.status == "refused" and said in got.output
 
 
 # -- what setup leaves behind ------------------------------------------------------------------

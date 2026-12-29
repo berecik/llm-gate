@@ -34,7 +34,7 @@ from typing import Any, Literal
 import yaml
 
 from llm_gate import paths
-from llm_gate.agent import plainfile, plainyaml, setup_macos, setup_writable, shellparse
+from llm_gate.agent import plainfile, plainyaml, setup_env, setup_macos, setup_writable, shellparse
 from llm_gate.agent.permissions import Policy, RuleSet
 from llm_gate.agent.procgroup import start_group, stop_group
 from llm_gate.agent.spec import SetupStep
@@ -93,6 +93,7 @@ class SetupConfig:
     tool_dirs: list[str] = field(default_factory=list)  # toolchains outside /usr, read-only
     writable_dirs: list[str] = field(default_factory=list)  # outside the project
     database_sockets: bool = False  # connect to a local PostgreSQL or MySQL by its socket
+    pass_env: list[str] = field(default_factory=list)  # variables of the person's shell
 
     @classmethod
     def from_config(cls, cfg: Mapping[str, Any] | None) -> SetupConfig:
@@ -103,6 +104,7 @@ class SetupConfig:
             tool_dirs=[str(x) for x in c.get("tool_dirs") or []],
             writable_dirs=setup_writable.parse(c.get("writable_dirs")),
             database_sockets=c.get("database_sockets") is True,
+            pass_env=setup_env.parse(c.get("pass_env"), _set_names()),
         )
 
     def dirs(self) -> list[Path]:
@@ -141,13 +143,33 @@ class SetupConfig:
                 return f"{setup_writable.SETTING}: {setup_writable.shown(p)} {why}"
         return ""
 
+    def passed(self) -> dict[str, str]:
+        """The variables of ``pass_env`` that are set here, with their values. None without the
+        sandbox: a command has the whole shell then."""
+        if not self.sandbox:
+            return {}
+        return {n: os.environ[n] for n in self.pass_env if n in os.environ}
+
+    def pass_env_problem(self) -> str:
+        """Why they cannot be handed on here."""
+        if self.sandbox and self.pass_env and sandbox_backend() == "sandbox-exec":
+            return setup_env.NOT_ON_MACOS
+        return setup_env.value_problem(self.passed())
+
+    def pass_env_notices(self) -> list[str]:
+        return [
+            f"{setup_env.SETTING}: {n} is not set in your shell; it is left out"
+            for n in self.pass_env
+            if self.sandbox and n not in os.environ
+        ]
+
     def notices(self) -> list[str]:
         return [
             f"{setup_writable.SETTING}: {setup_writable.shown(Path(d))} is not a folder on this "
             "machine; it is left out"
             for d in self.writable_dirs
             if not Path(os.path.expanduser(d)).is_dir()
-        ]
+        ] + self.pass_env_notices()
 
     def path(self) -> str:
         """``PATH`` as a setup command sees it."""
@@ -247,7 +269,7 @@ def sandbox_problem(cfg: SetupConfig) -> str:
             "they run in its sandbox. Install it, or set new.setup.sandbox: false in agent.yaml "
             "to run them with all of your own rights"
         )
-    return ""
+    return cfg.pass_env_problem()
 
 
 # -- running ---------------------------------------------------------------------------------
@@ -286,6 +308,13 @@ def _sandbox_env(cache: Path, cfg: SetupConfig) -> dict[str, str]:
     if rustup := next((d for d in cfg.dirs() if (d / "toolchains").is_dir()), None):
         env["RUSTUP_HOME"] = str(rustup)
     return env
+
+
+def _set_names() -> set[str]:
+    """The variables that a sandbox sets itself: here, on macOS (``TMPDIR``) and by the shell
+    in it."""
+    own = _sandbox_env(Path("/"), SetupConfig())
+    return {*sandbox.BASE_ENV, *own, "TMPDIR", "PWD", "OLDPWD", "SHLVL", "_"}
 
 
 def database_sockets() -> list[Path]:
@@ -380,6 +409,34 @@ def sandbox_argv(
     return [*argv[:at], *more, *argv[at:]]
 
 
+def sandbox_call(
+    root: Path,
+    cwd: Path,
+    command: str,
+    cfg: SetupConfig,
+    *,
+    network: bool = True,
+    ro: Iterable[Path] = (),
+    after_agents: bool = False,
+    databases: bool = False,
+) -> tuple[list[str], dict[str, str]]:
+    """:func:`sandbox_argv` and the environment to start it with, with the variables of
+    ``pass_env`` when this command gets them: not one that runs code of agents and has neither
+    the network nor a database, for there a password could only end in a file."""
+    argv = sandbox_argv(
+        root,
+        cwd,
+        command,
+        cfg,
+        network=network,
+        ro=ro,
+        after_agents=after_agents,
+        databases=databases,
+    )
+    gets = not after_agents or network or databases
+    return setup_env.handed(argv, _own_env(), cfg.passed() if gets else {})
+
+
 def run_step(
     step: SetupStep,
     root: Path,
@@ -396,12 +453,12 @@ def run_step(
     so it only reads the package cache and ``writable_dirs``; what it left there would run in
     other projects and with the network later. The setting ``database_sockets`` does not hold for it either. ``databases``: only
     without the network; it reaches the sockets of local database servers, whatever the setting
-    and ``after_agents`` say."""
+    and ``after_agents`` say. Which commands get ``pass_env``: :func:`sandbox_call`."""
     _one_of(network, databases)
     cwd = root / step.cwd
     if not cwd.resolve().is_relative_to(root.resolve()):
         return SetupResult(step.command, step.cwd, "refused", output="cwd is outside the project")
-    if cfg.sandbox and (why := cfg.writable_problem(root)):
+    if cfg.sandbox and (why := cfg.writable_problem(root) or cfg.pass_env_problem()):
         return SetupResult(step.command, step.cwd, "refused", output=why)
     cwd.mkdir(parents=True, exist_ok=True)
 
@@ -444,7 +501,7 @@ def run_step(
             )
             return _execute(step, cwd, argv, _own_env(), cfg, deadline, hint)
     if cfg.sandbox:
-        argv = sandbox_argv(
+        argv, own = sandbox_call(
             root,
             cwd,
             step.command,
@@ -454,7 +511,7 @@ def run_step(
             after_agents=after_agents,
             databases=databases,
         )
-        return _execute(step, cwd, argv, _own_env(), cfg, deadline, hint)
+        return _execute(step, cwd, argv, own, cfg, deadline, hint, cfg.passed())
     # As in the sandbox: no compiled Python beside the project's own files.
     env = {**child_env(), "PYTHONDONTWRITEBYTECODE": "1"}
     return _execute(step, cwd, [*_shell(), step.command], env, cfg, deadline)
@@ -498,8 +555,10 @@ def _execute(
     cfg: SetupConfig,
     deadline: float,
     hint: Callable[[str], str] = lambda _output: "",
+    passed: Mapping[str, str] | None = None,
 ) -> SetupResult:
-    """``hint``: a last line for the output of a command that failed, made from all of it."""
+    """``hint``: a last line for the output of a command that failed, made from all of it.
+    ``passed``: variables whose values are taken out of the output before anything else."""
     timeout = max(1.0, min(cfg.timeout_s, deadline - time.monotonic()))
     started = time.monotonic()
     try:
@@ -524,7 +583,7 @@ def _execute(
         _kill(proc)
         raise
     status = "timeout" if timed_out else "ok" if proc.returncode == 0 else "failed"
-    text = out.decode("utf-8", errors="replace")
+    text = setup_env.mask(out, passed or {}).decode("utf-8", errors="replace")
     shown = _cap(text, _OUTPUT).strip()
     if status != "ok" and (more := hint(text)):
         shown = f"{shown}\n{more}".strip()
@@ -874,6 +933,7 @@ __all__ = [
     "run_step",
     "sandbox_argv",
     "sandbox_backend",
+    "sandbox_call",
     "sandbox_problem",
     "shipped_install_denies",
     "stale_sources",

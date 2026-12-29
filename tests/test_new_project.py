@@ -252,6 +252,12 @@ def fake_setup(step: SetupStep, root: Path, cfg: sr.SetupConfig, deadline: float
     return sr.SetupResult(step.command, step.cwd, "ok", 0)
 
 
+def objects(root: Path) -> bytes:
+    """All that the repository's object store holds, also what nothing names."""
+    argv = ["git", "cat-file", "--batch-all-objects", "--batch"]
+    return subprocess.run(argv, cwd=root, capture_output=True, check=True).stdout
+
+
 def generator(fake: FakeModel, tmp_path: Path, spec: ProjectSpec, **kw: Any) -> Generator:
     s = settings_for(fake.url)
     return Generator(

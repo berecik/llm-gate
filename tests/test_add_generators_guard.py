@@ -27,7 +27,7 @@ from test_add_module import (
     make_project,
 )
 from test_cascade import _env  # noqa: F401 — autouse fixture
-from test_new_project import files, git, needs_bwrap, reply
+from test_new_project import files, git, needs_bwrap, objects, reply
 
 from llm_gate.agent import owned
 from llm_gate.agent import recipes as rec
@@ -39,6 +39,7 @@ from llm_gate.agent.projectmap import inspect_project
 from llm_gate.agent.spec import SetupStep, SpecError
 from llm_gate.agent.treeguard import Guard, scan
 from llm_gate.agent.workspace import snapshot
+from llm_gate.eval import sandbox
 
 ALL = ("--allow-setup", "--allow-generators", "all")
 API = "apps/api/server.py"
@@ -325,6 +326,54 @@ def test_the_folder_of_a_submodule_counts(tmp_path: Path) -> None:
 
     at = refused(tmp_path, root, write, "vendor/lib/planted.py")
     assert list((at / "vendor/lib").iterdir()) == []
+
+
+def test_a_generator_that_writes_a_passed_password_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root, value = make_project(tmp_path / "p"), "made-up-pass-4711"
+    monkeypatch.setenv("PGPASSWORD", value)
+    monkeypatch.setattr(sandbox, "available", lambda: True)  # nothing runs in it here
+
+    def write(at: Path) -> None:
+        (at / "front/generated/db.txt").write_text(f"login: {value}\n")
+
+    raw = {"setup": {"pass_env": ["PGPASSWORD"]}}
+    with FakeModel([]) as fake:
+        code, r = add(
+            fake, root, tmp_path, *ALL, spec=spec_with(), tree_runner=tree(write), raw=raw
+        )
+    said = "front/generated/db.txt holds the value of the secret PGPASSWORD"
+    assert code == 1 and said in r["error"], r
+    assert value not in json.dumps(r) + capsys.readouterr().err
+    assert not (kept(r) / "front/generated").exists()
+    assert value.encode() not in objects(root)
+
+
+@pytest.mark.parametrize("status", ["ok", "failed"])
+def test_a_setup_command_that_writes_a_passed_password_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str
+) -> None:
+    root, value = make_project(tmp_path / "p"), "made-up-pass-4711"
+    monkeypatch.setenv("PGPASSWORD", value)
+    monkeypatch.setattr(sandbox, "available", lambda: True)
+
+    def setup(step: SetupStep, at: Path, *_a: Any) -> sr.SetupResult:
+        for name in (".venv/pyvenv.cfg", "db.toml"):  # the first one will be ignored
+            (at / "apps/mobile" / name).parent.mkdir(parents=True, exist_ok=True)
+            (at / "apps/mobile" / name).write_text(f"password = '{value}'\n")
+        return sr.SetupResult(step.command, step.cwd, status, int(status != "ok"))
+
+    raw = {"setup": {"pass_env": ["PGPASSWORD"]}}
+    with FakeModel([]) as fake:
+        _, r = add(fake, root, tmp_path, "--allow-setup", spec=SPEC, setup_runner=setup, raw=raw)
+        assert not fake.bodies
+        said = "apps/mobile/db.toml holds the value of the secret PGPASSWORD"
+        assert r["error"].startswith("setup:") and said in r["error"], r
+        assert ".venv" not in r["error"] and value not in json.dumps(r)
+        assert not (kept(r) / "apps/mobile").exists()  # taken back, so that no later step reads it
+        add(fake, root, tmp_path, "--resume", setup_runner=setup, raw=raw)
+    assert value.encode() not in objects(root)
 
 
 def test_setup_commands_are_looked_at_in_the_same_way(tmp_path: Path) -> None:

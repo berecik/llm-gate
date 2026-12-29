@@ -41,7 +41,7 @@ from urllib.parse import unquote
 import yaml
 
 from llm_gate import paths
-from llm_gate.agent import djangoapp, owned, plainfile, privacy_registry, starts
+from llm_gate.agent import djangoapp, owned, plainfile, privacy_registry, setup_env, starts
 from llm_gate.agent.branches import check_branch, identity
 from llm_gate.agent.cascade import LocalWorker, classify_project, cloud_allowed
 from llm_gate.agent.checks import (
@@ -125,6 +125,7 @@ from llm_gate.agent.permissions import Policy, lines_of_checks, parse_rule, path
 from llm_gate.agent.projectmap import Found, ProjectMap, env_key, is_example_env
 from llm_gate.agent.rulesfile import Rules, with_rules
 from llm_gate.agent.settings import parse_env, user_permissions_file
+from llm_gate.agent.setup_env import URL_PASSWORD, searchable
 from llm_gate.agent.setup_run import (
     LINKS_FILE,
     SetupResult,
@@ -172,12 +173,6 @@ _BUILDS = {
     "typescript": "*.tsbuildinfo",
 }
 #: Whole values that are no secret although their key is named like one.
-_PLACEHOLDER = re.compile(
-    r"(?i)(please[-_ ]?)?change[-_ ]?(me|this)[!.]*|example|placeholder|x+|<[^<>]*>|"
-    r"your[-_ ]([a-z]+[-_ ])*(here|key|token|secret|password)|"
-    r"secret|password|postgres|postgresql|admin"
-)
-_PASSWORD = re.compile(r"[a-z][a-z0-9+.-]*://[^/\s:@]*:([^/\s]+)@", re.IGNORECASE)
 _NOT_OURS = (".git", ".hg", ".svn", ".jj", ".venv", "venv", "node_modules", ".dart_tool") + (
     *(".tox", ".nox", "site-packages", "__pycache__", "target", "vendor"),
 )
@@ -252,7 +247,7 @@ def secret_values(
     missed: list[str] = []
 
     def add(value: str, key: str) -> None:
-        if len(value) >= 8 and not _PLACEHOLDER.fullmatch(value):
+        if searchable(value):
             out.setdefault(value, key)
 
     files, whole = env_files(project)
@@ -271,7 +266,7 @@ def secret_values(
             # `KEY=value # a remark`: with it, and without
             for v in dict.fromkeys((value, re.sub(r"""(["']?)\s+#.*$""", r"\1", value))):
                 v = v[1:-1] if len(v) > 1 and v[0] == v[-1] and v[0] in "'\"" else v
-                if m := _PASSWORD.match(v):  # whatever the key is called
+                if m := URL_PASSWORD.match(v):  # whatever the key is called
                     add(m[1], key)
                     add(unquote(m[1]), key)
                 if key in secret or env_key(key)["secret"]:
@@ -416,6 +411,7 @@ class AddGenerator(KitJudge):
     taken: str = ""  # the mark of the specification that the person gave as a file
     spec_at: str = ""  # the file that the person changes for that; "" = the one on the branch
 
+    leaves = _IGNORE  # :meth:`ignore` writes it down after the setup commands
     kind = "add"
     not_yours = "the change touched files that are not the module's"
 
@@ -486,7 +482,9 @@ class AddGenerator(KitJudge):
             self.recover()
             self.drop_generated(state.get("generators") or [])
             self.save(self.decisions())
-            write_state(self.root, {**read_state(self.root), "approved": self.approved})
+            names = list(self.cfg.setup.passed())
+            more = {"approved": self.approved, "pass_env": names}
+            write_state(self.root, {**read_state(self.root), **more})
             self.commit_spec()
         else:
             check_branch(self.project, self.branch, False)
@@ -515,6 +513,7 @@ class AddGenerator(KitJudge):
                 here.symlink_to(self.project / d, target_is_directory=True)
         self.link_named(named)
         self.values = secret_values(self.project, self.map.secret_keys(), self.notices)
+        self.values = {**setup_env.searched(self.cfg.setup.passed()), **self.values}
 
     def link_named(self, named: list[str]) -> None:
         """Link the folders that the project names, and take away a link of an earlier run to
@@ -573,7 +572,9 @@ class AddGenerator(KitJudge):
                 yes = isinstance(e, owned.TreeGenerator) and e.mark() in self.cannot_run
                 word, had = yes or e.approved, words.same(kind, e)
                 if had is None or had["approved"] != word or not words.has(kind, e):
-                    words.add(kind, e, word)
+                    gets = isinstance(e, owned.TreeGenerator) and e.passed
+                    names = list(self.cfg.setup.passed()) if gets else []
+                    words.add(kind, e, word, pass_env=names)
         return words.rows
 
     def save(self, state: Mapping[str, Any]) -> None:
@@ -748,6 +749,10 @@ class AddGenerator(KitJudge):
             }
         )
         return res
+
+    def passed_names(self) -> list[str]:
+        gets = any(g.passed and g.approved for g in self.module.generators)
+        return list(self.cfg.setup.passed()) if self.module.setup or gets else []
 
     def patch_row(self, p: Patch, changed: set[str]) -> dict[str, Any]:
         status = "not made" if p.approved else p.status
@@ -1080,6 +1085,10 @@ class AddGenerator(KitJudge):
         bad("wrote files for secrets, namely these", [n for n in mine if owned.new_secret(n)])
         if wrong:
             raise StageError("\n".join(wrong))
+        # Before git has a copy of it.
+        if found := self.passed_in_files(guard.before, files):
+            row["status"] = "wrote elsewhere"
+            raise StageError(f"the generator {g.id} wrote a secret, in this place: {found}")
         after = snapshot(self.root, exclude=links, base=guard.before)
         changes = self.changes(guard.before, after)
         bad("changed files that are not its own", [n for n in changes if not guard.may_write(n)])
@@ -1538,6 +1547,13 @@ class AddGenerator(KitJudge):
         try:
             super().stage_setup(stage)
         except BaseException as exc:
+            # A later try would take the file into git, and agents would read it.
+            if found := self.passed_in_files():
+                more = self.take_back(guard)
+                if isinstance(exc, Exception):
+                    said = str(exc) if found in str(exc) else f"{exc}\n{found}"
+                    raise StageError(f"{said}\nAll that they did was taken back{more}") from exc
+                raise
             self.setup_ended(guard, exc)
             raise
         self.setup_ended(guard, None)

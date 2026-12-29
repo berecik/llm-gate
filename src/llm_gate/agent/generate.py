@@ -46,7 +46,7 @@ from typing import Any
 
 import yaml
 
-from llm_gate.agent import contained, plainfile, plainyaml, privacy_registry
+from llm_gate.agent import contained, plainfile, plainyaml, privacy_registry, setup_env
 from llm_gate.agent import recipes as rec
 from llm_gate.agent.artifacts import (
     MANIFESTS,
@@ -79,6 +79,7 @@ from llm_gate.agent.checks import (
     run_checks,
 )
 from llm_gate.agent.docsclaims import doubtful_counts, false_claims
+from llm_gate.agent.gitrun import run_git
 from llm_gate.agent.headless import SetupError
 from llm_gate.agent.judgekit import Facts, runner_names
 from llm_gate.agent.ladder import Ladder, LadderConfig, Rules, Task, _plain
@@ -1096,7 +1097,8 @@ def state_file(root: Path) -> Path:
 #: makefiles that are llm-gate's own (:mod:`.newjudge`); what stands in one proves nothing.
 #: ``read_outside``: not empty = no cloud model sees this work any more (:mod:`.contained`).
 #: ``fetched``: not empty = its files may hold what a command fetched.
-_STATE_KEYS = ("approved", "ran", "claims", "wrote", "read_outside", "fetched")
+#: ``pass_env``: the variables that the person was told of when they approved ``approved``.
+_STATE_KEYS = ("approved", "pass_env", "ran", "claims", "wrote", "read_outside", "fetched")
 
 
 def read_state(root: Path) -> dict[str, list[str]]:
@@ -1192,6 +1194,7 @@ class Generator:
     place = ROOT_PLACE
     base = ""
     not_yours = "the change touched .llm-gate/"
+    leaves: tuple[str, ...] = ()  # patterns of files that will be ignored, but are not yet
     outdated = ""  # what the check of a generator said last (:mod:`.addmodule`)
     outdated_what = "generated files are not current"
 
@@ -1365,6 +1368,10 @@ class Generator:
     def remaining(self) -> float:
         return min(self.deadline, self.stage_deadline) - time.monotonic()
 
+    def passed_names(self) -> list[str]:
+        """The variables of the person's shell that a command of this run gets."""
+        return list(self.cfg.setup.passed()) if self.spec.setup else []
+
     def result(self, error: str) -> GenerateResult:
         unreviewed = any(s.status == "unreviewed" for s in self.stages)
         status = "failed" if error else "unreviewed" if unreviewed else "ok"
@@ -1395,6 +1402,7 @@ class Generator:
                 "refused": self.refused,
                 "refused_by_rule": self.by_rule,
                 "refused_installs": self.refused_installs,
+                "pass_env": self.passed_names(),
                 "notices": self.noticed(),
                 "recipes": [r.row() for r in self.recipes],
                 "wall_s": round(time.monotonic() - self.started, 2),
@@ -1789,7 +1797,11 @@ class Generator:
 
     def stage_setup(self, stage: Stage) -> None:
         state = read_state(self.root)
+        names = list(self.cfg.setup.passed())
+        if setup_env.added(names, state["pass_env"]):
+            state["approved"] = []  # those were said to commands that get less
         state["approved"] = list(dict.fromkeys([*state["approved"], *self.approved]))
+        state["pass_env"] = names
         write_state(self.root, state)
         # The same command may be there twice (one per service): keep the folder.
         keys = [f"{s.cwd}: {s.command}" for s in self.spec.setup]
@@ -1819,6 +1831,11 @@ class Generator:
             raise StageError(f"`{r.command}` in {r.cwd}: {r.status}\n{r.output[-2000:]}")
         for where in self.drop_repositories():
             self.notices.append(f"a generator started its own git repository in {where}; removed")
+        if found := self.passed_in_files():
+            raise StageError(
+                f"the setup commands wrote a secret, in this place: {found}. Nothing of this stage is "
+                "committed. Change the command, or take the value out of the file"
+            )
         self.links = self.linked()
         if stale := stale_sources(self.root, self.links):
             raise StageError(
@@ -1829,6 +1846,32 @@ class Generator:
         names = git(self.root, "ls-files", "-co", "--exclude-standard").stdout.splitlines()
         if self.spec.setup and not any(Path(n).name in LOCKFILES for n in names):
             self.notices.append("setup left no lock file: the dependencies' versions are not fixed")
+
+    def passed_in_files(self, before: str = "HEAD", among: Iterable[str] | None = None) -> str:
+        """The files that hold a value of ``new.setup.pass_env``, or are named or linked so: of
+        those that git would take now and, with ``among``, that are named there. What the same
+        file held in ``before`` is no news. Nothing is put into git for this."""
+        passed = self.cfg.setup.passed()
+        values = {os.fsencode(v): name for v, name in setup_env.searched(passed).items()}
+        if not values:
+            return ""
+        patterns = [f"--exclude={p}" for p in self.leaves]
+        listed = git(self.root, "ls-files", "-moz", "--exclude-standard", *patterns).stdout
+        names, out = {n for n in listed.split("\0") if n}, []
+        for n in sorted(names if among is None else names.intersection(among)):
+            p = self.root / n
+            try:
+                data = os.fsencode(os.readlink(p)) if p.is_symlink() else p.read_bytes()
+            except OSError:  # gone, or a folder
+                continue
+            for value, name in values.items():
+                if value not in data and value not in os.fsencode(n):
+                    continue
+                old = run_git(self.root, ["cat-file", "blob", f"{before}:{n}"])
+                if old.returncode or value not in old.stdout:
+                    shown = setup_env.mask(os.fsencode(n), passed).decode("utf-8", "replace")
+                    out.append(f"{shown} holds the value of the secret {name}")
+        return "; ".join(dict.fromkeys(out))
 
     def drop_repositories(self) -> list[str]:
         return drop_nested_repos(self.root)
