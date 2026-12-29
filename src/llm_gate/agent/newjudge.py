@@ -24,8 +24,9 @@ from typing import Any
 import yaml
 
 from llm_gate.agent import plainfile
+from llm_gate.agent.blocked import claims_now, told_back
 from llm_gate.agent.cascade import LocalWorker
-from llm_gate.agent.checks import _MAKE_TARGET, BASELINE_FAILED, Check
+from llm_gate.agent.checks import _MAKE_TARGET, BASELINE_FAILED, Check, CheckResult
 from llm_gate.agent.fixedtests import (
     REQUESTS,
     TOGETHER,
@@ -82,8 +83,10 @@ from llm_gate.agent.startcheck import START_FILE, STARTS, script, start_check
 from llm_gate.agent.testguard import wrong_tests
 from llm_gate.agent.topics import kind_of
 from llm_gate.agent.webtext import one_line
-from llm_gate.agent.workspace import _GIT_ID, git
+from llm_gate.agent.workspace import _GIT_ID, Worktree, git
 
+#: Of a task that belongs to no feature; :meth:`NewGenerator.what_is_missing` mends it.
+_ALL_BUILT = "The features of this new project are built."
 #: The targets that every service has for the judge; the last two only with a formatter.
 _JUDGE_TARGETS = ("check", "smoke", "unit", "acceptance")
 _LAYOUT_TARGETS = ("format", "format-check")
@@ -1080,7 +1083,7 @@ Build ONE feature of this new project, {f.id}, and no other.
 
     def fixed_job(self, t: FixedTest) -> str:
         return f"""\
-The features of this new project are built. See to it that this holds as well, and build nothing \
+{_ALL_BUILT} See to it that this holds as well, and build nothing \
 else: {t.title}.
 
 - {t.told}.
@@ -1110,7 +1113,7 @@ the new folder: `cd api && .venv/bin/python …`, not `cd api && api/.venv/bin/p
 - You cannot try the other targets, so read what they start."""
         return f"""\
 Write the file {PROJECT_MK} at the root of this new project with the targets behind {names}, all \
-.PHONY, each in a line of its own that begins with its name (`run:`), and what they need. The features are built. What the specification \
+.PHONY, each in a line of its own that begins with its name (`run:`), and what they need. {_ALL_BUILT} What the specification \
 says about them:
 {chr(10).join(f"- {x}" for x in said)}
 
@@ -1157,7 +1160,9 @@ says about them:
                 if t.id in red:
                     self.say(f"      build: {t.id} is tried again after the others")
                 skipped.pop(t.id, None)
-                res, why = self.build_piece(t, built, stage, tries[t.id])
+                res, why = self.build_piece(
+                    self.what_is_missing(t, tasks, built), built, stage, tries[t.id]
+                )
                 if why and self.red_baseline(res):
                     raise StageError("\n".join([*(x for _, x in red.values()), why]))
                 if why:
@@ -1183,10 +1188,28 @@ says about them:
             raise StageError(error)
         return {**failed[0][0], "error": error}
 
+    def what_is_missing(self, t: Task, tasks: list[Task], built: list[Task]) -> Task:
+        """``t`` with the features that are not built when it starts. What belongs to no feature
+        is built all the same, but it may not look for them, nor build them."""
+        there, features = {x.id for x in built}, {f.id for f in self.spec.features}
+        gone = [x.id for x in tasks if x.id in features - there]
+        if not gone:
+            return t
+        said = (
+            "Of the features of this new project these are not built, and they are no part of "
+            f"this task: {', '.join(gone)}. The others are built."
+        )
+        return replace(t, instruction=t.instruction.replace(_ALL_BUILT, said))
+
     def red_baseline(self, res: Mapping[str, Any]) -> str:
         """What to say when the ladder ended at checks that were red before any work, and no
-        piece of this run can have broken them; ``""`` = it is the piece's own matter."""
-        if res["stop_reason"] != BASELINE_FAILED or self.committed:
+        piece of this run can have broken them; ``""`` = it is the piece's own matter. When they
+        are red only where a task works, no piece has: they pass on what was committed."""
+        if res["stop_reason"] != BASELINE_FAILED:
+            return ""
+        cut = res["chain_end"]["cut"]
+        only_there = cut.get("where") == "task"
+        if self.committed and not only_there:
             return ""
         bad = [r for r in res["baseline"] if r["status"] != "pass"]
         shown = [f"## {r['name']}: {r['status']}\n{r['output_tail'].strip()}" for r in bad]
@@ -1194,6 +1217,11 @@ says about them:
             "the project's checks do not pass before any work. This is not a fault of a piece, "
             "so the build stops here. Mend the checks, then use --resume:"
         )
+        if only_there:
+            head = (
+                f"{cut['why']}. This is not a fault of a piece, so the build stops here, and no "
+                "higher level is tried. Then use --resume:"
+            )
         return "\n".join([head, *shown])
 
     def build_piece(
@@ -1202,7 +1230,8 @@ says about them:
         """The ladder of one piece, and why it is red; ``""`` = it is done. A red one is built
         again from the state before it, by the next higher level that a task can start at.
         When its builder calls its own test wrong and that may be judged, the try ends there and
-        the test is judged first, once: a corrected one gets the same try again."""
+        the test is judged first, once: a corrected one gets the same try again. That counts for
+        a test that fails now; of one that passes the builder is told so, and the try goes on."""
         job = (
             f"One piece of the build of the new project {self.spec.name}, and no other: "
             f"{t.title}. The other pieces are built on their own."
@@ -1212,14 +1241,27 @@ says about them:
         piece = replace(t, depends_on=[], checks=checks)
         levels: list[str] = []
 
+        passing: set[tuple[str, str]] = set()  # called wrong, and green when that was last said
+
+        def contradicts(wt: Worktree, final: str, results: list[CheckResult]) -> str:
+            green = []
+            for file, name, fails in claims_now(wt.path, final, results):
+                key = _named(f"{file}::{name}")
+                if fails is False:
+                    passing.add(key)
+                    green.append(f"{file}::{name}")
+                else:
+                    passing.discard(key)
+            return told_back(wt.path, green, results) if green else ""
+
         def gives_up(final: str) -> str:
-            wrong = self.own_claims(t, wrong_tests(final))
+            wrong = self.own_claims(t, wrong_tests(final)) - passing
             return f"the worker calls the test of {t.id} wrong" if wrong else ""
 
         while True:
             judge = self.cfg.repair_tests != "off" and t.id not in self.repaired
             ends = gives_up if judge and not self.no_judge() else None
-            res = self.ladder(job, stage, tasks=[piece], gives_up=ends)
+            res = self.ladder(job, stage, tasks=[piece], gives_up=ends, contradicts=contradicts)
             if why := self.red_baseline(res):
                 self.say("      build: the project's checks do not pass before any work")
                 return res, why
@@ -1235,6 +1277,10 @@ says about them:
             files = [self.kept_file(stage, x, res) for x in ("", *(o["id"] for o in res["tasks"]))]
             tries.kept += [str(f) for f in files if f.is_file()]
             lines = self.clean([x for o in res["tasks"] for x in o["wrong_tests"]])
+            untrue = {x for x in lines if _named(x) in passing}
+            lines = [x for x in lines if x not in untrue]
+            # Nor after the build, where the test is red again because the change was not taken.
+            self.claims = [x for x in self.claims if x not in untrue]
             wrong = self.own_claims(t, lines)
             if wrong and judge:
                 self.repaired.add(t.id)
@@ -1373,6 +1419,12 @@ says about them:
         text = plainfile.text(self.root, PROJECT_MK)
         targets = [t for t in dict.fromkeys(_MAKE_TARGET.findall(text)) if t != ".PHONY"]
         return f"{found}\n- more targets of `make`, in {PROJECT_MK}: {', '.join(targets)}"
+
+
+def _named(line: str) -> tuple[str, str]:
+    """The test of a ``WRONG TEST`` line, as :meth:`NewGenerator.own_claims` has it."""
+    file, name = named_test(line)
+    return PurePosixPath(file).name, name
 
 
 def installed_here(p: Place) -> str:

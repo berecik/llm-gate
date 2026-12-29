@@ -303,6 +303,10 @@ has 30 seconds for a test (`testTimeout`), which cannot stop a loop that never w
 (`--test-timeout`), Go (`-timeout`) and Rust (`timeout`) 300 for each file, because they compile first. Django gets 600 for all files that one
 command runs. The makefile of the service says which it is.
 
+`smoke` and `unit`, the two parts of `make check` that load the code of the service, are stopped by `timeout` as a whole, because the limits
+of the test runners do not see an import that never ends (a file that starts its server when it is loaded): `smoke` after 120
+seconds, `unit` after 300, and both after 300 in Go and Rust. The output then says `smoke: stopped after 120 s`.
+
 **A service that no template fits** (jest, Flutter, two manifests in one folder, …) gets its makefile, its smoke
 tests and its acceptance tests from a model, in its own files, and a notice names it. What the gate says goes back to that model, `new.judge_rounds`
 times in all. The other services keep theirs. When no service has a template, or when the project has a root `Makefile` that a
@@ -371,6 +375,10 @@ of the try that was cut short. Any other named test is judged after a build that
 once more), and in `accept` before the next ladder. Each named test is judged once. What came of it is in
 `notices` and in the stage's `repairs`. With `off`, the lines are only reported: the error of the piece has the line
 and names the option.
+
+In the build of a piece the line counts only for a test that fails at that moment, by the results of the checks after that round. When
+the test passes, or is not there, no judge is asked and the try goes on: the builder is told once in a try that the test does not fail
+now, and which tests do. Where the output does not tell which tests failed, the line counts.
 
 * `local`: a local model alone. The stage then ends `unreviewed` at best.
 * `supervised`: Claude must also approve the change. When Claude may not be asked (the
@@ -473,7 +481,11 @@ them are tried once more, in their order, with everything that is built by then.
 The time and all other limits hold for both passes together. The stage fails when a piece is still left: `error` names each failed piece, the
 levels tried in both passes, its test and the files with its work, then the skipped ones.
 When the project's checks do not pass before any work and this run has committed no piece yet, that is no fault of a piece: the build stops
-there, without a higher level or another piece, and `error` shows the output of those checks once. `--resume` goes on with the first piece whose test is red. Ctrl-C and the end of the time keep
+there, without a higher level or another piece, and `error` shows the output of those checks once. `--resume` goes on with the first piece whose test is red.
+The checks are also tried once in an unchanged worktree of a task ([LADDER.md](LADDER.md), at the top): before the first piece of a run, and before the next ladder after
+one that ended red. When they pass in the ladder's worktree and fail there, the build stops in the same way, also when pieces are committed
+already: no piece is built a second time or at a higher level for a fault of its surroundings.
+What belongs to no feature (the fixed tests, `project.mk`) is built beside features that stayed red, and its task names those. Ctrl-C and the end of the time keep
 all pieces that are committed.
 A review is asked for each piece when its change calls for one, within `new.max_supervisor_calls`, and the commit says what came of it
 (`llm-gate-review: done`, `not wanted` or `missing`). The stage ends `unreviewed` when one is `missing`, or when a feature is built and no such

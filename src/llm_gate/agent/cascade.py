@@ -91,6 +91,7 @@ from llm_gate.agent.loop import Events
 from llm_gate.agent.openings import NOT_OPEN_FORM
 from llm_gate.agent.permissions import Policy, parse_rule, refused_by_rule
 from llm_gate.agent.reviewrules import review_rules
+from llm_gate.agent.session import new_id
 from llm_gate.agent.settings import Settings, user_permissions_file
 from llm_gate.agent.setup_run import Links, links_wanted, unlinked_hint, worktree_links
 from llm_gate.agent.stubs import stub_added
@@ -1023,6 +1024,10 @@ class Cascade:
     #: Asked about the last reply of each round: why more rounds would be of no use, as the
     #: worker says; ``""`` = go on. It ends the chain, but for a change whose checks pass.
     gives_up: Callable[[str], str] | None = None
+    #: Asked before that, with the worktree, the last reply and the results of the checks: what
+    #: to tell the worker whose reply the checks contradict; ``""`` = nothing. It is told once
+    #: in a run, with what the next round gets anyhow.
+    contradicts: Callable[[Worktree, str, list[CheckResult]], str] | None = None
     #: Asked after each round whose checks are red, with the worktree, the round's last reply and
     #: the results: does an existing test stand in the way? What it says ends the chain at once,
     #: before another round, level or supervisor; ``""`` = go on.
@@ -1080,10 +1085,7 @@ class Cascade:
             branches.check_branch(project, self.branch, False)
         s = self.settings or load_settings()
         trace = Trace(directory=self.trace_dir, say=self.say)
-        wanted = links_wanted(self.worktree_link, s.worktree_link)
-        link, unlinked = worktree_links(project, wanted)
-        wt = Worktree.create(project, f"cascade-{trace.id}", link)
-        wt.unlinked = unlinked
+        wt = self._worktree(project, s, trace.id)
         try:
             if self.on_start is not None:
                 self.on_start(trace.id, wt)
@@ -1091,6 +1093,26 @@ class Cascade:
         finally:
             if not self.keep_worktree and not wt.broken:  # else the work is only there
                 wt.remove()
+
+    def _worktree(self, project: Path, s: Settings, run_id: str) -> Worktree:
+        wanted = links_wanted(self.worktree_link, s.worktree_link)
+        link, unlinked = worktree_links(project, wanted)
+        wt = Worktree.create(project, f"cascade-{run_id}", link)
+        wt.unlinked = unlinked
+        return wt
+
+    def try_checks(self, checks: list[Check], deadline: float) -> list[CheckResult]:
+        """``checks`` in an unchanged worktree of the kind that :meth:`run` works in, with its
+        links and its rules. No model is asked."""
+        project = find_root(self.project)
+        s = self.settings or load_settings()
+        wt = self._worktree(project, s, new_id())
+        try:
+            chars = self.cfg.checks_output_chars
+            policy = self._policy(wt, s)
+            return run_checks(checks, wt.path, policy, output_chars=chars, deadline=deadline)
+        finally:
+            wt.remove()
 
     def _policy(self, wt: Worktree, s: Settings) -> Policy:
         how: dict[str, Any] = {"links": wt.targets, "returns_diff": True}
@@ -1490,6 +1512,9 @@ class Cascade:
                     passed = (
                         all_pass(results) and not undone if checks else wr.stop_reason == "done"
                     )
+                    untrue = ""
+                    if self.contradicts and wr.final:
+                        untrue = self.contradicts(wt, wr.final, results)
                     why_not = self.gives_up(wr.final) if self.gives_up and wr.final else ""
                     if why_not and (not passed or now == wt.base_tree):
                         raise _End(level, why_not, {"kind": "not_open", "why": why_not})
@@ -1539,6 +1564,9 @@ class Cascade:
                         if checks
                         else "You did not finish the task. Continue it and finish with a summary."
                     )
+                    if untrue and not st.contradicted:
+                        st.contradicted = True
+                        st.prompt = f"{untrue}\n\n{st.prompt}"
                     # One that only read does so again: the next level gets what it found.
                     # Where there is none, the note is worth another try here.
                     helper = may_ask() and st.supervisor_calls < cfg.max_supervisor_calls
@@ -1941,6 +1969,7 @@ class _State:
     last_error: str = ""
     undone: str = ""  # the stop reason of a last worker that was cut with nothing changed
     edited: bool = False  # in some round a file was changed, also when it was changed back
+    contradicted: bool = False  # a worker was told what Cascade.contradicts says
     red: bool = False  # the checks failed on a change of some round
     second_look: bool = False  # the next level looks, or looked (Cascade.climb_no_change)
     word_stands: bool = False  # it was cut without a change: the level before had said "done"

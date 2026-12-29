@@ -26,6 +26,15 @@ takes too long, counts as failing; its output names the `--allow` it needs. This
 holds for a planned ladder and for `--tasks`. When making the checks pass *is* the
 job, add `--fix-baseline`.
 
+**The checks are tried once where the work happens**, too. A task works in a worktree that is made from the ladder's own (§3), so
+its links and its sandbox are others, and a fault there would look like a fault of every worker. So when the checks pass in the
+ladder's worktree, the project's checks (not the `checks` of a task) run once more in an unchanged worktree of a task, before the
+split and the first model. When they fail there, the ladder ends in the same way: `failed`, `baseline_failed`, exit code 1, no
+model, no higher level, also with `--fix-baseline`. `error` says that they pass in the run's worktree and fail in a task's, with
+the end of the output; `chain_end.cut.where` is `task`, and `baseline` and `checks` have the results from there. It costs one more
+run of the project's checks for each ladder, however many tasks it has, and is a second hop `baseline` in `levels`. A fault of
+this kind that begins while the tasks run is not told from a fault of the work.
+
 `--allow`, `--deny`, `--keep-worktree`, `--link` and `-C` work as for `--cascade`.
 `--plan` / `--no-plan` do not apply: a ladder always plans, unless you bring
 the tasks yourself (§8). Your working tree
@@ -334,7 +343,8 @@ shows the ladder, then its cascades (`--json`: the ladder's records only).
   sentence of the task: `{sentence, done, line}`). `rules: true` when the reviewer had the project's rules (§3). `done: true` alone does not say that Claude
   approved, `status: ok` does. When a local review could not be had: `done: false` and `why`;
 * `baseline`: the checks before any work, `[{name, status, output_tail}]` (at most
-  2000 characters each), also when they passed;
+  2000 characters each), also when they passed. When they failed only in the worktree of a task, the
+  results from there, and `chain_end.cut.where` is `task`;
 * `branch` (§8): `null` without `--branch`; `project_moved` ([CASCADE.md](CASCADE.md) §7);
 * `refused`: each refused tool call also names its `task` (empty: the local
   planner's); `refused_by_rule` counts them ([CODING-AGENT.md](CODING-AGENT.md) §7):

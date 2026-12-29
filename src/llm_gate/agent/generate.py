@@ -1201,6 +1201,8 @@ class Generator:
         self.deadline = self.started + self.cfg.max_time_s
         self.stage_deadline = math.inf  # of the judge stage, while it runs
         self.calls_left = self.cfg.max_supervisor_calls
+        #: The checks passed where the tasks work, and no ladder has failed since.
+        self.tried_in_a_task = False
         self.stages: list[Stage] = []
         self.notices: list[str] = []
         self.refused: list[dict[str, Any]] = []
@@ -1531,9 +1533,11 @@ class Generator:
         tasks: list[Task] | None = None,
         limit_s: float = math.inf,
         gives_up: Callable[[str], str] | None = None,
+        contradicts: Callable[[Worktree, str, list[CheckResult]], str] | None = None,
     ) -> dict[str, Any]:
         """``red``: the checks fail now, and making them pass is the job. ``tasks``: the split,
-        so that no planner is asked. ``limit_s``: its time. ``gives_up``: as in Cascade."""
+        so that no planner is asked. ``limit_s``: its time. ``gives_up`` and
+        ``contradicts``: as in Cascade."""
         if not discover(self.root)[0]:
             raise StageError("the project has no checks, so nothing could judge the work")
         c = self.ladder_cfg
@@ -1561,14 +1565,18 @@ class Generator:
                 needs=needs_all(self.spec.features),
                 tasks=None if tasks is None else [self.with_kept(t, stage) for t in tasks],
                 fix_baseline=red,
+                try_checks=not self.tried_in_a_task,
                 climb_unchanged=red,
                 tidy=tidy,
                 gives_up=self.gives_up if red else gives_up,
+                contradicts=contradicts,
                 must=[] if red or tasks is not None else self.must_change(),
             )
             .run(job)
             .data
         )
+        # Each piece of a build is a ladder: tried for the first, and again after a red one.
+        self.tried_in_a_task = res["status"] in (*_USABLE, "no_change")
         self.account(res, stage)
         self.drop_compiled(res)
         if res["status"] == "failed" and res["diff"] and tasks is None:

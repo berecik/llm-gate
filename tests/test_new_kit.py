@@ -5,6 +5,7 @@ which service shows a feature, the root makefile, and whole runs with the fake m
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -512,7 +513,22 @@ def test_a_test_that_hangs_is_stopped_and_the_others_run(tmp_path: Path) -> None
 def test_pytest_timeout_is_used_where_it_is_installed(tmp_path: Path) -> None:
     venv(tmp_path, "pytest 9.0.0", "pytest_timeout 2.4.0")
     made = kit(tmp_path, ".", "Python", "other").makefile
-    assert "--timeout=60" in made and "LIMIT" not in made
+    assert "--timeout=60" in made and "LIMIT" not in made.partition("\nacceptance:\n")[2]
+
+
+@pytest.mark.skipif(shutil.which("timeout") is None, reason="no timeout of the coreutils")
+def test_an_import_that_hangs_stops_smoke_and_unit(tmp_path: Path) -> None:
+    """pytest-timeout is no help there: it bounds a test, not the loading of its file."""
+    venv(tmp_path, "pytest 9.0.0", "pytest_timeout 2.4.0")
+    made = kit(tmp_path, ".", "Python", "other").makefile
+    (tmp_path / "acceptance/x.mk").write_text(re.sub(r"\$\(LIMIT\) \d+", "$(LIMIT) 3", made))
+    starts = "import time\n\ntime.sleep(60)\n"
+    (tmp_path / "x/__init__.py").write_text(starts)
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/test_a.py").write_text(f"{starts}\n\ndef test_a():\n    pass\n")
+    for target in ("smoke", "unit"):
+        code, out = make(tmp_path, "-f", "acceptance/x.mk", target)
+        assert code != 0 and f"{target}: stopped after" in out, out
 
 
 # -- whole runs -------------------------------------------------------------------------------------
@@ -817,6 +833,12 @@ def test_a_piece_that_needed_a_later_one_is_built_in_the_second_pass(tmp_path: P
     assert r["error"] == BUILT and by_stage(r)["build"] == "unreviewed", r["error"]
     done = [p.split()[0] for p in pieces(tmp_path / "work/p")]
     assert done == ["f3", "kit.requests.api", "f2", "project.mk"]
+    # What belongs to no feature is told which ones are missing when it is built, and only then.
+    kits = [str(b["messages"][-1]["content"]) for b in fake.bodies]
+    (beside,) = {x.split("\n")[0] for x in kits if "See to it that this holds as well" in x}
+    assert "these are not built, and they are no part of this task: f2. The others are" in beside
+    (last,) = {x for x in kits if x.startswith("Write the file project.mk")}
+    assert "The features of this new project are built." in last
     assert [len(tries(r, x)) for x in ("f2", "f3", "project.mk")] == [2, 1, 1]
     assert said.count("      build: f2 is tried again after the others") == 1
 
@@ -913,6 +935,51 @@ def test_checks_that_are_red_before_any_work_stop_the_build_once(
     assert not [x for x in said if "f3" in x and "build:" in x]
 
 
+@pytest.mark.parametrize("after", [False, True])
+def test_checks_that_fail_only_where_a_piece_is_built_stop_the_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, after: bool
+) -> None:
+    """``after``: that begins once a piece is committed, and is seen after the next red one."""
+    with FakeModel(rules(*JUDGE[2:], *BUILD, DOCS)) as fake:
+        g = two_levels(generator(fake, tmp_path, alone("f2", "f3")))
+        build, commit, real = g.stage_build, g.commit_piece, g.ladder
+
+        def spoil() -> None:
+            there = "\t@case $(CURDIR) in *cascade-*) echo no-such-link; exit 1;; esac\n"
+            with (g.root / "Makefile").open("a") as f:
+                f.write(f"\ncheck: there\nthere:\n{there}")
+            git(g.root, "commit", "-qam", "x")
+
+        def build_red(stage: Stage) -> None:
+            if not after:
+                spoil()
+            build(stage)
+
+        def commit_red(*args: Any) -> None:
+            commit(*args)
+            if after:
+                spoil()
+
+        ladders: list[tuple[str, int, int]] = []
+
+        def ladder(job: str, *args: Any, **kw: Any) -> dict[str, Any]:
+            res = real(job, *args, **kw)
+            tried = sum("in a task's worktree" in h["detail"] for h in res["levels"])
+            ladders.append((kw["tasks"][0].id, tried, res["rounds"]))
+            return res
+
+        monkeypatch.setattr(g, "commit_piece", commit_red)
+        monkeypatch.setattr(g, "stage_build", build_red)
+        monkeypatch.setattr(g, "ladder", ladder)
+        r = g.run().data
+    assert by_stage(r)["build"] == "failed"
+    assert r["error"].count("fail in the worktree of a task: ") == 1, r["error"]
+    assert "not a fault of a piece" in r["error"] and "no-such-link" in r["error"]
+    if after:  # tried once for the run, and again only after a red piece
+        assert [x[:2] for x in ladders[:2]] == [("f2", 1), ("f3", 0)]
+    assert ladders[-1][1:] == (1, 0) and len(ladders) == (3 if after else 1), ladders
+
+
 # -- a piece whose builder calls a test wrong ---------------------------------------------------
 
 F4 = "acceptance/api/test_f4.py"
@@ -921,17 +988,28 @@ CLAIM = f"WRONG TEST: {F3}::test_f3_answers — the specification says 201"
 
 
 def claimed(
-    tmp_path: Path, mode: str, judge: Reply, by: str = "f3", claim: str = CLAIM, deep: bool = True
+    tmp_path: Path,
+    mode: str,
+    judge: Reply,
+    by: str = "f3",
+    claim: str = CLAIM,
+    deep: bool = True,
+    unit: str = "",
+    told: list[str] | None = None,
 ) -> tuple[dict[str, Any], list[str], list[str]]:
     """f2, f3 and f4, each behind the one before it. The test of f3 is wrong, and the builder
-    of ``by`` says ``claim``. The result, what was said and the first line of every task."""
+    of ``by`` says ``claim``. The result, what was said and the first line of every task.
+    ``unit``: the test of f3 is right, its builder writes this unit test and says ``claim`` after
+    every round. ``told``: gets what the workers were told."""
     f4 = {"id": "f4", "text": "x", "acceptance": ["DELETE /notes answers 204"], "needs": ["f3"]}
     all_three = server("GET", "POST").replace("    def do_GET", DELETE)
+    f3 = {"api/api/__main__.py": server("GET", "POST")}
     script = rules(
-        (one(F3), files(**{F3: http_test("f3", "POST", 299)})),
+        (one(F3), files(**{F3: T3 if unit else http_test("f3", "POST", 299)})),
         *JUDGE[2:],
         (one(F4), files(**{F4: http_test("f4", "DELETE", 204)})),
         ("You are the judge, not the builder", judge),
+        *([(feature("f3"), files(**{**f3, "api/tests/test_mine.py": unit}))] if unit else []),
         *BUILD,
         (feature("f4"), files(**{"api/api/__main__.py": all_three})),
         DOCS,
@@ -939,8 +1017,11 @@ def claimed(
 
     def pick(body: dict[str, Any], n: int) -> Reply:
         reply: Reply = script(body, n)
+        if told is not None and body["messages"][-1]["role"] == "user":
+            told.append(str(body["messages"][-1]["content"]))
         mine = feature(by) in str(body["messages"][1]["content"])
-        return text(claim) if mine and reply.text == "Done." else reply
+        ends = ("Done.", "Nothing to do.") if unit else ("Done.",)
+        return text(claim) if mine and reply.text in ends else reply
 
     said: list[str] = []
     cfg = NewConfig(judge_review=False, repair_tests=mode, setup=sr.SetupConfig(sandbox=False))
@@ -1007,6 +1088,22 @@ def test_a_claim_that_no_judge_may_look_at_ends_no_try(tmp_path: Path, mode: str
         assert "new.repair_tests is `off`; with --repair-tests local" in r["error"]
     else:
         assert any("Claude may not be asked" in n for n in r["notices"])
+
+
+@pytest.mark.parametrize("name", ["test_f3_answers", "test_f3_nowhere"])
+def test_a_claim_about_a_test_that_passes_ends_no_try(tmp_path: Path, name: str) -> None:
+    """The piece is red for another reason: `make check` fails with its change."""
+    claim = f"WRONG TEST: {F3}::{name} — the specification says 201"
+    broken = "def test_mine():\n    assert False\n"
+    told: list[str] = []
+    r, _, first = claimed(
+        tmp_path, "local", text("never"), claim=claim, deep=False, unit=broken, told=told
+    )
+    assert judged(first) == 0 and tries(r, "f3")[0] == ("1", 2)
+    back = [x for x in told if "do not fail now" in x]
+    # Once in a try, however often it is said, and with what does fail.
+    assert back and len(back) == len(tries(r, "f3"))
+    assert f"{F3}::{name}" in back[0] and "api/tests/test_mine.py::test_mine" in back[0]
 
 
 def test_a_claim_about_the_test_of_another_piece_starts_no_judge_here(tmp_path: Path) -> None:

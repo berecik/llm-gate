@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import posixpath
 import re
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -86,6 +86,10 @@ def _seen(file: str, test: str, r: CheckResult, *texts: Mapping[str, str]) -> bo
     return None
 
 
+def _tests_of(root: Path, names: Iterable[str]) -> dict[str, str]:
+    return {n: plainfile.text(root, n) for n in names if readable(n) and is_test_file(n)}
+
+
 def blocked_by(
     root: Path, tree: str, final: str, results: Sequence[CheckResult], closed: Callable[[str], bool]
 ) -> list[dict[str, Any]]:
@@ -98,7 +102,7 @@ def blocked_by(
     now = files_now(root)
     if not (found := claims(final, before, set(now) - before, closed)):
         return []
-    texts = {n: plainfile.text(root, n) for n in now if readable(n) and is_test_file(n)}
+    texts = _tests_of(root, now)
     old = {
         c["file"]: (file_at(root, tree, c["file"]) or b"").decode("utf-8", "replace") for c in found
     }
@@ -108,6 +112,39 @@ def blocked_by(
         if True in seen or None in seen:
             out.append({**c, "seen_failing": True if True in seen else None})
     return out
+
+
+def claims_now(
+    root: Path, final: str, results: Sequence[CheckResult]
+) -> list[tuple[str, str, bool | None]]:
+    """The tests that a worker's last reply calls wrong, as it names them, and whether each fails
+    now; ``None`` = the output does not tell. The red checks that name a test's file in their
+    command are asked, or all of them when none does; a check of that file alone that is green
+    answers for its tests. A test that is not there does not fail."""
+    if not (rows := wrong_test_rows(final)):
+        return []
+    now = files_now(root)
+    texts = _tests_of(root, now)
+    out: list[tuple[str, str, bool | None]] = []
+    for said, test, _ in rows:
+        file = _existing(said, now, ())
+        own = [r for r in results if file and file in re.split(r"[\s=]+", r.command)]
+        red = [r for r in own or results if not r.ok]
+        seen = [_seen(file, test, r, texts) for r in red] if file else []
+        out.append((said, test, True if True in seen else None if None in seen else False))
+    return out
+
+
+def told_back(root: Path, passing: Collection[str], results: Sequence[CheckResult]) -> str:
+    """What a worker hears that calls tests wrong which do not fail."""
+    red = [r for r in results if not r.ok]
+    texts = _tests_of(root, files_now(root))
+    named = dict.fromkeys(f"{f}::{n}" for r in red for f, n in failing_tests(r.output, texts))
+    failing = ", ".join([*named][:10]) or ", ".join(r.name for r in red) or "none"
+    return (
+        f"You call these tests wrong, but they do not fail now: {', '.join(passing)}. "
+        f"The failing ones are: {failing}. So go on with the task and mend what does fail."
+    )
 
 
 def in_words(found: Sequence[Mapping[str, Any]]) -> str:
@@ -121,7 +158,9 @@ __all__ = [
     "MAY_CHANGE",
     "blocked_by",
     "claims",
+    "claims_now",
     "files_at",
     "files_now",
     "in_words",
+    "told_back",
 ]

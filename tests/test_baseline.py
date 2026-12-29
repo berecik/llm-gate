@@ -64,6 +64,39 @@ def test_a_ladder_stops_at_a_red_baseline(tmp_path: Path, own: bool) -> None:
         assert res["branch"]["written"] is False and res["applied"] is False
 
 
+#: Green in the ladder's own worktree, red in one of a task.
+ONLY_THERE = f"{Path(sys.executable).name} -c 'import os; assert \"cascade-\" not in os.getcwd()'"
+
+
+def test_checks_that_fail_only_in_the_worktree_of_a_task_stop_the_ladder(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj", GOOD, checks=ONLY_THERE)
+    with FakeModel(rules(("DO-a", write("a.txt", "a\n")))) as fake:
+        lad = ladder(fake, repo, tmp_path, fix_baseline=False, allow=("bash:*",))
+        res = go(lad, tmp_path, [task("a"), task("b")])
+        assert not fake.bodies
+    assert (res["status"], res["stop_reason"], res["exit_code"]) == ("failed", "baseline_failed", 1)
+    cut = res["chain_end"]["cut"]
+    assert cut["kind"] == "baseline_failed" and "--fix-baseline" not in cut["why"]
+    assert (
+        "pass in the run's worktree and fail in the worktree of a task: adds (fail)" in cut["why"]
+    )
+    assert cut["why"] in res["error"] and "AssertionError" in res["error"]
+    (row,) = res["baseline"]
+    assert row["status"] == "fail" and "AssertionError" in row["output_tail"]
+    assert res["tasks"] == [] and not sup(lad, "2").calls and worktrees(repo) == 1
+
+
+def test_the_checks_are_tried_there_once_for_a_run(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj", GOOD)
+    with FakeModel(rules(("DO-a", write("a.txt", "a\n")), ("DO-b", write("b.txt", "b\n")))) as fake:
+        lad = ladder(fake, repo, tmp_path, fix_baseline=False)
+        res = go(lad, tmp_path, [task("a"), task("b", depends_on=["a"])])
+    assert res["status"] in ("ok", "unreviewed")
+    first, there = hops(res, "baseline")
+    assert "in a task's worktree" not in first["detail"]
+    assert there["detail"] == "in a task's worktree: adds:pass"
+
+
 def test_a_cascade_stops_at_a_red_baseline(tmp_path: Path) -> None:
     repo = make_repo(tmp_path / "proj")
     top = FakeSup([])

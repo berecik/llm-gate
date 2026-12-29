@@ -44,6 +44,8 @@ _MAX_LISTED = 60
 FILE_LIMIT_S = 120
 #: … and for all of them where the runner takes them in one go.
 _ALL_LIMIT_S = 600
+#: … and for all unit tests of a service: they are small, and `check` runs after every round.
+_UNIT_LIMIT_S = 300
 #: Python with ``-I`` looks neither in the current folder nor in PYTHONPATH, so a file of the
 #: project cannot stand in for the test runner. The project's folders are added once it is loaded.
 _PY_START = """\
@@ -59,6 +61,7 @@ _LIMIT = (
     "LIMIT := $(shell command -v timeout >/dev/null 2>&1 && echo timeout -k 5)"
 )
 _HANGS = "a test in it hangs"
+_IMPORT_HANGS = "a test hangs, or what is loaded for it (a file that starts a server on import)"
 
 
 @dataclass(frozen=True)
@@ -107,15 +110,22 @@ def _sources(folder: Path, suffixes: Iterable[str]) -> list[str]:
     return out
 
 
-def _limited(command: str, seconds: int, *, cwd: str = "") -> str:
+def _limited(command: str, seconds: int, *, cwd: str = "", hangs: str = _HANGS) -> str:
     """One shell line: ``command`` with a time limit; sets ``rc`` when it fails, and says so
     when the limit ended it. ``cwd``: from the root of the project."""
     line = f"$(if $(LIMIT),$(LIMIT) {seconds}) {command}"
     line = f"(cd {cwd} && {line})" if cwd else line
     return (
         f"{line}; c=$$?; [ $$c = 0 ] || rc=1; "
-        f'case $$c in 124|137) echo "$$t: stopped after {seconds} s: {_HANGS}";; esac'
+        f'case $$c in 124|137) echo "$$t: stopped after {seconds} s: {hangs}";; esac'
     )
+
+
+def _whole(target: str, command: str, seconds: int, *, cwd: str = "") -> str:
+    """The recipe of ``target``, which is this one command, with a time limit. An import that
+    never ends is stopped as well: the limits of the test runners do not see that."""
+    line = _limited(command, seconds, cwd=cwd, hangs=_IMPORT_HANGS)
+    return f"\t@rc=0; t={target}; {line}; exit $$rc"
 
 
 def _outside(sources: list[str], path: str) -> list[str]:
@@ -285,6 +295,7 @@ _MAKE = """\
 {header}
 # `check` is what every change is held against, `acceptance` is what is to be built.
 # One file of the acceptance tests: make -f {makefile} acceptance ONLY={one}
+{limit}
 {head}
 ONLY ?= {only}
 ifneq ($(origin ONLY),file)
@@ -319,6 +330,7 @@ def _makefile(tests: str, *, one: str, more: Mapping[str, str], **parts: str) ->
         header=HEADER,
         makefile=f"{tests}.mk",
         one=one,
+        limit=_LIMIT,
         targets=" ".join(
             ["check", "acceptance", *needs, *(["format"] if "format" in more else [])]
         ),
@@ -744,6 +756,7 @@ def _python(
     limits = "pytest-timeout" in have
     run = f"$(PYTEST){' --timeout=60' if limits else ''} -c {tests}/pytest.ini"
     each = _limited(f"{run} $$t", FILE_LIMIT_S)
+    unit = _whole("unit", f"$(PYTEST){config} {path}/tests", _UNIT_LIMIT_S).removeprefix("\t@")
     accept = (
         f"\tLLM_GATE_ACCEPTANCE=1 {run} $(ONLY)"
         if limits
@@ -766,18 +779,18 @@ def _python(
                 f'PY := "$(CURDIR)/{venv_path}/bin/python"\n'
                 f"export PYTHONPATH := $(CURDIR)/{path}/src:$(CURDIR)/{path}\n"
                 "export PYTHONDONTWRITEBYTECODE := 1\n"
-                f"{_PY_START}PYTEST := $(PY) -I -c '$(START)' -q --tb=short -p no:cacheprovider\n"
+                f"{_PY_START}PYTEST := $(PY) -I -c '$(START)' -q --tb=short -p no:cacheprovider"
                 + (
-                    "# A test that hangs is stopped by pytest-timeout, which is installed."
+                    "\n# An acceptance test that hangs is stopped by pytest-timeout: it is installed."
                     if limits
-                    else _LIMIT
+                    else ""
                 )
             ),
-            smoke=f"\t$(PYTEST) -c {tests}/pytest.ini {tests}/smoke.py",
-            unit=(
-                f"\t@if [ -d {path}/tests ]; then $(PYTEST){config} {path}/tests; "
-                f'else echo "no unit tests in {path}/tests yet"; fi'
+            smoke=_whole(
+                "smoke", f"$(PYTEST) -c {tests}/pytest.ini {tests}/smoke.py", FILE_LIMIT_S
             ),
+            unit=f'\t@if [ ! -d {path}/tests ]; then echo "no unit tests in {path}/tests yet"; '
+            f"exit 0; fi; {unit}",
             acceptance=accept,
             more=_python_tools(have, path),
         ),
@@ -988,14 +1001,14 @@ def _django(root: Path, path: str, module: str, home: str) -> Kit | None:
                 f'PY := "$(CURDIR)/{venv.relative_to(root).as_posix()}/bin/python"\n'
                 "export PYTHONDONTWRITEBYTECODE := 1\n"
                 "# --noinput: a test database that a stopped run left is made anew, unasked.\n"
-                f"DJANGO := $(PY) {manage} test --noinput\n{_LIMIT}\n"
+                f"DJANGO := $(PY) {manage} test --noinput\n"
                 "# The test database may be none of the project's own: see the file named here.\n"
                 f'NAMES := PYTHONPATH="$(CURDIR)/{tests}$${{PYTHONPATH:+:$$PYTHONPATH}}" '
                 "$(DJANGO) --testrunner llm_gate_databases.Look\n"
                 "PATTERN = $(if $(filter 1,$(words $(ONLY))),$(notdir $(ONLY)),test_*.py)"
             ),
-            smoke=f"\t$(DJANGO) --pattern smoke.py {tests}",
-            unit=f"\t$(DJANGO) {package or path}",
+            smoke=_whole("smoke", f"$(DJANGO) --pattern smoke.py {tests}", FILE_LIMIT_S),
+            unit=_whole("unit", f"$(DJANGO) {package or path}", _UNIT_LIMIT_S),
             # Django takes a folder and a pattern, not the path of a file.
             acceptance="\t@rc=0; t='$(PATTERN)'; "
             + _limited(f'$(DJANGO) --pattern "$(PATTERN)" {tests}', _ALL_LIMIT_S)
@@ -1600,7 +1613,7 @@ def _node(
             "expect(r.status, r.stderr).toBe(0);",
             'expect(r.stdout).toBe("hello Ada\\n");',
         )
-        unit = f"\t{at}/vitest run --passWithNoTests"
+        unit = "node_modules/.bin/vitest run --passWithNoTests"
         accept = f"\t{path}/node_modules/.bin/vitest run --config {tests}/vitest.config.mjs $(ONLY)"
     else:
         head, status, stdout = (
@@ -1608,7 +1621,7 @@ def _node(
             "assert.equal(r.status, 0, r.stderr);",
             'assert.equal(r.stdout, "hello Ada\\n");',
         )
-        unit = f"\tcd {path} && node --test"
+        unit = "node --test"
         accept = f"\tnode --test --test-timeout={FILE_LIMIT_S * 1000} $(ONLY)"
     suffix = "ts" if vitest else "mjs"
     if starts:
@@ -1680,8 +1693,8 @@ def _node(
             one=f"{tests}/accept_ID.{suffix}",
             only=f"$(sort $(wildcard {tests}/accept_*.*))",
             head="export CI := 1",
-            smoke=f"\tnode --test {tests}/smoke.mjs",
-            unit=unit,
+            smoke=_whole("smoke", f"node --test {tests}/smoke.mjs", FILE_LIMIT_S),
+            unit=_whole("unit", unit, _UNIT_LIMIT_S, cwd=path),
             acceptance=accept,
             more=more,
         )
@@ -1782,8 +1795,8 @@ def _go(root: Path, path: str, module: str) -> Kit | None:
             one=f"{tests}/ID_test.go",
             only=f"$(wildcard {tests}/*_test.go)",
             head="export GOWORK := off",
-            smoke=f"\tcd {tests}/smoke && go test -count=1 -v .",
-            unit=f"\tcd {path} && go test ./...",
+            smoke=_whole("smoke", "go test -count=1 -v .", _COMPILED_S, cwd=f"{tests}/smoke"),
+            unit=_whole("unit", "go test ./...", _COMPILED_S, cwd=path),
             acceptance=_EACH.format(
                 tests=tests,
                 command=f'go test -count=1 -timeout {_COMPILED_S}s -v "$$(basename "$$t")"',
@@ -1846,9 +1859,9 @@ def _rust(root: Path, path: str, module: str) -> Kit | None:
             tests,
             one=f"{tests}/tests/test_ID.rs",
             only=f"$(wildcard {tests}/tests/test_*.rs)",
-            head=f"export CARGO_TERM_COLOR := never\n{_LIMIT}",
-            smoke=f"\tcd {tests} && {test} smoke",
-            unit=f"\tcd {path} && cargo test",
+            head="export CARGO_TERM_COLOR := never",
+            smoke=_whole("smoke", f"{test} smoke", _COMPILED_S, cwd=tests),
+            unit=_whole("unit", "cargo test", _COMPILED_S, cwd=path),
             acceptance="\t@rc=0; for t in $(ONLY); do "
             + _limited(f'{test} "$$(basename "$$t" .rs)"', _COMPILED_S, cwd=tests)
             + "; done; exit $$rc",

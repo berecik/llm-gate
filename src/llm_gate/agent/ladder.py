@@ -81,6 +81,7 @@ from llm_gate.agent.checks import (
     discover,
     failure_report,
     run_checks,
+    task_baseline_cut,
 )
 from llm_gate.agent.client import ChatClient, GateAway, GateError
 from llm_gate.agent.focus import Focus, read_focus, show_focus
@@ -822,10 +823,14 @@ class Ladder:
     result_on_interrupt: bool = False
     #: Work although the checks fail before any work: making them pass is the job.
     fix_baseline: bool = False
+    #: Try the checks once in an unchanged worktree of a task, before the first one.
+    try_checks: bool = True
     climb_unchanged: bool = False  # for every task, as in Cascade
     #: As in Cascade, for every task; called from several threads.
     tidy: Callable[[Worktree, list[CheckResult], float], tuple[bool, str]] | None = None
     gives_up: Callable[[str], str] | None = None  # as in Cascade, for every task
+    #: As in Cascade, for every task; called from several threads.
+    contradicts: Callable[[Worktree, str, list[CheckResult]], str] | None = None
     #: What the job asks for and a planner may not leave out: each of these files is in one of
     #: its tasks, else the plan goes back once, and then this very task is added.
     must: list[Task] = field(default_factory=list)
@@ -1141,6 +1146,54 @@ class _Run:
         )
         return res
 
+    def closed_worker(self) -> LocalWorker:
+        """The worker of a task: an early refusal of what no task may write. The change itself
+        is looked at in :meth:`integrate`."""
+        deny = (*self.worker.deny, *(f"write:{p}" for p in self.protected))
+        return replace(self.worker, deny=deny) if self.protected else self.worker
+
+    def parent(self, task: str, checks: Iterable[Check]) -> Parent:
+        """What a cascade in this run is told about it."""
+        return Parent(
+            self.trace.id,
+            task,
+            self.project,
+            self.privacy,
+            tuple(checks),
+            self.checks_source,
+            self.tuned,
+        )
+
+    def red_in_a_task(self) -> list[CheckResult]:
+        """The project's checks, which pass in the ladder's worktree, once more where the tasks
+        work; ``[]`` = they pass there too. That worktree is made from this one, so its links and
+        its sandbox are others, and a fault in them would look like one of every worker."""
+        if not (self.checks and self.ladder.try_checks) or self.meter.remaining() <= 0:
+            return []
+        there = Cascade(
+            self.wt.path,
+            self.ccfg,
+            worker=self.closed_worker(),
+            settings=self.s,
+            worktree_link=self.link,
+            parent=self.parent("", self.checks),
+        )
+        t0 = time.monotonic()
+        try:
+            res = there.try_checks(self.checks, self.meter.stop_at)
+        except (SetupError, OSError, ValueError, WorkspaceError, subprocess.SubprocessError) as exc:
+            why = f"{type(exc).__name__}: {exc}"[:400]
+            self.notices.append(f"the checks could not be tried in the worktree of a task: {why}")
+            return []
+        self.trace.hop(
+            level="0",
+            role="baseline",
+            verdict="pass" if all_pass(res) else "fail",
+            seconds=round(time.monotonic() - t0, 2),
+            detail="in a task's worktree: " + ", ".join(f"{r.name}:{r.status}" for r in res),
+        )
+        return [] if all_pass(res) or self.meter.remaining() <= 0 else res
+
     # -- split ---------------------------------------------------------------------------
     def split(self) -> list[Task]:
         if self.ladder.tasks is not None:  # their dependencies are the caller's word
@@ -1447,7 +1500,6 @@ class _Run:
         level = task.start_level or (
             "1b" if self.cfg.large_starts_deep and task.size == "large" else "1"
         )
-        worker = self.worker
         if task is self.tasks[0] and not all_pass(self.before):  # it is the repair
             red = f"These checks fail before any work:\n\n{failure_report(self.before)}"
             note = f"{red}\n\n{note}" if note else red
@@ -1475,8 +1527,6 @@ class _Run:
             )
             note = f"{keep}\n\n{note}" if note else keep
         if protected := self.protected:
-            # An early refusal; the change itself is looked at in integrate().
-            worker = replace(worker, deny=(*worker.deny, *(f"write:{p}" for p in protected)))
             keep = f"Do not change, add or delete these files: {', '.join(protected)}."
             note = f"{keep}\n\n{note}" if note else keep
         found: list[dict[str, Any]] = []
@@ -1496,22 +1546,14 @@ class _Run:
                 checks_baseline=False,
                 review_enabled=False,  # the whole change is reviewed at the end
             ),
-            worker=worker,
+            worker=self.closed_worker(),
             settings=self.s,
             local_only=self.ladder.local_only,
             plan=False,
             supervisors={"2": self.supervisors("2")},
             trace_dir=self.ladder.trace_dir,
             worktree_link=self.link,
-            parent=Parent(
-                self.trace.id,
-                task.id,
-                self.project,
-                self.privacy,
-                tuple(self.asked(task)),
-                self.checks_source,
-                self.tuned,
-            ),
+            parent=self.parent(task.id, self.asked(task)),
             start_level=level,
             clock=self.clock,
             slot=self.ladder.slot,
@@ -1520,6 +1562,7 @@ class _Run:
             climb_no_change=self.cfg.climb_no_change and not task.checks,
             tidy=self.ladder.tidy,
             gives_up=self.ladder.gives_up,
+            contradicts=self.ladder.contradicts,
             blocked=blocked if self.hears_claims() else None,
             say=self.ladder.say,
         )
@@ -1881,6 +1924,13 @@ class _Run:
                 if hint := unlinked_hint(self.project, given, configured):
                     self.notices.append(hint)
                     error = f"{error}; {hint}"
+                return self.finish("failed", BASELINE_FAILED, error, failed)
+            if all_pass(self.before) and (there := self.red_in_a_task()):
+                failed = task_baseline_cut(there)
+                self.planned_by["why"] = "the checks fail in the worktree of a task"
+                self.before = self.last = there
+                self.final_checks = "fail"
+                error = f"{BASELINE_FAILED}: {failed['why']}\n{failure_report(there)[-1500:]}"
                 return self.finish("failed", BASELINE_FAILED, error, failed)
             self.tasks = self.split()
         except GateAway as exc:  # before any task: nothing to do without a local model

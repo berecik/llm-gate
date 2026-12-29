@@ -430,6 +430,18 @@ def baseline_cut(results: list[CheckResult]) -> dict[str, str]:
     }
 
 
+def task_baseline_cut(results: list[CheckResult]) -> dict[str, str]:
+    """The same, when the checks pass in the worktree of a ladder and fail in one of a task."""
+    bad = ", ".join(f"{r.name} ({r.status})" for r in results if not r.ok)
+    return {
+        "kind": BASELINE_FAILED,
+        "where": "task",
+        "why": "before any work these checks pass in the run's worktree and fail in the worktree "
+        f"of a task: {bad}; that is the place where the work runs (its links, its sandbox), not "
+        "the code, so mend that first",
+    }
+
+
 def failure_report(results: list[CheckResult], max_chars: int = 8000) -> str:
     """The failing checks with their output, for the next fix round."""
     parts = []
@@ -456,4 +468,5 @@ __all__ = [
     "failure_report",
     "run_check",
     "run_checks",
+    "task_baseline_cut",
 ]
