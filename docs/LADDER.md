@@ -15,6 +15,7 @@ llm-gate code --ladder -p "…" --local-only      # never call Claude; a local m
 llm-gate code --ladder -p "…" -m FAST --deep-model DEEP
 llm-gate code --ladder --tasks tasks.json --branch night/work --deadline 06:00   # §8 – §11
 llm-gate code --ladder --tasks faults.json --reproduce    # repairs: only with a test that shows the fault (§3)
+llm-gate code --ladder --tasks faults.json --max-task-files 5 --max-task-lines 200    # only small changes (§3)
 llm-gate code trace                             # the last ladder and its tasks
 ```
 
@@ -24,7 +25,7 @@ no Claude. The status is `failed` (exit code 1), `stop_reason` and
 check with the end of its output. A check that the rules do not allow, or that
 takes too long, counts as failing; its output names the `--allow` it needs. This
 holds for a planned ladder and for `--tasks`. When making the checks pass *is* the
-job, add `--fix-baseline`.
+job, add `--fix-baseline`. A check of the project that a task has as its own `check` (§8) may fail too.
 
 **The checks are tried once where the work happens**, too. A task works in a worktree that is made from the ladder's own (§3), so
 its links and its sandbox are others, and a fault there would look like a fault of every worker. So when the checks pass in the
@@ -162,6 +163,19 @@ Else it is `failed` with `the change is not proved: <status>`.
 * Not seen as new tests: a `tests.py` (Django's default name), Dart tests, and Rust tests inside
   a source file. A change with only these is `no_new_tests`.
 * A test that fails for a function that the old code does not have (not at its import) counts as `proved`.
+* A `check` of the task (§8) does not replace the proof, nor the proof the check: with both, both have to hold. That the
+  check is red on the old code proves nothing, but a new test that it names as failing there does. When nothing but such a check
+  could run the new test and it names no tests, the proof is `error`.
+
+**The size of a change.** With `--max-task-files N` or `--max-task-lines N` (or `ladder.max_task_files`, `ladder.max_task_lines`)
+a task's change that touches more files, or has more lines, added and removed together, is not taken. The worker is told the
+limits at the start. A change over one is given back once, with the word to make it smaller (the retry of step 3, so not with
+`ladder.max_repairs: 0`). When the next one is too big as well, or nothing is changed then, the task is `failed` with
+`no_change_class` `too_big`, and `diff` has the last try.
+
+* The limits hold for each task by itself, also for those that the ladder adds (steps 6 and 7), and not for the work of
+  `llm-gate new` and `add`. All files count, tests too: leave room for them. A renamed file counts as two, and a binary file has no lines.
+* `stat` in each task's result says the size, with or without a limit.
 
 **When an existing test stands in the way.** A project may protect its tests (§10), and one of
 them may be written so widely that every right change breaks it. The worker of a task is told that existing tests are
@@ -297,6 +311,8 @@ sent whole: that reviewer cannot open files, so the result is `unreviewed`.
 | `focus_chars` | 12000 | characters of the code that a task's `focus` (§8) puts into the worker's first message |
 | `large_starts_deep` | true | `size: large` starts at level 1b |
 | `climb_no_change` | true | a task that level 1 ends without a change, while the checks pass, is looked at once at level 1b (§3); `false` = level 1's word is enough |
+| `max_task_files` | none | the most files that a task's change may touch (§3); `--max-task-files` for one run |
+| `max_task_lines` | none | the most lines of it, added and removed together (§3); `--max-task-lines` for one run |
 | `reproduce` | false | a task's change is taken only with a new test that fails on the code as it was (§3); `--reproduce` for one run, `reproduce` for one task |
 
 Models, privacy, the API backup and the review thresholds are the `cascade:`
@@ -330,7 +346,10 @@ shows the ladder, then its cascades (`--json`: the ladder's records only).
   there without `reproduce` or without a change), `blocked_by` (§3; only there when existing tests ended the task),
   `tests_changed` (§3; only there with `may_change_tests`), `owner_review` (§10: the files that only the owner may accept) and `owner_branch`
   (§10, in the shape of `branch`; both only there for such a task), `focus` (§8; only there when the task has one: each entry with
-  `given_lines`, the lines that the worker was given, such as `"120-150"` or `""`, and a `notice` when that is not all that was asked for);
+  `given_lines`, the lines that the worker was given, such as `"120-150"` or `""`, and a `notice` when that is not all that was asked for),
+  `stat` (always there: `{files, added, removed}`, the files and lines of its last change, taken or not) and `check` (§8; only there when the
+  task has one: `{command, before, after}`, where `before` and `after` are `red`, `green` or `""`, which means that it did not run;
+  `after` is from the task's own worktree with its last change);
 * `owner_review`: only there when a change waits for the owner (§10): `tasks` (their ids), `files`, `skipped` (the ids of the tasks that
   need them) and `rest`, the status that the ladder would have without them (`ok`, `unreviewed`, `no_change`, `failed`, `interrupted`);
 * `levels` (the ladder's own hops), `by_level`, `cost` and `cost_by_route`
@@ -351,7 +370,7 @@ shows the ladder, then its cascades (`--json`: the ladder's records only).
   read it after the first night to choose your `--allow` options.
 
 `no_change_class` is `""` when the task left a change or no worker answered, else one of these. A `failed` task has one too
-when nothing was changed, its change was not proved or an existing test stood in the way. All levels and rounds of the task count, not only the last. More values may come.
+when nothing was changed, its change was not proved or too big, or an existing test stood in the way. All levels and rounds of the task count, not only the last. More values may come.
 `no_change_reason` stays `said_done` when the second look (§3) was cut: level 1 did say it.
 
 | `no_change_class` | |
@@ -361,6 +380,8 @@ when nothing was changed, its change was not proved or an existing test stood in
 | `tests_red` | the checks failed with the change, and it was taken back, or the ladder did not take it beside the other tasks' and the next try changed nothing |
 | `not_reproduced` | with `reproduce` (§3): no new test failed on the code as it was, so the change was not taken; or the next try then changed nothing |
 | `blocked_by_test` | the task needs an existing test changed that the project protects (§3); `blocked_by` names it, and `diff` has what the worker did |
+| `already_green` | the task's own `check` (§8) passed before any work, so nothing was done and no model was asked |
+| `too_big` | the change was over a limit of size (§3), so it was not taken |
 | `out_of_steps` | the last worker was cut before it changed anything: steps, time, context, no progress, or a model server that broke off; `worker_end` says which |
 | `other` | none of these: Claude approved without an edit, or a change was not taken for another reason (a protected file, a conflict) and the next try changed nothing |
 
@@ -413,6 +434,7 @@ of tasks in the planner's shape (§2):
 | `reproduce` | `true`, `false`; default: `ladder.reproduce` or `--reproduce` | `true`: the change is taken only with a new test that fails on the code as it was (§3) |
 | `may_change_tests` | `true`, `false` (default) | `true`: the task may change existing tests that `append_only` protects (§3, §10) |
 | `focus` | default `[]` | the places in the code that the task is about, at most 8 (below) |
+| `check` | default: none | a command that fails now and has to pass when the task is done (below) |
 
 No other names are accepted. An empty list, more than `ladder.max_tasks` tasks,
 an unknown field or value, a cycle or an unknown dependency is a usage error
@@ -448,6 +470,28 @@ file of several thousand lines to find it:
 * A symbol that is not there (any more), or a name that several classes have, does not fail the task: the worker gets the names in the
   file with their lines instead. In a file that is not parsed it gets the lines that have the name. A notice in the result says so.
 * It is a hint like `files`, not a limit. A supervisor that is asked to fix the task (level 2) sees the code too; the reviewers do not.
+
+**`check`**: when a command shows the fault, let it be the judge:
+
+```json
+{"instruction": "The export leaves out the last row. Mend it.",
+ "check": {"command": "make export-test", "cwd": "api", "timeout_s": 300}}
+```
+
+* `cwd` (default: the project's root) and `timeout_s` (default 600) are as in `.llm-gate/checks.yaml`.
+* The command runs when the task's turn comes, before any model, on an unchanged copy like the one that the task works in.
+  **Red** (it fails, or takes too long): its output, shortened like that of other checks, is in the worker's first message, and it is
+  one of the checks of each round, beside the project's. **Green**: there is nothing to do. The task is `no_change` with
+  `no_change_class` `already_green`, no model is asked, and no review is wanted because of it.
+* From then on it holds as the project's checks do: for the tasks after it and for the whole change. In `checks` it is called
+  `check of <id>`.
+* It runs under the rules of every check. One that they refuse or would ask about is a usage error before any
+  work, which names the `--allow` it needs; so is a `cwd` that is no folder of the project at the start.
+* It may be a check of the project, to the letter and in the same folder. Then that one may fail before any work
+  without `--fix-baseline`: `baseline` has it as failing, and until the task is done no other task is held to it. It keeps the name and the time limit that the project
+  gives it. When the task ends `owner_review` (§10), it stays red in `checks`, and `branch.checks` is `fail`.
+* A worker could change a script of the project that the command runs: put it under `never` (§10).
+* A planner cannot give a check.
 
 **`--branch NAME`** leaves the result as a branch of the project: one commit
 per task that was integrated, with the task's title as the subject and its id,

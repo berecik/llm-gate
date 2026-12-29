@@ -19,7 +19,7 @@ from typing import Any
 
 import pytest
 from agent_fake import FakeModel, tools
-from test_cascade import CHECK, GOOD, _env, make_repo  # noqa: F401 — autouse fixture
+from test_cascade import BAD, CHECK, FIX, GOOD, _env, make_repo  # noqa: F401 — autouse fixture
 from test_ladder import rules, task, write
 
 from llm_gate.agent import cli
@@ -46,6 +46,7 @@ NO_CLAUDE = {
     "subscription": {"calls": 0, "usd_notional": 0.0},
     "api": {"calls": 0, "usd": 0.0, "usd_unsettled": 0.0},
 }
+LIMITS = ("--max-task-files", "5", "--max-task-lines", "1")
 CHECKS_PASS = [{"name": "adds", "status": "pass"}]  # the name is from .llm-gate/checks.yaml
 
 BREAK = tools(("edit", {"path": "calc.py", "old_string": "a + b", "new_string": "a * b"}))
@@ -54,6 +55,7 @@ SCRIPT = rules(
     ("DO-good", write("a.txt", "a\n")),
     ("DO-break", BREAK),
     ("DO-protected", TOUCH),
+    ("DO-mend", tools(FIX)),
     default="Nothing has to change.",  # DO-nothing
 )
 
@@ -98,7 +100,7 @@ def night(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any) -> Any:
         "llm_gate.agent.supervisor.run_child", lambda *_a, **_k: pytest.fail("Claude was called")
     )
 
-    def run(tasks: Any, content: str = GOOD) -> tuple[int, dict[str, Any], int]:
+    def run(tasks: Any, content: str = GOOD, *more: str) -> tuple[int, dict[str, Any], int]:
         repo = make_repo(tmp_path / "proj", content)
         (repo / ".llm-gate" / "protected.yaml").write_text('never: ["frozen.txt"]\n')
         (repo / "frozen.txt").write_text("frozen\n")
@@ -113,7 +115,7 @@ def night(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any) -> Any:
         monkeypatch.chdir(worktree)
         with FakeModel(SCRIPT) as fake:
             monkeypatch.setenv("LLM_GATE_URL", fake.url)
-            code = cli.main(argv(tasks_file))
+            code = cli.main([*argv(tasks_file), *more])
         return code, json.loads(capsys.readouterr().out), len(fake.bodies)
 
     return run
@@ -167,6 +169,48 @@ def test_the_exit_code_says_the_status(
     if tids == ["protected"]:  # .llm-gate/protected.yaml holds, also against the shell
         assert 'never: "frozen.txt"' in got["tasks"][0]["error"]
         assert got["branch"]["written"] is False
+
+
+def size(files: int, added: int, removed: int) -> dict[str, int]:
+    return {"files": files, "added": added, "removed": removed}
+
+
+@pytest.mark.parametrize(
+    ("content", "status", "code", "row"),
+    [
+        (
+            BAD,  # the project's check is red, and it is the task's own: the run goes on
+            "ok",
+            0,
+            {"no_change_class": "", "check": {"before": "red"}, "stat": size(1, 1, 1)},
+        ),
+        (
+            GOOD,
+            "no_change",
+            4,
+            {
+                "no_change_class": "already_green",
+                "check": {"before": "green"},
+                "stat": size(0, 0, 0),
+            },
+        ),
+    ],
+)
+def test_a_task_with_a_check_of_its_own(
+    night: Any, content: str, status: str, code: int, row: dict[str, Any]
+) -> None:
+    exit_code, got, calls = night([task("mend", check={"command": CHECK})], content)
+    row = {**row, "check": {"command": CHECK, **row["check"], "after": "green"}}
+    want = {**SCHEMA, "status": status, "tasks": [{"id": "mend", "status": status, **row}]}
+    assert pick(got, want) == want
+    assert exit_code == code and bool(calls) is (content == BAD)
+
+
+def test_a_change_over_the_limit_of_size(night: Any) -> None:
+    code, got, _ = night([task("mend")], GOOD.replace("a + b", "a + b  # a - b"), *LIMITS)
+    row = {"status": "failed", "no_change_class": "too_big", "stat": size(1, 1, 1), "error": str}
+    want = {**SCHEMA, "status": "failed", "tasks": [{"id": "mend", **row}]}
+    assert pick(got, want) == want and code == 1
 
 
 def test_a_project_that_is_red_before_any_work_gets_no_task(night: Any) -> None:

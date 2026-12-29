@@ -1561,6 +1561,8 @@ class Generator:
                     max_supervisor_calls=min(c.max_supervisor_calls, self.calls_left),
                     max_time_s=max(1.0, min(c.max_time_s, self.remaining(), limit_s)),
                     reproduce=False,  # it builds, and has a judge of its own
+                    max_task_files=None,
+                    max_task_lines=None,
                 ),
                 replace(self.cascade_cfg, review_local=False),  # for the same reason
                 worker=self.ruled(),

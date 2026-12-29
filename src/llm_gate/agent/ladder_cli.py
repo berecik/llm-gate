@@ -25,7 +25,7 @@ from llm_gate.agent.cascade import (
 from llm_gate.agent.cascade_cli import applied_words, for_terminal, with_result
 from llm_gate.agent.checks import ChecksError
 from llm_gate.agent.headless import RESULT_SCHEMA_VERSION, SetupError, load_settings
-from llm_gate.agent.ladder import LADDER_SCHEMA, Ladder, LadderConfig, Task, read_tasks
+from llm_gate.agent.ladder import LADDER_SCHEMA, Ladder, LadderConfig, Task, read_tasks, size_limit
 from llm_gate.agent.procgroup import signals_held
 from llm_gate.agent.setup_run import links_given
 from llm_gate.agent.webtext import printable
@@ -76,6 +76,8 @@ def ladder_for(
     slot_wait: float | None = None,
     fix_baseline: bool = False,
     reproduce: bool = False,
+    max_task_files: int | None = None,
+    max_task_lines: int | None = None,
     link: tuple[str, ...] = (),
 ) -> Ladder:
     """The ladder that these options of the command line ask for."""
@@ -87,6 +89,10 @@ def ladder_for(
         cfg.deep_model = deep_model
     cfg = for_caller(cfg, purpose, max_usd)
     rules = LadderConfig.from_config(s.raw.get("ladder"))
+    if (files := size_limit(max_task_files, "--max-task-files")) is not None:
+        rules = replace(rules, max_task_files=files)
+    if (lines := size_limit(max_task_lines, "--max-task-lines")) is not None:
+        rules = replace(rules, max_task_lines=lines)
     held = slot_for(s, "llm-gate-ladder", name=slot, wait_s=slot_wait, purpose=cfg.purpose)
     return Ladder(
         cwd,
@@ -203,7 +209,8 @@ def _summary(r: dict[str, Any], err: TextIO, applied: str) -> None:
             err.write(f"    branch {own['name']}: {what}\n")
         if why := t["no_change_class"]:
             err.write(f"    nothing changed ({why}): {NO_CHANGE_CLASS[why]}\n")
-            err.write(f"    levels tried: {', '.join(t['levels_tried'])}\n")
+            if t["levels_tried"]:
+                err.write(f"    levels tried: {', '.join(t['levels_tried'])}\n")
     if r["error"]:
         err.write(f"  error: {printable(r['error'])}\n")
     if ce["cut"]:

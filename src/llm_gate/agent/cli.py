@@ -179,6 +179,20 @@ def parser() -> ResultParser:
         help="take a change only with a new test that fails on the code as it was",
     )
     n.add_argument(
+        "--max-task-files",
+        type=int,
+        default=None,
+        metavar="N",
+        help="take no change of a task with more files (default ladder.max_task_files: no limit)",
+    )
+    n.add_argument(
+        "--max-task-lines",
+        type=int,
+        default=None,
+        metavar="N",
+        help="the same for the lines, added and removed together (ladder.max_task_lines)",
+    )
+    n.add_argument(
         "--deadline", metavar="HH:MM", help="start nothing after this local time (the next such)"
     )
     return p
@@ -214,6 +228,7 @@ def main(argv: list[str] | None = None) -> int:
         wrong = str(exc)
     only = [("--tasks", a.tasks), ("--branch", a.branch), ("--deadline", a.deadline)]
     flags = [("--branch-force", a.branch_force or None), ("--reproduce", a.reproduce or None)]
+    flags += [("--max-task-files", a.max_task_files), ("--max-task-lines", a.max_task_lines)]
     if not a.ladder and (given := [n for n, v in [*only, *flags] if v is not None]):
         wrong = f"{', '.join(given)} needs --ladder"
     if (a.ladder or a.cascade) and (a.no_memory or a.remember) and not a.background:
@@ -260,6 +275,8 @@ def main(argv: list[str] | None = None) -> int:
             slot_wait=a.slot_wait,
             fix_baseline=a.fix_baseline,
             reproduce=a.reproduce,
+            max_task_files=a.max_task_files,
+            max_task_lines=a.max_task_lines,
             link=tuple(a.link),
         )
     if a.cascade:
@@ -343,6 +360,8 @@ def _background(a: argparse.Namespace, task: str | None, wrong: str) -> int:
         "--branch-force": a.branch_force,
         "--deadline": a.deadline is not None,
         "--reproduce": a.reproduce,
+        "--max-task-files": a.max_task_files is not None,
+        "--max-task-lines": a.max_task_lines is not None,
     }
     if given := [k for k, v in other.items() if v]:
         wrong = f"--background does not take {', '.join(given)}"

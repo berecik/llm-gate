@@ -80,6 +80,8 @@ from llm_gate.agent.checks import (
     baseline_report,
     discover,
     failure_report,
+    not_run,
+    read_check,
     run_checks,
     task_baseline_cut,
 )
@@ -185,6 +187,8 @@ class LadderConfig:
     large_starts_deep: bool = True
     climb_no_change: bool = True
     reproduce: bool = False
+    max_task_files: int | None = None  # None = no limit
+    max_task_lines: int | None = None
 
     @classmethod
     def from_config(cls, cfg: Mapping[str, Any] | None) -> LadderConfig:
@@ -207,7 +211,18 @@ class LadderConfig:
             large_starts_deep=bool(c.get("large_starts_deep", d.large_starts_deep)),
             climb_no_change=bool(c.get("climb_no_change", d.climb_no_change)),
             reproduce=bool(c.get("reproduce", d.reproduce)),
+            max_task_files=size_limit(c.get("max_task_files"), "ladder.max_task_files"),
+            max_task_lines=size_limit(c.get("max_task_lines"), "ladder.max_task_lines"),
         )
+
+
+def size_limit(value: Any, name: str) -> int | None:
+    """A limit for the change of one task; ``None`` = none."""
+    if value is None:
+        return None
+    if not (n := count(value, name)):
+        raise ValueError(f"{name}: {value!r} would allow no change; leave it out for no limit")
+    return n
 
 
 # -- tasks -----------------------------------------------------------------------------------
@@ -233,6 +248,9 @@ class Task:
     may_change_tests: bool = False
     #: Only by the caller's word: the places in the code that the task is about.
     focus: list[Focus] = field(default_factory=list)
+    #: Only by the caller's word: a command that is red before the task and green after it, or
+    #: there is nothing to do. Like ``checks`` it holds from then on.
+    check: Check | None = None
 
 
 def _texts(v: Any) -> list[str]:
@@ -244,7 +262,8 @@ def parse_tasks(
 ) -> list[Task]:
     """A planner's task list, checked and in dependency order (else in the
     planner's order); :class:`ValueError` says what is wrong with it. ``by_caller``: it is a
-    caller's, who may also allow a change of the tests and name the places in the code."""
+    caller's, who may also allow a change of the tests, name the places in the code and bring a
+    check."""
     if not raw:
         raise ValueError("no tasks")
     if len(raw) > max_tasks:
@@ -255,13 +274,17 @@ def parse_tasks(
         if not text:
             raise ValueError(f"task {i} has no instruction")
         size, risk = str(r.get("size") or "").lower(), str(r.get("risk") or "").lower()
+        tid = str(r.get("id") or f"t{i}").strip()[:40]
         try:
             focus = read_focus(r.get("focus", [])) if by_caller else []
+            check = (
+                read_check(r["check"], f"check of {tid}") if by_caller and "check" in r else None
+            )
         except ValueError as exc:
             raise ValueError(f"task {i}: {exc}") from exc
         tasks.append(
             Task(
-                id=str(r.get("id") or f"t{i}").strip()[:40],
+                id=tid,
                 title=(str(r.get("title") or "").strip() or text.splitlines()[0])[:120],
                 instruction=text,
                 files=_texts(r.get("files")),
@@ -271,6 +294,7 @@ def parse_tasks(
                 reproduce=r["reproduce"] if isinstance(r.get("reproduce"), bool) else None,
                 may_change_tests=by_caller and r.get("may_change_tests") is True,
                 focus=focus,
+                check=check,
             )
         )
     ids = [t.id for t in tasks]
@@ -381,6 +405,7 @@ _TASK_KEYS = (
     "reproduce",
     "may_change_tests",
     "focus",
+    "check",
 )
 
 
@@ -864,7 +889,7 @@ class Ladder:
 
 
 #: Of a task, not shown in the result.
-_OWN_FIELDS = ("start_level", "checks", "reproduce", "may_change_tests", "focus")
+_OWN_FIELDS = ("start_level", "checks", "reproduce", "may_change_tests", "focus", "check")
 
 
 @dataclass
@@ -886,6 +911,10 @@ class _Outcome:
     owner_tree: str = ""  # the integration state with that change, which was not taken
     owner_branch: dict[str, Any] | None = None
     focus: list[dict[str, str]] = field(default_factory=list)  # what the worker was given
+    already_green: bool = False  # its own check passed before any work
+    too_big: bool = False  # it ended for the size of its change
+    stat: dict[str, int] = field(default_factory=dict)  # of the last change
+    check: dict[str, str] = field(default_factory=dict)  # what its own check said
 
     def as_dict(self) -> dict[str, Any]:
         last = self.results[-1] if self.results else {}
@@ -909,6 +938,7 @@ class _Outcome:
             "rounds": sum(r["rounds"] for r in self.results),
             "by_level": _merge_levels(r["by_level"] for r in self.results),
             "files_changed": self.files,
+            "stat": self.stat,
             "final": last.get("final", ""),
             "final_from": last.get("final_from"),
             "wrong_tests": list(
@@ -924,6 +954,7 @@ class _Outcome:
             **({"owner_review": self.owner_files} if self.owner_files else {}),
             **({"owner_branch": self.owner_branch} if self.owner_branch else {}),
             **({"focus": self.focus} if self.focus else {}),
+            **({"check": self.check} if self.check else {}),
         }
 
     def tests_changed(self) -> list[str]:
@@ -937,6 +968,10 @@ class _Outcome:
             return "blocked_by_test"
         if self.unproved:
             return "not_reproduced"
+        if self.already_green:
+            return "already_green"
+        if self.too_big:
+            return "too_big"
         said = str(last.get("no_change_class", ""))
         return self.refused if self.refused and said and said != "out_of_steps" else said
 
@@ -949,6 +984,7 @@ class _Attempt:
     error: str
     late: bool  # the ladder's time limit ended it
     blocked_by: list[dict[str, Any]] = field(default_factory=list)  # existing tests ended it
+    already_green: bool = False  # its own check passed: there was nothing to run
 
 
 class _Run:
@@ -992,6 +1028,8 @@ class _Run:
             for f in t.focus:
                 if why := self.no_focus(f.file):
                     raise SetupError(f"task {t.id}: focus: {why}")
+            if t.check and (kept := not_run(t.check, wt.path, self.policy)):
+                raise SetupError(f"task {t.id}: check: {t.check.shown}: {kept.output}")
         self.review_rules = review_rules(project, wt.path, wt.base_tree)
         self.ruled = False  # a reviewer who had them answered
         self.held: set[str] = set()  # tasks whose change waits for the owner, and what needs them
@@ -1030,6 +1068,11 @@ class _Run:
         self.tuned = private_among(self.served, [self.ccfg.deep_model, self.ccfg.fast_model])
         self.tasks: list[Task] = []
         self.before: list[CheckResult] = []
+        self.broken: list[CheckResult] = []  # of these, what no task has as its own check
+        #: The project's checks (:attr:`Check.key`) that failed before any work and that a task
+        #: has as its own: nobody else is held to them before that task is done.
+        self.awaited: set[tuple[str, str]] = set()
+        self.looked: dict[str, CheckResult] = {}  # task id → its own check before the work
         self.last: list[CheckResult] = []
         self.outcomes: list[_Outcome] = []
         self.given: dict[str, list[dict[str, str]]] = {}  # task id → its focus, as last shown
@@ -1110,18 +1153,32 @@ class _Run:
             "dropped": self.dropped,
         }
 
-    def asked(self, task: Task | None = None) -> list[Check]:
-        """The project's checks, those of the tasks that are done, and those of ``task``."""
-        done = [o.task for o in self.outcomes if o.status in DONE]
-        more = [c for t in (*done, *([task] if task else [])) for c in t.checks]
-        return [*self.checks, *(c for c in more if c not in self.checks)]
+    def own_check(self, task: Task) -> Check | None:
+        """The caller's check of a task. When the project has the very same command, that is it,
+        with its name and its time."""
+        own = task.check
+        return next((c for c in self.checks if own and c.key == own.key), own)
 
-    def run_checks(self, role: str, *, timed: bool = True) -> list[CheckResult]:
+    def asked(self, task: Task | None = None, *, whole: bool = False) -> list[Check]:
+        """The project's checks, those of the tasks that are done, and those of ``task``.
+        ``whole``: also what is still :attr:`awaited`."""
+        tasks = [o.task for o in self.outcomes if o.status in DONE] + ([task] if task else [])
+        own = {c.key: c for t in tasks if (c := self.own_check(t))}
+        away = set() if whole else self.awaited - own.keys()
+        out = [c for c in self.checks if c.key not in away]
+        out += [c for t in tasks for c in t.checks if c not in self.checks]
+        known = {c.key for c in out}
+        return out + [c for k, c in own.items() if k not in known]
+
+    def run_checks(
+        self, role: str, *, timed: bool = True, task: Task | None = None
+    ) -> list[CheckResult]:
         """The checks on the integration worktree. Files the checks themselves
         leave behind are taken out again: they are no part of the change.
         ``timed=False``: only their own ``timeout_s`` bounds them (the last
-        word on a result is worth having after the deadline too)."""
-        checks = self.asked()
+        word on a result is worth having after the deadline too), and all are run.
+        ``task``: with its own ones."""
+        checks = self.asked(task, whole=not timed)
         if not checks:
             return []
         root, linked = self.wt.path, self.wt.linked
@@ -1168,19 +1225,12 @@ class _Run:
         """The project's checks, which pass in the ladder's worktree, once more where the tasks
         work; ``[]`` = they pass there too. That worktree is made from this one, so its links and
         its sandbox are others, and a fault in them would look like one of every worker."""
-        if not (self.checks and self.ladder.try_checks) or self.meter.remaining() <= 0:
+        checks = [c for c in self.checks if c.key not in self.awaited]
+        if not (checks and self.ladder.try_checks) or self.meter.remaining() <= 0:
             return []
-        there = Cascade(
-            self.wt.path,
-            self.ccfg,
-            worker=self.closed_worker(),
-            settings=self.s,
-            worktree_link=self.link,
-            parent=self.parent("", self.checks),
-        )
         t0 = time.monotonic()
         try:
-            res = there.try_checks(self.checks, self.meter.stop_at)
+            res = self.try_in_a_task(checks)
         except (SetupError, OSError, ValueError, WorkspaceError, subprocess.SubprocessError) as exc:
             why = f"{type(exc).__name__}: {exc}"[:400]
             self.notices.append(f"the checks could not be tried in the worktree of a task: {why}")
@@ -1193,6 +1243,61 @@ class _Run:
             detail="in a task's worktree: " + ", ".join(f"{r.name}:{r.status}" for r in res),
         )
         return [] if all_pass(res) or self.meter.remaining() <= 0 else res
+
+    def try_in_a_task(self, checks: list[Check]) -> list[CheckResult]:
+        """``checks`` on the integration state, in a worktree of the kind that a task gets."""
+        there = Cascade(
+            self.wt.path,
+            self.ccfg,
+            worker=self.closed_worker(),
+            settings=self.s,
+            worktree_link=self.link,
+            parent=self.parent("", checks),
+        )
+        return there.try_checks(checks, self.meter.stop_at)
+
+    def look_before(self, task: Task) -> _Attempt | None:
+        """The caller's check of ``task`` before its first try. ``None`` = it is red, so there is
+        something to do; else the end of the task, without a model."""
+        check = self.own_check(task)
+        if check is None or task.id in self.looked:
+            return None
+        t0 = time.monotonic()
+        try:
+            (res,) = self.try_in_a_task([check])
+        except (SetupError, OSError, ValueError, WorkspaceError, subprocess.SubprocessError) as exc:
+            return _Attempt(None, f"{type(exc).__name__}: {exc}"[:400], self.meter.left() <= 0)
+        self.trace.hop(
+            level="0",
+            role="check",
+            verdict="pass" if res.ok else "fail",
+            seconds=round(time.monotonic() - t0, 2),
+            detail=f"{task.id}, before the work: {res.status}",
+        )
+        if res.ok:
+            self.looked[task.id] = res
+            return _Attempt(None, "", False, already_green=True)
+        if self.meter.left() <= 0:  # it had no time: that says nothing
+            return _Attempt(None, f"stopped: {self.meter.reason}", True)
+        if res.status in ("refused", "error"):
+            return _Attempt(None, f"the task's own check: {res.output}"[:600], False)
+        self.looked[task.id] = res
+        return None
+
+    def check_row(self, o: _Outcome) -> dict[str, str]:
+        """What the caller's check of a task said, for the result; ``""`` = it did not run."""
+        if not (o.task.check and (check := self.own_check(o.task))):
+            return {}
+
+        def word(ok: bool) -> str:
+            return "green" if ok else "red"
+
+        was = self.looked.get(o.task.id)
+        rows = o.results[-1]["checks"] if o.results else []
+        after = next((word(r["status"] == "pass") for r in rows if r["command"] == check.shown), "")
+        before = word(was.ok) if was else ""
+        after = before if o.already_green else after
+        return {"command": o.task.check.command, "before": before, "after": after}
 
     # -- split ---------------------------------------------------------------------------
     def split(self) -> list[Task]:
@@ -1426,7 +1531,7 @@ class _Run:
         waiting = {t.id for t in pending}
         ready = [t for t in pending if waiting.isdisjoint(t.depends_on)]
         if self.ladder.tasks is not None:
-            mending = pending[0] is self.tasks[0] and not all_pass(self.before)
+            mending = pending[0] is self.tasks[0] and not all_pass(self.broken)
             if mending or not ready[0].files:
                 return ready[:1]
             ready = list(takewhile(lambda t: t.files, ready))
@@ -1470,6 +1575,7 @@ class _Run:
             self.held.add(o.task.id)
         nothing = [{**f.named(), "given_lines": ""} for f in o.task.focus]
         o.focus = self.given.get(o.task.id, nothing)
+        o.stat, o.check = self.stat(o), self.check_row(o)
         self.outcomes.append(o)
         self.trail.append(
             f"task {o.task.id} ({o.task.title}): {o.status}" + (f"; {o.error}" if o.error else "")
@@ -1496,13 +1602,24 @@ class _Run:
     def attempt(self, task: Task, note: str = "") -> _Attempt:
         """One cascade for ``task`` from the integration state. Its local
         rounds run under the ladder's GPU slot, when there is one."""
+        if (early := self.look_before(task)) is not None:
+            return early
         done = [o.task for o in self.outcomes if o.status in DONE]
         level = task.start_level or (
             "1b" if self.cfg.large_starts_deep and task.size == "large" else "1"
         )
-        if task is self.tasks[0] and not all_pass(self.before):  # it is the repair
-            red = f"These checks fail before any work:\n\n{failure_report(self.before)}"
+        if task is self.tasks[0] and not all_pass(self.broken):  # it is the repair
+            red = f"These checks fail before any work:\n\n{failure_report(self.broken)}"
             note = f"{red}\n\n{note}" if note else red
+        if was := self.looked.get(task.id):
+            red = (
+                "This command says whether the task is done. It failed before any work and has to "
+                f"pass at the end, beside the project's checks:\n\n{failure_report([was])}"
+            )
+            note = f"{red}\n\n{note}" if note else red
+        if most := self.size_words():
+            keep = f"Keep the change small: it is taken only with {most} (added and removed)."
+            note = f"{keep}\n\n{note}" if note else keep
         if self.wants_proof(task):
             note = f"{_REPRODUCE}\n\n{note}" if note else _REPRODUCE
         if task.may_change_tests:
@@ -1635,6 +1752,9 @@ class _Run:
         repairs = 0
         while True:
             res = a.result
+            if a.already_green:
+                o.status, o.already_green = "no_change", True
+                return o
             if res is None:
                 o.status, o.error = "dropped" if a.late else "failed", a.error
                 return o
@@ -1655,6 +1775,10 @@ class _Run:
                 # Nobody said that nothing has to change: what needs this task has to wait.
                 o.status, o.error = "failed", res["error"]
                 return o
+            if o.refused == "too_big" and not o.diff.strip():
+                o.status, o.too_big = "failed", True
+                o.error = "the change was too big, and the next try changed nothing"
+                return o
             if any(f"{_plain(f['path'])}/".startswith(".llm-gate/") for f in o.files):
                 o.status = "failed"
                 o.error = "the change touches .llm-gate/ (the project's checks and permissions)"
@@ -1663,9 +1787,11 @@ class _Run:
             if touched and (tests := self.refused_for_tests(o)):
                 o.status, o.error, o.blocked_by = "failed", blocking.in_words(tests), tests
                 return o
-            unproved = "" if touched else self.unproved(o)
-            mine = [] if touched or unproved else self.for_owner(o.files)
-            problem = touched or unproved or (self.keep(o) if mine else self.take(o.diff, moved))
+            big = "" if touched else self.over_size(o)
+            unproved = "" if touched or big else self.unproved(o)
+            mine = [] if touched or big or unproved else self.for_owner(o.files)
+            problem = touched or big or unproved
+            problem = problem or (self.keep(o) if mine else self.take(o.diff, moved, task))
             if mine and not problem:
                 quoted = "".join(
                     f'; {PROTECTED_FILE} says owner_review: "{g}"'
@@ -1679,10 +1805,12 @@ class _Run:
                 o.status = res["status"]
                 return o
             over = self.meter.remaining() <= 0
-            if repairs >= self.cfg.max_repairs or over:
-                could = repairs < self.cfg.max_repairs or self.meter.left() <= 0
+            twice = bool(big) and o.refused == "too_big"
+            if repairs >= self.cfg.max_repairs or over or twice:
+                could = (repairs < self.cfg.max_repairs and not twice) or self.meter.left() <= 0
                 o.status = "dropped" if over and could and not touched else "failed"
-                lead = "" if touched else "the change does not fit the other tasks': "
+                o.too_big = bool(big) and o.status == "failed"
+                lead = "" if touched or big else "the change does not fit the other tasks': "
                 o.error = f"{lead}{problem}"[:600]
                 if unproved:
                     self.end_unproved(o)
@@ -1691,9 +1819,15 @@ class _Run:
             o.refused = "tests_red" if problem.startswith(_RED_TOGETHER) else "other"
             if unproved:
                 o.refused = "not_reproduced"
+            if big:
+                o.refused = "too_big"
+                problem += (
+                    ". Do the task again with a smaller change: only what it asks for, and no "
+                    "clean-up, renaming or new layout beside it."
+                )
             note = (
                 "This task was done once already, but the change was not taken: "
-                if touched or unproved
+                if touched or big or unproved
                 else "This task was done once already, but other tasks changed the project in "
                 "the meantime and the change does not fit any more:\n"
             ) + (
@@ -1702,6 +1836,36 @@ class _Run:
             )
             a = self.attempt(task, note)
             moved = False
+
+    # -- the size of a change -------------------------------------------------------------
+    def stat(self, o: _Outcome) -> dict[str, int]:
+        """The files and lines of the last change; a binary file has no lines."""
+        added = removed = 0
+        if o.diff.strip():
+            whole = o.diff.patch if isinstance(o.diff, Diff) else o.diff
+            # What git cannot read here is not taken either: take() applies it the same way.
+            r = run_git(self.wt.path, ["apply", "--numstat", "-"], stdin=whole.encode("utf-8"))
+            for row in r.stdout.splitlines():
+                plus, minus, _ = row.split(b"\t", 2)
+                added += int(plus) if plus.isdigit() else 0
+                removed += int(minus) if minus.isdigit() else 0
+        return {"files": len(o.files), "added": added, "removed": removed}
+
+    def limits(self) -> dict[str, int]:
+        most = {"files": self.cfg.max_task_files, "lines": self.cfg.max_task_lines}
+        return {k: n for k, n in most.items() if n is not None}
+
+    def size_words(self) -> str:
+        return " and ".join(f"at most {n} changed {k}" for k, n in self.limits().items())
+
+    def over_size(self, o: _Outcome) -> str:
+        """Which limit the change of a task is over; ``""`` = none."""
+        if not (limits := self.limits()):
+            return ""
+        stat = self.stat(o)
+        size = {"files": stat["files"], "lines": stat["added"] + stat["removed"]}
+        over = [f"{size[k]} {k}, at most {n} are allowed" for k, n in limits.items() if size[k] > n]
+        return f"the change is too big: {'; '.join(over)}" if over else ""
 
     # -- what only the owner may accept ---------------------------------------------------
     def matching(self, globs: Iterable[str], names: Iterable[str]) -> list[str]:
@@ -1760,12 +1924,22 @@ class _Run:
         if whole:
             trees = (self.wt.base_tree, trees[1])
         checks = self.asked(o.task)
+        judged = self.tasks if whole else [o.task]
+        red_anyhow = {c.key for t in judged if (c := self.own_check(t))}
         limit = min(self.meter.left(), sum(c.timeout_s for c in checks))
         if checks and limit <= 0:
             proof = Proof("error", error="no time was left for it")
         else:
             root = self.wt.path
-            proof = prove(root, *trees, checks, self.policy, links=self.link, timeout_s=limit)
+            proof = prove(
+                root,
+                *trees,
+                checks,
+                self.policy,
+                links=self.link,
+                timeout_s=limit,
+                red_anyhow=red_anyhow,
+            )
         o.proof = proof
         self.trace.hop(
             level="0",
@@ -1793,7 +1967,8 @@ class _Run:
         if o.status == "dropped":  # there was no time for another try
             return
         o.unproved = True
-        only_tests = all(is_test_file(_plain(f["path"])) for f in o.files)
+        # (a check of the task's own that was red does say that something was wrong)
+        only_tests = all(is_test_file(_plain(f["path"])) for f in o.files) and not o.task.check
         if o.task is not self.mend and only_tests and o.proof.status in ("not_red", "no_new_tests"):
             o.status, o.diff, o.files = "no_change", "", []
             o.error = "nothing was reproduced: only tests were written, and they show no fault"
@@ -1870,14 +2045,14 @@ class _Run:
                 bad.append(name)
         return bad
 
-    def take(self, diff: str, moved: bool) -> str:
-        """Apply one change to the integration worktree; ``""``, or the
+    def take(self, diff: str, moved: bool, task: Task) -> str:
+        """Apply the change of ``task`` to the integration worktree; ``""``, or the
         problem (the worktree is then as it was)."""
         if err := apply_diff(self.wt.path, diff):
             return err
-        if not (moved and diff.strip() and self.checks):
+        if not (moved and diff.strip() and self.asked(task)):
             return ""  # the task's own checks ran on exactly this state
-        results = self.run_checks("integrate")
+        results = self.run_checks("integrate", task=task)
         if all_pass(results):
             return ""
         if err := apply_diff(self.wt.path, diff, reverse=True):
@@ -1914,9 +2089,13 @@ class _Run:
             if self.gate_away is not None:
                 raise self.gate_away
             self.before = self.run_checks("baseline")
-            red = not all_pass(self.before) and self.meter.remaining() > 0
+            own = {t.check.key for t in self.ladder.tasks or [] if t.check}
+            rows = list(zip(self.checks, self.before, strict=True))
+            self.awaited = {c.key for c, r in rows if not r.ok and c.key in own}
+            self.broken = [r for c, r in rows if c.key not in self.awaited]
+            red = not all_pass(self.broken) and self.meter.remaining() > 0
             if red and not self.ladder.fix_baseline:
-                failed = baseline_cut(self.before)
+                failed = baseline_cut(self.broken)
                 self.planned_by["why"] = "the checks fail before any work"
                 self.last, self.final_checks = self.before, "fail"
                 error = f"{BASELINE_FAILED}: {failed['why']}"
@@ -1925,7 +2104,7 @@ class _Run:
                     self.notices.append(hint)
                     error = f"{error}; {hint}"
                 return self.finish("failed", BASELINE_FAILED, error, failed)
-            if all_pass(self.before) and (there := self.red_in_a_task()):
+            if all_pass(self.broken) and (there := self.red_in_a_task()):
                 failed = task_baseline_cut(there)
                 self.planned_by["why"] = "the checks fail in the worktree of a task"
                 self.before = self.last = there
@@ -2069,7 +2248,7 @@ class _Run:
                 return "failed", "the checks cannot be read", str(exc), None
             self.last = self.run_checks("integrate", timed=False)
             self.final_checks = (
-                "none" if not self.checks else "pass" if all_pass(self.last) else "fail"
+                "none" if not self.last else "pass" if all_pass(self.last) else "fail"
             )
             bad = [o for o in self.outcomes if o.status not in DONE and o.task.id not in self.held]
             if bad:
@@ -2086,8 +2265,12 @@ class _Run:
                     cut,
                 )
             diff, files = self.wt.diff()
-            if not all_pass(self.last):
-                if self.replan("Make the checks pass", fix_prompt(self.last)):
+            # What would mend these waits for the owner: nobody does it a second time.
+            held = [c for t in self.tasks if t.id in self.held and (c := self.own_check(t))]
+            waits = {c.shown for c in held if c.key in self.awaited}
+            due = [r for r in self.last if r.command not in waits]
+            if not all_pass(due):
+                if self.replan("Make the checks pass", fix_prompt(due)):
                     continue
                 error = "the checks fail on the whole change"
                 return "failed", error, error, self.time_cut()
@@ -2097,7 +2280,7 @@ class _Run:
             self.wanted = again + [
                 f"task {o.task.id} changed nothing ({o.task.title})"
                 for o in self.outcomes
-                if o.status == "no_change"
+                if o.status == "no_change" and not o.already_green  # that a command says
             ]
             if self.ccfg.review_enabled:
                 self.wanted += review_triggers(diff, files, self.ccfg, rng=self.ladder.rng)
@@ -2517,5 +2700,6 @@ __all__ = [
     "parse_tasks",
     "read_tasks",
     "single_task",
+    "size_limit",
     "task_prompt",
 ]

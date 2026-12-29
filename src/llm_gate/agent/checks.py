@@ -100,6 +100,11 @@ class Check:
     cwd: str = ""  # a folder of the project that it runs in; "" = its root
 
     @property
+    def key(self) -> tuple[str, str]:
+        """What it does, whatever it is called."""
+        return self.command, self.cwd
+
+    @property
     def shown(self) -> str:
         return f"{self.command} (in {self.cwd}/)" if self.cwd else self.command
 
@@ -189,12 +194,41 @@ def _from_file(path: Path) -> list[Check]:
 
 
 def _folder(v: Any, n: int) -> str:
+    try:
+        return _inside(v)
+    except ValueError as exc:
+        raise ChecksError(f"{CHECKS_FILE}: check {n}: {exc}") from exc
+
+
+def _inside(v: Any) -> str:
     p = PurePosixPath(v) if isinstance(v, str) else None
     if v in (None, "", "."):
         return ""
     if p is None or p.is_absolute() or ".." in p.parts:
-        raise ChecksError(f"{CHECKS_FILE}: check {n}: cwd must be a folder of the project")
+        raise ValueError("cwd must be a folder of the project")
     return str(p)
+
+
+def read_check(raw: Any, name: str) -> Check:
+    """The ``check`` of a task as its caller wrote it; :class:`ValueError` says what is wrong
+    with it. What needs the project is looked at with :func:`not_run`."""
+    if not isinstance(raw, dict):
+        raise ValueError("check must be an object with a command")  # noqa: TRY004 — a usage error
+    known = [k for k in _KEYS if k != "name"]
+    if unknown := [str(k) for k in raw if k not in known]:
+        raise ValueError(
+            f"check has unknown fields: {', '.join(unknown)} (known: {', '.join(known)})"
+        )
+    command = raw.get("command")
+    if not isinstance(command, str) or not command.strip():
+        raise ValueError("check needs a command")
+    timeout = amount(raw.get("timeout_s", DEFAULT_TIMEOUT_S), "check: timeout_s")
+    if not timeout:
+        raise ValueError("check: timeout_s must be more than 0")
+    try:
+        return Check(name, command.strip(), timeout, _inside(raw.get("cwd")))
+    except ValueError as exc:
+        raise ValueError(f"check: {exc}") from exc
 
 
 def _tool(root: Path, name: str) -> str:
@@ -286,16 +320,8 @@ def _decide(check: Check, at: Path, policy: Policy) -> Decision:
     return bare if bare.verdict == "allow" else d
 
 
-def run_check(
-    check: Check,
-    root: Path,
-    policy: Policy,
-    *,
-    output_chars: int = DEFAULT_OUTPUT_CHARS,
-    deadline: float | None = None,
-) -> CheckResult:
-    """Run one check in ``root``, or its folder there, if the policy allows it without
-    asking."""
+def not_run(check: Check, root: Path, policy: Policy) -> CheckResult | None:
+    """The result of a check that may not run in ``root``, or cannot; ``None`` = it can."""
     at = root / check.cwd
     if check.cwd and (not at.is_dir() or at.resolve() != root.resolve() / check.cwd):
         why = f"{check.cwd} is no folder of the project, or is reached through a link"
@@ -313,6 +339,22 @@ def run_check(
             "refused",
             output=f"not run: {why} ({d.reason}); {hint}",
         )
+    return None
+
+
+def run_check(
+    check: Check,
+    root: Path,
+    policy: Policy,
+    *,
+    output_chars: int = DEFAULT_OUTPUT_CHARS,
+    deadline: float | None = None,
+) -> CheckResult:
+    """Run one check in ``root``, or its folder there, if the policy allows it without
+    asking."""
+    if (kept := not_run(check, root, policy)) is not None:
+        return kept
+    at = root / check.cwd
     timeout = check.timeout_s
     if deadline is not None:
         timeout = max(1.0, min(timeout, deadline - time.monotonic()))
@@ -466,6 +508,8 @@ __all__ = [
     "baseline_report",
     "discover",
     "failure_report",
+    "not_run",
+    "read_check",
     "run_check",
     "run_checks",
     "task_baseline_cut",

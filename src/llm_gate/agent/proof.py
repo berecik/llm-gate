@@ -13,7 +13,7 @@ import secrets
 import subprocess
 import tempfile
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -155,6 +155,7 @@ def _judge(
     links: list[str] | None,
     deadline: float,
     proof: Proof,
+    red_anyhow: Collection[tuple[str, str]],
 ) -> Status:
     added = _added(root, before, after)
     new = proof.new_tests = sorted(n for n in added if _holds_tests(root, after, n))
@@ -183,6 +184,21 @@ def _judge(
     if own := sorted(f"{f}::{t}" for (f, t), itself in named.items() if itself and f in new):
         proof.tests = own
         return "proved"
+    if said := [r for c, r in zip(checks, results, strict=True) if c.key in red_anyhow]:
+        # Red without the new tests too: only the names that they give say something.
+        rest = {i: r for i, r in enumerate(results) if checks[i].key not in red_anyhow}
+        red = {i: r for i, r in red.items() if i in rest}
+        proof.red_before = bool(red)
+        named = failing([r for r in said if r.status == "fail"])
+        if any(f in new for f, _ in named):
+            return "cannot_run"
+        results = list(rest.values())
+        if all_pass(results):
+            if named or not all(map(no_test_ran, results)):
+                return "not_red"
+            raise WorkspaceError(
+                f"only the task's own check could tell, and it was red anyhow: {_said(said)}"
+            )
     if odd := _undecided(results):
         raise WorkspaceError(f"the checks could not judge the old code: {odd}")
     # Any other red may be as old as the code: what do these checks say without the new files?
@@ -212,18 +228,20 @@ def prove(
     *,
     links: list[str] | None = None,
     timeout_s: float | None = None,
+    red_anyhow: Collection[tuple[str, str]] = (),
 ) -> Proof:
     """Run ``checks`` on the tree ``before`` with the test files that the tree ``after``
     adds. ``root``: a working tree of the repository; nothing in it changes. ``policy``: the
     rules of the run. ``links``: the installed folders to link, ``None`` = by the rule of
     :func:`.setup_run.worktree_links`. ``timeout_s``: for all of it, ``None`` = the sum of
-    the checks' own. A proof that cannot be run is one with the status ``error``."""
+    the checks' own. ``red_anyhow``: the keys of the checks that a task has to turn green, so that
+    a red one proves nothing by itself. A proof that cannot be run is one with the status ``error``."""
     started = time.monotonic()
     limit = sum(c.timeout_s for c in checks) if timeout_s is None else timeout_s
     proof = Proof("error")
     try:
         proof.status = _judge(
-            root, before, after, list(checks), policy, links, started + limit, proof
+            root, before, after, list(checks), policy, links, started + limit, proof, red_anyhow
         )
     except (WorkspaceError, OSError, ValueError, subprocess.SubprocessError) as exc:
         proof.error = str(exc) or type(exc).__name__

@@ -457,6 +457,9 @@ ladder:
                               # looked at once by the deep local model; never by Claude because of it
   reproduce: false            # take a task's change only with a new test that fails on the code
                               # as it was (also --reproduce, and `reproduce` of a task)
+  max_task_files: null        # take no change of a task with more files than this, and …
+  max_task_lines: null        # … more lines, added and removed together; null = no limit. It is given
+                              # back once (also --max-task-files, --max-task-lines)
 
 # llm-gate new: a new project after a conversation (docs/NEW-PROJECT.md). The
 # models are those of `cascade`, the limits of a ladder those of `ladder`.
