@@ -106,6 +106,7 @@ Options:
 | Tool | Arguments | What it does |
 |---|---|---|
 | `read` | `path`, `offset`, `limit` | numbered lines; long files in pages |
+| `symbol` | `path`, `name` | one function, method or class of a Python file with line numbers (`"add"`, `"Report.total"`); without `name` the names in the file with their lines |
 | `glob` | `pattern`, `path` | file names; `*.py` matches at any depth, `src/**/*.ts` matches paths; honours `.gitignore` |
 | `grep` | `pattern`, `path`, `glob`, `ignore_case` | `path:line: text`; an invalid regular expression is searched as literal text |
 | `edit` | `path`, `old_string`, `new_string`, `replace_all` | exact replacement; must occur once unless `replace_all` |
@@ -142,6 +143,10 @@ it stands as the value of a name that says secret (after `password =`), as the p
 in an address, or without quotes in code: there it is the copy of a text from which something was
 taken out before the model saw it. A diff that adds it so is not applied either. Between quotes
 or in a page it is a text like any other (`MASK = "[REDACTED]"`).
+`symbol` is for large files: it shows one function without the rest. It opens what `read` may open, asks where
+`read` asks and has its caps (`tools.read`). The name of a method is enough when only one class has it; a name that is not there is
+answered with the nearest ones. Only Python is parsed. For another language, or a file with a syntax error, the
+answer says so and gives the lines that have the name, to go on with `read`. Module-level variables are not listed.
 `grep` opens only files that `read` may open without asking: a secret-shaped file and a
 link that leaves the project are left out, and the answer counts them and names the first.
 That is no refusal, so a headless run does not end with exit code 3 for it.

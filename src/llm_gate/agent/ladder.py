@@ -46,7 +46,7 @@ from typing import Any
 import yaml
 
 from llm_gate.agent import blocked as blocking
-from llm_gate.agent import branches, contained
+from llm_gate.agent import branches, contained, plainfile
 from llm_gate.agent import trace as traces
 from llm_gate.agent.allowance import NOT_A_CALL, purpose_refusal, routes
 from llm_gate.agent.branches import check_branch
@@ -83,6 +83,7 @@ from llm_gate.agent.checks import (
     run_checks,
 )
 from llm_gate.agent.client import ChatClient, GateAway, GateError
+from llm_gate.agent.focus import Focus, read_focus, show_focus
 from llm_gate.agent.gitrun import run_git
 from llm_gate.agent.headless import (
     RESULT_SCHEMA_VERSION,
@@ -120,7 +121,7 @@ from llm_gate.agent.workspace import (
     snapshot,
     tree_diff,
 )
-from llm_gate.knowledge.secrets import redact
+from llm_gate.knowledge.secrets import is_forbidden, redact
 from llm_gate.limits import amount, count
 from llm_gate.slots import Held, SlotBusy
 
@@ -179,6 +180,7 @@ class LadderConfig:
     max_time_s: float = 14400.0
     deadline_grace_s: float = 120.0
     outline_files: int = 300
+    focus_chars: int = 12000
     large_starts_deep: bool = True
     climb_no_change: bool = True
     reproduce: bool = False
@@ -200,6 +202,7 @@ class LadderConfig:
                 c.get("deadline_grace_s", d.deadline_grace_s), "ladder.deadline_grace_s"
             ),
             outline_files=int(c.get("outline_files", d.outline_files)),
+            focus_chars=count(c.get("focus_chars", d.focus_chars), "ladder.focus_chars"),
             large_starts_deep=bool(c.get("large_starts_deep", d.large_starts_deep)),
             climb_no_change=bool(c.get("climb_no_change", d.climb_no_change)),
             reproduce=bool(c.get("reproduce", d.reproduce)),
@@ -227,6 +230,8 @@ class Task:
     reproduce: bool | None = None
     #: Only by the caller's word: ``append_only`` does not hold for test files.
     may_change_tests: bool = False
+    #: Only by the caller's word: the places in the code that the task is about.
+    focus: list[Focus] = field(default_factory=list)
 
 
 def _texts(v: Any) -> list[str]:
@@ -238,7 +243,7 @@ def parse_tasks(
 ) -> list[Task]:
     """A planner's task list, checked and in dependency order (else in the
     planner's order); :class:`ValueError` says what is wrong with it. ``by_caller``: it is a
-    caller's, who may also allow a change of the tests."""
+    caller's, who may also allow a change of the tests and name the places in the code."""
     if not raw:
         raise ValueError("no tasks")
     if len(raw) > max_tasks:
@@ -249,6 +254,10 @@ def parse_tasks(
         if not text:
             raise ValueError(f"task {i} has no instruction")
         size, risk = str(r.get("size") or "").lower(), str(r.get("risk") or "").lower()
+        try:
+            focus = read_focus(r.get("focus", [])) if by_caller else []
+        except ValueError as exc:
+            raise ValueError(f"task {i}: {exc}") from exc
         tasks.append(
             Task(
                 id=str(r.get("id") or f"t{i}").strip()[:40],
@@ -260,6 +269,7 @@ def parse_tasks(
                 risk=risk if risk in ("low", "medium", "high") else "low",
                 reproduce=r["reproduce"] if isinstance(r.get("reproduce"), bool) else None,
                 may_change_tests=by_caller and r.get("may_change_tests") is True,
+                focus=focus,
             )
         )
     ids = [t.id for t in tasks]
@@ -369,6 +379,7 @@ _TASK_KEYS = (
     "risk",
     "reproduce",
     "may_change_tests",
+    "focus",
 )
 
 
@@ -426,7 +437,10 @@ def single_task(job: str, planned: Task | None = None) -> Task:
     return replace(t, size=planned.size, risk=planned.risk, planner_note=note[:_PLANNER_NOTE_CHARS])
 
 
-def task_prompt(task: Task, tasks: list[Task], job: str, done: list[Task], note: str = "") -> str:
+def task_prompt(
+    task: Task, tasks: list[Task], job: str, done: list[Task], note: str = "", focus: str = ""
+) -> str:
+    """``focus``: the code that the task is about (:func:`~.focus.show_focus`)."""
     out = [task.instruction]
     if len(tasks) > 1:
         out.append(
@@ -444,6 +458,8 @@ def task_prompt(task: Task, tasks: list[Task], job: str, done: list[Task], note:
         out.append("Files expected to change: " + ", ".join(task.files))
     if note:
         out.append(note)
+    if focus:
+        out.append(focus)
     return "\n\n".join(out)
 
 
@@ -843,7 +859,7 @@ class Ladder:
 
 
 #: Of a task, not shown in the result.
-_OWN_FIELDS = ("start_level", "checks", "reproduce", "may_change_tests")
+_OWN_FIELDS = ("start_level", "checks", "reproduce", "may_change_tests", "focus")
 
 
 @dataclass
@@ -864,6 +880,7 @@ class _Outcome:
     owner_files: list[str] = field(default_factory=list)  # why it is for the owner
     owner_tree: str = ""  # the integration state with that change, which was not taken
     owner_branch: dict[str, Any] | None = None
+    focus: list[dict[str, str]] = field(default_factory=list)  # what the worker was given
 
     def as_dict(self) -> dict[str, Any]:
         last = self.results[-1] if self.results else {}
@@ -901,6 +918,7 @@ class _Outcome:
             **({"tests_changed": self.tests_changed()} if self.task.may_change_tests else {}),
             **({"owner_review": self.owner_files} if self.owner_files else {}),
             **({"owner_branch": self.owner_branch} if self.owner_branch else {}),
+            **({"focus": self.focus} if self.focus else {}),
         }
 
     def tests_changed(self) -> list[str]:
@@ -965,6 +983,10 @@ class _Run:
             raise SetupError(str(exc)) from exc
         self.rules = Rules.load(project, wt.path, wt.base_tree)
         self.protected = (*ladder.protected, *self.rules.never)
+        for t in ladder.tasks or []:
+            for f in t.focus:
+                if why := self.no_focus(f.file):
+                    raise SetupError(f"task {t.id}: focus: {why}")
         self.review_rules = review_rules(project, wt.path, wt.base_tree)
         self.ruled = False  # a reviewer who had them answered
         self.held: set[str] = set()  # tasks whose change waits for the owner, and what needs them
@@ -1005,6 +1027,7 @@ class _Run:
         self.before: list[CheckResult] = []
         self.last: list[CheckResult] = []
         self.outcomes: list[_Outcome] = []
+        self.given: dict[str, list[dict[str, str]]] = {}  # task id → its focus, as last shown
         self.planned_by = {"level": "none", "model": "", "route": "", "why": ""}
         self.running: list[Task] = []
         self.notices: list[str] = [*self.base.said]
@@ -1018,6 +1041,21 @@ class _Run:
         self.not_started: list[str] = []  # tasks the time limit kept from starting
         self.dropped: list[str] = []  # tasks it stopped
         self.final_checks = "unknown"  # on the tree of the result
+
+    def no_focus(self, name: str) -> str:
+        """Why no task can be about this file; ``""`` = one can. The worker is shown it
+        without asking, so it is one that ``read`` may open without asking, never a secret one."""
+        if is_forbidden(name):
+            return f"{name} looks like a secret file"
+        if self.matching(self.protected, [name]) or name.startswith(".llm-gate/"):
+            return f"{name} is protected: no task may change it"
+        d = self.policy.check_read(name)
+        if not d.allowed:
+            return f"{name} may not be read: {d.reason}"
+        entry = git(self.wt.path, "ls-tree", "-z", self.wt.base_tree, "--", name).stdout
+        if not entry.startswith("100"):  # none, a folder, a link or a submodule
+            return f"{name} is no file of the project (or git ignores it)"
+        return ""
 
     # -- shared pieces -------------------------------------------------------------------
     def may_ask(self) -> bool:
@@ -1377,6 +1415,8 @@ class _Run:
             o.tree = snapshot(self.wt.path, exclude=self.wt.linked)
         elif o.status == OWNER:
             self.held.add(o.task.id)
+        nothing = [{**f.named(), "given_lines": ""} for f in o.task.focus]
+        o.focus = self.given.get(o.task.id, nothing)
         self.outcomes.append(o)
         self.trail.append(
             f"task {o.task.id} ({o.task.title}): {o.status}" + (f"; {o.error}" if o.error else "")
@@ -1483,13 +1523,24 @@ class _Run:
             blocked=blocked if self.hears_claims() else None,
             say=self.ladder.say,
         )
+        focus = self.show_focus(task) if task.focus else ""
         res: dict[str, Any] | None = None
         error = ""
         try:
-            res = cascade.run(task_prompt(task, self.tasks, self.job, done, note)).data
+            res = cascade.run(task_prompt(task, self.tasks, self.job, done, note, focus)).data
         except (SetupError, OSError, ValueError, WorkspaceError, subprocess.SubprocessError) as exc:
             error = f"{type(exc).__name__}: {exc}"[:400]
         return _Attempt(res, error, self.out_of_time(res), found)
+
+    def show_focus(self, task: Task) -> str:
+        """The code that ``task`` is about, from the state that it starts from."""
+        text, self.given[task.id] = show_focus(
+            task.focus,
+            lambda name: plainfile.read_text(self.wt.path, name, errors="replace"),
+            self.cfg.focus_chars,
+            {_plain(f["path"]) for o in self.outcomes if o.status == "ok" for f in o.files},
+        )
+        return text
 
     # -- existing tests that stand in the way --------------------------------------------
     def hears_claims(self) -> bool:

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""The agent's tools: ``read``, ``glob``, ``grep``, ``edit``, ``write``,
+"""The agent's tools: ``read``, ``symbol``, ``glob``, ``grep``, ``edit``, ``write``,
 ``move``, ``copy``, ``mkdir``, ``delete``, ``bash``, ``search_knowledge``, ``todo``.
 
 Schemas are kept small and close to what local models already know. Errors
@@ -49,6 +49,7 @@ from llm_gate.agent.stubs import (
     new_stub,
     redaction_added,
 )
+from llm_gate.agent.symbols import NotParsed, mentions, outline_row, pick, row, symbols_of
 from llm_gate.agent.webtext import one_line, visible
 from llm_gate.agent.workgit import Refused, clean_path, outside_line, stores_repository
 from llm_gate.knowledge.secrets import REDACTED, is_forbidden, redact
@@ -78,6 +79,13 @@ TOOL_ALIASES = {
     "read_file": "read",
     "view": "read",
     "cat": "read",
+    "read_symbol": "symbol",
+    "get_symbol": "symbol",
+    "find_symbol": "symbol",
+    "list_symbols": "symbol",
+    "symbols": "symbol",
+    "read_function": "symbol",
+    "outline": "symbol",
     "write_file": "write",
     "create_file": "write",
     "edit_file": "edit",
@@ -133,6 +141,7 @@ ARG_ALIASES = {
     "command": ("cmd", "script"),
     "pattern": ("regex", "query_pattern", "glob_pattern"),
     "url": ("link", "uri", "href"),
+    "name": ("symbol", "symbol_name", "function", "method", "class"),
     "query": ("q", "search_query"),
     "text": ("note", "fact", "content", "memory"),  # of remember: only for a tool with a text
 }
@@ -388,13 +397,18 @@ def project_files(ctx: ToolContext, base: Path) -> list[Path]:
 # -- read ------------------------------------------------------------------------------
 
 
-def _read(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+def _text_to_read(args: dict[str, Any], ctx: ToolContext) -> tuple[Path, str]:
     p = _resolve(ctx, args.get("path"))
     if p.is_dir():
         raise ToolError(f"{_rel(ctx, p)} is a folder; use glob to list it")
     if not p.exists():
         raise ToolError(f"{_rel(ctx, p)} does not exist; use glob to find the right path")
-    lines = _read_text(p, follow=False).splitlines()
+    return p, _read_text(p, follow=False)
+
+
+def _read(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    p, content = _text_to_read(args, ctx)
+    lines = content.splitlines()
     offset = max(1, _int(args, "offset", 1) or 1)
     max_lines = int(ctx.settings.tool("read", "max_lines", 2000))
     limit = min(max(1, _int(args, "limit", max_lines) or max_lines), max_lines)
@@ -420,6 +434,55 @@ def _read(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
 
 def _check_read(args: dict[str, Any], ctx: ToolContext) -> Decision:
     return ctx.policy.check_read(_resolve(ctx, args.get("path") or "."))
+
+
+# -- symbol ----------------------------------------------------------------------------
+
+
+def _symbol(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    p, content = _text_to_read(args, ctx)
+    file, lines = _rel(ctx, p), content.splitlines()
+    name = args.get("name") or ""
+    if not isinstance(name, str):
+        raise ToolError("name must be the name of a function, method or class")
+    name, head = name.strip(), ""
+    numbers: list[int] = []
+    try:
+        symbols = symbols_of(content, file)
+    except NotParsed as exc:
+        size = f"{exc}. It has {len(lines)} lines; see them with read (offset, limit)"
+        if not name:
+            return ToolResult(f"{size}, or find a name with grep")
+        numbers = mentions(lines, name)
+        if not numbers:
+            raise ToolError(f"{size}. No line has the name {name}") from exc
+        head = f"{size}. The first lines that have the name {name}:\n"
+    else:
+        if not name and not symbols:
+            return ToolResult(f"{file} has no function and no class ({len(lines)} lines)")
+        if name:
+            found, why = pick(symbols, name)
+            if not found:
+                raise ToolError(f"{why} in {file}; without a name, symbol lists all of them")
+            numbers = [n for s in found for n in range(s.first, s.last + 1)]
+    rows = [row(n, lines[n - 1]) for n in numbers] if name else [outline_row(s) for s in symbols]
+    most = int(ctx.settings.tool("read", "max_lines", 2000))
+    left = int(ctx.settings.tool("read", "max_chars", 120000))
+    shown = 0
+    for r in rows[:most]:
+        left -= len(r) + 1
+        if left < 0:
+            break
+        shown += 1
+    text = head + "\n".join(rows[:shown])
+    if shown < len(rows):
+        more = len(rows) - shown
+        text += (
+            f"\n… {more} more lines; see them with read, offset={numbers[shown]}"
+            if name
+            else f"\n… {more} more names from line {symbols[shown].first} on; find them with grep"
+        )
+    return ToolResult(text)
 
 
 # -- glob ------------------------------------------------------------------------------
@@ -1355,6 +1418,18 @@ def all_tools(
             },
             ["path"],
             _read,
+            _check_read,
+        ),
+        Tool(
+            "symbol",
+            "Show one function, method or class of a Python file, with line numbers. "
+            "Without name: list the names in the file with their lines. Use it for large files.",
+            {
+                "path": {**_S, "description": "file path, relative to the project root"},
+                "name": {**_S, "description": '"function", "Class" or "Class.method"'},
+            },
+            ["path"],
+            _symbol,
             _check_read,
         ),
         Tool(

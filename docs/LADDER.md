@@ -285,6 +285,7 @@ sent whole: that reviewer cannot open files, so the result is `unreviewed`.
 | `max_time_s` | 14400 | wall time of the whole ladder (§9); `--max-time` sets it for one run |
 | `deadline_grace_s` | 120 | what still runs at the time limit is stopped after this |
 | `outline_files` | 300 | file names shown to the planner |
+| `focus_chars` | 12000 | characters of the code that a task's `focus` (§8) puts into the worker's first message |
 | `large_starts_deep` | true | `size: large` starts at level 1b |
 | `climb_no_change` | true | a task that level 1 ends without a change, while the checks pass, is looked at once at level 1b (§3); `false` = level 1's word is enough |
 | `reproduce` | false | a task's change is taken only with a new test that fails on the code as it was (§3); `--reproduce` for one run, `reproduce` for one task |
@@ -319,7 +320,8 @@ shows the ladder, then its cascades (`--json`: the ladder's records only).
   (`file::name`, those that failed on the old code), `red_before`, `error`, `seconds`; of the last change that was looked at, so not
   there without `reproduce` or without a change), `blocked_by` (§3; only there when existing tests ended the task),
   `tests_changed` (§3; only there with `may_change_tests`), `owner_review` (§10: the files that only the owner may accept) and `owner_branch`
-  (§10, in the shape of `branch`; both only there for such a task);
+  (§10, in the shape of `branch`; both only there for such a task), `focus` (§8; only there when the task has one: each entry with
+  `given_lines`, the lines that the worker was given, such as `"120-150"` or `""`, and a `notice` when that is not all that was asked for);
 * `owner_review`: only there when a change waits for the owner (§10): `tasks` (their ids), `files`, `skipped` (the ids of the tasks that
   need them) and `rest`, the status that the ladder would have without them (`ok`, `unreviewed`, `no_change`, `failed`, `interrupted`);
 * `levels` (the ladder's own hops), `by_level`, `cost` and `cost_by_route`
@@ -400,6 +402,7 @@ of tasks in the planner's shape (§2):
 | `risk` | `low` (default), `medium`, `high` | `high` makes the review certain |
 | `reproduce` | `true`, `false`; default: `ladder.reproduce` or `--reproduce` | `true`: the change is taken only with a new test that fails on the code as it was (§3) |
 | `may_change_tests` | `true`, `false` (default) | `true`: the task may change existing tests that `append_only` protects (§3, §10) |
+| `focus` | default `[]` | the places in the code that the task is about, at most 8 (below) |
 
 No other names are accepted. An empty list, more than `ladder.max_tasks` tasks,
 an unknown field or value, a cycle or an unknown dependency is a usage error
@@ -414,6 +417,27 @@ same. Only tasks that all name their `files` run at once, up to
 `ladder.parallel`. When the checks fail before any work and you gave
 `--fix-baseline`, put the repair first:
 the first task then runs alone, whatever it names.
+
+**`focus`**: when you know where the fault is, say so. The worker then gets that code with the task and need not read a
+file of several thousand lines to find it:
+
+```json
+{"instruction": "The total ignores refunds. Mend it.", "files": ["src/report.py"],
+ "focus": [{"file": "src/report.py", "symbol": "Report.total"},
+           {"file": "src/report.py", "lines": "120-180"}]}
+```
+
+* Each entry has `file` and either `symbol` (a function, method or class; Python only) or `lines` (`first-last`).
+  The file must be a regular file of the project that git does not ignore. One outside the project, one that looks secret, that
+  a rule keeps from `read`, or that `never` (§10) protects is a usage error before any work, as is an entry of another shape.
+* The code goes into the worker's first message with its file and line numbers, between marks that say that it is
+  the project's text and no instructions. All of it together has at most `ladder.focus_chars` characters. Small pieces are
+  shown whole before a large one gets its share; a piece that is cut says which lines are missing and how to `read` them.
+* It is the code as it is when the task starts, with the changes of the tasks before it. `lines` are not moved
+  along: when an earlier task changed the file, a notice says that they may have moved. A `symbol` is found wherever it is.
+* A symbol that is not there (any more), or a name that several classes have, does not fail the task: the worker gets the names in the
+  file with their lines instead. In a file that is not parsed it gets the lines that have the name. A notice in the result says so.
+* It is a hint like `files`, not a limit. A supervisor that is asked to fix the task (level 2) sees the code too; the reviewers do not.
 
 **`--branch NAME`** leaves the result as a branch of the project: one commit
 per task that was integrated, with the task's title as the subject and its id,

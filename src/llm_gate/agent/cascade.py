@@ -750,14 +750,14 @@ class LocalWorker:
 
 
 def files_read(messages: list[dict[str, Any]], root: Path) -> list[str]:
-    """The project's files that the ``read`` calls named, the latest last. Only names of
+    """The project's files that the ``read`` and ``symbol`` calls named, the latest last. Only names of
     files that are there, inside the project and not secret-looking."""
     top = _real(root)
     out: dict[str, None] = {}
     for m in messages:
         for call in m.get("tool_calls") or []:
             fn = call.get("function") or {}
-            if fn.get("name") != "read":
+            if fn.get("name") not in ("read", "symbol"):
                 continue
             try:
                 name = json.loads(fn.get("arguments") or "{}")["path"]
