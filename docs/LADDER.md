@@ -180,6 +180,7 @@ limits at the start. A change over one is given back once, with the word to make
 * The limits hold for each task by itself, also for those that the ladder adds (steps 6 and 7), and not for the work of
   `llm-gate new` and `add`. All files count, tests too: leave room for them. A renamed file counts as two, and a binary file has no lines.
   Only what a generator of the project wrote (§13) does not count, here and in `stat`.
+  What `.gitattributes` says does not matter: a text file under `-diff` or `binary` counts line by line, and every reviewer sees its text.
 * `stat` in each task's result says the size, with or without a limit.
 
 **When an existing test stands in the way.** A project may protect its tests (§10), and one of

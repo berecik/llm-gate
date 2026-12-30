@@ -10,11 +10,12 @@ from typing import Any
 import pytest
 from agent_fake import FakeModel, text, tools
 from test_cascade import GOOD, _env, make_repo  # noqa: F401 — autouse fixture
-from test_ladder import ladder, rules, statuses, task, write
+from test_ladder import ladder, rules, statuses, sup, task, write
 from test_ladder_night import go
 
 from llm_gate.agent import cli, ladder_cli
 from llm_gate.agent.ladder import LadderConfig
+from llm_gate.agent.supervisor import Verdict
 
 AGAIN = "the change was not taken"
 LARGE = tools(
@@ -80,6 +81,54 @@ def test_a_change_at_the_limit_is_taken(tmp_path: Path) -> None:
     with FakeModel(rules(("DO-a", LARGE))) as fake:
         lad = ladder(fake, repo, tmp_path, max_task_files=2, max_task_lines=4)
         assert statuses(go(lad, tmp_path, [task("a")])) == {"a": "ok"}
+
+
+@pytest.mark.parametrize("where", [".gitattributes", "lib/.gitattributes"])
+def test_no_rule_for_git_hides_the_lines_of_a_change(tmp_path: Path, where: str) -> None:
+    """Not from the limit, and not from the reviewer."""
+    repo = make_repo(tmp_path / "proj", GOOD)
+    long = "".join(f"x{i} = {i}\n" for i in range(500))
+    rule = "*.py -diff\n" if where == ".gitattributes" else "*.py binary\n"
+    change = tools(
+        ("write", {"path": where, "content": rule}),
+        ("write", {"path": "lib/long.py", "content": long}),
+    )
+    with FakeModel(rules(("DO-a", change))) as fake:
+        lad = ladder(fake, repo, tmp_path, max_repairs=0, max_task_lines=5)
+        (t,) = go(lad, tmp_path, [task("a")])["tasks"]
+        assert (t["status"], t["no_change_class"], t["stat"]["added"]) == ("failed", "too_big", 501)
+        lad = ladder(fake, repo, tmp_path, top=[Verdict("approve")])
+        res = go(lad, tmp_path, [task("a", risk="high")], branch="n")
+    assert res["status"] == "ok" and "+x499 = 499\n" in sup(lad, "3").calls[0].diff
+
+
+@pytest.mark.parametrize(
+    ("rule", "content"),
+    [
+        ("ident", "# $Id: what the checks see $\n"),
+        ("working-tree-encoding=UTF-7", "x = '+AGE-'\n"),
+    ],
+)
+def test_a_rule_by_which_git_keeps_other_content_goes_back(
+    tmp_path: Path, rule: str, content: str
+) -> None:
+    """The checks would see one text, the reviewer and the branch another."""
+    repo = make_repo(tmp_path / "proj", GOOD)
+    # A rule that leaves what was written as it is may stay.
+    fine = "*.py text=auto ident linguist-generated merge=union export-ignore\n"
+    mend = tools(
+        ("write", {"path": ".gitattributes", "content": fine}),
+        ("write", {"path": "new.py", "content": "x = 1\n"}),
+    )
+    change = tools(
+        ("write", {"path": ".gitattributes", "content": f"*.py {rule}\n"}),
+        ("write", {"path": "new.py", "content": content}),
+    )
+    with FakeModel(rules((".gitattributes says", mend), ("DO-a", change))) as fake:
+        lad = ladder(fake, repo, tmp_path, cascade={"escalate_after": 2})
+        res = go(lad, tmp_path, [task("a")])
+    assert statuses(res) == {"a": "ok"} and res["tasks"][0]["stat"]["added"] == 2
+    assert "merge=union" in res["diff"] and "+x = 1\n" in res["diff"]
 
 
 def test_the_settings_and_the_options(

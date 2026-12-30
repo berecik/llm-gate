@@ -19,7 +19,7 @@ import re
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath
 from typing import Self
@@ -113,10 +113,21 @@ def git(
     return subprocess.CompletedProcess(r.args, r.returncode, out, err)
 
 
-def _git_exact(root: Path, *args: str) -> str:
-    """Git's output with its line ends as they are: text mode would turn CRLF
-    into LF, and a diff of a CRLF file would then no longer apply."""
-    r = _git(root, args)
+def _diff_exact(root: Path, *args: str) -> str:
+    """``git diff`` of two trees with its line ends as they are: text mode would turn CRLF
+    into LF, and a diff of a CRLF file would then no longer apply. And whatever an attribute
+    says of a file: ``-diff`` or ``binary`` would hide its lines from a reviewer and from every
+    count. git has no option against that, but it reads ``.gitattributes`` in the working tree
+    only, so it gets an empty one."""
+    args = ("diff", "--binary", "--no-color", *args)
+    own = _pinned(root).get("GIT_DIR")
+    own = own or git(root, "rev-parse", "--absolute-git-dir").stdout.rstrip("\n")
+    with tempfile.TemporaryDirectory(prefix="llm-gate-diff-") as td:
+        env = {"GIT_DIR": own, "GIT_WORK_TREE": os.path.realpath(td)}
+        try:
+            r = run_git(Path(td), args, env=env, settings={"core.attributesFile": os.devnull})
+        except subprocess.TimeoutExpired as exc:
+            raise WorkspaceError(f"git diff did not end in {TIMEOUT_S:g} s") from exc
     if r.returncode != 0:
         err = r.stderr.decode("utf-8", "replace").strip()
         raise WorkspaceError(f"git {' '.join(args)}: {err or r.returncode}")
@@ -191,6 +202,33 @@ def snapshot(
         return r.stdout.decode().strip()
 
 
+def other_attributes(
+    root: Path, base: str, names: Iterable[str], attributes: Sequence[str]
+) -> dict[str, str]:
+    """Those of ``names`` for which ``.gitattributes`` says something else of ``attributes`` now
+    than in the tree ``base``, and what it says."""
+    stdin = _lines(list(names))
+
+    def said(index: str, *how: str) -> dict[str, dict[str, str]]:
+        args = ("check-attr", *how, "-z", "--stdin", *attributes)
+        cells = git(root, *args, env={"GIT_INDEX_FILE": index}, stdin=stdin).stdout.split("\0")
+        out: dict[str, dict[str, str]] = {}
+        for name, key, value in zip(cells[::3], cells[1::3], cells[2::3], strict=False):
+            out.setdefault(name, {})[key] = value
+        return out
+
+    with tempfile.TemporaryDirectory(prefix="llm-gate-index-") as td:
+        index = str(Path(td) / "index")
+        git(root, "read-tree", base, env={"GIT_INDEX_FILE": index})
+        before = said(index, "--cached")
+        now = said(str(Path(td) / "none"))  # else a file that is gone would still count
+    out = {}
+    for name, row in now.items():
+        if other := [f"{k}: {v}" for k, v in row.items() if before[name][k] != v]:
+            out[name] = ", ".join(other)
+    return out
+
+
 def ignored_files(root: Path) -> list[str]:
     """What the ignore rules hide now, a whole folder as ``name/``."""
     args = ["ls-files", "-o", "-i", "--exclude-standard", "--directory", "-z"]
@@ -226,7 +264,7 @@ def tree_diff(root: Path, before: str, after: str) -> tuple[str, list[dict[str, 
     of secret-looking files) and the files it touches."""
     if before == after:
         return "", []
-    diff = _git_exact(root, "diff", "--binary", "--no-color", before, after)
+    diff = _diff_exact(root, before, after)
     status = git(root, "diff", "--name-status", "--no-renames", before, after).stdout
     kinds = {"A": "added", "M": "modified", "D": "deleted", "T": "modified"}
     files = []
@@ -250,8 +288,7 @@ def tree_diff(root: Path, before: str, after: str) -> tuple[str, list[dict[str, 
     shown = ""
     if len(secret) < len(rows):
         spec = [f":(exclude,top,literal){n}" for _, n in secret]
-        args = ["diff", "--binary", "--no-color", before, after, "--", ".", *spec]
-        shown = _git_exact(root, *args)
+        shown = _diff_exact(root, before, after, "--", ".", *spec)
     for meta, name in secret:
         _, _, old, new, code = meta.split()
         shown += (
@@ -326,6 +363,8 @@ def shared_state(project: Path) -> dict[str, str]:
 #: (``status.showUntrackedFiles=no``, ``diff.ignoreSubmodules``) hide nothing here.
 STATUS = ("status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
 
+#: The attributes by which git keeps other content of a file than stands in it.
+_KEPT_OTHERWISE = ("ident", "working-tree-encoding")
 _ENCODING = re.compile(r"\bworking-tree-encoding\s*=")
 _INDEX = "the index (what is staged)"
 _STASHES = "the list of stashes"
@@ -489,6 +528,26 @@ class Worktree:
             self.broken = str(exc)
             raise WorkspaceError(f"the changes in {self.path} cannot be shown: {exc}") from exc
 
+    def kept_otherwise(self) -> str:
+        """The first changed file of which git keeps other content than stands in it, by a rule
+        that the run wrote into ``.gitattributes``, and that rule: the checks then see one text,
+        and a reviewer and the branch get another. ``""`` = none. Line ends do not count, and
+        filters do not run here (:mod:`.gitrun`)."""
+        tree = self.tree()
+        rows = git(self.path, "diff-tree", "-r", "-z", "--no-renames", self.base_tree, tree)
+        cells = rows.stdout.split("\0")
+        # ":<mode> <mode> <sha> <sha> <status>": not a link, a submodule or what is gone
+        changed = zip(cells[::2], cells[1::2], strict=False)
+        names = [n for meta, n in changed if meta.split()[1].startswith("100")]
+        if not names:
+            return ""
+        ruled = other_attributes(self.path, self.base_tree, names, _KEPT_OTHERWISE)
+        for name, now in ruled.items():
+            kept, there = file_at(self.path, tree, name) or b"", (self.path / name).read_bytes()
+            if kept.replace(b"\r\n", b"\n") != there.replace(b"\r\n", b"\n"):
+                return f"{name} ({now})"
+        return ""
+
     def moved(self, but: str | Collection[str] = "") -> str:
         """What the worktree shares with the owner's repository, or its index, and is not
         what it was when the worktree was made; ``""`` = all is. No run may change it.
@@ -552,6 +611,7 @@ __all__ = [
     "git",
     "ignored_files",
     "is_repo",
+    "other_attributes",
     "pin",
     "shared_state",
     "snapshot",

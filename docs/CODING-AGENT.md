@@ -487,6 +487,12 @@ back. This also happens when *you* commit, stage or make a branch during the run
 Remote-tracking branches do not count: an editor may fetch. A new tag and the refs of other
 tools (`refs/jj/`, …) are only told in `notices`.
 
+No rule in a `.gitattributes` hides a change: the diff of a run shows the lines of every text
+file, also under `-diff`, `binary` or `diff=NAME`, whoever wrote the rule. In a cascade or a
+ladder a new rule with `ident` or `working-tree-encoding`, by which git would keep other content
+than a changed file has, is a red check (`attributes`) that the worker has to mend. Other rules
+may change. A file with a NUL byte near its start is still shown as binary.
+
 ### Commands without a rule: `rules`, `contained`, `open`
 
 The workers of a cascade, a ladder, `llm-gate new` and `add`, and `llm-gate code -p

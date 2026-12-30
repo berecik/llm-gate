@@ -38,6 +38,7 @@ from llm_gate.agent.workspace import (
     file_at,
     git,
     nested_repositories,
+    other_attributes,
     tree_diff,
 )
 from llm_gate.knowledge.secrets import redact
@@ -487,36 +488,13 @@ class TaskGenerators:
                 f"project writes ({name}), so they would not be in your change. Take that rule out "
                 f"of {source}."
             )
-        if other := self._attributes_by_task(names):
-            name, now = other
+        if other := other_attributes(self.wt.path, self.base, names, _ATTRIBUTES):
+            name, now = next(iter(other.items()))
             return name, (
                 f"Since your change .gitattributes says something else of {name}, which a command "
                 f"of the project writes ({now}), so git would keep or show it in another way. Take "
                 "that rule out of .gitattributes, or put back what you took out."
             )
-        return None
-
-    def _attributes_by_task(self, names: Iterable[str]) -> tuple[str, str] | None:
-        """The first of ``names`` with other attributes than before the task, and these."""
-        root = self.wt.path
-        stdin = "".join(f"{n}\0" for n in names).encode("utf-8", "surrogateescape")
-
-        def said(index: str, *how: str) -> dict[str, dict[str, str]]:
-            args = ("check-attr", *how, "-z", "--stdin", *_ATTRIBUTES)
-            cells = git(root, *args, env={"GIT_INDEX_FILE": index}, stdin=stdin).stdout.split("\0")
-            out: dict[str, dict[str, str]] = {}
-            for name, key, value in zip(cells[::3], cells[1::3], cells[2::3], strict=False):
-                out.setdefault(name, {})[key] = value
-            return out
-
-        with tempfile.TemporaryDirectory(prefix="llm-gate-index-") as td:
-            index = str(Path(td) / "index")
-            git(root, "read-tree", self.base, env={"GIT_INDEX_FILE": index})
-            before = said(index, "--cached")
-            now = said(str(Path(td) / "none"))  # else a file that is gone would still count
-        for name, row in now.items():
-            if other := [f"{k}: {v}" for k, v in row.items() if before[name][k] != v]:
-                return name, ", ".join(other)
         return None
 
     def _probes(self) -> list[str]:

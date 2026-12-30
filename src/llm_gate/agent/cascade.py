@@ -1266,13 +1266,21 @@ class Cascade:
             """The checks after a round. A red formatter is no matter for a model, nor is a
             copied header that says who wrote a new file. A generator that failed stands for
             them all: they would look at old files."""
-            if made is None:
-                return look_at_round()
-            if made.red:
+            if made is not None and made.red:
                 return [made.red]
             res = look_at_round()
-            made.put_back()  # what a check wrote there
-            return [made.red] if made.red else res
+            if made is not None:
+                made.put_back()  # what a check wrote there
+                if made.red:
+                    return [made.red]
+            if ruled := wt.kept_otherwise():
+                said = (
+                    f"Since your change .gitattributes says something else of {ruled}, so git "
+                    "would keep other content than the file has, and the checks saw what nobody "
+                    "else would get. Take that rule out of .gitattributes."
+                )
+                res = [*res, CheckResult("attributes", ".gitattributes", "fail", output=said)]
+            return res
 
         def look_at_round() -> list[CheckResult]:
             if parent is None:
