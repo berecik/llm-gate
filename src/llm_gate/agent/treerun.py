@@ -50,9 +50,17 @@ _AROUND = re.compile(
     r"connection (?:refused|failed|timed out)|could(?: not|n't) connect|can(?:not|'t) connect"
     r"|operation not permitted|permission denied|command not found|no space left"
     r"|name or service not known|(?:temporary failure in )?name resolution|\.s\.PGSQL\."
-    r"|authentication failed|access denied",
+    r"|authentication failed|access denied|read-only file system|network is unreachable"
+    r"|could(?: not|n't) resolve host"
+    # cargo, npm and uv, for a package that is not in the cache of the sandbox
+    r"|offline mode|--offline was specified|ENOTCACHED|network (?:was|is) disabled",
     re.IGNORECASE,
 )
+_READ_ONLY = re.compile("read-only file system", re.IGNORECASE)
+
+
+#: Said of a linked folder that a command wants to write in.
+_LINKED = "is linked from the project, so a command can read it here and not write in it"
 
 
 class TreeError(Exception):
@@ -175,10 +183,11 @@ def take_back(
         return f"\nNot all of it could be taken back: {exc}{more}"
     inside = [n for n in lost if guard.may_write(n)]
     if inside:
-        notices.append(
+        note = (
             f"files that git ignores, changed or deleted by {guard.what}, could not be put "
             f"back: {', '.join(inside[:5])}"
         )
+        notices += [note] if note not in notices else []
     outside = [n for n in lost if n not in inside]
     if there := [n for n in outside if os.path.lexists(guard.root / n)]:
         return (
@@ -190,6 +199,14 @@ def take_back(
     if outside:
         return f"\nThese files, which git ignores, are gone: {', '.join(outside[:5])}"
     return ""
+
+
+def _ignored_note(gid: str, names: Sequence[str]) -> str:
+    more = f" and {len(names) - 5} more" if len(names) > 5 else ""
+    return (
+        f"git ignores what the generator {gid} wrote in {', '.join(names[:5])}{more}: it is not "
+        "committed, and not there for the agents"
+    )
 
 
 # -- the run ---------------------------------------------------------------------------------
@@ -217,6 +234,10 @@ class TreeRun:
     #: ``network``, ``ro`` and ``databases`` as for :func:`.run_step`, the last only when true.
     runner: Callable[..., SetupResult] = run_step
     notices: list[str] = field(default_factory=list)
+    #: id → the files in its places that git ignores, of all runs that share ``notices``.
+    ignored: dict[str, list[str]] = field(default_factory=dict)
+    #: id → folders for its build output, which git ignores: not looked at, not taken back.
+    scratch: Mapping[str, Sequence[str]] = field(default_factory=dict)
     undo: Callable[[Guard], str] | None = None  # instead of :func:`take_back`
     settle: Callable[[], None] = lambda: None  # after a run before the build, ahead of the look
     refused: Callable[[SetupResult], None] = lambda _r: None  # hears of a refused command
@@ -233,25 +254,29 @@ class TreeRun:
         *,
         files: Iterable[str] = (),
         extra: Mapping[str, Any] | None = None,
+        aside: Sequence[str] = (),
     ) -> Guard:
         """The worktree as it is before ``what`` runs. It is written down first, so that a run
         which is killed in the middle can be taken back by the next one."""
         before = snapshot(self.root, exclude=self.linked())
         folder = self.guard_folder
-        return Guard.start(self.root, folder, what, before, inside, extra, files=list(files))
+        return Guard.start(
+            self.root, folder, what, before, inside, extra, files=list(files), aside=aside
+        )
 
     def guard_for(self, g: owned.TreeGenerator) -> Guard:
         """The one that :meth:`run` needs."""
         return self._guarded(g, f"the generator {g.id}")
 
     def _guarded(self, g: owned.TreeGenerator, what: str) -> Guard:
-        places = [*g.owns, *g.owns_files]
+        places, aside = [*g.owns, *g.owns_files], self.scratch.get(g.id, ())
         try:
             unshare(self.root, [p for p in places if not owned.link_in(self.root, p)])
+            unshare(self.root, [p for p in aside if not owned.link_in(self.root, p)], inner=True)
         except OSError as exc:
             raise TreeError(f"{what} did not run: {exc}") from exc
         inside = [*g.owns, *([self.own] if self.own else [])]
-        return self.guard(what, inside, files=g.owns_files)
+        return self.guard(what, inside, files=g.owns_files, aside=aside)
 
     def may_own(
         self, g: owned.TreeGenerator, rules: Policy | None, kept: Sequence[str] = ()
@@ -268,6 +293,34 @@ class TreeRun:
         for f in g.owns_files:
             if why := owned.file_problem(self.root, f, rules):
                 raise TreeError(f"the generator {g.id} may not own {f}: it {why}")
+        for s in self.scratch.get(g.id, ()):
+            if link := owned.link_in(self.root, s):
+                why = (
+                    f"{link} {_LINKED}; name it under `scratch` or link it, not both"
+                    if link in self.links
+                    else f"{link} is a link"
+                )
+                raise TreeError(f"the generator {g.id} cannot build in {s}: {why}")
+
+    def _read_only_link(self, output: str, cwd: str) -> str:
+        """The linked folder that ``output`` names where it says that something is read-only."""
+        lines = output.splitlines()
+        near = "\n".join(
+            x for n, x in enumerate(lines) if any(map(_READ_ONLY.search, lines[n : n + 4]))
+        )
+
+        def named(path: str) -> bool:
+            return bool(re.search(rf"(?<![\w./-])(?:\./)?{re.escape(path)}(?![\w.-])", near))
+
+        links = self.linked() if near else []
+        for d in links:
+            at = self.root / d
+            here = os.path.relpath(at, self.root / cwd)
+            if any(map(named, (d, here, str(at), os.path.realpath(at)))):
+                return d
+        # A script that went into a folder first names the end of the path only.
+        ends = [d for d in links if named(Path(d).name)]
+        return ends[0] if len(ends) == 1 else ""
 
     def script_line(self, g: owned.TreeGenerator, step: SetupStep) -> str:
         """How the script of ``step`` is started now. :class:`TreeError` when it is not the
@@ -383,6 +436,8 @@ class TreeRun:
             wrong.append(
                 f"the generator {g.id}, `{r.command}` in {r.cwd}: {r.status}\n{r.output[-2000:]}"
             )
+            if link := self._read_only_link(r.output, r.cwd):
+                wrong.append(f"{link} {_LINKED}")
 
         def bad(what: str, names: list[str]) -> None:
             if names:
@@ -431,12 +486,11 @@ class TreeRun:
         keep(changed)
         known = {*entries(self.root, guard.before), *entries(self.root, after)}
         if unseen := [n for n in mine if n not in known]:
-            more = f" and {len(unseen) - 5} more" if len(unseen) > 5 else ""
-            note = (
-                f"git ignores what the generator {g.id} wrote in {', '.join(unseen[:5])}{more}: it "
-                "is not committed, and not there for the agents"
-            )
-            self.notices += [note] if note not in self.notices else []
+            had = self.ignored.get(g.id, [])
+            every = self.ignored[g.id] = list(dict.fromkeys([*had, *unseen]))
+            # One notice for all runs, with the files of all of them.
+            old, note = _ignored_note(g.id, had), _ignored_note(g.id, every)
+            self.notices[:] = [*(n for n in self.notices if n not in (old, note)), note]
 
     def _drop_repository(self, name: str) -> None:
         for p in (self.root / name).iterdir():

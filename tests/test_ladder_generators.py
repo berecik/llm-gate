@@ -21,7 +21,7 @@ from test_new_project import git, needs_bwrap
 from test_reproduce import CATCHES, OLD_TEST, PYTEST
 
 from llm_gate import paths
-from llm_gate.agent import laddergen, roundgen, setup_run
+from llm_gate.agent import laddergen, owned, roundgen, setup_run
 from llm_gate.agent.cascade_cli import run_cascade
 from llm_gate.agent.headless import SetupError
 from llm_gate.agent.laddergen import GENERATORS_FILE, main, standing
@@ -101,6 +101,24 @@ def test_a_yes_is_for_this_text_and_this_script(tmp_path: Path) -> None:
     assert word(project(tmp_path / "p")) == ("none", "")
 
 
+def test_scratch_is_part_of_the_yes_and_changes_no_older_one(tmp_path: Path) -> None:
+    root = project(tmp_path / "p")
+    (root / ".gitignore").write_text("target/\n")
+    (e,) = laddergen.load(root, tree := snapshot(root))
+    # As the version before the key wrote it for this entry: a stored yes stays one.
+    old = "8b928c87afcff95eae75e4442b08cb89f45946b879c8d926162c7438c635b2b1"
+    assert laddergen.digest(laddergen._content(e, owned.Tracked(root, tree))) == old
+    assert command(root, "approve", "codegen", answer="yes")[0] == 0
+    says(root, scratch=["front/target"])
+    assert word(root) == ("changed", "scratch")
+    code, said = command(root, "approve", "codegen", answer="yes")
+    assert code == 0 and word(root) == ("yes", "")
+    (line,) = [x for x in said.splitlines() if "front/target/" in x]
+    assert "in no change" in line and "not taken back" in line
+    says(root)
+    assert word(root) == ("changed", "scratch")
+
+
 def test_only_a_person_says_yes(tmp_path: Path) -> None:
     root = project(tmp_path / "p", approved=True)
     code, said = command(root, "approve", "codegen")
@@ -138,14 +156,22 @@ def test_more_variables_need_a_new_yes_and_the_network_is_said(
         ({"owns": ["build/out"]}, "git ignores it"),
         ({"owns": []}, "owns nothing"),
         ({"owns": [".github/x"]}, "CI workflows"),
+        ({"scratch": "../x"}, "inside the project"),
+        ({"scratch": ["front/out"]}, "git does not ignore it"),
+        ({"scratch": ["build/kept"]}, "git tracks files in it"),
+        ({"scratch": ["front/generated/build"]}, "front/generated belongs to the generator"),
+        ({"scratch": ["node_modules"]}, "installed packages"),
     ],
 )
 def test_what_a_ladder_cannot_use_is_an_error(
     tmp_path: Path, change: dict[str, Any], said: str
 ) -> None:
     root = project(tmp_path / "p")
-    (root / ".gitignore").write_text("build/\n")
+    (root / ".gitignore").write_text("build/\nnode_modules/\n")
     (root / "tools/link.sh").symlink_to("gen.sh")
+    (root / "build/kept").mkdir(parents=True)
+    (root / "build/kept/a").write_text("")
+    git(root, "add", "-f", "build/kept/a")
     says(root, **change)
     with pytest.raises(SetupError, match=said):
         standing(root, snapshot(root))
@@ -448,6 +474,10 @@ def test_a_generator_that_the_code_breaks_goes_to_the_worker(
     ("act", "status"),
     [
         (lambda _at: ("failed", "sh: cargo: command not found"), "failed"),
+        (lambda _at: ("failed", "touch: x: Read-only file system"), "failed"),
+        (lambda _at: ("failed", "[6] Could not resolve hostname (example.org)"), "failed"),
+        (lambda _at: ("failed", "connect: Network is unreachable"), "failed"),
+        (lambda _at: ("failed", "note: offline mode (via `--offline`) can …"), "failed"),
         (lambda _at: ("timeout", ""), "timeout"),
         (lambda at: (at / "calc.py").write_text("x") and None, "wrote elsewhere"),
     ],
@@ -463,6 +493,76 @@ def test_what_no_worker_can_mend_ends_the_task(
     assert (t["rounds"], len(gen.calls)) == (1, 1) and t["generators"][0]["status"] == status
     assert res["chain_end"]["cut"]["kind"] == "generator"
     assert [f["path"] for f in t["files_changed"]] == [MODEL]  # nothing of it stayed
+
+
+def test_what_it_builds_in_scratch_stays_and_is_in_no_change(
+    tmp_path: Path, in_sandbox: None
+) -> None:
+    """Also after a run that fails, for the next one and for the checks."""
+    seen: list[int] = []
+
+    def act(at: Path) -> tuple[str, str] | None:
+        seen.append(len(list((at / "front").glob("target/*"))))
+        (at / "front/target").mkdir(exist_ok=True)
+        (at / f"front/target/{len(seen)}.o").write_text("built\n")
+        return ("failed", "SyntaxError: models") if "broken" in (at / MODEL).read_text() else None
+
+    checks = "checks:\n  - {name: built, command: sh by_hand.sh}\n"
+    look = "[ ! -e front/target ] || [ -e front/target/2.o ]\n"
+    files = {".gitignore": "target/\n", "by_hand.sh": look, ".llm-gate/checks.yaml": checks}
+    root = built(tmp_path / "p", files=files, scratch=["front/target"])
+    script = rules(
+        ("SyntaxError: models", write(MODEL, "id\nname\n")), ("DO-a", write(MODEL, "broken\n"))
+    )
+    res = run(root, tmp_path, Gen(act), script, "a", cascade=TWICE)
+    assert statuses(res) == {"a": "ok"} and seen == [0, 1], res["tasks"]
+    assert [f["path"] for f in res["files_changed"]] == [MODEL, BINDING]
+    assert res["generators"][0]["scratch"] == ["front/target"]
+
+
+def test_a_task_cannot_bring_scratch_into_its_change(tmp_path: Path, in_sandbox: None) -> None:
+    flip = "[ -s .gitignore ] && : > .gitignore || echo 'target/' > .gitignore\n"
+    files = {".gitignore": "target/\n", "by_hand.sh": f"echo n >> {MODEL}\n{flip}"}
+    root = built(tmp_path / "p", files=files, scratch=["front/target"])
+    script = rules(("so that git ignores front/target/ again", BY_HAND), ("DO-a", BY_HAND))
+    res = run(root, tmp_path, gen := Gen(), script, "a", cascade=TWICE)
+    assert statuses(res) == {"a": "ok"} and len(gen.calls) == 1, res["tasks"]
+    assert [f["path"] for f in res["files_changed"]] == [MODEL, BINDING]
+
+
+@pytest.mark.parametrize("inside", [False, True])
+def test_a_linked_folder_that_it_cannot_write_is_named(
+    tmp_path: Path, in_sandbox: None, inside: bool
+) -> None:
+    """By the folder of the project behind the link, or from ``inside`` the folder above it. One in
+    scratch does not start."""
+    root = built(tmp_path / "p", files={".gitignore": "/front/.tool\n"})
+    (root / "front/.tool").mkdir()
+
+    def act(at: Path) -> tuple[str, str]:
+        name = ".tool" if inside else str((at / "front/.tool").resolve())
+        return "failed", f"cannot open '{name}/x'\nRead-only file system"
+
+    script = rules(("DO-a", write(MODEL, "id\nname\n")))
+    links: dict[str, Any] = {"link": ["front/.tool"]}
+    res = run(root, tmp_path, Gen(act), script, "a", **links)
+    assert res["tasks"][0]["no_change_class"] == "generator_failed"
+    assert "front/.tool is linked from the project" in res["tasks"][0]["error"]
+    says(root, scratch=["front/.tool"])
+    assert command(root, "approve", "codegen", answer="yes")[0] == 0
+    res = run(root, tmp_path, gen := Gen(), script, "a", **links)
+    assert res["stop_reason"] == "baseline_failed" and not gen.calls and not gen.looks
+    assert "front/.tool is linked from the project" in res["error"]
+
+
+def test_ignored_files_in_an_owned_place_are_said_once(tmp_path: Path, in_sandbox: None) -> None:
+    root = built(tmp_path / "p", files={".gitignore": ".stamp*\n"})
+    gen = Gen(lambda at: (at / f"front/generated/.stamp{len(gen.calls)}").touch())
+    script = rules(("DO-a", write(MODEL, "a\n")), ("DO-b", write(MODEL, "b\n")))
+    res = run(root, tmp_path, gen, script, "a", "b")
+    assert statuses(res) == {"a": "ok", "b": "ok"} and len(gen.calls) == 2
+    (note,) = [n for n in res["notices"] if "git ignores what the generator" in n]
+    assert ".stamp1" in note and ".stamp2" in note
 
 
 @pytest.mark.parametrize("red", [False, True])
@@ -534,6 +634,7 @@ def test_generated_lines_do_not_count(tmp_path: Path, in_sandbox: None) -> None:
         ("none", "llm-gate generators approve codegen"),
         ("changed", "the script tools/gen.sh"),
         ("never", "never"),
+        ("built", "builds in front/target, which never"),
         ("denied", "permissions"),
         ("sandbox", "new.setup.sandbox"),
     ],
@@ -541,10 +642,12 @@ def test_generated_lines_do_not_count(tmp_path: Path, in_sandbox: None) -> None:
 def test_no_work_without_a_valid_yes(
     tmp_path: Path, in_sandbox: None, before: str, said: str
 ) -> None:
-    root = built(tmp_path / "p", "" if before == "none" else "approve")
+    more: dict[str, Any] = {"files": {".gitignore": "target/\n"}, "scratch": ["front/target"]}
+    root = built(tmp_path / "p", "" if before == "none" else "approve", **more)
     for name, file, content in (
         ("changed", "tools/gen.sh", "curl example.org\n"),
         ("never", ".llm-gate/protected.yaml", "never: ['front/**/*.txt']\n"),
+        ("built", ".llm-gate/protected.yaml", "never: ['front/target/*.o']\n"),
         ("denied", ".llm-gate/permissions.yaml", "deny: {write: ['front/generated/x/*']}\n"),
     ):
         if name == before:
@@ -651,12 +754,13 @@ def test_a_real_generator_in_a_task(tmp_path: Path) -> None:
     script = (
         f'if [ "$1" = --check ]; then {make} | cmp - {BINDING}; exit; fi\n'
         f"touch .llm-gate/x 2>/dev/null && exit 3\n[ -e {tmp_path}/outside ] && exit 4\n"
-        f"{make} > {BINDING}\n"
+        f'[ "$CARGO_NET_OFFLINE" = true ] || exit 5\nmkdir -p front/target\n'
+        f"{make} > front/target/a.o\ncp front/target/a.o {BINDING}\n"
     )
     (tmp_path / "outside").write_text("")
     checks = "checks:\n  - {name: current, command: sh tools/gen.sh --check}\n"
-    files = {"tools/gen.sh": script, ".llm-gate/checks.yaml": checks}
-    root = built(tmp_path / "p", files=files)
+    files = {"tools/gen.sh": script, ".llm-gate/checks.yaml": checks, ".gitignore": "target/\n"}
+    root = built(tmp_path / "p", files=files, scratch=["front/target"])
     model = rules(("DO-a", write(MODEL, "id\nname\n")))
     allow = ("bash:sh tools/gen.sh --check",)
     res = run(root, tmp_path, setup_run.run_step, model, "a", allow=allow)

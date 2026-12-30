@@ -138,10 +138,11 @@ def put(root: Path, files: Mapping[str, tuple[str, str] | None]) -> None:
             at.chmod(0o755 if mode == "100755" else 0o644)
 
 
-def unshare(root: Path, places: Iterable[str]) -> None:
+def unshare(root: Path, places: Iterable[str], *, inner: bool = False) -> None:
     """Make each plain file at or below ``places`` one of its own. What a command writes into a file
     is in every other name of it too (a hard link), also outside of ``root``. None of ``places``
-    may go through a link; one below them is not followed."""
+    may go through a link; one below them is not followed. ``inner``: a file whose other names are
+    all in the same place stays as it is; compilers link their own output, and it can be large."""
 
     def files(at: Path) -> Iterator[Path]:
         yield at
@@ -149,12 +150,18 @@ def unshare(root: Path, places: Iterable[str]) -> None:
             yield from (Path(here, n) for n in names)
 
     for place in places:
+        shared: dict[tuple[int, int], list[Path]] = {}
         for p in files(root / place):
             try:
                 st = p.lstat()
             except FileNotFoundError:
                 continue
             if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+                shared.setdefault((st.st_dev, st.st_ino), []).append(p)
+        for names in shared.values():
+            if inner and names[0].lstat().st_nlink == len(names):
+                continue
+            for p in names:
                 part = p.with_name(f".llm-gate-{secrets.token_hex(6)}")
                 shutil.copy2(p, part)
                 part.replace(p)
@@ -178,6 +185,8 @@ class Guard:
     copies: dict[str, str] = field(default_factory=dict)  # path → its copy in ``folder``
     extra: dict[str, Any] = field(default_factory=dict)  # the caller's own
     files: list[str] = field(default_factory=list)  # single files that it may write as well
+    #: Folders that nobody looks at: what is written there stays, whatever becomes of the run.
+    aside: list[str] = field(default_factory=list)
 
     # -- keeping it ----------------------------------------------------------------------
     @classmethod
@@ -190,12 +199,14 @@ class Guard:
         inside: Sequence[str],
         extra: Mapping[str, Any] | None = None,
         files: Sequence[str] = (),
+        aside: Sequence[str] = (),
     ) -> Guard:
         head = git(root, "rev-parse", "HEAD").stdout.strip()
         shutil.rmtree(folder, ignore_errors=True)
         folder.mkdir(parents=True)
         g = cls(root, folder, what, before, head, list(inside), scan(root), {}, dict(extra or {}))
-        g.files = list(files)
+        g.files, g.aside = list(files), list(aside)
+        g.rows = {n: r for n, r in g.rows.items() if not g._in_aside(n)}
         known, left = entries(root, before), MAX_COPIES
         for name, row in g.rows.items():
             if not stat.S_ISREG(row[0]) or name in known or g.may_write(name) or row[1] > left:
@@ -235,15 +246,22 @@ class Guard:
     def may_write(self, name: str) -> bool:
         return name in self.files or any(name.startswith(f"{d}/") for d in self.inside)
 
+    def _in_aside(self, name: str) -> bool:
+        return any(name.startswith(f"{d}/") for d in self.aside)
+
     def changed(self, now: Mapping[str, Row]) -> list[str]:
-        """Every path that is new, gone or another one."""
-        return sorted(n for n in {*self.rows, *now} if self.rows.get(n) != now.get(n))
+        """Every path that is new, gone or another one, but for those in ``aside``."""
+        return sorted(
+            n
+            for n in {*self.rows, *now}
+            if self.rows.get(n) != now.get(n) and not self._in_aside(n)
+        )
 
     def foreign(self, now: Mapping[str, Row], folders: Iterable[str] = ()) -> list[str]:
         """What changed outside of ``inside`` and ``files``. The folders above those, and
         ``folders`` with the ones above them, may come and go. One of ``files`` stays a plain
         file, no link and no folder, and one that is there stays as executable as it was."""
-        own = set(self.inside)
+        own = {*self.inside, *self.aside}
         way = {p for d in (*own, *folders) for p in (d, *ancestors(d))}
         way |= {p for f in self.files for p in ancestors(f)}
         out = []
@@ -272,6 +290,13 @@ class Guard:
         copy, is returned; it is as the command left it, or gone."""
         kept = set(skip)
         now = scan(self.root, mend=True)
+        # A folder with such a one in it stays too.
+        kept |= {
+            p
+            for d in self.aside
+            for p in (d, *ancestors(d))
+            if is_folder(now.get(d)) and self.rows.get(p) is None
+        }
         diff = [n for n in self.changed(now) if n not in kept]
         opened = self._remove(diff, now)
         for n in diff:

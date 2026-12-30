@@ -40,11 +40,13 @@ _WORD = frozenset({"digest", "approved", "when", "pass_env", "entry", "inputs", 
 
 @dataclass(frozen=True)
 class LadderGenerator:
-    """An entry of the file. ``inputs``: globs of what it reads; ``()`` = not said. They are no
-    field of :class:`.TreeGenerator`, whose stored words are compared field by field."""
+    """An entry of the file. ``inputs``: globs of what it reads; ``()`` = not said. ``scratch``:
+    folders for its build output, which git ignores. Both are no field of
+    :class:`.TreeGenerator`, whose stored words are compared field by field."""
 
     gen: owned.TreeGenerator
     inputs: tuple[str, ...] = ()
+    scratch: tuple[str, ...] = ()
 
     @property
     def scripts(self) -> list[str]:
@@ -73,11 +75,12 @@ def parse(text: str) -> list[LadderGenerator]:
         if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
             raise SpecError("generators must be a list of entries")
         inputs = [_inputs(r, f"generators[{n}]") for n, r in enumerate(rows, 1)]
-        entries = [{k: v for k, v in r.items() if k != "inputs"} for r in rows]
+        scratch = [_scratch(r, f"generators[{n}]") for n, r in enumerate(rows, 1)]
+        entries = [{k: v for k, v in r.items() if k not in ("inputs", "scratch")} for r in rows]
         gens = owned.parse([{**r, "when": "after_build"} for r in entries])
     except (plainyaml.PlainYamlError, SpecError) as exc:
         raise SetupError(f"{GENERATORS_FILE}: {exc}") from exc
-    return [LadderGenerator(g, i) for g, i in zip(gens, inputs, strict=True)]
+    return [LadderGenerator(*x) for x in zip(gens, inputs, scratch, strict=True)]
 
 
 def _inputs(row: Mapping[Any, Any], at: str) -> tuple[str, ...]:
@@ -93,6 +96,14 @@ def _inputs(row: Mapping[Any, Any], at: str) -> tuple[str, ...]:
         if not x.isprintable() or visible(x) != x:
             raise SpecError(f"{at}.inputs must have printable, visible characters only")
     return tuple(dict.fromkeys(x.strip() for x in said))
+
+
+def _scratch(row: Mapping[Any, Any], at: str) -> tuple[str, ...]:
+    said = row.get("scratch")
+    said = [] if said is None else [said] if isinstance(said, str) else said
+    if not isinstance(said, list) or not all(isinstance(x, str) for x in said):
+        raise SpecError(f"{at}.scratch must be a list of folders")
+    return tuple(dict.fromkeys(owned._folder(x, f"{at}.scratch") for x in said))
 
 
 def problems(
@@ -135,7 +146,22 @@ def problems(
             if git(project, *args, check=False).returncode == 0:
                 bad(
                     f"{o}: git ignores it, so what is generated there would not reach the next task"
+                    " (a folder that only holds build output goes under `scratch`)"
                 )
+        for s in e.scratch:
+            taken = [
+                (o, x.gen.id) for x in entries for o in x.gen.everything if owned.overlap(s, o)
+            ]
+            args = ("check-ignore", "-q", "--no-index", "--", f"{s}/x")
+            why = owned.scratch_problem(project, s, rules)
+            if not why and taken:
+                why = f"overlaps {taken[0][0]}, and {taken[0][0]} belongs to the generator {taken[0][1]}"
+            if not why and any(owned.within(n, s) for n in (*tracked.files, *tracked.links)):
+                why = "cannot be scratch: git tracks files in it"
+            if not why and git(project, *args, check=False).returncode != 0:
+                why = "cannot be scratch: git does not ignore it, so it would be part of a change"
+            if why:
+                bad(f"{s} {why}")
     return list(dict.fromkeys(out))
 
 
@@ -206,9 +232,11 @@ def _keep(project: Path, gid: str, row: dict[str, Any]) -> None:
 
 
 def _content(e: LadderGenerator, tracked: owned.Tracked) -> dict[str, Any]:
-    """All that a word is about: the entry, ``inputs``, and mode and blob of each script."""
+    """All that a word is about: the entry, ``inputs``, ``scratch``, and mode and blob of each
+    script. Without ``scratch`` there is no such key: words from before it still count."""
     scripts = {f: list(tracked.files.get(f) or ()) for f in e.scripts}
-    return {"entry": row_of(e.gen), "inputs": list(e.inputs), "scripts": scripts}
+    more = {"scratch": list(e.scratch)} if e.scratch else {}
+    return {"entry": row_of(e.gen), "inputs": list(e.inputs), "scripts": scripts, **more}
 
 
 def digest(content: Mapping[str, Any]) -> str:
@@ -221,6 +249,7 @@ def _changed(old: Mapping[str, Any], new: Mapping[str, Any]) -> str:
     was, now = old["entry"], new["entry"]
     out = [k for k in now if was.get(k) != now[k]]
     out += ["inputs"] if old["inputs"] != new["inputs"] else []
+    out += ["scratch"] if old.get("scratch") != new.get("scratch") else []
     for f, had in old["scripts"].items():
         out += [f"the script {f}"] if f in new["scripts"] and new["scripts"][f] != had else []
     return ", ".join(out) or "what it starts"
@@ -291,7 +320,14 @@ def shown(e: LadderGenerator, passed: Sequence[str], sockets: Sequence[str] = ()
     if g.owns_files:
         files = ", ".join(g.owns_files)
         out.append(f"  This command may replace each of these single files as a whole: {files}")
-    for o in g.everything:
+    if e.scratch:
+        folders = ", ".join(f"{s}/" for s in e.scratch)
+        out.append(
+            f"  This command may also leave build output in: {folders}. git ignores that, so it is in "
+            "no change; nobody looks at it and it is not taken back, also when the command fails. "
+            "Later runs of the command and the checks of the same task find it there"
+        )
+    for o in (*g.everything, *e.scratch):
         out += owned.escaped("a name", o)
     how = "without the network"
     if g.online:

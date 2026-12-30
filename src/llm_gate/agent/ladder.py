@@ -1734,7 +1734,7 @@ class _Run:
             note = f"{keep}\n\n{note}" if note else keep
         if self.generators and (keep := self.generators.told()):
             note = f"{keep}\n\n{note}" if note else keep
-        made = TaskGenerators(self.generators) if self.generators else None
+        made = self.generators.for_task() if self.generators else None
         found: list[dict[str, Any]] = []
 
         def blocked(wt: Worktree, final: str, results: list[CheckResult]) -> str:
@@ -1956,7 +1956,6 @@ class _Run:
         if self.generators is None or made is None:
             return ""
         o.generators = made.rows(self.wt.path)
-        self.notices += [n for n in made.notices if n not in self.notices]
         if not o.diff.strip() or (trees := self.trees(o.diff)) is None:
             return ""  # take() says that it does not apply
         before, after = trees
@@ -2714,6 +2713,7 @@ class _Run:
             status = status if status == "interrupted" else "failed"
             error = "; ".join(x for x in (error, self.rules_changed) if x)
         self.notices += [*self.wt.unlinked, *self.wt.notices]
+        self.notices += self.generators.notices if self.generators else []
         if self.cloud and self.base.read_outside() and contained.LOCAL_FROM_NOW not in self.notices:
             self.notices.append(contained.LOCAL_FROM_NOW)
         if self.base.fetched() and contained.FETCHED not in self.notices:

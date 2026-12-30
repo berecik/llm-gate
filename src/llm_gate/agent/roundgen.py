@@ -72,6 +72,9 @@ class Generators:
     #: id → were its files current at the start, and at the end? Not there = nobody looked.
     before: dict[str, bool] = field(default_factory=dict)
     after: dict[str, bool] = field(default_factory=dict)
+    #: What the tasks of the run have to say, and for :attr:`.TreeRun.ignored`.
+    notices: list[str] = field(default_factory=list)
+    ignored: dict[str, list[str]] = field(default_factory=dict)
 
     @classmethod
     def load(
@@ -132,6 +135,7 @@ class Generators:
                 "owns": e.gen.owns,
                 "owns_files": e.gen.owns_files,
                 "inputs": list(e.inputs),
+                "scratch": list(e.scratch),
                 "network": e.gen.network,
                 "approved": e.gen.approved,
                 "approved_on": self.when.get(e.gen.id, "") if e.gen.approved else "",
@@ -141,7 +145,13 @@ class Generators:
             for e in self.all
         ]
 
-    def tree_run(self, wt: Worktree, deadline: float, notices: list[str]) -> TreeRun:
+    def tree_run(
+        self,
+        wt: Worktree,
+        deadline: float,
+        notices: list[str],
+        ignored: dict[str, list[str]] | None = None,
+    ) -> TreeRun:
         """What runs one of them in ``wt``."""
         gits = Path(git(wt.path, "rev-parse", "--absolute-git-dir").stdout.rstrip("\n"))
         return TreeRun(
@@ -155,7 +165,13 @@ class Generators:
             ro=lambda: list(wt.targets.values()),
             runner=self.runner,
             notices=notices,
+            ignored={} if ignored is None else ignored,
+            scratch={e.gen.id: e.scratch for e in self.all},
         )
+
+    def for_task(self) -> TaskGenerators:
+        """Those of one try of a task, whose notices are the run's."""
+        return TaskGenerators(self, notices=self.notices, ignored=self.ignored)
 
     def stale(self, wt: Worktree, deadline: float, trace: Trace) -> dict[str, CheckResult | None]:
         """id → why the files of an approved generator are not current in ``wt``, ``None`` = they
@@ -299,11 +315,12 @@ def closed_anyway(
     lists["a deny rule for write in the permissions"] = denied
     known, out = list(known), list[tuple[str, str]]()
     for e in every:
-        for place in e.gen.everything:
+        for place in (*e.gen.everything, *e.scratch):
+            does = "owns" if place in e.gen.everything else "builds in"
             files = [n for n in known if owned.within(n, place)]
             for what, globs in lists.items():
                 if hit := next((g for g in globs if _meets(g, place, files, rules.root)), ""):
-                    out.append((e.gen.id, f"it owns {place}, which {what} closes ({hit!r})"))
+                    out.append((e.gen.id, f"it {does} {place}, which {what} closes ({hit!r})"))
     return out
 
 
@@ -360,6 +377,7 @@ class TaskGenerators:
     ran: bool = False  # one ran well after the last round
     extended: bool = False  # the worker had its one more round (:meth:`left`)
     notices: list[str] = field(default_factory=list)
+    ignored: dict[str, list[str]] = field(default_factory=dict)
     base: str = ""
     state: str = ""  # a tree whose owned places are as llm-gate left them
     _seen: dict[str, str] = field(default_factory=dict)  # id → the tree after its last good run
@@ -420,7 +438,7 @@ class TaskGenerators:
                     f"{link} is a link now, in the place of what {self._writer(place)} writes"
                 )
                 return self.state
-        if why := self._ruled_by_task(self._probes()):
+        if why := self._ruled_by_task(self._probes()) or self._scratch_shown():
             self.red = self._red_rule(*why)
             return self.state
         try:
@@ -472,7 +490,9 @@ class TaskGenerators:
 
     def _writer_of(self, name: str) -> LadderGenerator:
         found = self.of.whose(name)
-        return found or next(e for e in self.of.active if _in(name, e.scripts))
+        return found or next(
+            e for e in self.of.active if _in(name, e.scripts) or _in(name, e.scratch)
+        )
 
     def _writer(self, place: str) -> str:
         return f"the generator {self._writer_of(place).gen.id}"
@@ -495,6 +515,20 @@ class TaskGenerators:
                 f"of the project writes ({now}), so git would keep or show it in another way. Take "
                 "that rule out of .gitattributes, or put back what you took out."
             )
+        return None
+
+    def _scratch_shown(self) -> tuple[str, str] | None:
+        """A folder for build output that git does not ignore any more, and what is wrong: that
+        output would be in the change."""
+        root = self.wt.path
+        for s in (s for e in self.of.active for s in e.scratch if not owned.link_in(root, s)):
+            args = ("check-ignore", "-q", "--no-index", "--", f"{s}/x")
+            if git(root, *args, check=False).returncode == 1:
+                return s, (
+                    f"Since your change git does not ignore {s}/ any more, where a command of the "
+                    "project leaves its build output, so that would be in your change. Change "
+                    f".gitignore so that git ignores {s}/ again."
+                )
         return None
 
     def _probes(self) -> list[str]:
@@ -546,7 +580,7 @@ class TaskGenerators:
         if g.online or g.databases:
             self.of.web.read_outside = True  # what it read may be in the files from now on
             self.of.web.fetched = self.of.web.fetched or g.online
-        run = self.of.tree_run(self.wt, deadline, self.notices)
+        run = self.of.tree_run(self.wt, deadline, self.notices, self.ignored)
         said: dict[str, Any] = {"status": "failed", "seconds": 0.0, "files": 0}
         row, wrote = self._row(e), list[str]()
         hidden: list[tuple[str, str]] = []

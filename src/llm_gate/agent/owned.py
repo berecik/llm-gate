@@ -490,6 +490,21 @@ def place_problem(root: Path, path: str, rules: Policy | None = None) -> str:
     return ""
 
 
+def scratch_problem(root: Path, path: str, rules: Policy | None = None) -> str:
+    """Why a command may not leave its build output in the folder ``path``; ``""`` = it may."""
+    if why := name_problem(path):
+        return why
+    if link := link_in(root, path):
+        return f"goes through a link ({link})"
+    if (hooks := hooks_folder(root)) and overlap(path, hooks):
+        return f"is, or holds, the folder of git hooks ({hooks}, core.hooksPath)"
+    if rules is not None and rules.check_read(rules.root / path).verdict == "deny":
+        return "is closed by your permission rules"
+    if os.path.lexists(root / path) and not (root / path).is_dir():
+        return "is a file, not a folder"
+    return ""
+
+
 def hooks_folder(root: Path) -> str:
     """``core.hooksPath`` when it is a folder of the project, relative to it."""
     keys = ("config", "--show-scope", "-z", "--type=path", "--get-all", "core.hooksPath")
@@ -746,6 +761,7 @@ __all__ = [
     "owners",
     "parse",
     "place_problem",
+    "scratch_problem",
     "script_of",
     "secret_place",
     "shown",

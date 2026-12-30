@@ -425,6 +425,7 @@ class AddGenerator(KitJudge):
         self.made: list[str] = []  # those that llm-gate wrote as a whole
         self.values: dict[str, str] = {}
         self.runs: list[dict[str, Any]] = []  # of the generators, also in earlier runs
+        self.ignored: dict[str, list[str]] = {}  # what they wrote and git ignores
         self.current: dict[str, bool] = {}  # what their checks said last
         #: Since the last commit of a stage: files that llm-gate itself wrote, and the
         #: generators that ran.
@@ -945,6 +946,7 @@ class AddGenerator(KitJudge):
             leaves=self.leaves,
             runner=self.tree_runner,
             notices=self.notices,
+            ignored=self.ignored,
             undo=self.take_back,
             settle=self.ignore,
             refused=self.refused_tree,

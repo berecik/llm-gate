@@ -244,6 +244,28 @@ def test_a_generator_that_would_stop_a_run_or_surprise(
 
 
 @pytest.mark.usefixtures("sandbox")
+def test_what_a_generator_or_a_check_may_not_write(look: Look, repo: Path) -> None:
+    """A folder that is linked, and at `contained` the generator's own places for the checks."""
+    write(".gitignore", "/tool\n/node_modules\n")(repo)
+    for name in ("tool", "node_modules"):
+        (repo / name).mkdir()
+    generator(repo, "approve", **WELL)
+    links = ("--link", "tool", "--link", "node_modules")
+    code, got = look(*links)
+    assert (code, rows(got)["generator codegen"]) == (0, "warn")
+    said = detail(got, "generator codegen")
+    assert "tool is linked" in said and "may fail" in said and "node_modules" not in said
+    assert "generated places" not in rows(got)
+    code, got = look("--commands", "contained")
+    assert (code, rows(got)["generated places"]) == (0, "warn")
+    assert "read-only" in detail(got, "generated places")
+    generator(repo, "approve", **WELL, scratch=["tool"])
+    assert look()[0] == 0
+    code, got = look(*links)
+    assert code == NOT_READY and "tool is linked" in detail(got, "generator codegen")
+
+
+@pytest.mark.usefixtures("sandbox")
 def test_a_generator_needs_the_sandbox(
     look: Look, repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

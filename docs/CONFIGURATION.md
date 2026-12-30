@@ -357,6 +357,8 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   not close that, and the server usually asks for a password there; one that is set to trust
   `localhost` does not.
   `setup` also holds for the generators of a ladder (LADDER.md §13), which run in no other sandbox: with `sandbox: false` none runs.
+  A command without the network is told so (`CARGO_NET_OFFLINE`, `npm_config_offline`, `UV_OFFLINE`, `PIP_NO_INDEX`) and finds only what is in
+  the package cache below; how to fill it: LADDER.md §13.
   `pass_env` names variables of your shell that setup commands and generators get (one of a ladder only with `network: true` or `database`),
   for example `[PGUSER, PGPASSWORD]`; without it they get none. It is read from your own configuration only: a project, a
   specification or a recipe cannot name one. **The risk:** a setup command runs code from the network,

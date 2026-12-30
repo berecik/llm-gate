@@ -216,8 +216,17 @@ def test_the_sandbox_sees_the_project_and_the_package_cache(tmp_path: Path) -> N
     assert str(Path.home()) not in writable | readonly
     env = {opts[i + 1]: opts[i + 2] for i, a in enumerate(opts) if a == "--setenv"}
     assert env["PIP_NO_INDEX"] == "0" and env["CARGO_NET_OFFLINE"] == "false"
+    assert "UV_OFFLINE" not in env and "npm_config_offline" not in env
     assert env["PATH"].startswith(str(tool / "bin"))
     assert not any("TOKEN" in k for k in env)
+
+
+def test_without_the_network_package_managers_are_told_so(tmp_path: Path) -> None:
+    """Else cargo tries for minutes before it says that a host has no address."""
+    argv = sr.sandbox_argv(tmp_path, tmp_path, "true", sr.SetupConfig(), network=False)
+    env = {argv[i + 1]: argv[i + 2] for i, a in enumerate(argv) if a == "--setenv"}
+    want = {"CARGO_NET_OFFLINE": "true", "PIP_NO_INDEX": "1", "UV_OFFLINE": "1"}
+    assert env.items() >= {**want, "npm_config_offline": "true"}.items()
 
 
 @pytest.mark.skipif(not sandbox.available(), reason="bubblewrap is not installed")

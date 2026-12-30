@@ -15,7 +15,7 @@ from typing import Any, TextIO
 
 from llm_gate import paths
 from llm_gate.agent import checks as project_checks
-from llm_gate.agent import laddergen, owned, plainfile, roundgen, setup_run, starts
+from llm_gate.agent import contained, laddergen, owned, plainfile, roundgen, setup_run, starts
 from llm_gate.agent.branches import check_branch
 from llm_gate.agent.cascade import CascadeConfig
 from llm_gate.agent.cascade_cli import with_result
@@ -313,9 +313,24 @@ class _Look:
         if not found:
             return [first]
         try:
-            return [first, *self.each(found)]
+            return [first, *self.each(found), *self.closed_to_checks()]
         except (SetupError, WorkspaceError, OSError, ValueError) as exc:
             return [first, *(Item(f"generator {e.gen.id}", "fail", str(exc)) for e in found)]
+
+    def closed_to_checks(self) -> list[Item]:
+        """Said once: which check writes there cannot be told without running it."""
+        asked = self.ladder.worker.commands
+        if not asked:
+            asked = contained.level_of(
+                self.project, contained.configured(self.s.raw.get("cascade"))
+            )
+        if asked != "contained":
+            return []
+        why = (
+            "at the command level `contained` the folders and files of the generators are read-only "
+            "for the checks too, so a check that writes them anew fails"
+        )
+        return [Item("generated places", "warn", why)]
 
     def each(self, found: list[LadderGenerator]) -> list[Item]:
         root = self.project
@@ -358,6 +373,12 @@ class _Look:
             user = user_permissions_file()
             if why := setup_run.refusal(line, root, self.s.permissions, user, step.cwd):
                 out.append(f"`{step.command}`: {why}")
+        for s in e.scratch:
+            if link := next((d for d in self.links if owned.within(s, d)), ""):
+                out.append(
+                    f"it builds in {s}, and {link} is linked into the worktree, where a command can "
+                    "only read it: name it under `scratch` or link it, not both"
+                )
         for name in setup_run.missing_programs(steps, cfg):
             out.append(
                 f"{name} is not on the sandbox's PATH: name its folder in new.setup.tool_dirs"
@@ -371,6 +392,13 @@ class _Look:
             out.append("it runs code of agents with the network, and the job then stays local")
         if g.databases and not setup_run.database_sockets():
             out.append("it needs a database, and no socket of one is here now")
+        # What is installed is there to be read; other tools keep a state in their folder.
+        links = [d for d in self.links if Path(d).name not in (".venv", "node_modules")]
+        if links := [d for d in links if not any(owned.within(d, o) for o in g.owns)]:
+            out.append(
+                f"{_some(links)} is linked into the worktree, where a command can only read it: if "
+                "this one writes there, it may fail"
+            )
         if not g.check:
             out.append("it has no `check`, so it runs at the start and at the end of each run")
         if not e.inputs:

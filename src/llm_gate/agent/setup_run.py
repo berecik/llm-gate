@@ -80,6 +80,14 @@ _NO_TCP = re.compile(
     r"|could not translate host name",
     re.IGNORECASE,
 )
+#: What a command without the network is told, so that a package manager says at once what its
+#: cache lacks and does not try for minutes. ``dart pub`` and ``go`` have no such switch.
+_OFFLINE = {
+    "PIP_NO_INDEX": "1",
+    "CARGO_NET_OFFLINE": "true",
+    "UV_OFFLINE": "1",
+    "npm_config_offline": "true",
+}
 _BUILTINS = frozenset({"cd", "echo", "true", "false", "test", "[", "export", "set", "pwd"})
 _OUTPUT = 6000
 #: What the bubblewrap sandbox has of the system.
@@ -285,7 +293,7 @@ def _cache() -> Path:
     return cache.resolve()
 
 
-def _sandbox_env(cache: Path, cfg: SetupConfig) -> dict[str, str]:
+def _sandbox_env(cache: Path, cfg: SetupConfig, *, network: bool = True) -> dict[str, str]:
     env = {
         "PATH": cfg.path(),
         "CI": "1",
@@ -307,13 +315,13 @@ def _sandbox_env(cache: Path, cfg: SetupConfig) -> dict[str, str]:
     }
     if rustup := next((d for d in cfg.dirs() if (d / "toolchains").is_dir()), None):
         env["RUSTUP_HOME"] = str(rustup)
-    return env
+    return env if network else {**env, **_OFFLINE}
 
 
 def _set_names() -> set[str]:
     """The variables that a sandbox sets itself: here, on macOS (``TMPDIR``) and by the shell
     in it."""
-    own = _sandbox_env(Path("/"), SetupConfig())
+    own = _sandbox_env(Path("/"), SetupConfig(), network=False)
     return {*sandbox.BASE_ENV, *own, "TMPDIR", "PWD", "OLDPWD", "SHLVL", "_"}
 
 
@@ -377,7 +385,7 @@ def sandbox_argv(
     root = root.resolve()
     cache = _cache()
     dirs = cfg.dirs()
-    env = _sandbox_env(cache, cfg)
+    env = _sandbox_env(cache, cfg, network=network)
     if after_agents:
         env["XDG_CACHE_HOME"] = "/tmp/cache"
     bind = "--ro-bind" if after_agents else "--bind"
@@ -481,7 +489,7 @@ def run_step(
         cache = _cache()
         # bubblewrap gives each command an empty /tmp and home; here it is a folder.
         with tempfile.TemporaryDirectory(dir=cache, prefix="tmp-", ignore_cleanup_errors=True) as t:
-            env = _sandbox_env(cache, cfg)
+            env = _sandbox_env(cache, cfg, network=network)
             opened, closed = cfg.writable(), [*cfg.dirs(), *ro]
             if after_agents:
                 env["XDG_CACHE_HOME"] = str(Path(t) / "cache")
@@ -535,7 +543,7 @@ def run_offline(
     if sandbox_backend() != "bwrap":
         return SetupResult(command, step.cwd, "refused", output="bubblewrap is not there")
     root, cache, cfg = root.resolve(), _cache(), replace(cfg, sandbox=True)
-    env = {**_sandbox_env(cache, cfg), "XDG_CACHE_HOME": "/tmp/cache"}
+    env = {**_sandbox_env(cache, cfg, network=False), "XDG_CACHE_HOME": "/tmp/cache"}
     argv = sandbox.argv(
         root, ["/bin/bash", "-c", command], ro=[*cfg.dirs(), cache, *ro], env=env, cwd=root
     )

@@ -384,7 +384,7 @@ shows the ladder, then its cascades (`--json`: the ladder's records only).
   `after` is from the task's own worktree with its last change);
 * `owner_review`: only there when a change waits for the owner (§10): `tasks` (their ids), `files`, `skipped` (the ids of the tasks that
   need them) and `rest`, the status that the ladder would have without them (`ok`, `unreviewed`, `no_change`, `failed`, `interrupted`);
-* `generators`: only there when the project has a file for them (§13): `[{id, command, owns, owns_files, inputs, network, approved,
+* `generators`: only there when the project has a file for them (§13): `[{id, command, owns, owns_files, inputs, scratch, network, approved,
   approved_on, current_before, current_after}]`, where the last two are `true`, `false`, or `null` when nobody looked;
 * `levels` (the ladder's own hops), `by_level`, `cost` and `cost_by_route`
   ([CASCADE.md](CASCADE.md) §7), all with every task's; `purpose`;
@@ -709,7 +709,8 @@ It asks no model, runs no check, makes no worktree, takes no GPU slot and writes
 | `protected.yaml` | there is none or it can be read | `fail` |
 | `review.md` | (only when there is one) it can be used | `fail` |
 | `generators.yaml` | (only when there is one, §13) it can be read | `fail`: malformed, or ignored by git |
-| `generator ID` | (for each entry) you approved it, on that day, or refused it; it is **not** run | `warn`: it has the network, it needs a database and no socket is here now, tracked files in its places do not look generated, no `check`, no `inputs`; `fail`: no word of yours or one that does not count any more, a place that it cannot own or that another rule closes, no sandbox, a missing program |
+| `generator ID` | (for each entry) you approved it, on that day, or refused it; it is **not** run | `warn`: it has the network, it needs a database and no socket is here now, tracked files in its places do not look generated, a linked folder that is no `.venv` or `node_modules` and that it may want to write in, no `check`, no `inputs`; `fail`: no word of yours or one that does not count any more, a place that it cannot own or that another rule closes, a `scratch` folder that is linked, no sandbox, a missing program |
+| `generated places` | (never; only there at the command level `contained` when the project has generators) | `warn`: the checks can only read those places, so a check that generates anew fails. Which one does is not known, since none is run |
 | `tasks` | (with `--tasks`) the file is valid, `focus` and `check` included | `fail` |
 | `check of ID` | (for a task with a `check`, §8) the rules allow this command; it is **not** run, so whether it is red now is not said | `fail`, with the `--allow` that it needs |
 | `branch`, `deadline` | (when given) they can be used | `fail` |
@@ -743,12 +744,13 @@ generators:
     owns_files: []                           # single files, the same
     check: sh tools/gen.sh --check           # optional: exits 0 when they are current
     inputs: ["backend/**/models.py"]         # what it reads, as globs (§10); left out = any other file
+    scratch: [client/build]                  # optional: folders for its build output, which git ignores
     network: false                           # true, or the word database
     why: the client follows the models
 ```
 
-`cwd` may be given too. The keys mean what they mean for `llm-gate add`, and the same places cannot be owned. `inputs` is
-new here, and `when` is refused. An `approved` in the file is ignored: only you approve, on your machine.
+`cwd` may be given too. The keys mean what they mean for `llm-gate add`, and the same places cannot be owned. `inputs` and
+`scratch` are new here, and `when` is refused. An `approved` in the file is ignored: only you approve, on your machine.
 Refused as well: a script that git does not have as a plain file, one that lies in an owned place, and
 an owned place that git ignores.
 
@@ -760,7 +762,32 @@ llm-gate generators refuse codegen   # keeps a no; also takes a yes back
 
 The file and the scripts are read as they are in the working tree, committed or not, as a ladder takes them.
 
-* **What a yes covers:** the entry with its `inputs`, and the content and mode of the scripts that `command` and
+**Build output: `scratch`.** A command that compiles something writes a build folder too, and a write outside its places ends the
+task. Name such a folder here. git must ignore it and track nothing in it, and it may not overlap an owned place, or one that §10 or a
+deny rule for `write` closes. What the command writes there is in no change and is not looked at. It is not taken back
+either, also when the command fails, so later runs and the checks of the same task find it. Each task has a new worktree, so its
+first run builds from nothing; that counts in `new.setup.timeout_s` and in the time of the task. A worker can write there as well:
+what it leaves may end up in what is generated, as anything that it changes in the `inputs`. When a task changes `.gitignore` so
+that git does not ignore the folder any more, the worker is told to put that right first.
+
+**Without the network.** A generator with `network: false` or `database` finds only the packages that are already in the package cache of
+llm-gate (`<state>/agent/package-cache`), or installed in the project and linked (`links`, §12). cargo, npm, uv and pip are told that they are offline
+(`CARGO_NET_OFFLINE`, `npm_config_offline`, `UV_OFFLINE`, `PIP_NO_INDEX`), so they fail at once and do not try for minutes. (`dart pub` has no such
+variable: use `--offline` in the script.) Your own caches in the home folder are not seen. Fill that of llm-gate yourself, with
+the network and the lock file of the project, and again when the lock file changes:
+
+```sh
+CACHE=<state>/agent/package-cache
+CARGO_HOME=$CACHE/cargo cargo fetch --locked      # Rust
+npm_config_cache=$CACHE/npm npm ci                # npm; for uv: UV_CACHE_DIR=$CACHE/uv uv sync --locked
+PUB_CACHE=$CACHE/pub dart pub get                 # Dart and Flutter
+GOPATH=$CACHE/go go mod download                  # Go
+```
+
+`npm ci`, `uv sync` and `pub get` also change what is installed where you call them; do it in another clone when that
+matters. pip does not install from its cache without an index: install into the `.venv` of the project.
+
+* **What a yes covers:** the entry with its `inputs` and `scratch`, and the content and mode of the scripts that `command` and
   `check` start. When one of these changes, or `new.setup.pass_env` names more variables for a generator that gets
   them, the yes does not count any more. It does **not** cover the files that the scripts call, import or read.
 * **Where it is kept:** `<state>/agent/generator-words.json`, by the path of the main checkout and a random mark in its
@@ -803,7 +830,8 @@ A generator that you refused does not run, and its files stay as they are for th
    check. Everything that the run wrote is taken back. The same goes for a rule of the
    task in `.gitignore` that would hide generated files from git, and for one in `.gitattributes` by which git would keep other bytes of them
    than were written, or show and count none (`text`, `eol`, `crlf`, `ident`, `filter`, `diff`).
-4. When no worker can mend it (it ran too long, wrote outside its places, a program is missing, the sandbox did not start), the task ends at
+4. When no worker can mend it (it ran too long, wrote outside its places, a program or a package is missing, a place is read-only, a host cannot be
+   reached, the sandbox did not start), the task ends at
    once: `failed`, `no_change_class` `generator_failed`, `chain_end.cut.kind` `generator`. The other tasks go on.
 5. When the change is taken, its owned places have to be exactly what the runs of llm-gate left there. Else it is not taken, as for a
    protected file.
@@ -818,6 +846,9 @@ A generator that you refused does not run, and its files stay as they are for th
 * One with `network: true` or `database` may bring in what is not of the project. From its first run on the job stays with local
   models (`privacy.read_outside`; with `true` also `fetched`), so Claude does not review it. The look at the start and at the end does
   not count: nothing of it stays.
+* A folder that is linked into the worktree (`links`, §12) can only be read, by a generator too. When it fails because of one, the message
+  names the folder. Leave that folder out of the links; it can then be `scratch`.
+* Files in an owned folder that git ignores (a time stamp of the tool, for example) are in no change. One notice for each generator names them.
 * Migrations are the worker's: they are written once and kept, not generated anew.
 * At `contained` an owned folder is one read-only mount, however many files are in it (tested with 5000). Each of `owns_files` is one of its own,
   and a sandbox takes some thousands of them.

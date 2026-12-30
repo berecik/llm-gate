@@ -1367,6 +1367,7 @@ pass. So "only the command writes there" does not mean "no model has a say in it
 result as you read the module. What llm-gate does about it: no network (unless you approved `network: true`), the package cache and
 `new.setup.writable_dirs` can only be read (a cache for this run alone is in `/tmp`), and nothing outside the owned folders
 and the module changes. A tool that must write in the package cache to start fails after the build; use `when: [setup]` for it.
+A package manager is told that it is offline, so one that needs a package which is not in the cache fails at once.
 
 **Afterwards llm-gate looks where it wrote.** It lists every file of the worktree before and after, with kind, mode,
 size and times, also what git ignores, Python caches and the folders of submodules. Changes in
