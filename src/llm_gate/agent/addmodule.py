@@ -135,7 +135,7 @@ from llm_gate.agent.setup_run import (
     run_step,
     stale_sources,
 )
-from llm_gate.agent.spec import Feature, SetupStep, decided
+from llm_gate.agent.spec import Feature, decided
 from llm_gate.agent.testguard import read_tests, readable
 from llm_gate.agent.treeguard import Guard, entries, put, scan
 from llm_gate.agent.treerun import (
@@ -926,16 +926,6 @@ class AddGenerator(KitJudge):
             and not link_in(self.root, str(PurePosixPath(d).parent))
         }
 
-    def tree_step(
-        self, g: owned.TreeGenerator, step: SetupStep, *, network: bool, after_agents: bool
-    ) -> SetupResult:
-        """One of its command lines, as a setup command runs; what the project has
-        installed can be read, for a generator that is part of it. Only through the links
-        that :meth:`open` made: an agent may have made another one, to anywhere.
-        ``after_agents``: see :func:`.run_step`."""
-        with self.tree_run() as run:
-            return run.step(g, step, network=network, after_agents=after_agents)
-
     @contextlib.contextmanager
     def tree_run(self) -> Iterator[TreeRun]:
         """What runs the generators, with all that is an ``add``'s own. Its :class:`.TreeError`
@@ -1198,18 +1188,8 @@ class AddGenerator(KitJudge):
         for g in self.module.generators:
             if not (g.approved and g.check):
                 continue
-            inside, what = [*g.owns, self.module.path], f"the check of the generator {g.id}"
-            guard = self.guard(what, inside, files=g.owns_files)
-            more = ""
-            try:
-                step = SetupStep(g.check, g.cwd)
-                r = self.tree_step(g, step, network=g.online, after_agents=True)
-            finally:
-                more = self.take_back(guard)
-            if more:
-                raise StageError(
-                    f"the check of the generator {g.id}, `{g.check}`, wrote files.{more}"
-                )
+            with self.tree_run() as run:
+                r = run.look(g)
             self.current[g.id] = r.status == "ok"
             if r.status != "ok":
                 out.append(

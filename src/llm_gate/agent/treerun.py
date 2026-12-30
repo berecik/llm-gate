@@ -32,7 +32,15 @@ from llm_gate.agent.setup_run import (
     step_key,
 )
 from llm_gate.agent.spec import SetupStep
-from llm_gate.agent.treeguard import Guard, blobs, entries, is_folder, scan, unreadable
+from llm_gate.agent.treeguard import (
+    Guard,
+    blobs,
+    entries,
+    is_folder,
+    scan,
+    unreadable,
+    unshare,
+)
 from llm_gate.agent.workspace import WorkspaceError, git, nested_repositories, snapshot
 from llm_gate.knowledge.secrets import TOKEN_PATTERNS
 
@@ -234,8 +242,16 @@ class TreeRun:
 
     def guard_for(self, g: owned.TreeGenerator) -> Guard:
         """The one that :meth:`run` needs."""
+        return self._guarded(g, f"the generator {g.id}")
+
+    def _guarded(self, g: owned.TreeGenerator, what: str) -> Guard:
+        places = [*g.owns, *g.owns_files]
+        try:
+            unshare(self.root, [p for p in places if not owned.link_in(self.root, p)])
+        except OSError as exc:
+            raise TreeError(f"{what} did not run: {exc}") from exc
         inside = [*g.owns, *([self.own] if self.own else [])]
-        return self.guard(f"the generator {g.id}", inside, files=g.owns_files)
+        return self.guard(what, inside, files=g.owns_files)
 
     def may_own(
         self, g: owned.TreeGenerator, rules: Policy | None, kept: Sequence[str] = ()
@@ -303,6 +319,23 @@ class TreeRun:
         )
         return r
 
+    def look(self, g: owned.TreeGenerator) -> SetupResult:
+        """Its own ``check``, on code that agents may have written. What that writes is taken back,
+        wherever it is; :class:`TreeError` when that cannot be done."""
+        guard = self._guarded(g, f"the check of the generator {g.id}")
+        more = ""
+        try:
+            step = SetupStep(g.check, g.cwd)
+            r = self.step(g, step, network=g.online, after_agents=True)
+        finally:
+            more = self.taken_back(guard)
+        if more:
+            raise TreeError(f"the check of the generator {g.id}, `{g.check}`, wrote files.{more}")
+        return r
+
+    def taken_back(self, guard: Guard) -> str:
+        return self.undo(guard) if self.undo else take_back(guard, self.notices)
+
     def run(
         self,
         g: owned.TreeGenerator,
@@ -322,7 +355,7 @@ class TreeRun:
         except BaseException as exc:
             row.update({"status": "failed" if row["status"] == "ok" else row["status"]})
             row["files"] = 0
-            more = self.undo(guard) if self.undo else take_back(guard, self.notices)
+            more = self.taken_back(guard)
             if more and isinstance(exc, Exception):
                 raise TreeError(f"{exc}{more}") from exc
             raise

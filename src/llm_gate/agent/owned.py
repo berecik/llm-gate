@@ -304,6 +304,23 @@ class Tracked:
                 elif kind == "blob":
                     self.files[name] = (mode, blob)
 
+    @classmethod
+    def now(cls, root: Path, scripts: Iterable[str]) -> Tracked:
+        """The files as a run would take them now, committed or not, without a new object in git.
+        Only those of ``scripts`` have their blob."""
+        new = cls.__new__(cls)
+        new.root, new.files, new.links = root, {}, set()
+        for name in git(root, "ls-files", "-coz", "--exclude-standard").stdout.split("\0"):
+            at = root / name
+            if name and at.is_symlink():
+                new.links.add(name)
+            elif name and at.is_file():
+                new.files[name] = ("100755" if at.stat().st_mode & 0o100 else "100644", "")
+        for name in new.files.keys() & set(scripts):
+            blob = git(root, "hash-object", "--", name).stdout.strip()
+            new.files[name] = (new.files[name][0], blob)
+        return new
+
     def missing(self, step: SetupStep) -> str:
         """Why the script of this line is none that the person has; ``""`` = it is one, or the
         line has another form (:func:`agents_code` says so)."""

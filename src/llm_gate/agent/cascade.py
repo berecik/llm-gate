@@ -829,6 +829,17 @@ def fix_prompt(results: list[CheckResult], note: str = "") -> str:
     )
 
 
+def generated_prompt(left: str, results: list[CheckResult]) -> str:
+    """For a worker that waited for generated files: they are made now."""
+    out = (
+        "The command that writes the generated files has run now. You said that this is left to "
+        f"do:\n{left}\n\nRead the generated files that you need and do it now. There is no further "
+        "round for this. Finish with a short summary."
+    )
+    red = failure_report(results)
+    return f"{out}\n\nThese checks fail so far:\n\n{red}" if not all_pass(results) else out
+
+
 def anew_prompt(task: str, stop: str, prompt: str) -> str:
     """``prompt`` for a worker that does not have the conversation before it: with the task."""
     return (
@@ -1577,6 +1588,27 @@ class Cascade:
                     in_the_way = self.blocked if wr.final and not all_pass(results) else None
                     if in_the_way and (why_not := in_the_way(wt, wr.final, results)):
                         raise _End(level, why_not, {"kind": "blocked_by_test", "why": why_not})
+                    left = made.left(wr.final) if made is not None else ""
+                    if (
+                        left
+                        and made is not None
+                        and made.ran
+                        and not made.extended
+                        and st.rounds < cfg.max_rounds
+                        and self.clock() - started <= cfg.max_time_s
+                    ):
+                        made.extended = True  # no failure, whatever the checks say
+                        st.trail.append(
+                            f"round {st.rounds}, level {level} ({wr.model}): one more round for "
+                            f"what needs the generated files: {left}"
+                        )
+                        st.prompt = generated_prompt(left, results)
+                        continue
+                    if left and passed:
+                        st.notices.append(
+                            "the worker said that something is left to do with the generated "
+                            f"files, and it got no more round for it: {redact(left)}"
+                        )
                     if passed:
                         diff, files = wt.diff()
                         if (

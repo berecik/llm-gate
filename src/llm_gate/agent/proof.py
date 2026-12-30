@@ -13,7 +13,7 @@ import secrets
 import subprocess
 import tempfile
 import time
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -76,15 +76,16 @@ def is_test_file(name: str) -> bool:
     return any(x.is_test(name) for x in LANGUAGES)
 
 
-def _added(root: Path, before: str, after: str) -> dict[str, str]:
+def _added(root: Path, before: str, after: str, generated: Callable[[str], bool]) -> dict[str, str]:
     """The plain files of the tests that ``after`` has and ``before`` has not, helpers and
-    data too, for a new test may need them: name → its line for ``git update-index``."""
+    data too, for a new test may need them: name → its line for ``git update-index``. What is
+    ``generated`` follows from the new code, and is no test of anybody."""
     # ":<mode> <mode> <sha> <sha> <status>" NUL path NUL, not quoted
     raw = git(root, "diff-tree", "-r", "-z", "--no-renames", before, after).stdout.split("\0")
     out = {}
     for meta, name in zip(raw[::2], raw[1::2], strict=False):
         _, mode, _, sha, status = meta.split()
-        if status == "A" and mode.startswith("100") and is_test_file(name):
+        if status == "A" and mode.startswith("100") and is_test_file(name) and not generated(name):
             out[name] = f"{mode} {sha}\t{name}\0"
     return out
 
@@ -156,8 +157,10 @@ def _judge(
     deadline: float,
     proof: Proof,
     red_anyhow: Collection[tuple[str, str]],
+    generated: Callable[[str], bool],
+    prepare: Callable[[Worktree, float], None],
 ) -> Status:
-    added = _added(root, before, after)
+    added = _added(root, before, after, generated)
     new = proof.new_tests = sorted(n for n in added if _holds_tests(root, after, n))
     if not new:
         return "no_new_tests"
@@ -165,6 +168,7 @@ def _judge(
         raise WorkspaceError("the project has no checks to run the new tests with")
     linked, _ = worktree_links(root, links)
     with _checked_out(root, _with_files(root, before, added), linked) as wt:
+        prepare(wt, deadline)
         results = _run(wt, checks, policy, deadline)
         if all_pass(results):
             return "not_red"
@@ -229,19 +233,33 @@ def prove(
     links: list[str] | None = None,
     timeout_s: float | None = None,
     red_anyhow: Collection[tuple[str, str]] = (),
+    generated: Callable[[str], bool] = lambda _name: False,
+    prepare: Callable[[Worktree, float], None] = lambda _wt, _deadline: None,
 ) -> Proof:
     """Run ``checks`` on the tree ``before`` with the test files that the tree ``after``
     adds. ``root``: a working tree of the repository; nothing in it changes. ``policy``: the
     rules of the run. ``links``: the installed folders to link, ``None`` = by the rule of
     :func:`.setup_run.worktree_links`. ``timeout_s``: for all of it, ``None`` = the sum of
     the checks' own. ``red_anyhow``: the keys of the checks that a task has to turn green, so that
-    a red one proves nothing by itself. A proof that cannot be run is one with the status ``error``."""
+    a red one proves nothing by itself. ``generated``: is this file written by a command of the
+    project? ``prepare``: gets the old code with the new tests, and until when, before the checks run
+    there; a :class:`.WorkspaceError` of it ends the proof. A proof that cannot be run is one with the status ``error``."""
     started = time.monotonic()
     limit = sum(c.timeout_s for c in checks) if timeout_s is None else timeout_s
     proof = Proof("error")
     try:
         proof.status = _judge(
-            root, before, after, list(checks), policy, links, started + limit, proof, red_anyhow
+            root,
+            before,
+            after,
+            list(checks),
+            policy,
+            links,
+            started + limit,
+            proof,
+            red_anyhow,
+            generated,
+            prepare,
         )
     except (WorkspaceError, OSError, ValueError, subprocess.SubprocessError) as exc:
         proof.error = str(exc) or type(exc).__name__

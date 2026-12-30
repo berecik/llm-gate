@@ -96,12 +96,14 @@ def _inputs(row: Mapping[Any, Any], at: str) -> tuple[str, ...]:
 
 
 def problems(
-    project: Path, tree: str, entries: Sequence[LadderGenerator], rules: Policy | None = None
+    project: Path,
+    tracked: owned.Tracked,
+    entries: Sequence[LadderGenerator],
+    rules: Policy | None = None,
 ) -> list[tuple[str, str]]:
-    """(id, why) for each entry that no run could use, by ``tree`` and by what is there now.
+    """(id, why) for each entry that no run could use, by its files and by what is there now.
     ``rules``: those of the project, for places that they close."""
     out: list[tuple[str, str]] = []
-    tracked = owned.Tracked(project, tree) if entries else None
     for n, e in enumerate(entries):
         g = e.gen
 
@@ -109,7 +111,7 @@ def problems(
             out.append((gid, why))
 
         for step in g.steps():
-            if why := owned.agents_code(step, {}) or (tracked.missing(step) if tracked else ""):
+            if why := owned.agents_code(step, {}) or tracked.missing(step):
                 bad(f"`{step.command}` {why}")
         if not g.everything:
             bad("it owns nothing: name the folders or files that the command writes")
@@ -246,19 +248,22 @@ def standing(
     """What the person said to each entry of the file in ``tree``: ``yes``, ``no``, ``none`` =
     nothing, ``changed`` = to something else, and then what is new. :class:`SetupError` when the
     file, or an entry of it, cannot be used. ``cfg``: ``new.setup`` of the run."""
-    entries = load(project, tree)
-    if wrong := problems(project, tree, entries):
+    if not (entries := load(project, tree)):
+        return []
+    tracked = owned.Tracked(project, tree)
+    if wrong := problems(project, tracked, entries):
         raise SetupError(f"{GENERATORS_FILE}: " + "; ".join(f"{i}: {why}" for i, why in wrong))
-    return _standing(project, tree, entries, cfg or _setup()) if entries else []
+    return words(project, tracked, entries, cfg or _setup())
 
 
-def _standing(
-    project: Path, tree: str, entries: Sequence[LadderGenerator], cfg: SetupConfig
+def words(
+    project: Path, tracked: owned.Tracked, entries: Sequence[LadderGenerator], cfg: SetupConfig
 ) -> list[tuple[LadderGenerator, str, str]]:
-    tracked, words = owned.Tracked(project, tree), _said(project)
+    """:func:`standing` of entries that were read already."""
+    stored = _said(project)
     out = []
     for e in entries:
-        now, row = _content(e, tracked), words.get(e.gen.id)
+        now, row = _content(e, tracked), stored.get(e.gen.id)
         word, what = "none", ""
         if row is not None and row["digest"] != digest(now):
             word, what = "changed", _changed(row, now)
@@ -300,6 +305,11 @@ def shown(e: LadderGenerator, passed: Sequence[str], sockets: Sequence[str] = ()
         + f", in the sandbox of the setup commands, {how}"
     )
     out += owned.escaped("what it reads", reads)
+    out.append(
+        "  at the start and at the end of a ladder "
+        + ("its check says" if g.check else "it runs once more, in a copy, to see")
+        + " whether its files are current"
+    )
     if g.check:
         out.append(f"  its check, {how}: {g.check}")
         out += owned.escaped("its check", g.check)
@@ -379,11 +389,11 @@ def _run(
     action: str, gid: str, root: Path, out: TextIO, reader: Callable[[str], str] | None
 ) -> int:
     tree, cfg = snapshot(root), _setup()
-    entries = load(root, tree)
+    entries, tracked = load(root, tree), owned.Tracked(root, tree)
     rules = Policy.load(root, Settings.from_config().permissions, user_permissions_file())
-    wrong = problems(root, tree, entries, rules)
+    wrong = problems(root, tracked, entries, rules)
     if action == "list":
-        for e, word, what in _standing(root, tree, entries, cfg):
+        for e, word, what in words(root, tracked, entries, cfg):
             when = (_said(root).get(e.gen.id) or {}).get("when", "")
             says = {
                 "yes": f"approved on {when}",
@@ -400,7 +410,7 @@ def _run(
     if not named:
         raise SetupError(f"{GENERATORS_FILE} has no generator {gid!r}")
     e = named[0]
-    content = _content(e, owned.Tracked(root, tree))
+    content = _content(e, tracked)
     gets = _gets(e.gen, cfg)
     if action == "approve":
         if mine := [why for i, why in wrong if i == gid]:
@@ -453,4 +463,5 @@ __all__ = [
     "problems",
     "shown",
     "standing",
+    "words",
 ]

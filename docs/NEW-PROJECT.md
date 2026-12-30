@@ -1386,7 +1386,7 @@ specification). In the setup stage each generator runs once, also when the stage
 **No agent writes there.** Judge and builders read these folders. A write is refused, and a change made
 through a command is thrown away with the name of the generator that has to make it. A build round is one ladder: the generators
 run when it has ended and before the final checks, so tasks of one build round do not see what
-follows from each other's changes. (In a plain `llm-gate code --ladder` they do: [LADDER.md](LADDER.md) §13.) What is missing then is the work of the next round (`new.accept_repairs`). At the end, before and after the
+follows from each other's changes. (In a plain `llm-gate code --ladder` they do, by a file of the project, `.llm-gate/generators.yaml`: [LADDER.md](LADDER.md) §13.) What is missing then is the work of the next round (`new.accept_repairs`). At the end, before and after the
 documentation, each `check` must exit 0; what it says goes to the builders, who can only change the module.
 
 **The limit: llm-gate checks *where* a generator wrote, not *what* it wrote.** Approving one means that you

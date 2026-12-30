@@ -310,9 +310,13 @@ project's tests and checks run too (`cascade.worker.commands`, [CODING-AGENT.md]
   Outside runs only git where it changes the index or files, and it starts no program that the
   repository names. In a project of a class that closes the web
   tools (`private`, `client`, each that stays local) **no command of a worker has the network**, package installers
-  neither, for an installer runs scripts that could send the source. One command that is not a
-  worker's may have it there: the check of a code generator that `llm-gate add` runs after the
-  agents, when you approved the network for that generator. In the others a line has it
+  neither, for an installer runs scripts that could send the source. Two commands that are not a
+  worker's may have it there, each only when you approved the network for that very generator: the
+  code generator that `llm-gate add` runs after the agents, with its check, and one of
+  `.llm-gate/generators.yaml` in a ladder ([LADDER.md](LADDER.md) §13), with its check. Both run code that agents
+  wrote, so that code can send the source. In a ladder, what a generator with `network: true` or
+  `database` wrote may hold what is not the project's, such as rows of a database: from its first run in a task on,
+  the job stays with local models. In the others a line has it
   only when it does nothing but fetch; it can then send the files of the project.
   A command with the network does not see the names of who committed either.
 

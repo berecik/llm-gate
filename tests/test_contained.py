@@ -1105,6 +1105,26 @@ def test_too_many_closed_files_are_told_by_who_made_them(make: Make) -> None:
         run(ctx, "ls")
 
 
+@needs_bwrap
+def test_a_closed_folder_is_one_mount(make: Make) -> None:
+    """A code generator may write thousands of files. A rule that names their folder closes it as a
+    whole, new files too; a secret in it stays closed to a read."""
+    ctx = make(rules={"write": "client/out"})
+    out = ctx.root / "client/out"
+    (out / "sub").mkdir(parents=True)
+    for n in range(5000):
+        (out / f"m{n}.txt").write_text(f"{n}\n")
+    (out / "sub/a.env").write_text("KEY=synthetic\n")
+    text = run(
+        ctx,
+        "for f in client/out; do echo x > $f/m0.txt; echo x > $f/sub/new.txt; mv $f gone; "
+        "mv client gone; cat $f/m4999.txt; cat $f/sub/a.env; echo x > client/beside.txt; done",
+    ).text
+    assert "4999\n" in text and "synthetic" not in text and not ctx.broken_rules
+    assert (out / "m0.txt").read_text() == "0\n" and len(list(out.iterdir())) == 5001
+    assert (ctx.root / "client/beside.txt").exists() and not (out / "sub/new.txt").exists()
+
+
 ABSTRACT = """import socket
 s = socket.socket(socket.AF_UNIX)
 s.connect(chr(0) + NAME)

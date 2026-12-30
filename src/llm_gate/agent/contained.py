@@ -788,13 +788,17 @@ class Box:
         policy, root = self.policy, self.root
         rule, unread = self._denied("write"), self._denied("read")
         lost: list[Path] = []
+        whole = self._whole()
         for at, entries in self._folders(lost):
             rel = "" if at == root else f"{at.relative_to(root).as_posix()}/"
+            all_kept = _under(at, whole)
             for e in entries:
                 if e.is_symlink() or e.is_dir(follow_symlinks=False):
                     continue
                 p, name = at / e.name, rel + e.name
-                if rule.match(name) and policy.check_write(p, link=True).verdict == "deny":
+                if all_kept or (
+                    rule.match(name) and policy.check_write(p, link=True).verdict == "deny"
+                ):
                     kept.append(p)
                 if self._closed(name, unread):
                     shut.append(p)
@@ -803,6 +807,19 @@ class Box:
             self.stuck = self._lost(lost)
         self.masked = masked
         return kept, shut
+
+    def _whole(self) -> list[Path]:
+        """The folders that a deny rule for ``write`` names themselves: each is closed by one mount,
+        in the place of all that is in it. A sandbox takes some thousands of them, and a code
+        generator may own more files than that."""
+        folders: list[Path] = []
+        for name in self._literal("write"):
+            at = self.root / name
+            if at == self.root or not at.is_dir() or os.path.realpath(at) != str(at):
+                continue  # behind a link lies another place
+            if self.policy.check_write(at / "x", link=True).verdict == "deny":
+                folders.append(at)
+        return [d for d in folders if not _under(d.parent, folders)]
 
     def _folders(self, lost: list[Path]) -> Iterator[tuple[Path, list[os.DirEntry[str]]]]:
         """The folders of the worktree, but for those of installed packages or of a build: by
@@ -835,8 +852,21 @@ class Box:
                     folder = folder.rpartition("/")[0]
         return out
 
+    def _literal(self, kind: str) -> list[str]:
+        """The paths of the worktree that such a rule names without a wildcard."""
+        return list(dict.fromkeys(g for g in self._globs(kind) if g and not set(g) & set("*?")))
+
     def _denied(self, kind: str) -> re.Pattern[str]:
         """The files of the worktree that a deny rule for ``read`` or ``write`` names."""
+        globs = []
+        for g in self._globs(kind):
+            body = _glob_re(g).pattern.removesuffix(r"\Z")
+            globs.append(body if any(c in g for c in "*?") else f"{body}(?:/.*)?")
+        # Not a match of `(?!)`: no rule, no file.
+        return re.compile("(?:" + ("|".join(f"(?:{g})" for g in globs) or "(?!)") + r")\Z")
+
+    def _globs(self, kind: str) -> list[str]:
+        """The deny rules for ``kind`` that speak of the worktree, relative to it."""
         root, globs = self.root, []
         for pats in self.policy._layers("deny", kind).values():
             for pat in pats:
@@ -845,11 +875,8 @@ class Box:
                     if not g.startswith(f"{root}/"):
                         continue
                     g = g[len(str(root)) + 1 :]
-                g = g.removeprefix("./").rstrip("/")
-                body = _glob_re(g).pattern.removesuffix(r"\Z")
-                globs.append(body if any(c in g for c in "*?") else f"{body}(?:/.*)?")
-        # Not a match of `(?!)`: no rule, no file.
-        return re.compile("(?:" + ("|".join(f"(?:{g})" for g in globs) or "(?!)") + r")\Z")
+                globs.append(g.removeprefix("./").rstrip("/"))
+        return globs
 
     def _closed(self, name: str, unread: re.Pattern[str]) -> bool:
         """May no command read this file of the worktree? ``unread``: :meth:`_denied`."""
@@ -1159,6 +1186,8 @@ class Box:
         self, plan: Plan, repos: Iterable[Path]
     ) -> Iterator[tuple[list[str], dict[str, str]]]:
         kept, shut = self._guarded()
+        if whole := self._whole():
+            kept = [*whole, *(p for p in kept if not _under(p, whole))]
         # Those that were there stay as they are.
         kept += [p.parent if p.name == "HEAD" else p for p in repos]
         env, caches = self._env(plan)

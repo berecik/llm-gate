@@ -341,8 +341,8 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   its tests, NEW-PROJECT.md §4) and
   `setup` (`timeout_s` 900, `sandbox` true: bubblewrap, on
   macOS `sandbox-exec`; `tool_dirs` `[]`; `writable_dirs` `[]`: folders outside the project that setup
-  may write (a generator of `llm-gate add` only reads them after the build), with a warning in
-  NEW-PROJECT.md §4; `database_sockets` false; `pass_env` `[]`, below). With `database_sockets: true` a setup command that has
+  may write (a generator only reads them once agents have worked: in `llm-gate add` after the build, in a ladder always), with a
+  warning in NEW-PROJECT.md §4; `database_sockets` false; `pass_env` `[]`, below). With `database_sockets: true` a setup command that has
   the network can also connect to the Unix socket of a local PostgreSQL (`.s.PGSQL.<port>` in `/tmp`,
   `/run/postgresql`, `/var/run/postgresql`) or MySQL (`/tmp/mysql.sock`, and `mysqld.sock` in
   `/run/mysqld` and `/var/run/mysqld`), and to no other; a link, also a hard one, does not count.
@@ -351,12 +351,13 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   risk:** many servers let you in there without a password, as your user. The command, and any
   package it installs, can then read, change and delete all of your databases, and as a superuser
   of the server run programs outside the sandbox. A command that may run code written by agents
-  (a generator after the build, and its `check`) does not get the sockets by this setting, only when
-  you approve that generator with `network: database` (NEW-PROJECT.md §9; it needs no setting).
+  (a generator after the build or of a ladder, and its `check`) does not get the sockets by this setting, only when
+  you approve that generator with `network: database` (NEW-PROJECT.md §9, LADDER.md §13; it needs no setting).
   Without it use TCP (`PGHOST=localhost`): the sandbox does
   not close that, and the server usually asks for a password there; one that is set to trust
   `localhost` does not.
-  `pass_env` names variables of your shell that setup commands and the generators of `llm-gate add` get,
+  `setup` also holds for the generators of a ladder (LADDER.md §13), which run in no other sandbox: with `sandbox: false` none runs.
+  `pass_env` names variables of your shell that setup commands and generators get (one of a ladder only with `network: true` or `database`),
   for example `[PGUSER, PGPASSWORD]`; without it they get none. It is read from your own configuration only: a project, a
   specification or a recipe cannot name one. **The risk:** a setup command runs code from the network,
   and any package it installs can read these variables and send them away; NEW-PROJECT.md §9 says when code that

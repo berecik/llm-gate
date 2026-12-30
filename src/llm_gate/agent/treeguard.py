@@ -138,6 +138,28 @@ def put(root: Path, files: Mapping[str, tuple[str, str] | None]) -> None:
             at.chmod(0o755 if mode == "100755" else 0o644)
 
 
+def unshare(root: Path, places: Iterable[str]) -> None:
+    """Make each plain file at or below ``places`` one of its own. What a command writes into a file
+    is in every other name of it too (a hard link), also outside of ``root``. None of ``places``
+    may go through a link; one below them is not followed."""
+
+    def files(at: Path) -> Iterator[Path]:
+        yield at
+        for here, _, names in os.walk(at):
+            yield from (Path(here, n) for n in names)
+
+    for place in places:
+        for p in files(root / place):
+            try:
+                st = p.lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+                part = p.with_name(f".llm-gate-{secrets.token_hex(6)}")
+                shutil.copy2(p, part)
+                part.replace(p)
+
+
 def ancestors(path: str) -> list[str]:
     return [p.as_posix() for p in PurePosixPath(path).parents if p.as_posix() != "."]
 
@@ -350,4 +372,5 @@ __all__ = [
     "put",
     "scan",
     "unreadable",
+    "unshare",
 ]

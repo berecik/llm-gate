@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import ast
 import inspect
+import io
 import json
 import subprocess
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -22,9 +24,10 @@ from agent_fake import FakeModel, tools
 from test_cascade import BAD, CHECK, FIX, GOOD, _env, make_repo  # noqa: F401 — autouse fixture
 from test_ladder import rules, task, write
 
-from llm_gate.agent import cli
+from llm_gate.agent import cli, laddergen
 from llm_gate.agent import ladder as ladder_module
 from llm_gate.agent.cascade import CASCADE_EXIT
+from llm_gate.agent.setup_run import SetupResult
 from llm_gate.config import PACKAGE_DEFAULTS
 from llm_gate.slots import Slots
 
@@ -53,6 +56,7 @@ BREAK = tools(("edit", {"path": "calc.py", "old_string": "a + b", "new_string": 
 TOUCH = tools(("bash", {"command": "sh touch.sh"}))  # past the file tools, which know the rules
 SCRIPT = rules(
     ("DO-good", write("a.txt", "a\n")),
+    ("DO-bad", write("a.txt", "broken\n")),
     ("DO-break", BREAK),
     ("DO-protected", TOUCH),
     ("DO-mend", tools(FIX)),
@@ -100,8 +104,14 @@ def night(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any) -> Any:
         "llm_gate.agent.supervisor.run_child", lambda *_a, **_k: pytest.fail("Claude was called")
     )
 
-    def run(tasks: Any, content: str = GOOD, *more: str) -> tuple[int, dict[str, Any], int]:
+    def run(
+        tasks: Any,
+        content: str = GOOD,
+        *more: str,
+        prepare: Callable[[Path], None] = lambda _repo: None,
+    ) -> tuple[int, dict[str, Any], int]:
         repo = make_repo(tmp_path / "proj", content)
+        prepare(repo)
         (repo / ".llm-gate" / "protected.yaml").write_text('never: ["frozen.txt"]\n')
         (repo / "frozen.txt").write_text("frozen\n")
         (repo / "touch.sh").write_text("echo x >> frozen.txt\n")
@@ -227,6 +237,73 @@ def test_a_project_that_is_red_before_any_work_gets_no_task(night: Any) -> None:
     }
     assert pick(got, want) == want
     assert (code, calls) == (1, 0)
+
+
+def generator(monkeypatch: pytest.MonkeyPatch, *, yes: bool = True) -> Callable[[Path], None]:
+    """The project has a code generator, which makes ``out/a.txt`` of ``a.txt``."""
+
+    def ran(step: Any, root: Path, *_a: Any, **_kw: Any) -> SetupResult:
+        source = root / "a.txt"
+        if "--check" not in step.command and source.exists():
+            if "broken" in source.read_text():
+                return SetupResult(step.command, step.cwd, "failed", 1, output="SyntaxError")
+            (root / "out/a.txt").write_text("generated\n" * 9)
+        return SetupResult(step.command, step.cwd, "ok", 0)
+
+    monkeypatch.setattr("llm_gate.agent.ladder_cli.run_step", ran)
+    monkeypatch.setattr("llm_gate.agent.setup_run.sandbox_backend", lambda: "bwrap")
+    entry = {"id": "codegen", "command": "sh gen.sh", "check": "sh gen.sh --check"}
+    entry |= {"owns": ["out"], "inputs": ["a.txt"]}
+
+    def prepare(repo: Path) -> None:
+        (repo / "gen.sh").write_text("true\n")
+        (repo / "out").mkdir()
+        (repo / "out/a.txt").write_text("generated\n")
+        file = repo / ".llm-gate/generators.yaml"
+        file.write_text(json.dumps({"generators": [entry]}))
+        if yes:
+            said = ["approve", "codegen", "--cwd", str(repo)]
+            answer = laddergen.main(said, out=io.StringIO(), reader=lambda _q: "yes", terminal=True)
+            assert answer == 0
+
+    return prepare
+
+
+@pytest.mark.parametrize(
+    ("tid", "status", "row"),
+    [
+        (
+            "good",
+            "ok",
+            # `stat` is without what was generated
+            {"generators": [{"id": "codegen", "status": "ok"}], "stat": size(1, 1, 0)},
+        ),
+        (
+            "bad",
+            "failed",
+            {
+                "generators": [{"id": "codegen", "status": "failed"}],
+                "no_change_class": "generator_failed",
+            },
+        ),
+    ],
+)
+def test_a_project_with_a_code_generator(
+    night: Any, monkeypatch: pytest.MonkeyPatch, tid: str, status: str, row: dict[str, Any]
+) -> None:
+    code, got, _ = night([task(tid)], prepare=generator(monkeypatch))
+    want = {**SCHEMA, "status": status, "tasks": [{"id": tid, "status": status, **row}]}
+    assert pick(got, want) == want and code == (status == "failed")
+
+
+def test_a_generator_without_a_yes_is_exit_2_without_tasks(
+    night: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code, got, calls = night([task("good")], prepare=generator(monkeypatch, yes=False))
+    want = short("error", "usage", 2)
+    assert pick(got, want) == want
+    assert (code, calls) == (2, 0) and "codegen" in got["error"]
+    assert not {"tasks", "checks", "cost_by_route"} & got.keys()
 
 
 def short(status: str, stop_reason: str, code: int) -> dict[str, Any]:

@@ -374,7 +374,7 @@ shows the ladder, then its cascades (`--json`: the ladder's records only).
   there without `reproduce` or without a change), `blocked_by` (§3; only there when existing tests ended the task),
   `links_changed` (§3; only there when the task ended for writing into linked folders),
   `generators` (§13; only there when one ran or something in its places was put back: `[{id, status, runs, seconds, files, added,
-  removed, put_back, output_tail}]` of the last try, where `status` is `ok`, `failed`, `timeout`, `refused`, `wrote elsewhere`, or `""` when none ran),
+  removed, put_back, output_tail}]` of the last try, where `status` is `ok`, `failed`, `timeout`, `refused`, `wrote elsewhere`, or `""` when none ran; the looks of §13 at the start and at the end are not in it),
   `tests_changed` (§3; only there with `may_change_tests`), `owner_review` (§10: the files that only the owner may accept) and `owner_branch`
   (§10, in the shape of `branch`; both only there for such a task), `focus` (§8; only there when the task has one: each entry with
   `given_lines`, the lines that the worker was given, such as `"120-150"` or `""`, and a `notice` when that is not all that was asked for),
@@ -384,7 +384,7 @@ shows the ladder, then its cascades (`--json`: the ladder's records only).
 * `owner_review`: only there when a change waits for the owner (§10): `tasks` (their ids), `files`, `skipped` (the ids of the tasks that
   need them) and `rest`, the status that the ladder would have without them (`ok`, `unreviewed`, `no_change`, `failed`, `interrupted`);
 * `generators`: only there when the project has a file for them (§13): `[{id, command, owns, owns_files, inputs, network, approved,
-  approved_on}]`;
+  approved_on, current_before, current_after}]`, where the last two are `true`, `false`, or `null` when nobody looked;
 * `levels` (the ladder's own hops), `by_level`, `cost` and `cost_by_route`
   ([CASCADE.md](CASCADE.md) §7), all with every task's; `purpose`;
 * `chain_end`, `privacy`, `checks`, `checks_before`, `checks_source`,
@@ -707,6 +707,8 @@ It asks no model, runs no check, makes no worktree, takes no GPU slot and writes
 | `check NAME` | the rules allow this command; it is **not** run | `fail`, with the `--allow` that it needs |
 | `protected.yaml` | there is none or it can be read | `fail` |
 | `review.md` | (only when there is one) it can be used | `fail` |
+| `generators.yaml` | (only when there is one, §13) it can be read | `fail`: malformed, or ignored by git |
+| `generator ID` | (for each entry) you approved it, on that day, or refused it; it is **not** run | `warn`: it has the network, it needs a database and no socket is here now, tracked files in its places do not look generated, no `check`, no `inputs`; `fail`: no word of yours or one that does not count any more, a place that it cannot own or that another rule closes, no sandbox, a missing program |
 | `tasks` | (with `--tasks`) the file is valid, `focus` and `check` included | `fail` |
 | `check of ID` | (for a task with a `check`, §8) the rules allow this command; it is **not** run, so whether it is red now is not said | `fail`, with the `--allow` that it needs |
 | `branch`, `deadline` | (when given) they can be used | `fail` |
@@ -722,7 +724,7 @@ that cannot be meant. `--output json` prints `version`, `kind: "preflight"`, `sc
   because no work comes of it.
 * The rules are asked in the project's folder, not in a worktree of it. A command that names a file in a linked folder may be judged
   otherwise there.
-* Not looked at: whether the checks pass, whether a model answers well, Claude's login and budget.
+* Not looked at: whether the checks pass, whether generated files are current, whether a model answers well, Claude's login and budget.
 * `llm-gate code --claude --check` is another command: it tests the route of the Claude Code launcher.
 
 ## 13. Code generators: `.llm-gate/generators.yaml`
@@ -773,38 +775,52 @@ Exit code 0; 1 when you did not say yes; 2 when the file cannot be used or nobod
 * `new.setup.sandbox` is false or there is no sandbox here, unless all entries are refused;
 * an owned place is closed by `never` or `append_only` (§10) or by a deny rule for `write`: the generator could not write there either.
 
+`llm-gate code --check` (§12) says all of this in the evening, without a run.
+
+**Are the generated files current?** A ladder looks twice, in a worktree that is thrown away: before any model is asked, and at the end on
+the whole change. An entry with a `check` is asked by that; without one the command runs, and it must change nothing. (So a command that
+writes something else each time, such as a date, needs a `check`.) A project in which nothing changed is not looked at again.
+
+* Red at the start: `stop_reason: "baseline_failed"`, no task and no model, also with `--fix-baseline`: the first task would carry a change
+  that is not its own. Run the command yourself and commit what it writes.
+* Red at the end: `failed`, `chain_end.cut.kind` `generator`, and no more task for it, since no worker may mend it. Most often `inputs`
+  does not name all that the command reads. A `--branch` is written all the same, as for red checks.
+* In both cases `checks` has a row `generator ID`. `current_before` and `current_after` in the result say what was found.
+
 A generator that you refused does not run, and its files stay as they are for the whole run.
 
 **In a task**
 
 1. No worker writes in an owned place or in a script of an approved generator. The write tools refuse it, and at the command level
    `contained` these files are read-only. What a command or a check changed there all the same is put back after the round. The worker
-   is told so, and `put_back` in the result names the files. A link in place of an owned folder, or of a folder above it, ends the task.
+   is told so, and `put_back` in the result names the files. A link in place of an owned folder, or of a folder above it, ends the
+   task, and so does a git repository in one. A hard link does not: each owned file is made one of its own before a generator runs.
 2. After each round, also after one of Claude at level 2, each generator runs whose `inputs` changed since its last good run, in the
    order of the file. What an earlier one wrote counts as changed. It runs in the sandbox, with the scripts as you approved
    them, within the time of the task. Then the checks run.
 3. When the command fails with an exit code, its output takes the place of the checks, and the worker gets it as it gets a red
-   check. Everything that the run wrote is taken back. The same goes for an ignore rule of the task that would hide generated files from git.
+   check. Everything that the run wrote is taken back. The same goes for a rule of the
+   task in `.gitignore` that would hide generated files from git, and for one in `.gitattributes` by which git would keep other bytes of them
+   than were written, or show and count none (`text`, `eol`, `crlf`, `ident`, `filter`, `diff`).
 4. When no worker can mend it (it ran too long, wrote outside its places, a program is missing, the sandbox did not start), the task ends at
    once: `failed`, `no_change_class` `generator_failed`, `chain_end.cut.kind` `generator`. The other tasks go on.
 5. When the change is taken, its owned places have to be exactly what the runs of llm-gate left there. Else it is not taken, as for a
    protected file.
+6. When the rest of the work needs the generated files first, the worker ends its reply with `NEEDS GENERATED: <what is left>`. When a
+   generator ran after that round, it gets one more round, with the names of the generated files, whatever the checks say; that is no
+   failure. Once in each try of a task. Where there is no such round and the checks pass, the task is taken and a notice says what was left.
 
 * While a generator is approved, tasks run one after the other whatever `ladder.parallel` says.
 * The generated files are in the same commit as the work that they follow from; it has a line `llm-gate-generator: ID` for each.
 * A reviewer, and Claude at level 2, gets the diff of what was written by hand, and of the generated files the names and
   the numbers of lines, with the word that their content was not shown.
 * One with `network: true` or `database` may bring in what is not of the project. From its first run on the job stays with local
-  models (`privacy.read_outside`; with `true` also `fetched`), so Claude does not review it.
+  models (`privacy.read_outside`; with `true` also `fetched`), so Claude does not review it. The look at the start and at the end does
+  not count: nothing of it stays.
 * Migrations are the worker's: they are written once and kept, not generated anew.
-* At `contained` each closed file is one mount, and a sandbox takes some thousands of them. With more generated files than that (about 2800) the checks before any
-  work end with `more than the sandbox can close`.
+* At `contained` an owned folder is one read-only mount, however many files are in it (tested with 5000). Each of `owns_files` is one of its own,
+  and a sandbox takes some thousands of them.
 * llm-gate checks *where* a generator writes, not *what*. A worker decides what it reads, so also what comes out.
-
-**Not there yet:**
-
-* Nobody looks whether the generated files are current at the start or at the end of a run. `check` is only part of your word; give the command
-  in `.llm-gate/checks.yaml` too when it should count.
-* The proof of a repair (`reproduce`, §3) does not generate anew for the old code, and a generated test file counts there as a new test.
-* A task gets no extra round for code that needs the generated files first: when the checks pass after its round, it is over.
-* `llm-gate code --check` (§12) says nothing about generators.
+* With `reproduce` (§3) a generated file is no new test. When the new test files are themselves among the `inputs` (or there are none), the
+  generators run on the old code too, before its checks. One that fails there makes the proof `error`, and the change is not held back for that.
+* A plain `--cascade` runs no generator, and `llm-gate generators` has no option that approves for one run only.

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import shutil
 import subprocess
@@ -15,7 +16,7 @@ from agent_fake import FakeModel, text
 from test_cascade import CHECK, GOOD, _env, make_repo  # noqa: F401 — autouse fixture
 from test_ladder import task
 
-from llm_gate.agent import cli
+from llm_gate.agent import cli, laddergen, setup_run
 from llm_gate.agent.cascade import CASCADE_EXIT
 from llm_gate.agent.headless import EXIT_CODES
 from llm_gate.agent.preflight import NOT_READY
@@ -161,6 +162,96 @@ def test_a_project_that_would_stop_a_run(
     assert (code, got["status"]) == (NOT_READY, "not_ready")
     assert rows(got)[item] == "fail" and why in detail(got, item)
     assert item in got["error"]
+
+
+def generator(repo: Path, answer: str = "", **change: Any) -> None:
+    """A project with one generator; ``answer``: what the person says to it."""
+    write("tools/gen.sh", "true\n")(repo)
+    entry = {"id": "codegen", "command": "sh tools/gen.sh", "owns": ["out"], **change}
+    write(".llm-gate/generators.yaml", json.dumps({"generators": [entry]}))(repo)
+    if answer:
+        said = [answer, "codegen", "--cwd", str(repo)]
+        out = io.StringIO()
+        code = laddergen.main(said, out=out, err=out, reader=lambda _q: "yes", terminal=True)
+        assert code == 0, out.getvalue()
+
+
+WELL = {"check": "sh tools/gen.sh --check", "inputs": ["calc.py"]}
+
+
+@pytest.fixture
+def sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(setup_run, "sandbox_backend", lambda: "bwrap")
+    monkeypatch.setattr(setup_run, "database_sockets", list)
+
+
+@pytest.mark.usefixtures("sandbox")
+def test_a_generator_without_a_yes(look: Look, repo: Path) -> None:
+    """And the same one with a yes, or a no; an uncommitted change counts, as in a run."""
+    generator(repo, **WELL)
+    code, got = look()
+    assert (code, rows(got)["generators.yaml"]) == (NOT_READY, "ok")
+    assert rows(got)["generator codegen"] == "fail"
+    assert "llm-gate generators approve codegen" in detail(got, "generator codegen")
+    generator(repo, "approve", **WELL)
+    code, got = look()
+    assert (code, rows(got)["generator codegen"]) == (0, "ok")
+    assert detail(got, "generator codegen").startswith("approved on 2")
+    write("tools/gen.sh", "false\n")(repo)
+    code, got = look()
+    assert code == NOT_READY and "the script tools/gen.sh" in detail(got, "generator codegen")
+    generator(repo, "refuse", **WELL)
+    code, got = look()
+    assert code == 0 and "it does not run" in detail(got, "generator codegen")
+
+
+@pytest.mark.usefixtures("sandbox")
+@pytest.mark.parametrize(
+    ("spoil", "change", "item", "status", "why"),
+    [
+        (write(".llm-gate/generators.yaml", "generators: ["), {}, "", "fail", "no YAML"),
+        (ignored("other.yaml"), {}, "", "fail", "ignored by git"),
+        (write(".gitignore", "out/\n"), {}, "codegen", "fail", "git ignores it"),
+        (write(".llm-gate/protected.yaml", "never: [out/x]\n"), {}, "codegen", "fail", "never"),
+        (write("out/a", "by hand\n"), {}, "codegen", "warn", "do not look generated"),
+        (None, {"network": True}, "codegen", "warn", "with the network"),
+        (None, {"network": "database"}, "codegen", "warn", "no socket"),
+        (None, {"check": "", "inputs": []}, "codegen", "warn", "`check`"),
+        (None, {"command": "node tools/gen.sh"}, "codegen", "fail", "node is not"),
+    ],
+    ids=lambda x: x if isinstance(x, str) else "",
+)
+def test_a_generator_that_would_stop_a_run_or_surprise(
+    look: Look,
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    spoil: Callable[[Path], None] | None,
+    change: dict[str, Any],
+    item: str,
+    status: str,
+    why: str,
+) -> None:
+    generator(repo, "approve", **{**WELL, **change})
+    if spoil:
+        spoil(repo)
+        git(repo, "add", "-A")
+    if "node" in str(change):
+        monkeypatch.setattr(setup_run, "missing_programs", lambda _steps, _cfg: ["node"])
+    code, got = look()
+    item = f"generator {item}" if item else "generators.yaml"
+    assert (rows(got)[item], code) == (status, NOT_READY if status == "fail" else 0), got["items"]
+    assert why in detail(got, item)
+
+
+@pytest.mark.usefixtures("sandbox")
+def test_a_generator_needs_the_sandbox(
+    look: Look, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    generator(repo, "approve", **WELL)
+    monkeypatch.setattr(setup_run, "sandbox_backend", lambda: "")
+    code, got = look()
+    assert (code, rows(got)["generator codegen"]) == (NOT_READY, "fail")
+    assert "bubblewrap" in detail(got, "generator codegen")
 
 
 @pytest.mark.parametrize("bare", [True, False])

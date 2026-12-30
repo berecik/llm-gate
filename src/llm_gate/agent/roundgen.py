@@ -30,14 +30,27 @@ from llm_gate.agent.setup_run import SetupConfig, SetupResult
 from llm_gate.agent.trace import Trace
 from llm_gate.agent.treeguard import entries, put, scan
 from llm_gate.agent.treerun import TreeError, TreeRun, diff_rows
+from llm_gate.agent.webtext import one_line
 from llm_gate.agent.webtools import WebJob
-from llm_gate.agent.workspace import WorkspaceError, Worktree, file_at, git, tree_diff
+from llm_gate.agent.workspace import (
+    WorkspaceError,
+    Worktree,
+    file_at,
+    git,
+    nested_repositories,
+    tree_diff,
+)
 from llm_gate.knowledge.secrets import redact
 
 Runner = Callable[..., SetupResult]
 #: Names in a text for a model, and in a row of the result.
 _NAMES = 20
 _TAIL = 2000
+#: The attributes by which git changes what it keeps of a file, or what it shows of it.
+_ATTRIBUTES = ("text", "crlf", "eol", "ident", "filter", "working-tree-encoding", "diff")
+#: What a worker is asked to say when the rest needs the generated files; :meth:`.TaskGenerators.left` reads it.
+NEEDS_FORM = "NEEDS GENERATED: <what is left>"
+_NEEDS = re.compile(r"^\W*NEEDS GENERATED\W*:\W*(\w.*)$", re.MULTILINE)
 
 
 # -- one run ---------------------------------------------------------------------------------
@@ -55,6 +68,9 @@ class Generators:
     rules: Policy
     runner: Runner
     web: WebJob  # what all rounds of the job share: may Claude still see it?
+    #: id → were its files current at the start, and at the end? Not there = nobody looked.
+    before: dict[str, bool] = field(default_factory=dict)
+    after: dict[str, bool] = field(default_factory=dict)
 
     @classmethod
     def load(
@@ -76,14 +92,15 @@ class Generators:
             there = git(project, "ls-tree", "--name-only", tree, "--", GENERATORS_FILE).stdout
             if not there.strip():
                 return None
-        wrong = _words_missing(said)
+        wrong = [why for _, why in words_missing(said)]
         every = [e for e, _, _ in said]
         if any(word != "no" for _, word, _ in said):
             if not cfg.sandbox:
                 wrong = ["new.setup.sandbox is false, and a generator runs only in the sandbox"]
             elif why := setup_run.sandbox_problem(cfg):
                 wrong = [f"no generator can run: {why}"]
-        wrong += _closed_anyway(project, tree, every, rules, closed)
+        closed_too = closed_anyway(entries(project, tree), every, rules, closed)
+        wrong += [f"{gid}: {why}" for gid, why in closed_too]
         if wrong:
             raise SetupError(f"{GENERATORS_FILE}: " + "; ".join(wrong))
         for e, word, _ in said:
@@ -117,9 +134,82 @@ class Generators:
                 "network": e.gen.network,
                 "approved": e.gen.approved,
                 "approved_on": self.when.get(e.gen.id, "") if e.gen.approved else "",
+                "current_before": self.before.get(e.gen.id),
+                "current_after": self.after.get(e.gen.id),
             }
             for e in self.all
         ]
+
+    def tree_run(self, wt: Worktree, deadline: float, notices: list[str]) -> TreeRun:
+        """What runs one of them in ``wt``."""
+        gits = Path(git(wt.path, "rev-parse", "--absolute-git-dir").stdout.rstrip("\n"))
+        return TreeRun(
+            wt.path,
+            gits / "llm-gate-guard",
+            self.setup,
+            commit=self.start,
+            deadline=deadline,
+            permissions=self.permissions,
+            links=wt.linked,
+            ro=lambda: list(wt.targets.values()),
+            runner=self.runner,
+            notices=notices,
+        )
+
+    def stale(self, wt: Worktree, deadline: float, trace: Trace) -> dict[str, CheckResult | None]:
+        """id → why the files of an approved generator are not current in ``wt``, ``None`` = they
+        are: by its ``check``, else by a run. ``wt`` is thrown away afterwards, and nothing of it
+        goes into the work, so this does not say that the job read outside."""
+        out: dict[str, CheckResult | None] = {}
+        run = self.tree_run(wt, deadline, [])
+        for e in self.active:
+            g, started, why = e.gen, time.monotonic(), ""
+            try:
+                run.may_own(g, self.rules)
+                if g.check:
+                    r = run.look(g)
+                    only = f"Only `{g.command}` writes {g.folders}"
+                    why = "" if r.status == "ok" else f"{r.status}\n{r.output}\n{only}"
+                elif wrote := self._writes(run, g):
+                    why = (
+                        f"`{g.command}` changed {_some(wrote)}. (One that writes something else each "
+                        "time needs a `check`.)"
+                    )
+            except TreeError as exc:
+                why = str(exc)
+            seconds = round(time.monotonic() - started, 2)
+            said = redact(why)[-_TAIL:]
+            line = g.check or g.command
+            out[g.id] = (
+                CheckResult(f"generator {g.id}", line, "fail", None, seconds, said) if why else None
+            )
+            trace.hop(
+                level="0",
+                role="generate",
+                verdict="not current" if why else "current",
+                seconds=seconds,
+                detail=f"{g.id}: {said}"[:400],
+            )
+        return out
+
+    @staticmethod
+    def _writes(run: TreeRun, g: owned.TreeGenerator) -> list[str]:
+        """The files that a run of it changes."""
+        wrote, row = list[str](), dict[str, Any](status="failed")
+        guard = run.guard_for(g)
+        run.run(g, guard, row, after_agents=True, keep=wrote.extend)
+        guard.clear()
+        return wrote
+
+    def again(self, wt: Worktree, before: str, deadline: float, trace: Trace) -> None:
+        """Run in ``wt`` what is due since the tree ``before``, whose generated files were
+        current. :class:`.WorkspaceError` when that cannot be done."""
+        made = TaskGenerators(self)
+        made.begin(wt, trace, before)
+        made.after_round(deadline)
+        if made.failed or made.late:
+            why = made.stopped or (made.red.output if made.red else "no time was left for it")
+            raise WorkspaceError(f"the files for the old code could not be generated: {why}")
 
     def told(self) -> str:
         """What the worker of a task is told."""
@@ -138,7 +228,9 @@ class Generators:
         if self.active:
             out.append(
                 "When the checks pass after your round, the task is over. So write now also the "
-                "code that uses what will be generated; do not wait for it."
+                "code that uses what will be generated, when you can tell how it will look. When "
+                "you cannot, end your reply with one line exactly in this form, and you get one "
+                f"more round after the command ran, once:\n{NEEDS_FORM}"
             )
         out += [
             f"These files are written by a command that does not run here: {e.gen.folders}. Read "
@@ -180,35 +272,37 @@ class Generators:
         )
 
 
-def _words_missing(said: Iterable[tuple[LadderGenerator, str, str]]) -> list[str]:
+def words_missing(said: Iterable[tuple[LadderGenerator, str, str]]) -> list[tuple[str, str]]:
+    """(id, why) for each generator without a word of the person that counts."""
     out = []
     for e, word, what in said:
         how = f"look at it with `llm-gate generators approve {e.gen.id}` (or refuse it)"
         if word == "none":
-            out.append(f"the generator {e.gen.id} has no word of yours: {how}")
+            out.append((e.gen.id, f"the generator {e.gen.id} has no word of yours: {how}"))
         elif word == "changed":
-            out.append(f"the generator {e.gen.id} changed since your word ({what}): {how}")
+            why = f"the generator {e.gen.id} changed since your word ({what}): {how}"
+            out.append((e.gen.id, why))
     return out
 
 
-def _closed_anyway(
-    project: Path,
-    tree: str,
+def closed_anyway(
+    known: Iterable[str],
     every: Sequence[LadderGenerator],
     rules: Policy,
     closed: Mapping[str, Sequence[str]],
-) -> list[str]:
-    """Owned places that another rule closes to every change, so to the generator as well."""
+) -> list[tuple[str, str]]:
+    """(id, why) for owned places that another rule closes to every change, so to the generator as
+    well. ``known``: the files of the project."""
     lists = {f"{k} in .llm-gate/protected.yaml": v for k, v in closed.items()}
     denied = [p for pats in rules._layers("deny", "write").values() for p in pats]
     lists["a deny rule for write in the permissions"] = denied
-    known, out = list(entries(project, tree)), []
+    known, out = list(known), list[tuple[str, str]]()
     for e in every:
         for place in e.gen.everything:
             files = [n for n in known if owned.within(n, place)]
             for what, globs in lists.items():
                 if hit := next((g for g in globs if _meets(g, place, files, rules.root)), ""):
-                    out.append(f"{e.gen.id}: it owns {place}, which {what} closes ({hit!r})")
+                    out.append((e.gen.id, f"it owns {place}, which {what} closes ({hit!r})"))
     return out
 
 
@@ -262,6 +356,8 @@ class TaskGenerators:
     stopped: str = ""
     late: bool = False
     note: str = ""  # for the next round of a worker
+    ran: bool = False  # one ran well after the last round
+    extended: bool = False  # the worker had its one more round (:meth:`left`)
     notices: list[str] = field(default_factory=list)
     base: str = ""
     state: str = ""  # a tree whose owned places are as llm-gate left them
@@ -269,9 +365,10 @@ class TaskGenerators:
     _failed: tuple[str, str, CheckResult] | None = None  # id, tree and result of the last failure
     _rows: dict[str, dict[str, Any]] = field(default_factory=dict)
 
-    def begin(self, wt: Worktree, trace: Trace) -> None:
+    def begin(self, wt: Worktree, trace: Trace, base: str = "") -> None:
+        """``base``: the tree that it starts from, when that is not the one of ``wt``."""
         self.wt, self.trace = wt, trace
-        self.base = self.state = wt.base_tree
+        self.base = self.state = base or wt.base_tree
         self._seen = {e.gen.id: self.base for e in self.of.active}
 
     @property
@@ -284,7 +381,7 @@ class TaskGenerators:
         if self.stopped:
             return
         if answered:
-            self.red = None
+            self.red, self.ran = None, False
         now = self.put_back()
         if self.stopped or self.red or not answered:
             return
@@ -302,6 +399,13 @@ class TaskGenerators:
                 return
             now = self.state
 
+    @staticmethod
+    def left(final: str) -> str:
+        """What a worker's last reply says is left to do with the generated files; ``""`` =
+        nothing."""
+        said = [x.strip() for x in _NEEDS.findall(final) if x.strip() != "what is left>"]
+        return one_line("; ".join(dict.fromkeys(said)), 600)
+
     # -- what others wrote there
     def put_back(self) -> str:
         """Make the closed places what llm-gate left there, whoever changed them. The state of
@@ -315,10 +419,17 @@ class TaskGenerators:
                     f"{link} is a link now, in the place of what {self._writer(place)} writes"
                 )
                 return self.state
-        if hidden := self._hidden_by_task(self._probes()):
-            self.red = self._red_rule(*hidden)
+        if why := self._ruled_by_task(self._probes()):
+            self.red = self._red_rule(*why)
             return self.state
-        now = self.wt.tree()
+        try:
+            now = self.wt.tree()
+        except WorkspaceError as exc:
+            found = nested_repositories(self.wt.path, self.base, self.wt.linked)
+            if not any(_in(n, self.of.closed) for n in found):
+                raise
+            self._stop(str(exc))
+            return self.state
         wrong = self._strange(now)
         if not wrong:
             return now
@@ -365,7 +476,49 @@ class TaskGenerators:
     def _writer(self, place: str) -> str:
         return f"the generator {self._writer_of(place).gen.id}"
 
-    # -- ignore rules: what they hide is there for the checks and in no change
+    # -- ignore rules, whose files are there for the checks and in no change, and attributes,
+    # -- by which git keeps other bytes than were written, or shows none
+    def _ruled_by_task(self, names: Sequence[str]) -> tuple[str, str] | None:
+        """The first of ``names`` for which the task gave git another rule, and what is wrong."""
+        if hidden := self._hidden_by_task(names):
+            name, source, rule = hidden
+            return name, (
+                f"The rule {rule!r} in {source} makes git ignore files that a command of the "
+                f"project writes ({name}), so they would not be in your change. Take that rule out "
+                f"of {source}."
+            )
+        if other := self._attributes_by_task(names):
+            name, now = other
+            return name, (
+                f"Since your change .gitattributes says something else of {name}, which a command "
+                f"of the project writes ({now}), so git would keep or show it in another way. Take "
+                "that rule out of .gitattributes, or put back what you took out."
+            )
+        return None
+
+    def _attributes_by_task(self, names: Iterable[str]) -> tuple[str, str] | None:
+        """The first of ``names`` with other attributes than before the task, and these."""
+        root = self.wt.path
+        stdin = "".join(f"{n}\0" for n in names).encode("utf-8", "surrogateescape")
+
+        def said(index: str, *how: str) -> dict[str, dict[str, str]]:
+            args = ("check-attr", *how, "-z", "--stdin", *_ATTRIBUTES)
+            cells = git(root, *args, env={"GIT_INDEX_FILE": index}, stdin=stdin).stdout.split("\0")
+            out: dict[str, dict[str, str]] = {}
+            for name, key, value in zip(cells[::3], cells[1::3], cells[2::3], strict=False):
+                out.setdefault(name, {})[key] = value
+            return out
+
+        with tempfile.TemporaryDirectory(prefix="llm-gate-index-") as td:
+            index = str(Path(td) / "index")
+            git(root, "read-tree", self.base, env={"GIT_INDEX_FILE": index})
+            before = said(index, "--cached")
+            now = said(str(Path(td) / "none"))  # else a file that is gone would still count
+        for name, row in now.items():
+            if other := [f"{k}: {v}" for k, v in row.items() if before[name][k] != v]:
+                return name, ", ".join(other)
+        return None
+
     def _probes(self) -> list[str]:
         places = [o for e in self.of.active for o in e.gen.everything]
         folders = [f"{o}/x" for e in self.of.active for o in e.gen.owns]
@@ -392,13 +545,9 @@ class TaskGenerators:
                 return name, source, rule
         return None
 
-    def _red_rule(self, name: str, source: str, rule: str) -> CheckResult:
+    def _red_rule(self, name: str, text: str) -> CheckResult:
         e = self._writer_of(name)
         self._row(e)["status"] = "failed"
-        text = (
-            f"The rule {rule!r} in {source} makes git ignore files that `{e.gen.command}` writes "
-            f"({name}), so they would not be in your change. Take that rule out of {source}."
-        )
         self._row(e)["output_tail"] = text
         return CheckResult(f"generator {e.gen.id}", e.gen.command, "fail", output=text)
 
@@ -419,29 +568,17 @@ class TaskGenerators:
         if g.online or g.databases:
             self.of.web.read_outside = True  # what it read may be in the files from now on
             self.of.web.fetched = self.of.web.fetched or g.online
-        gits = Path(git(root, "rev-parse", "--absolute-git-dir").stdout.rstrip("\n"))
-        run = TreeRun(
-            root,
-            gits / "llm-gate-guard",
-            self.of.setup,
-            commit=self.of.start,
-            deadline=deadline,
-            permissions=self.of.permissions,
-            links=self.wt.linked,
-            ro=lambda: list(self.wt.targets.values()),
-            runner=self.of.runner,
-            notices=self.notices,
-        )
+        run = self.of.tree_run(self.wt, deadline, self.notices)
         said: dict[str, Any] = {"status": "failed", "seconds": 0.0, "files": 0}
         row, wrote = self._row(e), list[str]()
-        hidden: list[tuple[str, str, str]] = []
+        hidden: list[tuple[str, str]] = []
 
         def keep(changed: Mapping[str, str]) -> None:
             """The last moment at which it can all be taken back."""
             new = [n for n in guard.changed(scan(root)) if g.owner_of(n)]
-            if found := self._hidden_by_task(new):
+            if found := self._ruled_by_task(new):
                 hidden.append(found)
-                raise TreeError("a rule of the task hides what it wrote")
+                raise TreeError("a rule of the task hides or changes what it wrote")
             wrote.extend(changed)
 
         error = ""
@@ -456,7 +593,8 @@ class TaskGenerators:
                 # Not its doing: the run itself was looked at. Never taken for llm-gate's own.
                 run.fault = "around"
                 raise TreeError(f"something else changed {_some(other)} while it ran")
-            self.state = self._seen[g.id] = made
+            self.state, self.ran = made, True
+            self._seen[g.id] = made
             guard.clear()
         except TreeError as exc:
             error = redact(str(exc))
@@ -540,4 +678,4 @@ def _some(names: Iterable[str]) -> str:
     return ", ".join(names[:_NAMES]) + more
 
 
-__all__ = ["Generators", "TaskGenerators"]
+__all__ = ["Generators", "TaskGenerators", "closed_anyway", "words_missing"]

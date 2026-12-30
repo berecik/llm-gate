@@ -15,7 +15,7 @@ from typing import Any, TextIO
 
 from llm_gate import paths
 from llm_gate.agent import checks as project_checks
-from llm_gate.agent import plainfile
+from llm_gate.agent import laddergen, owned, plainfile, roundgen, setup_run, starts
 from llm_gate.agent.branches import check_branch
 from llm_gate.agent.cascade import CascadeConfig
 from llm_gate.agent.cascade_cli import with_result
@@ -25,6 +25,7 @@ from llm_gate.agent.gitrun import filtered
 from llm_gate.agent.headless import RESULT_SCHEMA_VERSION, SetupError
 from llm_gate.agent.ladder import PROTECTED_FILE, Ladder, Rules, Task
 from llm_gate.agent.ladder_cli import ladder_for, load_tasks, parse_deadline
+from llm_gate.agent.laddergen import GENERATORS_FILE, LadderGenerator
 from llm_gate.agent.permissions import (
     PROJECT_RULES_FILE,
     Policy,
@@ -33,7 +34,7 @@ from llm_gate.agent.permissions import (
 )
 from llm_gate.agent.reviewrules import REVIEW_FILE, checked_rules
 from llm_gate.agent.settings import Settings, user_permissions_file
-from llm_gate.agent.setup_run import links_wanted, worktree_links
+from llm_gate.agent.setup_run import SetupConfig, links_wanted, worktree_links
 from llm_gate.agent.webtext import one_line
 from llm_gate.agent.workspace import WorkspaceError, find_root, git, is_repo
 from llm_gate.slots import LEASE_ENV, Held, Lease
@@ -153,6 +154,7 @@ class _Look:
         self.links: list[str] = []
         self.policy: Policy | None = None
         self.never: tuple[str, ...] = ()
+        self.append_only: tuple[str, ...] = ()
 
     def all(self, tasks: Path | list[Task] | None, branch: str, force: bool) -> list[Item]:
         out = [
@@ -172,6 +174,8 @@ class _Look:
         out.append(_told("protected.yaml", self.protected))
         if os.path.lexists(self.project / REVIEW_FILE):
             out.append(_told("review.md", self.review))
+        if os.path.lexists(self.project / GENERATORS_FILE):
+            out += self.generators()
         if tasks is not None:
             out += self.tasks(tasks)
         if branch:
@@ -289,12 +293,89 @@ class _Look:
         if text is None:
             return "none"
         rules = Rules.of(text)
-        self.never = rules.never
+        self.never, self.append_only = rules.never, rules.append_only
         counted = asdict(rules)
         return ", ".join(f"{k}: {len(v)}" for k, v in counted.items())
 
     def review(self) -> str:
         return f"{len(checked_rules(self.own_text(REVIEW_FILE) or ''))} characters"
+
+    def generators(self) -> list[Item]:
+        """The file, and a line for each entry. Nothing of them is started."""
+        found: list[LadderGenerator] = []
+
+        def look() -> str:
+            nonlocal found
+            found = laddergen.parse(self.own_text(GENERATORS_FILE) or "")
+            return f"{len(found)} generator(s)" if found else "it names none"
+
+        first = _told("generators.yaml", look)
+        if not found:
+            return [first]
+        try:
+            return [first, *self.each(found)]
+        except (SetupError, WorkspaceError, OSError, ValueError) as exc:
+            return [first, *(Item(f"generator {e.gen.id}", "fail", str(exc)) for e in found)]
+
+    def each(self, found: list[LadderGenerator]) -> list[Item]:
+        root = self.project
+        cfg = SetupConfig.from_config((self.s.raw.get("new") or {}).get("setup"))
+        tracked = owned.Tracked.now(root, [f for e in found for f in e.scripts])
+        wrong = laddergen.problems(root, tracked, found, self.policy)
+        said = laddergen.words(root, tracked, found, cfg)
+        wrong += roundgen.words_missing(said)
+        if self.policy is not None:
+            closed = {"never": self.never, "append_only": self.append_only}
+            wrong += roundgen.closed_anyway(tracked.files, found, self.policy, closed)
+        when, out = laddergen.days(root), []
+        for e, word, _ in said:
+            g, item = e.gen, f"generator {e.gen.id}"
+            bad = [why for gid, why in wrong if gid == g.id]
+            if word != "no":
+                bad += self.cannot_run(e, cfg)
+            if bad:
+                out.append(Item(item, "fail", "; ".join(dict.fromkeys(bad))))
+            elif word == "no":
+                why = f"refused on {when[g.id]}: it does not run, and its files stay as they are"
+                out.append(Item(item, "ok", why))
+            else:
+                doubts = self.doubts(e)
+                yes = f"approved on {when[g.id]}"
+                out.append(Item(item, "warn" if doubts else "ok", "; ".join([yes, *doubts])))
+        return out
+
+    def cannot_run(self, e: LadderGenerator, cfg: SetupConfig) -> list[str]:
+        """What would keep its command lines from running, as far as it can be told."""
+        if not cfg.sandbox:
+            return ["new.setup.sandbox is false, and a generator runs only in the sandbox"]
+        root, steps = self.project, e.gen.steps()
+        out = [setup_run.sandbox_problem(cfg), setup_run.interpreter_problem(root, cfg)]
+        for step in steps:
+            try:
+                line = starts.read(step.command).line(root)
+            except starts.NoScript:
+                continue  # said already
+            user = user_permissions_file()
+            if why := setup_run.refusal(line, root, self.s.permissions, user, step.cwd):
+                out.append(f"`{step.command}`: {why}")
+        for name in setup_run.missing_programs(steps, cfg):
+            out.append(
+                f"{name} is not on the sandbox's PATH: name its folder in new.setup.tool_dirs"
+            )
+        return [x for x in out if x]
+
+    def doubts(self, e: LadderGenerator) -> list[str]:
+        g = e.gen
+        out = [owned.warning(owned.unmarked(self.project, g.everything))]
+        if g.online:
+            out.append("it runs code of agents with the network, and the job then stays local")
+        if g.databases and not setup_run.database_sockets():
+            out.append("it needs a database, and no socket of one is here now")
+        if not g.check:
+            out.append("it has no `check`, so it runs at the start and at the end of each run")
+        if not e.inputs:
+            out.append("it has no `inputs`, so it runs after every round that changed a file")
+        return [x for x in out if x]
 
     # -- the job -------------------------------------------------------------------------
     def tasks(self, file: Path | list[Task]) -> list[Item]:

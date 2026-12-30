@@ -27,6 +27,7 @@ task (:class:`~.cascade.Parent`).
 from __future__ import annotations
 
 import http.client
+import math
 import os
 import posixpath
 import random
@@ -36,7 +37,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from itertools import takewhile
@@ -101,6 +102,7 @@ from llm_gate.agent.procgroup import all_stopped, run_group
 from llm_gate.agent.proof import Proof, is_test_file, prove
 from llm_gate.agent.reviewrules import review_rules, tracked_text
 from llm_gate.agent.roundgen import Generators, TaskGenerators
+from llm_gate.agent.session import new_id
 from llm_gate.agent.settings import NoGateError, Settings
 from llm_gate.agent.setup_run import (
     Links,
@@ -1097,6 +1099,7 @@ class _Run:
         self.worker = _timed(ladder.worker, self.alarm)
         if isinstance(self.worker, LocalWorker):
             self.worker = replace(self.worker, rules=self.policy)
+        self.seen_stale: dict[str, dict[str, CheckResult | None]] = {}  # tree → :meth:`stale`
         self.served: list[str] | None = None
         self.gate_away: GateAway | None = None
         try:
@@ -1283,9 +1286,9 @@ class _Run:
         )
         return [] if all_pass(res) or self.meter.remaining() <= 0 else res
 
-    def try_in_a_task(self, checks: list[Check]) -> list[CheckResult]:
-        """``checks`` on the integration state, in a worktree of the kind that a task gets."""
-        there = Cascade(
+    def like_a_task(self, checks: list[Check]) -> Cascade:
+        """What makes a worktree of the kind that a task gets, from the integration state."""
+        return Cascade(
             self.wt.path,
             self.ccfg,
             worker=self.closed_worker(),
@@ -1293,7 +1296,38 @@ class _Run:
             worktree_link=self.link,
             parent=self.parent("", checks),
         )
-        return there.try_checks(checks, self.meter.stop_at)
+
+    def try_in_a_task(self, checks: list[Check]) -> list[CheckResult]:
+        """``checks`` on the integration state, in a worktree of the kind that a task gets."""
+        return self.like_a_task(checks).try_checks(checks, self.meter.stop_at)
+
+    def stale(self, *, end: bool = False) -> list[CheckResult]:
+        """The generators of the project whose files are not current in the integration state; a
+        state is looked at once. At the ``end`` the ladder's own time does not bound it, as for the
+        last checks."""
+        made = self.generators
+        if made is None or not made.active or (self.meter.remaining() <= 0 and not end):
+            return []
+        tree = self.wt.tree()
+        if tree not in self.seen_stale:
+            until = math.inf if end else self.meter.stop_at
+            try:
+                wt = self.like_a_task([])._worktree(self.wt.path, self.s, new_id())
+                try:
+                    found = made.stale(wt, until, self.trace)
+                finally:
+                    wt.remove()
+            except (OSError, ValueError, WorkspaceError, subprocess.SubprocessError) as exc:
+                why = f"{type(exc).__name__}: {exc}"[:400]
+                self.notices.append(f"nobody could look whether generated files are current: {why}")
+                return []
+            if self.meter.remaining() <= 0 and not end:
+                return []  # it had no time: that says nothing
+            self.seen_stale[tree] = found
+        found = self.seen_stale[tree]
+        now = made.after if end else made.before
+        now.update({gid: r is None for gid, r in found.items()})
+        return [r for r in found.values() if r]
 
     def look_before(self, task: Task) -> _Attempt | None:
         """The caller's check of ``task`` before its first try. ``None`` = it is red, so there is
@@ -2037,7 +2071,13 @@ class _Run:
         checks = self.asked(o.task)
         judged = self.tasks if whole else [o.task]
         red_anyhow = {c.key for t in judged if (c := self.own_check(t))}
-        limit = min(self.meter.left(), sum(c.timeout_s for c in checks))
+        limit = sum(c.timeout_s for c in checks)
+        more: dict[str, Any] = {}
+        if (made := self.generators) is not None:
+            limit += made.setup.timeout_s * len(made.active)
+            more["generated"] = lambda name: made.whose(name) is not None
+            more["prepare"] = lambda wt, until: made.again(wt, trees[0], until, self.trace)
+        limit = min(self.meter.left(), limit)
         if checks and limit <= 0:
             proof = Proof("error", error="no time was left for it")
         else:
@@ -2050,6 +2090,7 @@ class _Run:
                 links=self.link,
                 timeout_s=limit,
                 red_anyhow=red_anyhow,
+                **more,
             )
         o.proof = proof
         self.trace.hop(
@@ -2222,6 +2263,14 @@ class _Run:
                 self.final_checks = "fail"
                 error = f"{BASELINE_FAILED}: {failed['why']}\n{failure_report(there)[-1500:]}"
                 return self.finish("failed", BASELINE_FAILED, error, failed)
+            if old := self.stale():
+                why = f"before any work {_not_current(old)}. Mend that and commit it first"
+                self.planned_by["why"] = "generated files are not current"
+                self.before = self.last = [*self.before, *old]
+                self.final_checks = "fail"
+                error = f"{BASELINE_FAILED}: {why}\n{failure_report(old)[-1500:]}"
+                failed = {"kind": BASELINE_FAILED, "why": why}
+                return self.finish("failed", BASELINE_FAILED, error, failed)
             self.tasks = self.split()
         except GateAway as exc:  # before any task: nothing to do without a local model
             reason, why = "the gate did not answer", str(exc)[:400]
@@ -2371,6 +2420,8 @@ class _Run:
                 if self.not_started or self.dropped:
                     cut = self.time_cut()
                 names = ", ".join(o.task.id for o in bad)
+                if self.meter.remaining() > 0 and (old := self.stale(end=True)):
+                    self.notices.append(f"with the tasks that were done, {_not_current(old)}")
                 return (
                     "failed",
                     f"not every task was done: {names}",
@@ -2390,6 +2441,14 @@ class _Run:
             if not diff.strip():
                 error = "the checks pass but nothing was changed"
                 return "no_change", "nothing was changed", error, None
+            if old := self.stale(end=True):  # no worker may write these files, nor the inputs
+                why = (
+                    f"with the change {_not_current(old)}. Do the `inputs` name all that it reads?"
+                )
+                self.last, self.final_checks = [*self.last, *old], "fail"
+                error = f"{why}\n{failure_report(old)[-1500:]}"
+                cut = {"kind": "generator", "why": why}
+                return "failed", "generated files are not current", error, cut
             self.wanted = again + [
                 f"task {o.task.id} changed nothing ({o.task.title})"
                 for o in self.outcomes
@@ -2779,6 +2838,10 @@ _LEVEL_KEYS = ("hops", "tokens_in", "tokens_out", "usd", "usd_notional")
 
 def _by_level(hops: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return _merge_levels({str(h["level"]): {**h, "hops": 1}} for h in hops)
+
+
+def _not_current(old: Sequence[CheckResult]) -> str:
+    return f"generated files are not current: {', '.join(f'{r.name} (`{r.command}`)' for r in old)}"
 
 
 def _merge_levels(parts: Iterable[dict[str, dict[str, Any]]]) -> dict[str, dict[str, Any]]:
