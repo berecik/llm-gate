@@ -39,6 +39,7 @@ import subprocess
 import threading
 import time
 import tokenize
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -135,13 +136,15 @@ _CONTRACTS = "the contracts"
 _FOUND_CHARS = 1500
 #: Claims about tests that nobody judged, each with a notice of its own.
 _UNHEARD = 10
+_THROWN_CHARS = 12_000  # of a refused correction that its judge sees again
 #: Who may correct a wrong acceptance test (``new.repair_tests``).
 REPAIRS = ("off", "local", "supervised")
 _DISPUTE = "the disputed tests"
 #: Does a page get a list of its names and a test kit (``new.page_kit``, :mod:`.pagejobs`)?
 PAGE_KITS = ("off", "auto")
 #: Changed lines of one correction, added and removed.
-_REPAIR_LINES = 60
+_REPAIR_LINES = 60  # of a correction for one test, and …
+_REPAIR_MORE = 30  # … this many more for each other test it is for
 #: In the commit of a correction: who allowed it.
 _REPAIR_TRAILER = "llm-gate-repair"
 #: In a kept change (:meth:`Generator.keep_failed`) that no builder is shown. A local one
@@ -230,6 +233,7 @@ class NewConfig:
     neighbour_test_s: float = DEFAULT_TIMEOUT_S
     repair_tests: str = "off"
     repair_max_tests: int = 3
+    repair_max_lines: int = 150
     page_kit: str = "off"
     interview: str = "adaptive"
     setup: SetupConfig = field(default_factory=SetupConfig)
@@ -266,6 +270,9 @@ class NewConfig:
             repair_tests=repair_mode(c.get("repair_tests", cls.repair_tests)),
             repair_max_tests=count(
                 c.get("repair_max_tests", cls.repair_max_tests), "new.repair_max_tests"
+            ),
+            repair_max_lines=count(
+                c.get("repair_max_lines", cls.repair_max_lines), "new.repair_max_lines"
             ),
             page_kit=page_kit_mode(c.get("page_kit", cls.page_kit)),
             interview=interview_mode(c.get("interview", cls.interview)),
@@ -717,6 +724,7 @@ def dispute_job(
     commands: str = "",
     *,
     built: bool = True,
+    limits: str = "",
 ) -> str:
     contracts = ", ".join(c.path for c in spec.contracts)
     more = f" and the contracts ({contracts})" if contracts else ""
@@ -744,7 +752,7 @@ take an assertion out.
 - You may change only these files, and of the tests in them only the failing ones: \
 {", ".join(allowed)}. Product code, the Makefile, the contracts and .llm-gate/ are not yours.
 - What the builders say is the word of a party. It may be wrong.
-
+{limits}
 End your final answer with one line for each of the tests, exactly in this form:
 TEST <file>::<name of the test> — kept or corrected — <the sentence of the specification that decides>
 
@@ -757,6 +765,32 @@ The end of the output of `{place.acceptance.command}`:
 {output}
 
 {commands or _INSTALLED}"""
+
+
+def thrown_away(why: str, diff: str) -> str:
+    """For the judge of :func:`dispute_job` whose correction was not taken."""
+    return (
+        f"\n\nYour last correction was thrown away, all of it: {why[:1500]}\n"
+        "The files are as they were before it. Write a correction that this cannot be said of: "
+        "only what is wrong, in as few lines as you can. Where a test is right after all, keep "
+        f"it and say so in its line. That correction was:\n{diff[:_THROWN_CHARS]}"
+    )
+
+
+def repair_lines(most: int, tests: int) -> int:
+    """The lines that a correction for so many failing tests may change; ``most``:
+    ``new.repair_max_lines``. A test guard looks at what a line says. This is about a change
+    that a person can still read, and that is not a new test in place of the old one."""
+    return min(most, _REPAIR_LINES + _REPAIR_MORE * max(0, tests - 1))
+
+
+def written_anew(name: str, old: str, new: str) -> str:
+    """Why a long change is a new file and no correction; ``""`` = most of the file stayed."""
+    had = Counter(x.strip() for x in old.splitlines() if x.strip())
+    gone = (had - Counter(x.strip() for x in new.splitlines())).total()
+    if 2 * gone <= had.total():
+        return ""
+    return f"it writes {name} anew: {gone} of its {had.total()} lines are gone"
 
 
 def lock_job(spec: ProjectSpec, problem: str) -> str:
@@ -1225,6 +1259,12 @@ class Generator:
         self.claims: list[str] = []  # the tests that the builders call wrong
         self.judged: set[tuple[str, str]] = set()  # tests that a dispute decided: file, name
         self.unheard: list[str] = []  # the claims of this run that no dispute was about
+        # Of the same tests as in `judged`, by the file's name alone: why a dispute came to no
+        # verdict, and how many disputes ended with a correction that was thrown away.
+        self.no_verdict: dict[tuple[str, str], str] = {}
+        self.thrown: Counter[tuple[str, str]] = Counter()
+        # Those whose last dispute corrected their file.
+        self.was_corrected: set[tuple[str, str]] = set()
 
     # -- the run -------------------------------------------------------------------------
     def run(self) -> GenerateResult:
@@ -1387,7 +1427,7 @@ class Generator:
         if fetched and contained.FETCHED not in self.notices:
             self.notices.append(contained.FETCHED)
         self.notices += [
-            f"a builder calls an acceptance test wrong, and nobody judged that: {_end_of(x)}"
+            f"a builder calls an acceptance test wrong, and {self.unjudged(x)}: {_end_of(x)}"
             for x in self.unheard[:_UNHEARD]
         ]
         if (more := len(self.unheard) - _UNHEARD) > 0:
@@ -2229,10 +2269,13 @@ class Generator:
         product is wrong, and take its correction when it weakens nothing. ``""``,
         or why no test was corrected. ``said``: only these, as :meth:`called_wrong` has
         them; then the answer is a notice too, for the run goes on without it."""
-        why = self.settled(stage, said, built)
+        nobody = self.no_judge()
+        why = nobody or self.settled(stage, said, built)
         if said:
             self.heard(said)
-            self.judged |= said
+            self.judged |= {x for x in said if self.thrown[x] != 1}
+            if nobody:
+                self.no_verdict |= dict.fromkeys(said, f"nobody judged that: {nobody}")
             if why:
                 names = ", ".join(f"{f}::{t}" for f, t in sorted(said)[:5])
                 note = f"a builder calls these acceptance tests wrong: {names}. Not corrected: "
@@ -2252,8 +2295,6 @@ class Generator:
         return ""
 
     def settled(self, stage: Stage, said: set[tuple[str, str]] | None, built: bool) -> str:
-        if why := self.no_judge():
-            return why
         try:
             return self.disputed(stage, self.cfg.repair_tests, said, built)
         except (
@@ -2293,25 +2334,23 @@ class Generator:
             + [p for p in self.protected() if p != "acceptance/**"]
         )
         self.say("      the failing acceptance tests are held against the specification")
-        res = self.cascade(
-            dispute_job(
-                self.spec,
-                sorted(bad),
-                sorted(allowed),
-                redact(self.red)[-6000:],
-                "\n".join(_end_of(x) for x in self.claims_about(bad)[-10:]),
-                self.place,
-                self.commands_text(),
-                built=built,
-            ),
-            stage,
-            judged=False,
-            task=_DISPUTE,
-            deny=tuple(f"write:{p}" for p in self.dispute_closed(keep)),
-            local_only=mode == "local",
-            review=mode == "supervised",
+        limits = (
+            f"- A correction may change at most {repair_lines(self.cfg.repair_max_lines, len(bad))} "
+            "lines, added and removed ones together, and at most "
+            f"{self.cfg.repair_max_tests} tests and helpers. It may bring no new `if`, `return` or `try` into a test: a choice belongs in a "
+            "helper. Anything else is thrown away, all of it.\n"
         )
-        said = verdicts(redact(res["final"]))
+        job = dispute_job(
+            self.spec,
+            sorted(bad),
+            sorted(allowed),
+            redact(self.red)[-6000:],
+            "\n".join(_end_of(x) for x in self.claims_about(bad)[-10:]),
+            self.place,
+            self.commands_text(),
+            built=built,
+            limits=limits,
+        )
 
         def rows(verdict: str, changed: Iterable[tuple[str, str]], reason: str = "") -> None:
             changed = set(changed)
@@ -2326,22 +2365,55 @@ class Generator:
                     }
                 )
 
-        if res["status"] == "no_change":
-            rows("kept", ())
-            why = "; ".join(
-                f"{t}: {said[Path(f).name, t]}" for f, t in sorted(bad) if (Path(f).name, t) in said
+        refused = ""  # why the first correction was not taken
+        while True:
+            res = self.cascade(
+                job,
+                stage,
+                judged=False,
+                task=_DISPUTE,
+                deny=tuple(f"write:{p}" for p in self.dispute_closed(keep)),
+                local_only=mode == "local",
+                review=mode == "supervised",
             )
-            return "the judge keeps them all" + (f" ({_end_of(why)})" if why else "")
-        if res["status"] not in _USABLE:
-            return f"the judge did not come to an end: {res['error']}"
-        problem, changed = self.repair_problem(res, files, allowed, set(bad))
-        if not problem and mode == "supervised" and not res["review"]["done"]:
-            cut = ((res["chain_end"] or {}).get("cut") or {}).get("why") or "no answer"
-            problem = f"Claude did not approve the change: {cut}"
-        if problem:
-            rows("refused", changed, problem)
+            said = verdicts(redact(res["final"]))
+            if res["status"] == "no_change":
+                rows("kept", ())
+                answers = [(f, t, said.get((Path(f).name, t), "")) for f, t in sorted(bad)]
+                why = "; ".join(f"{t}: {x}" for _, t, x in answers if x)
+                # Who only gives up after a refusal has not said that the test is right.
+                silent = {
+                    (f, t)
+                    for f, t, x in answers
+                    if not x.startswith("kept") and (refused or (Path(f).name, t) in self.thrown)
+                }
+                self.held(bad - silent)
+                lost = f"its correction was thrown away: {_end_of(refused)}" if refused else ""
+                self.not_held(silent, lost)
+                if silent:
+                    before = refused or "a correction was thrown away before"
+                    return f"{before}; the judge wrote no other one, and kept nothing"
+                return "the judge keeps them all" + (f" ({_end_of(why)})" if why else "")
+            if res["status"] not in _USABLE:
+                why = f"the judge did not come to an end: {res['error']}"
+                lost = f"its correction was thrown away: {_end_of(refused)}" if refused else why
+                self.not_held(bad, lost)
+                return why
+            problem, changed = self.repair_problem(res, files, allowed, set(bad))
+            again = bool(problem) and not refused and not self.no_judge()
+            if not problem and mode == "supervised" and not res["review"]["done"]:
+                cut = ((res["chain_end"] or {}).get("cut") or {}).get("why") or "no answer"
+                problem = f"Claude did not approve the change: {cut}"
+            if not problem:
+                break
+            rows("refused", changed or bad, problem)
             self.notices.append(f"a correction of acceptance tests was thrown away: {problem}")
-            return problem
+            if not again:
+                self.not_held(bad, f"its correction was thrown away: {_end_of(problem)}")
+                return problem
+            refused = problem
+            job += thrown_away(problem, redact(res["diff"]))
+            self.say("      the correction was thrown away, and the judge is told why")
         if err := apply_diff(self.root, res["diff"]):
             return f"the change cannot be applied: {err}"
         try:
@@ -2350,12 +2422,37 @@ class Generator:
             apply_diff(self.root, res["diff"], reverse=True)
             raise
         rows("corrected", changed)
+        self.held(bad)
+        self.was_corrected |= {(Path(f).name, t) for f, t in bad}
         for f, t in sorted(changed):
             own = said.get((Path(f).name, t)) or "the judge gave no reason"
             by = "a local model" if mode == "local" else "a local model, approved by Claude"
             name = f"the acceptance test {f}::{t}" if t else f"{f}, a helper of acceptance tests,"
             self.notices.append(f"{name} was corrected by {by} (commit {where}): {_end_of(own)}")
         return ""
+
+    def not_held(self, tests: Iterable[tuple[str, str]], why: str) -> None:
+        """A dispute ended without a verdict on these tests. The next claim about them is
+        judged; after a second such dispute none is."""
+        for f, t in tests:
+            key = (Path(f).name, t)
+            self.thrown[key] += 1
+            self.no_verdict[key] = why or self.no_verdict[key]
+            if self.thrown[key] == 1:
+                self.judged = {x for x in self.judged if (Path(x[0]).name, x[1]) != key}
+
+    def held(self, tests: Iterable[tuple[str, str]]) -> None:
+        for key in ((Path(f).name, t) for f, t in tests):
+            self.thrown.pop(key, None)
+            self.no_verdict.pop(key, None)
+            self.was_corrected.discard(key)
+
+    def unjudged(self, claim: str) -> str:
+        """What became of a claim that no judge decided."""
+        file, name = named_test(claim)
+        key = (Path(file).name, name)
+        since = " since it was corrected" if key in self.was_corrected else ""
+        return self.no_verdict.get(key, f"nobody judged that{since}")
 
     def heard(self, tests: Iterable[tuple[str, str]]) -> None:
         """What was said of these tests has its answer."""
@@ -2401,8 +2498,12 @@ class Generator:
         if gone := [f["path"] for f in touched if f["change"] != "modified"]:
             return f"it adds or deletes files: {', '.join(gone[:5])}", []
         lines = sum(map(len, _diff_lines(res["diff"])))
-        if lines > _REPAIR_LINES:
-            return f"it changes {lines} lines; {_REPAIR_LINES} are the most", []
+        if lines > (most := repair_lines(self.cfg.repair_max_lines, len(bad))):
+            limit = f"new.repair_max_lines is {self.cfg.repair_max_lines}"
+            return (
+                f"it changes {lines} lines; {most} are the most for {len(bad)} tests ({limit})",
+                [],
+            )
         tree = Worktree.create(self.root, f"repair-{secrets.token_hex(6)}", self.links)
         try:
             if err := apply_diff(tree.path, res["diff"]):
@@ -2414,6 +2515,8 @@ class Generator:
                 if now.is_symlink() or now.stat().st_mode != was.stat().st_mode:
                     return f"it changes the kind or the mode of {name}", []
                 new[name] = plainfile.read_bytes(tree.path, name).decode("utf-8")
+                if lines > _REPAIR_LINES and (why := written_anew(name, files[name], new[name])):
+                    return why, []
                 failing = {t for f, t in bad if f == name}
                 changes[name] = weakened(name, files[name], new[name], failing)
                 if name.endswith(_JS_KINDS):  # no program can pass it: the same fault again
@@ -2430,8 +2533,8 @@ class Generator:
             if found:
                 return "; ".join(found[:5]), every
             if len(every) > self.cfg.repair_max_tests:
-                most = f"new.repair_max_tests is {self.cfg.repair_max_tests}"
-                return f"it changes {len(every)} tests and helpers; {most}", every
+                limit = f"new.repair_max_tests is {self.cfg.repair_max_tests}"
+                return f"it changes {len(every)} tests and helpers; {limit}", every
             return self.proves_nothing(tree, files, new, changed, bool(shared)), every
         finally:
             tree.remove()

@@ -32,7 +32,15 @@ from test_new_project import (  # noqa: F401 — _quick_git is an autouse fixtur
     stop_at,
 )
 
-from llm_gate.agent.generate import Generator, NewConfig, docs_problems, repair_mode, stages_done
+from llm_gate.agent.generate import (
+    Generator,
+    NewConfig,
+    docs_problems,
+    repair_lines,
+    repair_mode,
+    stages_done,
+    written_anew,
+)
 from llm_gate.agent.setup_run import SetupConfig
 from llm_gate.agent.supervisor import Verdict
 from llm_gate.agent.testguard import (
@@ -89,6 +97,8 @@ def run(
         asked = [str(m["content"]) for m in body["messages"] if m["role"] == "user"]
         if body["messages"][-1]["role"] == "tool" and DISPUTE in asked[-1]:
             return text(final)
+        if callable(first) and DISPUTE in asked[-1]:
+            return first(body, idx)
         return rest(body, idx)
 
     spec = replace(spec_of("cli-tool"), privacy=kw.pop("privacy", "private"))
@@ -96,7 +106,8 @@ def run(
         own = root / ".llm-gate/project.yaml"
         own.write_text(own.read_text().replace("privacy: private", f"privacy: {spec.privacy}"))
         git(root, "commit", "-qam", "another class")
-    limits = {k: kw.pop(k) for k in ("repair_max_tests", "accept_repairs") if k in kw}
+    names = ("repair_max_tests", "repair_max_lines", "accept_repairs")
+    limits = {k: kw.pop(k) for k in names if k in kw}
     cfg = NewConfig(repair_tests=mode, setup=SetupConfig(sandbox=False), **limits)
     rules = kw.pop("commands", "") == "rules"
     with FakeModel(pick) as fake:
@@ -254,7 +265,10 @@ def test_a_correction_that_weakens_is_thrown_away(tmp_path: Path, how: str) -> N
     assert by_stage(r)["accept"] == "failed" and r["exit_code"] == 1
     assert "the acceptance tests fail; " in r["error"], r["error"]
     assert "no acceptance test was corrected: " in r["error"] and why in r["error"], r["error"]
-    assert disputes(asked) == 1 and (root / TEST).read_text() == WRONG
+    # The judge hears why, and tries once more.
+    first, again = [a for a in asked if DISPUTE in a]
+    assert "was thrown away" not in first and why in again.split("was thrown away")[1]
+    assert content.splitlines()[-1] in again and (root / TEST).read_text() == WRONG
     assert git(root, "status", "--porcelain") == "" and stages_done(root)[-1] == "build"
     assert "corrected" not in git(root, "log", "--format=%s")
     assert "corrected" not in {x["verdict"] for x in r["stages"][4]["repairs"]}
@@ -297,6 +311,32 @@ def test_the_judge_keeps_the_tests(tmp_path: Path) -> None:
 def test_the_number_of_corrected_tests_is_bounded(tmp_path: Path) -> None:
     r, _, _ = run(tmp_path, "local", answer(CLI_ACCEPTANCE), repair_max_tests=0)
     assert "new.repair_max_tests is 0" in r["error"]
+
+
+def test_a_second_correction_is_taken_after_the_first_was_thrown_away(tmp_path: Path) -> None:
+    said: list[str] = []
+
+    def reply(body: dict[str, Any], idx: int) -> Any:
+        said.append(str(body["messages"][-1]["content"]))
+        return files(**{TEST: CLI_ACCEPTANCE if len(said) > 1 else BAD["too long"][0]})
+
+    r, root, _ = run(tmp_path, "local", (reply, WHY))
+    assert r["error"] == "" and (root / TEST).read_text() == CLI_ACCEPTANCE, r["error"]
+    assert "61 lines" in said[1] and "at most 60 lines" in said[0]
+    assert [x["verdict"] for x in r["stages"][4]["repairs"]] == ["refused", "corrected"]
+
+
+def test_the_lines_of_a_correction_grow_with_the_tests_it_is_for(tmp_path: Path) -> None:
+    assert NewConfig.from_config({"repair_max_lines": 20}).repair_max_lines == 20
+    cap = NewConfig().repair_max_lines
+    assert [repair_lines(cap, n) for n in (1, 2, 4, 40)] == [60, 90, 150, 150]
+    assert repair_lines(20, 4) == 20
+    old = "".join(f"line {n}\n" for n in range(100))
+    kept = "".join(f"line {n}\n" for n in range(60)) + "x\n" * 40
+    assert not written_anew("a.ts", old, kept)
+    assert "60 of its 100 lines" in written_anew("a.ts", old, old[: old.index("line 40\n")])
+    r, _, _ = run(tmp_path, "local", answer(CLI_ACCEPTANCE), repair_max_lines=1)
+    assert "it changes 2 lines" in r["error"] and "new.repair_max_lines is 1" in r["error"]
 
 
 # -- a helper ----------------------------------------------------------------------------------

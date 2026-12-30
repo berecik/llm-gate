@@ -336,7 +336,8 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   `accept_repairs` (1), `service_repair_s` (900: `llm-gate add`, the time of such a ladder when only the project's own try or
   tests of another service are red, NEW-PROJECT.md §9), `neighbour_test_s` (600: `llm-gate add`, each test command of a
   service in which a generator wrote, §9 there), `repair_tests` (`"off"`; `local` or `supervised`: who may correct
-  an acceptance test that contradicts the specification), `repair_max_tests` (3),
+  an acceptance test that contradicts the specification), `repair_max_tests` (3) and `repair_max_lines` (150: the
+  most lines of such a correction; 60 for one failing test and 30 more for each other one, up to that),
   `page_kit` (`"off"`; experimental: with `auto` the names on a page and a test kit for it are written before
   its tests, NEW-PROJECT.md §4) and
   `setup` (`timeout_s` 900, `sandbox` true: bubblewrap, on

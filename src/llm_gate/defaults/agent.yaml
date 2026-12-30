@@ -484,6 +484,7 @@ new:
                               # Rust build may need more); a checks.yaml in its folder has its own limits
   repair_tests: "off"         # who may correct a wrong acceptance test: off | local | supervised
   repair_max_tests: 3         # tests and helpers that one correction may change
+  repair_max_lines: 150       # … and lines, at most: 60 for one failing test, 30 more for each other one
   page_kit: "off"             # EXPERIMENTAL. auto: a page with React and vitest gets a list of its names and a
                               # test kit before its tests are written (docs/NEW-PROJECT.md §4) | off
   interview: adaptive         # adaptive: what shapes the build, then an offer of the rest |

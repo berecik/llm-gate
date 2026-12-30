@@ -1088,8 +1088,10 @@ def test_a_claim_that_no_judge_may_look_at_ends_no_try(tmp_path: Path, mode: str
         test = "acceptance/api/test_f3.py::test_f3"
         assert f"its builder calls this test wrong ({test}" in r["error"]
         assert "new.repair_tests is `off`; with --repair-tests local" in r["error"]
+        assert "calls this test wrong" in r["error"].splitlines()[0]
     else:
         assert any("Claude may not be asked" in n for n in r["notices"])
+        assert "nobody judged that: new.repair_tests is `sup" in r["error"].splitlines()[0]
 
 
 @pytest.mark.parametrize("name", ["test_f3_answers", "test_f3_nowhere"])
@@ -1204,6 +1206,69 @@ def test_a_correction_that_acts_on_a_copy_is_thrown_away(
         r = built(generator(fake, tmp_path, parse_spec(SPEC), cfg=cfg))
     assert (tmp_path / "work/p" / F1).read_text() == TAKEN
     assert any("thrown away" in n and "acts on a copy" in n for n in r["notices"]), r["notices"]
+
+
+def test_a_claim_is_judged_after_a_correction_was_thrown_away(tmp_path: Path) -> None:
+    """A correction that is not taken is no verdict. The error of the piece begins with it."""
+    long = files(**{F3: T3 + "# more\n" * 61})
+    r, _, first = claimed(tmp_path, "local", long, deep=False)
+    # Two askings in the dispute of the piece and two in the one after the build, and no more.
+    assert judged(first) == 4, first
+    head = r["error"].removeprefix("build: ").splitlines()[0]
+    assert head.startswith("the acceptance test of f3 is called wrong, and its correction was")
+    assert "it changes 63 lines" in head and "the specification says 201" in head
+    assert "the piece f3 is not done" in r["error"].splitlines()[1]
+    assert not [n for n in r["notices"] if "nobody judged that" in n], r["notices"]
+
+
+def test_a_corrected_test_that_is_called_wrong_again_is_named_first(tmp_path: Path) -> None:
+    r, _, first = claimed(
+        tmp_path, "local", files(**{F3: http_test("f3", "POST", 298)}), deep=False
+    )
+    head = r["error"].removeprefix("build: ").splitlines()[0]
+    assert head.startswith(
+        "the acceptance test of f3 is called wrong, and nobody judged that since"
+    )
+    assert judged(first) == 1, first
+
+
+@needs_node
+@pytest.mark.parametrize("silent", [False, True])
+def test_what_was_thrown_away_before_the_build_does_not_use_up_the_dispute(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, silent: bool
+) -> None:
+    """The test is judged before its piece, twice for nothing. What the builder's first round
+    shows still ends the try and goes to the judge. One that says nothing then has not kept the
+    test."""
+    monkeypatch.setattr(judgekit, "page_taken", lambda _: "")
+    asks: list[str] = []
+    build = rules((one(F1), files(**{F1: TAKEN})), *JUDGE, *BUILD, DOCS)
+
+    def pick(body: dict[str, Any], n: int) -> Reply:
+        first = str(body["messages"][1]["content"])
+        if feature("f1") in first and (silent or len(asks) < 3):
+            return text(f"WRONG TEST: {F1}::f1 shows the notes — it wants 2")
+        if "You are the judge, not the builder" not in first:
+            reply: Reply = build(body, n)
+            return reply
+        if len(body["messages"]) == 2:
+            asks.append(first)
+        if silent and len(asks) > 2:
+            return text("Nothing to do.")
+        good = files(**{F1: PAGE if len(asks) > 2 else TAKEN + "// more\n" * 61})
+        reply = rules(("You are the judge", good))(body, n)
+        return reply
+
+    cfg = NewConfig(judge_review=False, repair_tests="local", setup=sr.SetupConfig(sandbox=False))
+    with FakeModel(pick) as fake:
+        r = built(generator(fake, tmp_path, parse_spec(SPEC), cfg=cfg))
+    assert len(asks) == 3 and "it wants 2" in asks[2], len(asks)
+    if silent:
+        head = r["error"].removeprefix("build: ").splitlines()[0]
+        assert "correction was thrown away: " in head and "61 lines" in head, head
+        assert any("the judge wrote no other one" in n for n in r["notices"]), r["notices"]
+        return
+    assert r["error"] == BUILT and tries(r, "f1") == [("1", 1), ("1", 1)], r["error"]
 
 
 #: What vitest prints of a query that finds too much, its page and the places cut short.

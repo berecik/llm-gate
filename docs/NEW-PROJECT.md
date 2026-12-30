@@ -372,7 +372,7 @@ the features*, below) and the builder of a piece says it of the piece's own test
 test is judged before anything else is built, once for each piece in a run. After a correction the piece is tried again
 at the same level. When the test is kept, the piece gets its try at the higher level, or, where there is none, the rest
 of the try that was cut short. Any other named test is judged after a build that failed (then what is left is built
-once more), and in `accept` before the next ladder. Each named test is judged once. What came of it is in
+once more), and in `accept` before the next ladder. Each named test is judged once; a correction that is thrown away is no judgement (below). What came of it is in
 `notices` and in the stage's `repairs`. With `off`, the lines are only reported: the error of the piece has the line
 and names the option.
 
@@ -384,12 +384,18 @@ now, and which tests do. Where the output does not tell which tests failed, the 
 * `supervised`: Claude must also approve the change. When Claude may not be asked (the
   privacy class, `--local-only`, no calls left), no test is corrected.
 
-llm-gate takes the change only when it finds none of this, and otherwise throws all of it
-away and fails the stage as before, with the reason:
+llm-gate takes the change only when it finds none of this. Otherwise it throws all of it away and tells the
+judge why, who may write one more correction. When that is thrown away too, or Claude does not approve, or the judge
+comes to no end, the tests count as not judged: the next claim about them is judged, once more. A judge that says
+nothing about a test after a refusal has not kept it. The stage fails as before, with the reason, and the error of a
+red piece begins with it, or with a claim that nobody judged since the test was corrected. The reasons:
 
-* another file changed, or one was added or deleted; more than 60 lines, or more than
+* another file changed, or one was added or deleted; more than
   `new.repair_max_tests` tests and helpers changed (a changed helper counts as one, however
   many tests use it);
+* too many lines, added and removed ones together: 60 for one failing test that the judge was asked about, 30 more
+  for each other one, and never more than `new.repair_max_lines`. Of more than 60 lines, also a change after
+  which more than half of a file's lines are gone: that is a new test, not a correction;
 * a test that did not fail was changed, or one is gone, new or renamed; a feature that no
   test names any more;
 * fewer assertions, one that is commented out or cannot fail (`assert True`, `x == x`), a new
@@ -769,6 +775,7 @@ agent.
 | `neighbour_test_s` | 600 | `add`: the time of each test command of a service in which a generator wrote (§9) |
 | `repair_tests` | `"off"` | who may correct a wrong acceptance test: `off`, `local`, `supervised` (§4) |
 | `repair_max_tests` | 3 | tests and helpers that one correction may change |
+| `repair_max_lines` | 150 | the most lines that one may change: 60 for one failing test, 30 more for each other one, never more than this (§4) |
 | `page_kit` | `"off"` | experimental: `auto` fixes the names on a page and writes a test kit for it before its tests; `off` (§4, *The names on a page*) |
 | `interview` | `adaptive` | how far the conversation goes: `adaptive`, `thorough`, `brief` (§1) |
 | `setup.timeout_s` | 900 | each setup command |

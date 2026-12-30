@@ -1351,7 +1351,13 @@ says about them:
                     continue
             higher = "" if piece.start_level else self.level_above(level, res)
             cut = (res["chain_end"] or {}).get("cut") or {}
-            if not higher and wrong and cut.get("kind") == "not_open" and self.remaining() > 0:
+            if (
+                not higher
+                and ends
+                and wrong
+                and cut.get("kind") == "not_open"
+                and self.remaining() > 0
+            ):
                 # Only the claim ended this try, and it was not upheld. The level has rounds left.
                 self.say(f"      build: the test of {t.id} stays, {t.id} goes on at level {level}")
                 levels.pop()
@@ -1366,20 +1372,36 @@ says about them:
         tried = "; again after the others: ".join(tries.levels)
         return res, "\n".join(
             [
+                *self.first_of_all(t),
                 f"the piece {t.id} is not done (levels tried: {tried}): "
                 + str(res["error"] or res["stop_reason"]),
                 f"its test: {'; '.join(f'`{c.command}`' for c in t.checks)}",
-                *(
-                    f"its builder calls this test wrong ({x}). new.repair_tests is `off`; with "
-                    "--repair-tests local (or supervised) a judge looks at the test"
-                    for x in lines
-                    if self.cfg.repair_tests == "off" and self.own_claims(t, [x])
-                ),
                 f"its work, not applied: {', '.join(tries.kept)}"
                 if tries.kept
                 else "it left no change",
             ]
         )
+
+    def first_of_all(self, t: Task) -> list[str]:
+        """What the error of a red piece begins with: its test was called wrong, and there is no
+        verdict on that. No level could have made it green then."""
+        names = self.own_claims(t, self.claims)
+        lost = [x for x in self.claims if _named(x) in names or _named(x) in self.no_verdict]
+        lost += [x for x in self.unheard if _named(x) in self.was_corrected and x not in lost]
+        lost = [x for x in lost if self.of_own_test(t, x)]
+        if self.cfg.repair_tests == "off":
+            return [
+                f"its builder calls this test wrong ({x}). new.repair_tests is `off`; with "
+                "--repair-tests local (or supervised) a judge looks at the test"
+                for x in {_named(x): x for x in lost}.values()
+            ]
+        said: dict[str, str] = {}  # one line for each reason, with the last claim
+        for x in lost:
+            said[self.unjudged(x)] = x
+        return [
+            f"the acceptance test of {t.id} is called wrong, and {why} ({one_line(x, 400)})"
+            for why, x in said.items()
+        ]
 
     def judge_first(self, t: Task, stage: Stage) -> None:
         """A test that takes the page apart (:func:`.page_taken`) or acts on a copy of it
@@ -1520,15 +1542,15 @@ says about them:
             for tree in trees:
                 tree.remove()
 
+    def of_own_test(self, t: Task, line: str) -> bool:
+        file = named_test(line)[0].lstrip("./")
+        own = [c.command.partition(" ONLY=")[2] for c in t.checks if " ONLY=" in c.command]
+        return any(f"/{x}".endswith(f"/{file}") for x in own)
+
     def own_claims(self, t: Task, lines: Iterable[str]) -> set[tuple[str, str]]:
         """The tests in the file of this piece that ``WRONG TEST`` lines name and nobody judged
         yet, as :meth:`called_wrong` has them. Not those of another piece."""
-        own = [f"/{c.command.partition(' ONLY=')[2]}" for c in t.checks if " ONLY=" in c.command]
-        out = {
-            (PurePosixPath(file).name, name)
-            for file, name in map(named_test, lines)
-            if any(x.endswith(f"/{file.lstrip('./')}") for x in own)
-        }
+        out = {_named(x) for x in lines if self.of_own_test(t, x)}
         return out - {(PurePosixPath(f).name, name) for f, name in self.judged}
 
     def test_corrected(self, t: Task, wrong: set[tuple[str, str]], stage: Stage) -> bool:
