@@ -17,6 +17,12 @@ from pathlib import Path
 
 import pytest
 
+# Before anything takes hold of the clock: see tests/shifted_clock.py.
+if _CLOCK := os.environ.get("LLM_GATE_TEST_CLOCK", ""):
+    import shifted_clock
+
+    shifted_clock.shift(_CLOCK)
+
 from llm_gate.config import PACKAGE_DEFAULTS
 
 # Read by the tests alone: a folder with packages for test_page_helpers.py.
@@ -64,8 +70,14 @@ QUICK = frozenset(
 )
 
 
+# They compare the clock of a program they start, which is not shifted, with their own.
+TWO_CLOCKS = ("test_runs_at_the_same_time_share_one_cap", "test_a_killed_call_is_counted")
+
+
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     for item in items:
+        if _CLOCK and item.name.startswith(TWO_CLOCKS):
+            item.add_marker(pytest.mark.skip(reason="LLM_GATE_TEST_CLOCK: two clocks"))
         if item.path.name in QUICK:
             item.add_marker(pytest.mark.quick)
 

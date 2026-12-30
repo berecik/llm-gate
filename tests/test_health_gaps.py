@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import time
+from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -254,7 +255,16 @@ def _run_file(root: Path, day: str, **kw: Any) -> None:
     (root / "runs" / f"2026{day.replace('-', '')}.json").write_text(json.dumps(doc))
 
 
-def test_the_age_of_the_last_complete_run_and_the_lock(tmp_path):
+@pytest.fixture
+def utc(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setenv("TZ", "UTC")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
+def test_the_age_of_the_last_complete_run_and_the_lock(tmp_path, utc):
     from llm_gate.eval.lock import build_lock, write_lock
 
     h, root = _health(tmp_path), tmp_path / "eval"

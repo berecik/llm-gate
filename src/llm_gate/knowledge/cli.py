@@ -96,7 +96,7 @@ def _past(until: str) -> bool:
         return False
     h, m = (int(x) for x in until.split(":"))
     now = time.localtime()
-    return (now.tm_hour, now.tm_min) >= (h, m) and now.tm_hour < 12 + h % 12
+    return (now.tm_hour * 60 + now.tm_min - h * 60 - m) % (24 * 60) < 12 * 60
 
 
 def cmd_index(k: Knowledge, names: list[str], refresh: str, no_embed: bool, until: str = "") -> int:

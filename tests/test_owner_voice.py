@@ -16,7 +16,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -40,7 +40,8 @@ from llm_gate.routing.cloud_budget import CloudBudget
 from llm_gate.routing.model_router import ModelRouter
 
 DAY = datetime(2026, 12, 23, 14, 0)
-T = DAY.timestamp()
+# In the zone that `node` sets (winter): this line runs before it does.
+T = DAY.replace(tzinfo=timezone(timedelta(hours=1))).timestamp()
 NIGHT = datetime(2026, 12, 23, 23, 30)
 LONG = "The integration tests of the payment module have finished, and three of them failed."
 SHORT = "Three payment tests failed."

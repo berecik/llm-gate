@@ -9,7 +9,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -20,6 +20,7 @@ import pytest
 from llm_gate.config import PACKAGE_DEFAULTS
 from llm_gate.gateway.server import Gateway, make_handler
 from llm_gate.knowledge.chunker import chunk_text, kind_of, read_document
+from llm_gate.knowledge.cli import _past
 from llm_gate.knowledge.compute_pool import (
     ComputePool,
     Worker,
@@ -577,6 +578,20 @@ def test_the_big_gpu_is_only_used_at_night_and_when_idle():
     assert _pool(NOW.replace(hour=3), all_up).pick().name == "big-gpu"
     assert _pool(NOW.replace(hour=3), all_up, busy=True).pick().name == "laptop"
     assert _pool(NOW, {"igpu", "big-gpu"}).pick().name == "igpu"  # laptop asleep
+
+
+@pytest.mark.parametrize("until", ["07:00", "00:30", "12:00", "23:00"])
+def test_a_run_ends_at_its_time_and_not_before_it_began(
+    monkeypatch: pytest.MonkeyPatch, until: str
+) -> None:
+    end = datetime.combine(NOW, datetime.strptime(until, "%H:%M").time())
+
+    def past(hours: float) -> bool:
+        at = (end + timedelta(hours=hours)).timetuple()
+        monkeypatch.setattr("llm_gate.knowledge.cli.time.localtime", lambda: at)
+        return _past(until)
+
+    assert [past(h) for h in (-8, -0.1, 0, 0.1, 8)] == [False, False, True, True, True]
 
 
 def test_an_idle_big_gpu_works_by_day_until_something_else_needs_it():

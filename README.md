@@ -213,7 +213,8 @@ python -m venv .venv && .venv/bin/pip install -e '.[dev]'
 ```
 
 Tests are hermetic: they use temporary directories, fake backends and local
-HTTP servers, and never touch the network or your config.
+HTTP servers, and never touch the network or your config. To run them on another
+day, set `LLM_GATE_TEST_CLOCK=+40` (days) or `=2028-02-29T12:00` (local time).
 
 ## Licence
 
