@@ -279,7 +279,9 @@ Testing Library and a DOM, whose features are tested there and that uses exactly
 `acceptance/<page>/kit/` after the contracts and before its tests:
 
 * `names.json`: the regions of the page, the controls in each, which feature builds them, and what each quoted word of the
-  acceptance lines is. A model writes it, and llm-gate holds it against the specification and the contract.
+  acceptance lines is. A model writes it, and llm-gate holds it against the specification and the contract. A name that differs from
+  the quoted word only in capitals, blanks around it or a full stop at its end gets the spelling of the specification, and a feature
+  that is missing in the `users` of a region is added, where only one answer is possible: llm-gate does both without asking again.
 * `rules.json`: only where the contract has a filter that it tells in words (`overdue=true`). A model writes which rows it keeps.
 * the rest: a stand-in for the service that is made from the contract, and helpers for tests. llm-gate writes it.
 

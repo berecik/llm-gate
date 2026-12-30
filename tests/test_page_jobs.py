@@ -260,6 +260,17 @@ def test_a_bad_list_and_bad_rules_go_back(tmp_path: Path, monkeypatch: pytest.Mo
 
 
 @needs_node
+def test_a_capital_letter_does_not_cost_a_try(tmp_path: Path) -> None:
+    near = copy.deepcopy(LIST)
+    near["regions"][0]["name"] = near["said"][1]["word"] = "books"
+    with FakeModel(rules(contract(PLAIN), gives(NAMES, near), *TESTS)) as fake:
+        g = maker(fake, tmp_path)
+        r = g.run().data
+        assert r["error"] == "" and jobs(fake) == [CONTRACTS[:39], NAMES, F1, F2], r["error"]
+    assert json.loads(git(g.root, "show", f"HEAD:{NAMES}")) == LIST
+
+
+@needs_node
 def test_the_stage_stops_and_a_resumed_run_keeps_what_is_good(tmp_path: Path) -> None:
     said: list[str] = []
     bad = {**LIST, "said": LIST["said"][:1]}

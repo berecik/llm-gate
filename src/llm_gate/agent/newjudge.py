@@ -769,11 +769,16 @@ When the files are written, stop."""
 
     def checked_file(self, job: FileJob, stage: Stage) -> str:
         """The text of the file of ``job``, once nothing is wrong with it. One that is there
-        and good stays; else a model gets :data:`TRIES` tries, each with what was wrong."""
+        and good stays; else a model gets :data:`TRIES` tries, each with what was wrong.
+        What llm-gate can mend itself is mended in the file first."""
 
         def look(failed: str = "") -> list[str]:
             if plainfile.is_file(self.root, job.file):
-                found = job.problems(plainfile.text(self.root, job.file))
+                text = plainfile.text(self.root, job.file)
+                if (better := job.mend(text)) != text:
+                    self.own_file(job.file).write_text(better, encoding="utf-8")
+                    self.say(f"      judge: {job.name} … llm-gate mended what has one right answer")
+                found = job.problems(better)
                 return [str(self.clean(x)) for x in found]
             return [failed or f"{job.file} was not written"]
 

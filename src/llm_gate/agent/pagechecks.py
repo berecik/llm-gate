@@ -26,8 +26,8 @@ from llm_gate.agent.pagenames import (
 )
 from llm_gate.agent.spec import Feature, ProjectSpec, needs_all
 
-_WORDS = ("text", "heading")  # what a page says; a person operates the others
-_NOT_OPERATED = (*_WORDS, "list", "table", *NAMELESS)
+WORDS = ("text", "heading")  # what a page says; a person operates the others
+_NOT_OPERATED = (*WORDS, "list", "table", *NAMELESS)
 _LONGEST = 80
 _QUOTED = re.compile(r'"([^"]+)"|“([^“”]+)”')
 
@@ -208,7 +208,7 @@ def _said(names: PageNames, features: list[Feature]) -> Iterator[str]:
 def _names_as(r: Region, what: str) -> list[str]:
     if what == "region":
         return [r.name]
-    return [p.control.name for p in r.placed() if (p.control.kind in _WORDS) == (what == "text")]
+    return [p.control.name for p in r.placed() if (p.control.kind in WORDS) == (what == "text")]
 
 
 def _spelling(word: str, there: Iterable[str]) -> str:
@@ -261,4 +261,4 @@ def _rows(names: PageNames, collections: Mapping[str, Collection[str]]) -> Itera
             )
 
 
-__all__ = ["problems", "quoted"]
+__all__ = ["WORDS", "problems", "quoted"]

@@ -14,6 +14,7 @@ from typing import Any
 
 from llm_gate.agent.pagechecks import problems, quoted
 from llm_gate.agent.pagekit import _ORDER, routes_of
+from llm_gate.agent.pagemend import mended
 from llm_gate.agent.pagenames import (
     BY_LABEL,
     BY_ROLE,
@@ -55,6 +56,8 @@ class FileJob:
     file: str
     body: str
     problems: Callable[[str], list[str]]
+    #: The text with what llm-gate can mend without its writer.
+    mend: Callable[[str], str] = str
 
     def text(self, wrong: list[str]) -> str:
         said = ""
@@ -135,7 +138,8 @@ def names_job(kit: PageKit, spec: ProjectSpec) -> FileJob:
         return faults + problems(replace(names, page=page.id), spec, ids, fields)
 
     rows = [f"- {path}: {_fields(c)}" for path, c in collections.items()]
-    words = [f"- {fid}: {quote(word)}" for fid, word in quoted(kit.features)]
+    said = quoted(kit.features)
+    words = [f"- {fid}: {quote(word)}" for fid, word in said]
     body = f"""\
 The list fixes what is on the page before anything is built: its regions, the controls in each \
 of them and in each row of a list, and the feature that builds each. The tests of the page and its \
@@ -183,7 +187,11 @@ the rows apart. The names in it are plain ("Done", not "Done Milk").
 10. A name is one line, as a person reads it, with at most 80 characters (a text may be longer). \
 List what the features need and no more; where they give no name, choose a short one."""
     return FileJob(
-        f"the names on the page {page.id}", f"{kit_folder(page.id)}/{NAMES_FILE}", body, wrong
+        f"the names on the page {page.id}",
+        f"{kit_folder(page.id)}/{NAMES_FILE}",
+        body,
+        wrong,
+        lambda text: mended(text, said, wrong),
     )
 
 
