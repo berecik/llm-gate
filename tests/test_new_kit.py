@@ -778,7 +778,10 @@ def test_an_interrupt_keeps_the_pieces_before_it(
         assert g.tasks_left()[0].id == "f3"
         # The time of the run, too: the next piece is not started.
         g.deadline = 0.0
-        with pytest.raises(StageError, match="f3 was not started: new.max_time_s"):
+        with pytest.raises(
+            StageError,
+            match=r"f3 was not started: new.max_time_s(?s:.*)its time went to: .*build \d+ min",
+        ):
             g.build_once(Stage("build"))
 
 
@@ -1194,18 +1197,25 @@ def test_a_test_corrected_before_the_build_can_be_called_wrong_once(
 
 
 @needs_node
-def test_a_correction_that_acts_on_a_copy_is_thrown_away(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("line", "why"),
+    [
+        ("fireEvent.click(li.cloneNode(true));", "acts on a copy"),
+        ('screen.getByRole("button");', "asks the whole page"),
+    ],
+)
+def test_a_correction_with_a_known_fault_is_thrown_away(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, line: str, why: str
 ) -> None:
     monkeypatch.setattr(judgekit, "page_taken", lambda _: "")
-    on_copy = PAGE.replace("  expect(1)", "  fireEvent.click(li.cloneNode(true));\n  expect(1)")
-    judge = ("You are the judge, not the builder", files(**{F1: on_copy}))
+    faulty = PAGE.replace("  expect(1)", f"  {line}\n  expect(1)")
+    judge = ("You are the judge, not the builder", files(**{F1: faulty}))
     script = rules((one(F1), files(**{F1: TAKEN})), *JUDGE, judge, *BUILD, DOCS)
     cfg = NewConfig(judge_review=False, repair_tests="local", setup=sr.SetupConfig(sandbox=False))
     with FakeModel(script) as fake:
         r = built(generator(fake, tmp_path, parse_spec(SPEC), cfg=cfg))
     assert (tmp_path / "work/p" / F1).read_text() == TAKEN
-    assert any("thrown away" in n and "acts on a copy" in n for n in r["notices"]), r["notices"]
+    assert any("thrown away" in n and why in n for n in r["notices"]), r["notices"]
 
 
 def test_a_claim_is_judged_after_a_correction_was_thrown_away(tmp_path: Path) -> None:
@@ -1335,6 +1345,70 @@ def test_a_query_that_finds_too_much_ends_the_try_and_goes_to_the_judge(
     (ask,) = {x for x in told if x.startswith("The features of this new project are not built")}
     for said in ("/member/i", '<input id="new-member" />', '<select id="task-member">', "line 3"):
         assert said in ask.split("What the builders say:")[1], ask
+
+
+#: Two pages' tests: that of f1 finds its name twice when the page has `two`, which f4 brings.
+VITEST_TWO = """\
+case "$*" in *passWithNoTests*) echo "no tests"; exit 0;; esac
+rc=0; app=web/src/App.tsx; t=acceptance/web/accept_f1.ts
+case "$*" in *accept_f1.ts*)
+  if ! grep -q f1 $app; then rc=1; echo " FAIL  ../$t > f1 shows the notes"; echo "Error: not there"
+  elif grep -q two $app && ! grep -q findAllByText $t; then rc=1; cat <<'END'
+@CLASH@END
+  fi;; esac
+case "$*" in *accept_f4.ts*) grep -q two $app || { rc=1; echo " FAIL  ../acceptance/web/accept_f4.ts > f4 picks one"; };; esac
+[ $rc = 0 ] && echo " Tests  1 passed (1)" || echo " Tests  1 failed (1)"
+exit $rc"""
+
+
+@needs_node
+@pytest.mark.parametrize("how", ["asks", "uses", "off"])
+def test_an_older_test_that_finds_two_now_may_find_several(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """Only where it asks no more than that it is there; and the work is not written again."""
+    asks = 'expect(await screen.findByText("Ada")).toBeTruthy();'
+    line = 'fireEvent.click(await screen.findByText("Ada"));' if how == "uses" else asks
+    old = PAGE.replace("  expect(1).toBe(2);", f"  {line}\n  expect(1).toBe(1);").replace(
+        "() =>", "async () =>"
+    )
+    clash = many("../acceptance/web/accept_f1.ts", "f1 shows the notes").replace(":3:31", ":4:9")
+    monkeypatch.setitem(globals(), "VITEST", VITEST_TWO.replace("@CLASH@", clash))
+    f4 = {"id": "f4", "text": "a picker", "acceptance": ["one can pick"], "needs": ["f1"]}
+    f4_test, name = PAGE.replace("f1 shows the notes", "f4 picks one"), F1.replace("f1", "f4")
+    script = rules(
+        (one(F1), files(**{F1: old})),
+        (one(name), files(**{name: f4_test.replace("feature f1", "feature f4")})),
+        *JUDGE,
+        (feature("f4"), files(**{"web/src/App.tsx": "export default () => 'f1 two';\n"})),
+        *BUILD,
+        DOCS,
+    )
+    mode = "off" if how == "off" else "local"
+    cfg = NewConfig(judge_review=False, repair_tests=mode, setup=sr.SetupConfig(sandbox=False))
+    spec = parse_spec({**SPEC, "features": [*SPEC["features"], f4]})
+    said: list[str] = []
+    with FakeModel(script) as fake:
+        r = built(generator(fake, tmp_path, spec, cfg=cfg, say=said.append))
+        first = asked(fake)
+    root = tmp_path / "work/p"
+    if how != "asks":
+        assert "the piece f4 is not done" in r["error"], r["error"]
+        assert (root / F1).read_text() == old
+        assert bool([x for x in said if "stays as it is" in x]) == (how == "uses"), said
+        return
+    assert r["error"] == BUILT, r["error"]
+    assert sum(feature("f4") in x for x in first) == 1 and judged(first) == 0
+    widened = 'expect((await screen.findAllByText("Ada")).length).toBeGreaterThan(0);'
+    assert (root / F1).read_text() == old.replace(asks, widened)
+    rows = [x for x in r["stages"][3]["repairs"] if x["verdict"] == "widened"]
+    assert [(x["file"], x["test"]) for x in rows] == [(F1, "f1 shows the notes")]
+    log = git(root, "log", "--format=%B", "--grep=^llm-gate-repair: widened")
+    assert "The work of f4 is good" in log and f"{F1}:4" in log
+    assert git(root, "log", "-1", "--format=%s", "--grep=^llm-gate-piece: f4").endswith("f4\n")
+    # Its writer was asked once to look elsewhere, and a test that asks so is better than none.
+    assert sum("not good yet" in x and "asks the whole page" in x for x in said) == 1, said
+    assert any(F1 in x and "asks the whole page" in x for x in r["notices"])
 
 
 def test_the_worker_hears_which_query_its_work_made_too_wide(tmp_path: Path) -> None:

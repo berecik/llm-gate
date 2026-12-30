@@ -496,7 +496,7 @@ The checks are also tried once in an unchanged worktree of a task ([LADDER.md](L
 one that ended red. When they pass in the ladder's worktree and fail there, the build stops in the same way, also when pieces are committed
 already: no piece is built a second time or at a higher level for a fault of its surroundings.
 What belongs to no feature (the fixed tests, `project.mk`) is built beside features that stayed red, and its task names those. Ctrl-C and the end of the time keep
-all pieces that are committed.
+all pieces that are committed. When the time is over, `error` says how much of it each stage took.
 A review is asked for each piece when its change calls for one, within `new.max_supervisor_calls`, and the commit says what came of it
 (`llm-gate-review: done`, `not wanted` or `missing`). The stage ends `unreviewed` when one is `missing`, or when a feature is built and no such
 commit names it. When the reviewer asks for more than the builders could do, the piece is not committed: the change is kept as a file beside
@@ -508,8 +508,21 @@ reads that from the output of a red check (Testing Library: *Found multiple elem
 
 * in the piece's own acceptance test: the try ends after that round, as after a `WRONG TEST` line, and the judge gets the test with the elements that
   the query found. When nobody may judge it (any more), the builder is told to make its own names differ;
-* in the acceptance test of another piece: the builder is told which feature it broke, and no judge is asked;
+* in the acceptance test of another piece: the builder is told which feature it broke, and no judge is asked. With `new.repair_tests: local` llm-gate may
+  mend that test itself (*An older test that finds two*, below);
 * in a unit test that was there before the piece: the builder is told the file and the line, and that it may narrow this one query to its form or row.
+
+**An older test that finds two.** The page shows a member's name in a task, and a later piece brings a picker with the same names. The older test
+`expect(await screen.findByText("Ada")).toBeTruthy()` throws then, and nothing is wrong with the page. With `new.repair_tests: local` llm-gate changes such a query
+itself, without a model, to `expect((await screen.findAllByText("Ada")).length).toBeGreaterThan(0)`: at least one, no longer exactly one. All of this has to hold:
+
+* everything else is green, the piece's own test too, and the older test fails because a query finds *several* elements, never because it finds none;
+* the query only asks whether the element is there (`toBeTruthy`, `toBeInTheDocument`, `not.toBeNull`, or a line that only waits for it). One whose element is clicked, kept or read stays;
+* the changed test is green with the new work, green on the code before it, and red where nothing is built.
+
+The change is a commit of its own (`llm-gate-repair: widened`, with each query), a notice, and a row `widened` in the stage's `repairs`. The work of the piece then goes
+through all checks, rules and the review once more as it is; no model writes it again. When one condition fails, the test stays and the piece goes on as before.
+The changed test asks for less: it does not see it when the name is later gone from the task and only the picker has it. With `off` and `supervised` this is not done.
 
 **Unit tests of earlier pieces.** A piece may add test files, and tests to a file. It may change or delete a test that an earlier piece brought only with a proof,
 which llm-gate looks for when the piece is green: the test failed with the new work, the changed one has no fewer assertions and no way past them (as for a
@@ -1089,7 +1102,11 @@ these rules, which llm-gate checks before it runs it:
 * there, too, nothing that takes a part out of the page to look at it (`x.remove()`, `holder.appendChild(x)`): the page has lost that
   part then. A copy (`x.cloneNode(true)`) and what the test made itself may be changed, to read what is left;
 * there, too, no event on such a copy (`fireEvent.change(copy.querySelector("select"), …)`, `user.click(…)`, `x.click()`): the page never hears of it, so no program can
-  pass. A control is followed through the variables and helpers of the file. A correction by the judge of §4 with this fault, or the one before, is thrown away.
+  pass. A control is followed through the variables and helpers of the file. A correction by the judge of §4 with this fault, or the one before, is thrown away;
+* in a page test no query of the whole page that another feature can break: one for exactly one element (`screen.getBy…`, `findBy…`, `queryBy…`) that looks for data of
+  the test (a name that its stand-in answers), for one common word (`/add/i`), for a role without a name or for the value of a variable, and one that wants a common word nowhere
+  (`screen.queryAllByText(/overdue/i).length` is 0). The writer is told to look inside the form, row or part (`within(part).findBy…`), or to ask for at least one. That sends the
+  file back once. If it still has such queries then, it is taken with a notice, for a feature without a test is worse. A correction or a rewrite may not bring new ones.
 
 In TypeScript, when the module has a `tsconfig.json`, its own compiler reads the test too. A value of a wrong type sends the file back like an error
 of syntax, with the compiler's reason; what is only not built yet does not. The writer may run the same check, `make -f acceptance/<id>.mk types`, and exactly

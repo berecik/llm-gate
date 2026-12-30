@@ -34,6 +34,7 @@ from llm_gate.agent.generate import (
 )
 from llm_gate.agent.gitrun import run_git
 from llm_gate.agent.judgekit import (
+    _JS_KINDS,
     Kit,
     Limits,
     Names,
@@ -49,6 +50,8 @@ from llm_gate.agent.judgekit import (
     without_target,
 )
 from llm_gate.agent.judgereview import Findings, assertions, read_review, review_text
+from llm_gate.agent.pagenames import NAMES_FILE
+from llm_gate.agent.pagewide import Wide, too_wide_words, wide_queries
 from llm_gate.agent.spec import Feature, Service
 from llm_gate.agent.webtext import one_line
 from llm_gate.agent.workspace import Diff, git
@@ -354,7 +357,8 @@ class KitJudge(Generator):
             )
         if refused:
             problem += f"\nYour last rewrite of it was not taken: {refused[:1500]}"
-        had = assertions(plainfile.text(self.root, part.file))
+        old = plainfile.text(self.root, part.file)
+        had = assertions(old)
         try:
             job = self.test_job(part, problem)
             self.ask_writer(job, part, stage, local_only=self.review_private)
@@ -362,7 +366,10 @@ class KitJudge(Generator):
             return str(exc)
         if why := self.test_problem(part):
             return why
-        lost = had - assertions(plainfile.text(self.root, part.file))
+        new = plainfile.text(self.root, part.file)
+        if not again and (why := self.asks_whole_page(part.file, new, old)):
+            return why
+        lost = had - assertions(new)
         if lost > found.may_go:
             return f"it lost {lost} assertions, and {found.may_go} were in question"
         return ""
@@ -490,7 +497,8 @@ class KitJudge(Generator):
     def test_problem(self, part: TestPart, *, strict: bool = False) -> str:
         """Why the file of ``part`` is no good; ``""`` = it keeps the limits, runs and
         fails now. One that is a little too long (:data:`_SPARE`), and nothing else, is taken
-        with a notice; not when ``strict``, for the first answer of its writer."""
+        with a notice; not when ``strict``, for the first answer of its writer. So is one that
+        asks the whole page for what is a part's: a feature without a test is worse."""
         if not plainfile.is_file(self.root, part.file):
             return f"{part.file} was not written"
         text = plainfile.text(self.root, part.file)
@@ -504,6 +512,9 @@ class KitJudge(Generator):
             ]
         if part.live and not re.search(r"(?<![a-z])live(?![a-z])", text):
             found.append("the name of its test has no `live` in it")
+        wide = self.asks_whole_page(part.file, text)
+        if wide and strict:
+            found.append(wide)
         if found:
             return f"{part.file} breaks the rules:\n" + "\n".join(f"- {x}" for x in found)
         if found := self.types_broken(part):
@@ -524,8 +535,20 @@ class KitJudge(Generator):
         self.red_by[part.file] = how_it_fails(r.output, package)
         if why:
             return f"{part.file}: {why}\n{output[-2500:]}"
-        self.notices += [long] if long and long not in self.notices else []
+        said = f"{part.file}: {wide}" if wide else ""
+        self.notices += [x for x in (long, said) if x and x not in self.notices]
         return ""
+
+    def asks_whole_page(self, name: str, text: str, before: str = "") -> str:
+        """What to say of the queries in a page test that another feature can break
+        (:mod:`.pagewide`). ``before``: only of those that this text did not have."""
+        if not name.endswith(_JS_KINDS):
+            return ""
+        had = {w.query for w in wide_queries(before)}
+        found: list[Wide] = [w for w in wide_queries(text) if w.query not in had]
+        names = f"{PurePosixPath(name).parent}/kit/{NAMES_FILE}"
+        there = names if plainfile.is_file(self.root, names) else ""
+        return too_wide_words(found, there) if found else ""
 
     def types_broken(self, part: TestPart) -> list[str]:
         """By the module's own type checker, where the makefile has a target for that."""

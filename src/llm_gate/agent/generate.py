@@ -84,7 +84,9 @@ from llm_gate.agent.docsclaims import doubtful_counts, false_claims
 from llm_gate.agent.headless import SetupError
 from llm_gate.agent.judgekit import _JS_KINDS, Facts, page_taken, runner_names
 from llm_gate.agent.ladder import Ladder, LadderConfig, Rules, Task, _plain
+from llm_gate.agent.pagewide import too_wide_words, wide_queries
 from llm_gate.agent.permissions import Policy, merge_by_rule, parse_rule, path_matches
+from llm_gate.agent.replayed import Replayed
 from llm_gate.agent.settings import Settings, user_permissions_file
 from llm_gate.agent.setup_run import (
     INSTALLERS,
@@ -1072,7 +1074,7 @@ class Stage:
     runs: list[dict[str, Any]] = field(default_factory=list)
     # llm-gate's own `make format`: {} = not tried, else ran, changed, detail.
     format: dict[str, Any] = field(default_factory=dict)
-    # Disputed acceptance tests: test, file, verdict (kept | corrected | refused), reason.
+    # Disputed acceptance tests: test, file, verdict (kept | corrected | refused | widened), reason.
     repairs: list[dict[str, str]] = field(default_factory=list)
     # The second look at each acceptance test: file, model, found, left, error.
     reviews: list[dict[str, Any]] = field(default_factory=list)
@@ -1598,13 +1600,17 @@ class Generator:
         gives_up: Callable[[str], str] | None = None,
         contradicts: Callable[[Worktree, str, list[CheckResult]], str] | None = None,
         refuses: Callable[[str, list[dict[str, str]]], str] | None = None,
+        again: tuple[str, str] | None = None,
     ) -> dict[str, Any]:
         """``red``: the checks fail now, and making them pass is the job. ``tasks``: the split,
         so that no planner is asked. ``limit_s``: its time. ``gives_up`` and
-        ``contradicts``: as in Cascade; ``refuses``: as in Ladder."""
+        ``contradicts``: as in Cascade; ``refuses``: as in Ladder. ``again``: a change and the last
+        words about it, which stand for the first round (:class:`.Replayed`)."""
         if not discover(self.root)[0]:
             raise StageError("the project has no checks, so nothing could judge the work")
-        c = self.ladder_cfg
+        c, worker = self.ladder_cfg, self.ruled()
+        if again:
+            worker = Replayed.of(worker, *again)
 
         def tidy(wt: Worktree, results: list[CheckResult], until: float) -> tuple[bool, str]:
             return self.tidy(stage, results, wt, until)
@@ -1621,7 +1627,7 @@ class Generator:
                     max_task_lines=None,
                 ),
                 replace(self.cascade_cfg, review_local=False),  # for the same reason
-                worker=self.ruled(),
+                worker=worker,
                 settings=self.settings,
                 local_only=self.local_only,
                 supervisors=self.supervisors,
@@ -2523,6 +2529,9 @@ class Generator:
                 if name.endswith(_JS_KINDS):  # no program can pass it: the same fault again
                     said = page_taken(new[name]) or acts_on_copy(new[name])
                     changes[name].problems += [f"{name}, {said}"] if said else []
+                    known = {w.query for w in wide_queries(files[name])}
+                    if wide := [w for w in wide_queries(new[name]) if w.query not in known]:
+                        changes[name].problems.append(f"{name}: {too_wide_words(wide)}")
             changed = [(n, t) for n, c in changes.items() for t in c.tests]
             shared = [(n, "") for n, c in changes.items() if c.shared]
             every = [*changed, *shared]
@@ -2585,10 +2594,11 @@ class Generator:
             return f"where nothing is built, these tests do not fail any more: {names}"
         return ""
 
-    def commit_repair(self, files: list[str], mode: str) -> str:
+    def commit_repair(self, files: list[str], mode: str, why: str = "") -> str:
         """A commit of its own, with nothing else in it."""
         git(self.root, "add", "--", *files)
-        message = f"llm-gate new: acceptance tests corrected\n\n{_REPAIR_TRAILER}: {mode}"
+        said = f"{why}\n\n" if why else ""
+        message = f"llm-gate new: acceptance tests corrected\n\n{said}{_REPAIR_TRAILER}: {mode}"
         git(self.root, "commit", "--no-gpg-sign", "-q", "-m", message, env=_GIT_ID)
         return git(self.root, "rev-parse", "--short", "HEAD").stdout.strip()
 

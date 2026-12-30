@@ -1417,7 +1417,7 @@ _APPS = ("src/App.tsx", "src/App.jsx", "src/App.ts", "src/App.js")
 #: at its start, for features that come later, must neither crash nor show this answer twice.
 _JS_SCREEN = """\
 // feature hello: greets by the name that was typed
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { expect, test, vi } from "vitest";
 
 test("hello greets the name that was typed", async () => {
@@ -1431,9 +1431,11 @@ test("hello greets the name that was typed", async () => {
   });
   const { default: App } = await import("@APP@");
   render(<App />);
-  fireEvent.change(await screen.findByLabelText(/name/i), { target: { value: "Ada" } });
-  fireEvent.click(screen.getByRole("button", { name: /greet/i }));
-  expect(await screen.findByText("hello Ada")).toBeTruthy();
+  const [field] = await screen.findAllByLabelText(/name/i);
+  const form = within(field!.closest("form")!); // other features add fields and buttons
+  fireEvent.change(field!, { target: { value: "Ada" } });
+  fireEvent.click(form.getByRole("button", { name: /greet/i }));
+  expect((await screen.findAllByText("hello Ada")).length).toBeGreaterThan(0);
   expect(asked).toContainEqual({ method: "POST", path: "/hello", body: { name: "Ada" } });
 });
 """
@@ -1683,12 +1685,13 @@ def _node(
         if (folder / "node_modules/@testing-library").is_dir():
             packages += (
                 " What a page loads is there later than the page: wait for it (`await "
-                "screen.findBy…`, `await waitFor(…)`), never read it at once. A test only looks at "
+                "screen.findAllBy…`, `await waitFor(…)`), never read it at once. A test only looks at "
                 "the page: what it moves or removes there is gone for the page too. Read from a copy "
                 "(`.cloneNode(true)`) if you must cut a part out; click and change only the live "
                 "control, for the page never hears of an event on a copy. Look for a control inside "
                 "its form or row (`within(form).getBy…`), never page-wide: other features add more "
-                "controls with similar names. An option of a select is known by its text alone: find "
+                "controls with similar names, and show the same data again: `screen.getBy…` and "
+                "`screen.findBy…` throw when they find two. An option of a select is known by its text alone: find "
                 "the option with that text and set the select to its `value`, whatever that is."
             )
     return Kit(

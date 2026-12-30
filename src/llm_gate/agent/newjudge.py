@@ -93,13 +93,15 @@ from llm_gate.agent.pagejobs import (
 )
 from llm_gate.agent.pagenames import NAMES_FILE
 from llm_gate.agent.pageplace import kit_at, kit_fits, kit_folder
+from llm_gate.agent.pagewide import at_least_one
 from llm_gate.agent.spec import Contract, Feature, ProjectSpec, Service, decided, needs_all
 from llm_gate.agent.specwords import for_a_test, make_names
 from llm_gate.agent.startcheck import START_FILE, STARTS, script, start_check
-from llm_gate.agent.testguard import failing_tests, read_tests, wrong_tests
+from llm_gate.agent.testguard import failing_tests, read_tests, weakened, wrong_tests
 from llm_gate.agent.topics import kind_of
 from llm_gate.agent.webtext import one_line
 from llm_gate.agent.workspace import _GIT_ID, WorkspaceError, Worktree, file_at, git
+from llm_gate.knowledge.secrets import redact
 
 #: Of a task that belongs to no feature; :meth:`NewGenerator.what_is_missing` mends it.
 _ALL_BUILT = "The features of this new project are built."
@@ -304,6 +306,15 @@ class _Tries:
     kept: list[str] = field(default_factory=list)  # the files with its work
 
 
+@dataclass
+class _Widened:
+    """Tests of earlier pieces that have to find at least one element now, no longer only one."""
+
+    texts: dict[str, str] = field(default_factory=dict)  # file → how it has to be
+    tests: list[tuple[str, str]] = field(default_factory=list)  # file, test
+    rows: list[str] = field(default_factory=list)  # one line for each query
+
+
 class NewGenerator(KitJudge):
     """:class:`.Generator` with the judge and the split described above."""
 
@@ -316,6 +327,7 @@ class NewGenerator(KitJudge):
         self.repaired: set[str] = set()  # the pieces whose builder had its one dispute
         self.looked_first: set[str] = set()  # the pieces whose test was judged before that
         self.committed: set[str] = set()  # the pieces that this run built
+        self.not_widened: set[str] = set()  # tests of pieces for which :meth:`widened` found no way
         self.green: list[Check] = []  # the tests that were green when the build began
         self.goes_on = False  # the judge stage of this run ends although some tests are missing
 
@@ -1218,12 +1230,20 @@ says about them:
         failed = [red[t.id] for t in tasks if t.id in red]
         rows = [why for _, why in failed]
         rows += [f"the piece {x} was not started: {why}" for x, why in skipped.items()]
+        rows += [self.time_said()] if self.remaining() <= 0 else []
         rows += [f"built and committed: {', '.join(t.id for t in built)}"] if built else []
         first = next(t.id for t in tasks if t.id in (red or skipped))
         error = "\n".join([*rows, f"--resume goes on with {first}"])
         if not failed:
             raise StageError(error)
         return {**failed[0][0], "error": error}
+
+    def time_said(self) -> str:
+        """Where the time of this run went, when it is over."""
+        before = {s.name: s.seconds for s in self.stages if s.seconds >= 60}
+        rest = self.cfg.max_time_s - sum(before.values())
+        spent = [f"{name} {s / 60:.0f} min" for name, s in {**before, "build": rest}.items()]
+        return f"its time went to: {', '.join(spent)}; --resume gives the rest the whole time again"
 
     def what_is_missing(self, t: Task, tasks: list[Task], built: list[Task]) -> Task:
         """``t`` with the features that are not built when it starts. What belongs to no feature
@@ -1283,8 +1303,11 @@ says about them:
 
         passing: set[tuple[str, str]] = set()  # called wrong, and green when that was last said
         wide: list[str] = []  # tests of this piece whose query found several elements just now
+        older = _Widened()  # what only the tests of earlier pieces need for this work
+        again: tuple[str, str] | None = None  # the work that goes through all checks once more
 
         def contradicts(wt: Worktree, final: str, results: list[CheckResult]) -> str:
+            nonlocal older
             green = []
             ran = {r.command for r in results}
             waits = [c.command for c in others if c.command not in ran]
@@ -1302,9 +1325,14 @@ says about them:
                 told.insert(
                     0, f"{wide[0]}. That test stays: make what you added differ from the rest"
                 )
+            older = self.widened(t, wt, results, others)
             return "\n\n".join([*([told_back(wt.path, green, results)] if green else []), *told])
 
         def gives_up(final: str) -> str:
+            if older.texts:
+                return "a query in the test of an earlier piece finds more than one element"
+            if not ends:
+                return ""
             if self.own_claims(t, wide):
                 return f"a query in the test of {t.id} finds more than one element"
             wrong = self.own_claims(t, wrong_tests(final)) - passing
@@ -1316,11 +1344,19 @@ says about them:
         self.judge_first(t, stage)
         while True:
             judge = self.cfg.repair_tests != "off" and t.id not in self.repaired
-            ends = gives_up if judge and not self.no_judge() else None
+            ends = judge and not self.no_judge()
             wide.clear()
+            older = _Widened()
             res = self.ladder(
-                job, stage, tasks=[piece], gives_up=ends, contradicts=contradicts, refuses=refuses
+                job,
+                stage,
+                tasks=[piece],
+                gives_up=gives_up,
+                contradicts=contradicts,
+                refuses=refuses,
+                again=again,
             )
+            again = None
             if why := self.red_baseline(res):
                 self.say("      build: the project's checks do not pass before any work")
                 return res, why
@@ -1331,6 +1367,11 @@ says about them:
                 if len(levels) > 1:
                     self.say(f"      build: {t.id} is green at level {level}")
                 return res, ""
+            if older.texts and (work := res["tasks"][0]["diff"]):
+                self.take_widened(t, older, stage)
+                again = work, self.without_claims(res["tasks"][0]["final"], older.tests)
+                levels.pop()  # no level failed
+                continue
             if res["diff"].strip():  # the look at the whole change failed it, not its task
                 self.keep_diff(res, stage)
             files = [self.kept_file(stage, x, res) for x in ("", *(o["id"] for o in res["tasks"]))]
@@ -1475,7 +1516,14 @@ says about them:
             if other:
                 said = (
                     f"You broke {r.name}: its test {place} looks for one element and finds several "
-                    f"now. {what}. That test is given: name what you added so that it finds one"
+                    f"now. {what}. "
+                )
+                mends = self.may_widen(file) and at_least_one(plainfile.text(wt.path, file), line)
+                said += (
+                    "Leave it so when what you added is right: that query only asks whether it is "
+                    "on the page, and llm-gate mends it as soon as all your own checks are green"
+                    if mends
+                    else "That test is given: name what you added so that it finds one"
                 )
             else:
                 source = plainfile.text(wt.path, file).splitlines()[line - 1 : line] if line else []
@@ -1513,25 +1561,11 @@ says about them:
         ]
         if not units:
             return ""
-        trees: list[Worktree] = []
 
         def runs(work: str, names: Mapping[str, str]) -> CheckResult:
-            tree = Worktree.create(self.root, f"units-{secrets.token_hex(6)}", self.links)
-            trees.append(tree)
-            if work and (err := apply_diff(tree.path, work)):
-                raise WorkspaceError(f"it cannot be applied: {err}")
-            for name, text in names.items():
-                (tree.path / name).write_text(text, encoding="utf-8")
-            policy = self.rules().for_run(tree.path, links=tree.targets, returns_diff=True)
-            for c in units:
-                policy.grant("bash", c.command)
-            res = run_checks(
-                units, tree.path, policy, output_chars=_GATE_OUTPUT, deadline=self.deadline
-            )
-            bad = [r for r in res if not r.ok]
-            worst = next((r for r in bad if r.status != "fail"), (bad or res)[0])
-            return replace(worst, output="\n".join(r.output for r in res))
+            return self.tried(units, work, names)
 
+        trees: list[Worktree] = []
         try:
             tree = Worktree.create(self.root, f"units-{secrets.token_hex(6)}", self.links)
             trees.append(tree)
@@ -1546,6 +1580,122 @@ says about them:
         finally:
             for tree in trees:
                 tree.remove()
+
+    def tried(self, checks: list[Check], work: str, files: Mapping[str, str]) -> CheckResult:
+        """``checks`` on the project with the change ``work`` and these files, in a worktree of
+        their own: the worst result, with the output of all."""
+        tree = Worktree.create(self.root, f"units-{secrets.token_hex(6)}", self.links)
+        try:
+            if work and (err := apply_diff(tree.path, work)):
+                raise WorkspaceError(f"it cannot be applied: {err}")
+            for name, text in files.items():
+                (tree.path / name).write_text(text, encoding="utf-8")
+            policy = self.rules().for_run(tree.path, links=tree.targets, returns_diff=True)
+            for c in checks:
+                policy.grant("bash", c.command)
+            res = run_checks(
+                checks, tree.path, policy, output_chars=_GATE_OUTPUT, deadline=self.deadline
+            )
+            bad = [r for r in res if not r.ok]
+            worst = next((r for r in bad if r.status != "fail"), (bad or res)[0])
+            return replace(worst, output="\n".join(r.output for r in res))
+        finally:
+            tree.remove()
+
+    # -- a test of an earlier piece that finds too much ----------------------------------------
+    def may_widen(self, file: str) -> bool:
+        return self.cfg.repair_tests == "local" and file not in self.not_widened
+
+    def widened(
+        self, t: Task, wt: Worktree, results: list[CheckResult], others: list[Check]
+    ) -> _Widened:
+        """What to do when the work in ``wt`` is good, and all that is red are tests of earlier
+        pieces with a query for one element that finds several now. A query that only asks whether
+        something is on the page may find several (:func:`.at_least_one`). No model has a say, and
+        nothing else in the test changes. It is held to three runs: the changed test is green with
+        the work and on the code before it, and red where nothing is built."""
+        out = _Widened()
+        red = {r.command: r for r in results if not r.ok}
+        checks = {c.command: c for c in others if c.command in red}
+        files = {x: x.partition(" ONLY=")[2] for x in red}
+        if not red or red.keys() - checks.keys() or self.remaining() <= 0:
+            return out
+        if not all(f.endswith(_JS_KINDS) and self.may_widen(f) for f in files.values()):
+            return out
+        work, why = wt.diff()[0], ""
+        try:
+            for command, file in files.items():
+                was = text = plainfile.text(self.root, file)
+                names, ran = set[str](), red[command]
+                while not ran.ok:
+                    at = [(c, c.frames[0]) for c in clashes(ran.output) if c.frames]
+                    now = text
+                    for c, (f, line) in at:
+                        if _existing(f, [file], ()) and (mended := at_least_one(now, line)):
+                            query = one_line(now.splitlines()[line - 1], 160)
+                            out.rows.append(f"{file}:{line} `{query}`: {c.says}")
+                            now = mended
+                            names |= {n for x, n in c.tests if _existing(x, [file], ())}
+                    if ran.status != "fail" or now == text:
+                        why = "it is red for another reason too, or uses the element it finds"
+                        break
+                    text = now
+                    ran = self.tried([checks[command]], work, {file: text})
+                why = why or "; ".join(weakened(file, was, text, names).problems)
+                if why:
+                    break
+                out.texts[file] = text
+                out.tests += [(file, n) for n in sorted(names)]
+            if not why and not self.tried(list(checks.values()), "", out.texts).ok:
+                why = "the changed test is not green on the code before this work"
+            why = why or self.red_unbuilt(out)
+        except (WorkspaceError, OSError, ValueError, subprocess.SubprocessError) as exc:
+            why = str(exc)
+        if not why:
+            return out
+        self.not_widened |= set(files.values())
+        self.say(f"      build: {', '.join(files.values())} stays as it is: {in_short(why)}")
+        return _Widened()
+
+    def red_unbuilt(self, found: _Widened) -> str:
+        tree = Worktree.create(self.root, f"repair-{secrets.token_hex(6)}", self.links)
+        try:
+            files = self.acceptance_files()
+            return self.proves_nothing(tree, files, {**files, **found.texts}, found.tests, False)
+        finally:
+            tree.remove()
+
+    def take_widened(self, t: Task, found: _Widened, stage: Stage) -> None:
+        for name, text in found.texts.items():
+            self.own_file(name).write_text(text, encoding="utf-8")
+        why = (
+            f"The work of {t.id} is good, and these queries for one element find several now.\n"
+            "They ask only whether it is on the page, so at least one is enough:\n\n"
+        ) + "\n".join(f"- {x}" for x in found.rows)
+        where = self.commit_repair(sorted(found.texts), "widened", redact(why))
+        reason = f"at least one element is enough since {t.id}"
+        stage.repairs += [
+            {"test": n, "file": f, "verdict": "widened", "reason": reason} for f, n in found.tests
+        ]
+        self.notices += [
+            f"the acceptance test {f}::{n} was changed by llm-gate, without a model (commit {where}): "
+            f"{reason}, where it wanted exactly one"
+            for f, n in found.tests
+        ]
+        gone = {_named(f"{f}::{n}") for f, n in found.tests}
+        self.claims = [x for x in self.claims if _named(x) not in gone]
+        self.unheard = [x for x in self.unheard if _named(x) not in gone]
+        self.say(
+            f"      build: {', '.join(found.texts)} may find several elements now, as {t.id} "
+            f"shows one more; the work of {t.id} is checked again"
+        )
+
+    @staticmethod
+    def without_claims(final: str, tests: Iterable[tuple[str, str]]) -> str:
+        """``final`` without what it says against these tests."""
+        gone = {_named(f"{f}::{n}") for f, n in tests}
+        rows = final.splitlines()
+        return "\n".join(x for x in rows if not any(_named(c) in gone for c in wrong_tests(x)))
 
     def of_own_test(self, t: Task, line: str) -> bool:
         file = named_test(line)[0].lstrip("./")
