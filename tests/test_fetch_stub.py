@@ -109,3 +109,53 @@ def test_a_list_of_the_dom_is_no_array(line: str, found: bool) -> None:
     text = f'import {{ test }} from "vitest";\ntest("f1 shows", () => {{\n  {line}\n}});\n'
     said = file_problems("acceptance/web/accept_f1.tsx", text, Limits(), feature="f1")
     assert any("list of the DOM" in x for x in said) is found, said
+
+
+MOVED = """\
+function group(name: string) {
+  const holder = document.createElement("div");
+  const heading = screen.getByText(name);
+  holder.appendChild(heading@COPY@);
+  for (let n = heading.nextElementSibling; n; n = n.nextElementSibling) holder.appendChild(n@COPY@);
+  return within(holder);
+}
+"""
+
+
+@pytest.mark.parametrize(
+    ("lines", "found"),
+    [
+        (MOVED.replace("@COPY@", ""), "holder.appendChild(heading)"),
+        (MOVED.replace("@COPY@", ".cloneNode(true)"), ""),
+        ("box.querySelectorAll('select').forEach((s) => s.remove());", "s.remove()"),
+        ("for (const s of box.querySelectorAll('select')) {\n    s.remove();\n  }", "s.remove()"),
+        (
+            (
+                "const copy = box.cloneNode(true) as HTMLElement;\n"
+                "  copy.querySelectorAll('select').forEach((s) => s.remove());"
+            ),
+            "",
+        ),
+        (
+            (
+                "const copy: HTMLElement = (await taskBox()).cloneNode(true) as HTMLElement;\n"
+                "  for (const s of copy.querySelectorAll('select')) {\n    s.remove();\n  }"
+            ),
+            "",
+        ),
+        ("const at = document.createElement('div');\n  document.body.appendChild(at);", ""),
+        ("const at = document.createElement('div');\n  at.remove();", ""),
+        ("form.append('name', name);\n  row.classList.remove('done');", ""),
+        ("document.body.innerHTML = '';", ""),
+        ("// box.remove() would take it away\n  expect(1).toBe(2);", ""),
+    ],
+)
+def test_a_test_takes_nothing_out_of_the_page(lines: str, found: str) -> None:
+    """What it took is gone for the page too: no program passes the rest of the test."""
+    text = f'import {{ test }} from "vitest";\ntest("f1 shows", () => {{\n  {lines}\n}});\n'
+    said = [
+        x
+        for x in file_problems("acceptance/web/accept_f1.tsx", text, Limits(), feature="f1")
+        if "out of the page" in x
+    ]
+    assert len(said) == bool(found) and all(f"`{found}`" in x for x in said), said

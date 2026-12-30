@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 import test_judge_kit as kit
-from agent_fake import FakeModel, Reply, text
+from agent_fake import FakeModel, Reply, text, tools
 from test_add_module import add, make_project
 from test_cascade import _env  # noqa: F401 — autouse fixture
 from test_judge_kit import judge_only  # noqa: F401 — a fixture
@@ -95,7 +95,7 @@ def test_assertions_are_counted() -> None:
 
 # -- in the judge stage ----------------------------------------------------------------------------
 
-CHECKED = {f"f{n}": kit.test_of(f"f{n}") for n in range(10)}
+CHECKED = {f"f{n}": kit.test_of(f"f{n}") for n in range(11)}
 REVIEW = "Review an acceptance test."
 CLASH = "hello cannot be both there and gone"
 
@@ -151,6 +151,7 @@ def test_what_becomes_of_a_test_that_was_reviewed(tmp_path: Path) -> None:
     bad = {fid: with_extra(test) for fid, test in CHECKED.items()}
     more = with_extra(CHECKED["f3"], '"a" == "b"', '"c" == "d"')
     clash, mends, half = drafts("f4"), drafts("f5"), drafts("f6", extra=True)
+    clash10, skips = drafts("f10"), f"import pytest\n{CHECKED['f10']}    pytest.skip()\n"
     asks, colour = "may ask for more", "colour"
     cases = {
         # What is not in the specification goes back once.
@@ -193,6 +194,11 @@ def test_what_becomes_of_a_test_that_was_reviewed(tmp_path: Path) -> None:
         "f8": Case(
             [bad["f8"], Reply(), Reply()], [verdict(bad["f8"], colour)],
             back=2, kept=bad["f8"], notice=(asks, "its writer answered nothing, twice"),
+        ),
+        # A rewrite that breaks a rule is not taken, and the next one is told why.
+        "f10": Case(
+            [clash10[0], skips, clash10[1]], [verdict(clash10[0], against=CLASH), verdict(clash10[1])],
+            back=2, kept=clash10[1],
         ),
         # A reviewer without an answer stops nothing.
         "f0": Case(
@@ -249,12 +255,41 @@ def test_what_becomes_of_a_test_that_was_reviewed(tmp_path: Path) -> None:
     first, second = compared["f4"]
     assert first.index(CLASH) < first.index("nobody asked for it")
     assert "asked for once already" in second and "asked for once already" not in first
+    first, second = compared["f10"]
+    assert "was not taken" not in first and "was not taken: " in second
+    assert "leaves a test out" in second.split("was not taken: ")[1]
     (n,) = [n for n in r["notices"] if kit.file_of("f4") in n]
     assert n.index(CLASH) < n.index("nobody asked for it")
     assert compared["f7"][0] == compared["f7"][1]
     assert any("for no feature of the specification" in n for n in r["notices"]), r
     names = git(root, "ls-tree", "-r", "--name-only", "add/table", "acceptance")
     assert kit.file_of("f9") not in names
+
+
+@pytest.mark.usefixtures("judge_only")
+def test_a_reviewer_that_was_cut_off_gives_its_answer_next(tmp_path: Path) -> None:
+    """It has nothing to call: offered tools, a model spent its second step on one of them, and
+    the test stayed without a review."""
+    seen: list[dict[str, Any]] = []
+
+    def pick(body: dict[str, Any], n: int) -> Any:
+        if REVIEW not in str(body["messages"]):
+            return writer(body, n)
+        seen.append(body)
+        if len(seen) == 1:
+            return Reply(finish="length")
+        return tools(("bash", {"command": "ls"})) if "tools" in body else verdict(CHECKED["f1"])
+
+    root = make_project(tmp_path / "p")
+    writer = kit.answers(f1=kit.one(kit.F1, CHECKED["f1"]))
+    with FakeModel(pick) as fake:
+        _, r = add(
+            fake, root, tmp_path, "--allow-setup", spec=kit.spec_of("f1"), setup_runner=kit.setup
+        )
+    assert r["error"] == "", r
+    (first,) = judge(r)["reviews"]
+    assert first["error"] == "" and len(seen) == 2
+    assert "call one tool" not in seen[1]["messages"][-1]["content"]
 
 
 @pytest.mark.usefixtures("judge_only")

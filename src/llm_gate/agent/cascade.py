@@ -653,6 +653,12 @@ class LocalWorker:
         and its time holds for the request too, not only between two steps."""
         return {"read:**", "write:**", "bash:*"} <= set(self.deny)
 
+    @property
+    def no_tools(self) -> bool:
+        """Is every kind of tool closed to it? Then none is offered: a model that is offered one
+        calls it, and spends on the refusal the step that its answer needed."""
+        return self.only_answers and "web:*" in self.deny
+
     def bound_wait(self, s: Settings) -> None:
         """Keep the wait for a gate that is away within the job's own time."""
         if s.gate.gate_wait_s > 0:  # 0 = do not wait at all, which is another answer
@@ -718,6 +724,8 @@ class LocalWorker:
                 model, "gate_unreachable", error=str(exc), seconds=seconds, gate_wait_s=seconds
             )
         built.agent.closing = self.closing
+        if self.no_tools:
+            built.agent.tools = {}
         client = built.agent.client
         client.start(self.wait_until)
         waited = client.waited_s
@@ -1214,16 +1222,23 @@ class Cascade:
 
         def checks_now(role: str = "checks") -> list[CheckResult]:
             t0 = time.monotonic()
-            res = run_checks(
-                checks, root, policy, output_chars=cfg.checks_output_chars, deadline=deadline
-            )
+            chars, later = cfg.checks_output_chars, [c for c in checks if c.after]
+            now = checks if role == "baseline" else [c for c in checks if not c.after]
+            res = run_checks(now, root, policy, output_chars=chars, deadline=deadline)
+            said = [f"{r.name}:{r.status}" for r in res]
+            if role != "baseline" and later:
+                if all_pass(res):
+                    res += run_checks(later, root, policy, output_chars=chars, deadline=deadline)
+                    said = [f"{r.name}:{r.status}" for r in res]
+                else:  # red anyway: the next round begins sooner without them
+                    said.append(f"not run: {' '.join(c.name for c in later)}")
             verdict = "pass" if all_pass(res) else "fail"
             trace.hop(
                 level="0",
                 role=role,
                 verdict=verdict if checks else "none",
                 seconds=round(time.monotonic() - t0, 2),
-                detail=", ".join(f"{r.name}:{r.status}" for r in res),
+                detail=", ".join(said),
             )
             return res
 

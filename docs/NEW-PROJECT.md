@@ -470,7 +470,8 @@ another length is a question under `notices` (*is this number right?*). Nothing 
 
 **The build follows the features** when each has a test file of its own: one task for each, those of a service that others use first, and each
 behind the features it `needs`. No planner is asked. A task is done when the project's checks and *its own* test are green, and the tests of
-the features built before it in this run still are. Only features whose test is red become tasks.
+the features built before it still are, those of an earlier run too. These are run only once the project's checks and its own test are green:
+a round that is red anyway does not wait for them. Only features whose test is red become tasks.
 
 Each task is a *piece*: it has a ladder of its own, and when that ends well its work is committed at once (*a part of the build: f1*), before the
 next piece starts. A piece that ends red at the fast local model is built once more, from the state before it, at the deep one (when there is
@@ -492,6 +493,9 @@ A review is asked for each piece when its change calls for one, within `new.max_
 commit names it. When the reviewer asks for more than the builders could do, the piece is not committed: the change is kept as a file beside
 the state of the run (a notice names it), `error` has what the reviewer asked for, and `--resume` builds that piece again. With a service that no
 template fits, or with a model's judge, a planner splits the job as before.
+
+A test that takes the page apart (§9) passes with no program. One from before llm-gate looked for that is held against the specification before
+its piece is built, once in a run and as `new.repair_tests` allows; with `off` a notice names it.
 
 **A feature without a test does not stop the others.** When a test was dropped (§9) and at least one other feature has a good one, the judge
 stage ends, and its `detail` names the feature. The build then makes all features that have a test and need none that is without. The rest waits,
@@ -1054,7 +1058,9 @@ these rules, which llm-gate checks before it runs it:
 * in Python no import of what is not installed (the worker is told what is), no `sys.path`, and never the code of
   another service: an acceptance test talks to a service over its interface;
 * no address but this machine's and the reserved example names;
-* in JavaScript and TypeScript no stand-in for `fetch` that answers every address alike (§4).
+* in JavaScript and TypeScript no stand-in for `fetch` that answers every address alike (§4);
+* there, too, nothing that takes a part out of the page to look at it (`x.remove()`, `holder.appendChild(x)`): the page has lost that
+  part then. A copy (`x.cloneNode(true)`) and what the test made itself may be changed.
 
 In TypeScript, when the module has a `tsconfig.json`, its own compiler reads the test too. A value of a wrong type sends the file back like an error
 of syntax, with the compiler's reason; what is only not built yet does not. The writer may run the same check, `make -f acceptance/<id>.mk types`, and exactly
@@ -1077,10 +1083,10 @@ written, fails as it should (reviews.models is not built yet)`), and a dropped f
 
 **A second look.** That a test fails now does not show that a correct program could pass it. So when a test is good so far, another
 call of a local model (the deep one when it is served, else the fast one) gets the specification of this one feature, the contracts and
-the test, and no tools. For each assertion it must quote the sentence that demands it, or say that there is none, and it lists what in the test
+the test, and no tools (none is offered to it). For each assertion it must quote the sentence that demands it, or say that there is none, and it lists what in the test
 contradicts itself. llm-gate checks that the quoted sentence is in the specification and the assertion in the test. What is
 found goes back to the writer once, and once more when a contradiction is still there (§4). The new test must hold all the rules above, and may not lose more assertions than were in question;
-else the first one stays. What is still found then is a notice (*… may ask for more than the specification says; read it*), and the test
+else the first one stays, and the second request says why. What is still found then is a notice (*… may ask for more than the specification says; read it*), and the test
 stays, because the reviewer can be wrong too. It never changes a test itself. An answer that is no review, or that is not there when its time is over, is a notice and stops nothing. `new.judge_review: false`
 turns this off; `new.judge_review_s` is its time for each test. The live test is not reviewed, nor the tests of a module without a template.
 

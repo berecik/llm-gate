@@ -314,7 +314,7 @@ class KitJudge(Generator):
             self.say(f"      judge: {part.name} … goes back: {in_short(found.lines()[0])}")
             before, red_by = plainfile.read_bytes(self.root, part.file), self.red_by[part.file]
             spent = time.monotonic()
-            why = self.mended(part, stage, found, again=again)
+            why = self.mended(part, stage, found, again=again, refused=why)
             deadline += time.monotonic() - spent  # the writer's time is not the reviewer's
             if why:
                 if p.is_symlink():  # nothing is written through a link
@@ -332,9 +332,12 @@ class KitJudge(Generator):
             + f"A second model found:\n{left}"
         )
 
-    def mended(self, part: TestPart, stage: Stage, found: Findings, *, again: bool) -> str:
+    def mended(
+        self, part: TestPart, stage: Stage, found: Findings, *, again: bool, refused: str = ""
+    ) -> str:
         """Let the writer correct its test. Why the new one is not taken; ``""`` = it is.
-        ``again``: a contradiction was there after the first time too."""
+        ``again``: a contradiction was there after the first time too. ``refused``: why the
+        rewrite before this one was not taken."""
         if min(self.stage_deadline, self.deadline) <= time.monotonic():
             return "the time of the judge stage is used up"
         listed = "\n".join(f"- {x}" for x in found.lines())
@@ -349,6 +352,8 @@ class KitJudge(Generator):
                 " It was asked for once already, and a contradiction is still there: write the "
                 "tests on those lines anew, from what the specification says."
             )
+        if refused:
+            problem += f"\nYour last rewrite of it was not taken: {refused[:1500]}"
         had = assertions(plainfile.text(self.root, part.file))
         try:
             job = self.test_job(part, problem)

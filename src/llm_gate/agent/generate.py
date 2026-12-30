@@ -2303,7 +2303,7 @@ class Generator:
                 sorted(bad),
                 sorted(allowed),
                 redact(self.red)[-6000:],
-                "\n".join(_end_of(x) for x in self.claims[:10]),
+                "\n".join(_end_of(x) for x in self.claims_about(bad)[-10:]),
                 self.place,
                 self.commands_text(),
                 built=built,
@@ -2360,6 +2360,12 @@ class Generator:
             name = f"the acceptance test {f}::{t}" if t else f"{f}, a helper of acceptance tests,"
             self.notices.append(f"{name} was corrected by {by} (commit {where}): {_end_of(own)}")
         return ""
+
+    def claims_about(self, bad: Iterable[tuple[str, str]]) -> list[str]:
+        """What was said of these tests; all that was said when nothing names one of them."""
+        names = {(Path(f).name, t) for f, t in bad}
+        said = [(x, named_test(x)) for x in self.claims]
+        return [x for x, (f, t) in said if (Path(f).name, t) in names] or self.claims
 
     def dispute_closed(self, keep: Iterable[str]) -> Iterable[str]:
         """What the judge of a dispute is refused at once."""

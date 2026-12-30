@@ -1682,7 +1682,10 @@ def _node(
         if (folder / "node_modules/@testing-library").is_dir():
             packages += (
                 " What a page loads is there later than the page: wait for it (`await "
-                "screen.findBy…`, `await waitFor(…)`), never read it at once."
+                "screen.findBy…`, `await waitFor(…)`), never read it at once. A test only looks at "
+                "the page: what it moves or removes there is gone for the page too, so change a "
+                "copy (`.cloneNode(true)`). An option of a select is known by its text alone: find "
+                "the option with that text and set the select to its `value`, whatever that is."
             )
     return Kit(
         name="vitest" if vitest else "node --test",
@@ -2100,6 +2103,8 @@ def file_problems(
                 f"`{one_line(m[0], 60)}`: a list of the DOM is no array and has no `{m['call'] or m['call2']}`; "
                 "write `Array.from(…)` around it first"
             )
+        if kind in _JS_KINDS and (said := page_taken(text)):
+            out.append(said)
     if hosts := sorted({h for h in _URL.findall(text) if not _LOCAL.fullmatch(h)}):
         out.append(f"it names {', '.join(hosts[:3])}: tests use no network but 127.0.0.1")
     if feature and not tests:
@@ -2122,6 +2127,47 @@ _DOM_LIST = re.compile(
     # `(x.labels ?? []).some(`, and not `Array.from(x.labels ?? []).some(`
     rf"|(?<![\w$])\(\s*[\w$.?]*{_DOM_NAME}\s*\?\?\s*\[\s*\]\s*\){_DOM_CALL.replace('call', 'call2')}"
 )
+#: Nodes that are the test's own: copies, and what it made.
+_OWN_NODE = re.compile(
+    r"\bcloneNode\s*\(|\bcreate(?:Element(?:NS)?|TextNode|DocumentFragment)\s*\(|\bDOMParser\b"
+)
+#: A name and what it stands for: a variable, one of a loop, the parameter of a `forEach`.
+_NAMED = (
+    re.compile(r"\b(?:const|let|var)\s+(?P<name>\w+)\s*(?::[^=;]+)?=(?!=)(?P<of>[^;]*)"),
+    re.compile(r"\b(?:const|let|var)\s+(?P<name>\w+)\s+of\s+(?P<of>[^;{]*)"),
+    re.compile(r"(?P<of>[^;{}]*)\.forEach\(\s*\(?\s*(?P<name>\w+)"),
+)
+#: `x.remove()`, and `x.appendChild(y)`, which takes `y` from where it was.
+_TAKES = re.compile(
+    r"(?P<of>[^;{}]*?)(?P<call>\b\w+(?:\?|!)?\.(?:remove\(\s*\)"
+    r"|(?:appendChild|removeChild|append|prepend|replaceWith)\((?P<arg>[^;,\n]*)\)))"
+)
+
+
+def page_taken(text: str) -> str:
+    """The place where a test takes a part of the page away to look at it; ``""`` = there is
+    none. The page has lost that part too, so no program can pass what comes after it."""
+    code, own = _LEX.sub(_blank, text), set[str]()
+
+    def is_own(expression: str) -> bool:
+        return bool(_OWN_NODE.search(expression) or own & set(re.findall(r"\w+", expression)))
+
+    known = -1
+    while known != len(own):
+        known = len(own)
+        own |= {m["name"] for rx in _NAMED for m in rx.finditer(code) if is_own(m["of"])}
+    for m in _TAKES.finditer(code):
+        # What is moved counts, and of what is removed the whole statement.
+        if not is_own(m["of"] + m["call"] if m["arg"] is None else m["arg"]):
+            line, at = code.count("\n", 0, m.start("call")) + 1, m.start("call")
+            return (
+                f"line {line}: `{one_line(text[at : m.end('call')], 60)}` takes a part out of the page, "
+                "and the page has lost it then: a test only looks. Copy that part first with "
+                "`.cloneNode(true)` and change the copy"
+            )
+    return ""
+
+
 _TS_ERROR = re.compile(r"^(\S+?)\((\d+),\d+\): error TS(\d+): (.*)$", re.MULTILINE)
 #: What the types say about a module that is not built yet, about packages whose types are not
 #: installed, and about style: no mistake of the test.

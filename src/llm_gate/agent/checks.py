@@ -98,6 +98,9 @@ class Check:
     command: str
     timeout_s: float = DEFAULT_TIMEOUT_S
     cwd: str = ""  # a folder of the project that it runs in; "" = its root
+    #: What it looks at is not what the work is about, only what it must not break: after a round
+    #: of a cascade it is run when all others pass.
+    after: bool = False
 
     @property
     def key(self) -> tuple[str, str]:

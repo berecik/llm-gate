@@ -54,12 +54,14 @@ from llm_gate.agent.generate import (
     write_state,
 )
 from llm_gate.agent.judgekit import (
+    _JS_KINDS,
     HEADER,
     SETTINGS,
     Facts,
     Kit,
     django_home,
     kit_for,
+    page_taken,
     run_problem,
     slug,
 )
@@ -80,7 +82,7 @@ from llm_gate.agent.pageplace import kit_at, kit_fits, kit_folder
 from llm_gate.agent.spec import Contract, Feature, ProjectSpec, Service, decided, needs_all
 from llm_gate.agent.specwords import for_a_test, make_names
 from llm_gate.agent.startcheck import START_FILE, STARTS, script, start_check
-from llm_gate.agent.testguard import wrong_tests
+from llm_gate.agent.testguard import read_tests, wrong_tests
 from llm_gate.agent.topics import kind_of
 from llm_gate.agent.webtext import one_line
 from llm_gate.agent.workspace import _GIT_ID, Worktree, git
@@ -296,6 +298,7 @@ class NewGenerator(KitJudge):
         self.by_model: Service | None = None  # the service whose judge a model writes just now
         self.repaired: set[str] = set()  # the pieces whose test was held against the specification
         self.committed: set[str] = set()  # the pieces that this run built
+        self.green: list[Check] = []  # the tests that were green when the build began
         self.goes_on = False  # the judge stage of this run ends although some tests are missing
 
     # -- what is there, once the setup has run -------------------------------------------
@@ -975,17 +978,23 @@ cannot change them.
         one, and so has all that they need."""
         later = {*self.untested(), *self.waiting()}
         parts = [p for p in self.all_parts() if p.feature.id not in later]
-        res = self.checks([Check(p.name, self.one_test(p.file), _ONE_TEST_S) for p in parts])
+        asked = [Check(p.name, self.one_test(p.file), _ONE_TEST_S) for p in parts]
+        res = self.checks(asked)
+        self.green += [c for c, r in zip(asked, res, strict=True) if r.ok]
         return [p for p, r in zip(parts, res, strict=True) if not r.ok]
 
     def red_fixed(self) -> list[FixedTest]:
         tests = self.fixed_tests()
-        res = self.checks([Check(t.title, self.one_test(t.file), _ONE_TEST_S) for t in tests])
+        asked = [Check(t.title, self.one_test(t.file), _ONE_TEST_S) for t in tests]
+        res = self.checks(asked)
+        self.green += [c for c, r in zip(asked, res, strict=True) if r.ok]
         return [t for t, r in zip(tests, res, strict=True) if not r.ok]
 
     def tasks_left(self) -> list[Task]:
         """What is not built yet: nothing is, when all tests are green and no target is
-        missing. What belongs to the whole project waits until every feature has a test."""
+        missing. What belongs to the whole project waits until every feature has a test.
+        What is green already is remembered: no piece may break it."""
+        self.green = []
         if self.untested():
             return self.tasks_for(self.red_parts(), [], False)
         # A builder of a feature may have written the targets, and nobody has started them.
@@ -1236,8 +1245,11 @@ says about them:
             f"One piece of the build of the new project {self.spec.name}, and no other: "
             f"{t.title}. The other pieces are built on their own."
         )
-        # What it depends on is built. The tests of the pieces before it must stay green.
-        checks = [*t.checks, *(c for x in built for c in x.checks)]
+        # What it depends on is built. The tests of the pieces before it must stay green, those
+        # of an earlier run too; they are run once its own is green.
+        before = [*self.green, *(c for x in built for c in x.checks)]
+        others = [replace(c, after=True) for c in before if c not in t.checks]
+        checks = [*t.checks, *others]
         piece = replace(t, depends_on=[], checks=checks)
         levels: list[str] = []
 
@@ -1245,7 +1257,11 @@ says about them:
 
         def contradicts(wt: Worktree, final: str, results: list[CheckResult]) -> str:
             green = []
+            ran = {r.command for r in results}
+            waits = [c.command for c in others if c.command not in ran]
             for file, name, fails in claims_now(wt.path, final, results):
+                if any(x.endswith(f"/{file.lstrip('./')}") for x in waits):
+                    continue  # nobody has looked
                 key = _named(f"{file}::{name}")
                 if fails is False:
                     passing.add(key)
@@ -1258,6 +1274,7 @@ says about them:
             wrong = self.own_claims(t, wrong_tests(final)) - passing
             return f"the worker calls the test of {t.id} wrong" if wrong else ""
 
+        self.judge_first(t, stage)
         while True:
             judge = self.cfg.repair_tests != "off" and t.id not in self.repaired
             ends = gives_up if judge and not self.no_judge() else None
@@ -1321,6 +1338,29 @@ says about them:
                 else "it left no change",
             ]
         )
+
+    def judge_first(self, t: Task, stage: Stage) -> None:
+        """A test that takes the page apart (:func:`.page_taken`) passes with no program. One can
+        be there from before that was looked for: it is judged before a builder tries, once."""
+        lines = []
+        for c in t.checks:
+            file = c.command.partition(" ONLY=")[2]
+            if not file.endswith(_JS_KINDS) or not plainfile.is_file(self.root, file):
+                continue
+            text = plainfile.text(self.root, file)
+            if why := page_taken(text):
+                lines += [f"{file}::{name} — {why}" for name in read_tests(file, text).tests]
+        if t.id in self.repaired or not (wrong := self.own_claims(t, lines)):
+            return
+        if self.cfg.repair_tests == "off" or self.no_judge():
+            file, _, why = lines[0].partition(" — ")
+            note = f"no program may be able to pass {file.partition('::')[0]}: {why}"
+            self.notices += [note] if note not in self.notices else []
+            return
+        self.repaired.add(t.id)
+        self.claims += [x for x in lines if x not in self.claims]
+        if self.test_corrected(t, wrong, stage):
+            self.say(f"      build: the test of {t.id} was corrected before {t.id} is built")
 
     def own_claims(self, t: Task, lines: Iterable[str]) -> set[tuple[str, str]]:
         """The tests in the file of this piece that ``WRONG TEST`` lines name and nobody judged

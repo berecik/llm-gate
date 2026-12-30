@@ -32,8 +32,8 @@ from test_new_project import generator as old_generator
 from test_new_project import script as old_script
 from test_node_kit import package, tool
 
+from llm_gate.agent import judgekit, startcheck
 from llm_gate.agent import setup_run as sr
-from llm_gate.agent import startcheck
 from llm_gate.agent.cascade import CascadeConfig, LocalWorker
 from llm_gate.agent.checks import Check, CheckResult
 from llm_gate.agent.docsclaims import false_claims
@@ -1104,6 +1104,72 @@ def test_a_claim_about_a_test_that_passes_ends_no_try(tmp_path: Path, name: str)
     # Once in a try, however often it is said, and with what does fail.
     assert back and len(back) == len(tries(r, "f3"))
     assert f"{F3}::{name}" in back[0] and "api/tests/test_mine.py::test_mine" in back[0]
+
+
+def test_the_judge_hears_the_claims_about_the_tests_it_judges(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not the ten oldest of the project, which are about other tests."""
+    real = NewGenerator.test_corrected
+    old = [f"{F2}::test_f2_answers — reason {n}" for n in range(12)]
+
+    def corrected(self: NewGenerator, *args: Any) -> bool:
+        self.claims = [*old, *self.claims]
+        return real(self, *args)
+
+    monkeypatch.setattr(NewGenerator, "test_corrected", corrected)
+    told: list[str] = []
+    claimed(tmp_path, "local", files(**{F3: T3}), told=told)
+    (ask,) = [x for x in told if x.startswith("The features of this new project are not built")]
+    said = ask.split("What the builders say:")[1]
+    assert "the specification says 201" in said and "reason" not in said.split("The end of")[0]
+
+
+TAKEN = PAGE.replace(
+    "  expect(1)",
+    '  const at = document.createElement("div");\n'
+    '  at.appendChild(document.querySelector("li"));\n  expect(1)',
+)
+
+
+@needs_node
+@pytest.mark.parametrize("mode", ["local", "off"])
+def test_a_test_that_no_page_can_pass_is_judged_before_it_is_built(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """One from before the rule: a resumed run does not spend its rounds on it first."""
+    monkeypatch.setattr(judgekit, "page_taken", lambda _: "")  # so the judge stage took it
+    judge = ("You are the judge, not the builder", files(**{F1: PAGE}))
+    script = rules((one(F1), files(**{F1: TAKEN})), *JUDGE, judge, *BUILD, DOCS)
+    cfg = NewConfig(judge_review=False, repair_tests=mode, setup=sr.SetupConfig(sandbox=False))
+    with FakeModel(script) as fake:
+        r = built(generator(fake, tmp_path, parse_spec(SPEC), cfg=cfg))
+        first = asked(fake)
+        told = "\n".join(str(b["messages"][-1]["content"]) for b in fake.bodies)
+    assert r["error"] == BUILT and len(tries(r, "f1")) == 1, r["error"]
+    root = tmp_path / "work/p"
+    if mode == "off":  # nobody may change it: it is said, and the piece is tried as before
+        assert judged(first) == 0 and (root / F1).read_text() == TAKEN
+        assert any(F1 in n and "out of the page" in n for n in r["notices"])
+        return
+    at = next(i for i, x in enumerate(first) if x.startswith(feature("f1")))
+    assert judged(first) == judged(first[:at]) == 1
+    assert "takes a part out of the page" in told and (root / F1).read_text() == PAGE
+
+
+def test_a_resumed_piece_keeps_the_tests_of_an_earlier_run_green(tmp_path: Path) -> None:
+    judge, red = JUDGE[2:], (feature("f3"), files(**{"api/api/__main__.py": server("GET", "PUT")}))
+    spec = alone("f2", "f3")
+    with FakeModel(rules(*judge, red, *BUILD, DOCS)) as fake:
+        assert "the piece f3 is not done" in built(generator(fake, tmp_path, spec))["error"]
+        spoils = (feature("f3"), files(**{"api/api/__main__.py": server("POST")}))
+        fake.script = rules(spoils, *BUILD, DOCS)
+        r = built(generator(fake, tmp_path, spec, approved=[]))
+        assert "the piece f3 is not done" in r["error"], r["error"]
+        assert next(p.split()[0] for p in pieces(tmp_path / "work/p")) == "f2"
+        assert "'GET'" in (tmp_path / "work/p/api/api/__main__.py").read_text()
+        fake.script = rules(*BUILD, DOCS)
+        assert built(generator(fake, tmp_path, spec, approved=[]))["error"] == BUILT
 
 
 def test_a_claim_about_the_test_of_another_piece_starts_no_judge_here(tmp_path: Path) -> None:

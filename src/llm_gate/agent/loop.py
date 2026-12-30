@@ -120,6 +120,7 @@ NUDGE_CUT = (
     "Your last reply was cut off at the limit of {limit} tokens before it said anything. "
     "Think briefly, then call one tool to take the next small step."
 )
+NUDGE_NO_TOOLS = "You said nothing yet{cut}. Think briefly, then give the answer itself."
 LEFT_OUT = "[{n} earlier step(s) of this work were left out here to save space.]"
 
 
@@ -515,9 +516,10 @@ class Agent:
         body: dict[str, Any] = {
             "model": self.model,
             "messages": self.messages,
-            "tools": [t.schema() for t in self.tools.values()],
             "max_tokens": most,
         }
+        if self.tools:  # an empty list is an error for some servers
+            body["tools"] = [t.schema() for t in self.tools.values()]
         if self.settings.temperature is not None:
             body["temperature"] = self.settings.temperature
         return body
@@ -777,7 +779,7 @@ class Agent:
             with self.client.ends_in(left, "no time left for the last word"):
                 self._fit()
                 body = self._body()
-                del body["tools"]
+                body.pop("tools", None)
                 body["max_tokens"] = min(body["max_tokens"], CLOSING_TOKENS)
                 comp = self.client.chat(
                     body, on_text=self.events.text, on_reasoning=self.events.reasoning
@@ -839,6 +841,9 @@ class Agent:
                         nudged = True
                         limit = self._max_tokens
                         nudge_text = NUDGE_CUT.format(limit=limit) if cut else NUDGE
+                        if not self.tools:
+                            ended = f": the limit of {limit} tokens was reached" if cut else ""
+                            nudge_text = NUDGE_NO_TOOLS.format(cut=ended)
                         self._add({"role": "user", "content": nudge_text})
                         continue
                     final = content

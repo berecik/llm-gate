@@ -27,6 +27,7 @@ from llm_gate.agent.cascade import (
     review_triggers,
 )
 from llm_gate.agent.cascade_cli import applied_words, cost_main, run_cascade, trace_main
+from llm_gate.agent.checks import Check
 from llm_gate.agent.permissions import OWN_HISTORY
 from llm_gate.agent.settings import Settings, agent_config
 from llm_gate.agent.supervisor import ApiSupervisor, Request, Verdict, build_prompt
@@ -167,6 +168,21 @@ def test_fix_round_carries_the_failing_output_and_resumes_the_session(tmp_path: 
     # the same session: the first task and answer are still in the conversation
     assert any(m.get("content") == "Done, I think." for m in second)
     assert res["session"]
+
+
+def test_the_checks_of_others_wait_until_the_own_ones_pass(tmp_path: Path) -> None:
+    """A round that is red anyway costs no time for them; one that is green needs them too."""
+    repo = make_repo(tmp_path / "proj")
+    beside = Check("beside", "grep -q return calc.py", after=True)
+    script = by_model(gate_code_fast=[text("Done, I think."), tools(FIX), text("Now fixed.")])
+    with FakeModel(script) as fake:
+        c = cascade(fake, repo, tmp_path)
+        c.worker = replace(c.worker, allow=(*c.worker.allow, f"bash:{beside.command}"))
+        c.extra_checks = [beside]
+        res = c.run("fix add").data
+    assert res["status"] == "ok" and res["rounds"] == 2
+    said = [h["detail"] for h in hops(res, "checks")]
+    assert said == ["adds:fail, not run: beside", "adds:pass, beside:pass"]
 
 
 # -- escalation -----------------------------------------------------------------------------
