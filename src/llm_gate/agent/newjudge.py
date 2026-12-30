@@ -14,19 +14,29 @@ from __future__ import annotations
 import json
 import math
 import re
+import secrets
+import subprocess
 import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
-from functools import cached_property
+from functools import cached_property, partial
 from pathlib import PurePosixPath
 from typing import Any
 
 import yaml
 
 from llm_gate.agent import plainfile
-from llm_gate.agent.blocked import claims_now, told_back
-from llm_gate.agent.cascade import LocalWorker
-from llm_gate.agent.checks import _MAKE_TARGET, BASELINE_FAILED, Check, CheckResult
+from llm_gate.agent.blocked import _existing, claims_now, files_at, files_now, told_back
+from llm_gate.agent.cascade import LocalWorker, apply_diff
+from llm_gate.agent.checks import (
+    _MAKE_TARGET,
+    BASELINE_FAILED,
+    Check,
+    CheckResult,
+    run_checks,
+)
+from llm_gate.agent.clash import Clash, clashes
+from llm_gate.agent.copyacts import acts_on_copy
 from llm_gate.agent.fixedtests import (
     REQUESTS,
     TOGETHER,
@@ -37,6 +47,7 @@ from llm_gate.agent.fixedtests import (
 )
 from llm_gate.agent.generate import (
     _CONTRACTS,
+    _GATE_OUTPUT,
     _IF_WRONG,
     _INSTALLED,
     _USABLE,
@@ -50,6 +61,7 @@ from llm_gate.agent.generate import (
     judge_gate,
     named_test,
     read_state,
+    stage_commit,
     unnamed_features,
     write_state,
 )
@@ -66,7 +78,9 @@ from llm_gate.agent.judgekit import (
     slug,
 )
 from llm_gate.agent.kitjudge import _ONE_TEST_S, KitJudge, TestPart, in_short
-from llm_gate.agent.ladder import Task, in_order
+from llm_gate.agent.ladder import Task, _plain, in_order
+from llm_gate.agent.oldtests import holds_tests, unproved
+from llm_gate.agent.owned import within
 from llm_gate.agent.pagejobs import (
     TRIES,
     FileJob,
@@ -82,10 +96,10 @@ from llm_gate.agent.pageplace import kit_at, kit_fits, kit_folder
 from llm_gate.agent.spec import Contract, Feature, ProjectSpec, Service, decided, needs_all
 from llm_gate.agent.specwords import for_a_test, make_names
 from llm_gate.agent.startcheck import START_FILE, STARTS, script, start_check
-from llm_gate.agent.testguard import read_tests, wrong_tests
+from llm_gate.agent.testguard import failing_tests, read_tests, wrong_tests
 from llm_gate.agent.topics import kind_of
 from llm_gate.agent.webtext import one_line
-from llm_gate.agent.workspace import _GIT_ID, Worktree, git
+from llm_gate.agent.workspace import _GIT_ID, WorkspaceError, Worktree, file_at, git
 
 #: Of a task that belongs to no feature; :meth:`NewGenerator.what_is_missing` mends it.
 _ALL_BUILT = "The features of this new project are built."
@@ -101,6 +115,9 @@ _PART_TRAILER = "llm-gate-part"
 _PIECE_TRAILER = "llm-gate-piece"
 _REVIEW_TRAILER = "llm-gate-review"
 _PART = "a part of the build"
+#: Queries that a worker is told of after a round; the time for all unit tests of a service.
+_TOLD = 4
+_UNIT_S = 900.0
 _REVIEWED, _NOT_WANTED, _MISSING = "done", "not wanted", "missing"
 #: A rule for the target ``{}``, for `grep -E` and for Python alike.
 _RULE = "^{}( [^=:]*)?:([^=]|$)"
@@ -296,7 +313,8 @@ class NewGenerator(KitJudge):
     def __post_init__(self) -> None:
         super().__post_init__()
         self.by_model: Service | None = None  # the service whose judge a model writes just now
-        self.repaired: set[str] = set()  # the pieces whose test was held against the specification
+        self.repaired: set[str] = set()  # the pieces whose builder had its one dispute
+        self.looked_first: set[str] = set()  # the pieces whose test was judged before that
         self.committed: set[str] = set()  # the pieces that this run built
         self.green: list[Check] = []  # the tests that were green when the build began
         self.goes_on = False  # the judge stage of this run ends although some tests are missing
@@ -1081,7 +1099,12 @@ Build ONE feature of this new project, {f.id}, and no other.
 
 - Its test is {part.file}. `{self.one_test(part.file)}` is red now and must be green at the end. \
 `make check` must stay green.{behind}
-- The feature needs unit tests of its own, run by `make check`.
+- The feature needs unit tests of its own, run by `make check`, in new files.
+- In a test look for a control inside its form or row, never page-wide: other features add more \
+controls with similar names.
+- The unit tests that are there belong to other features. Change one only when it fails because its \
+query finds your work too, and then only narrow that query to its form or row. llm-gate runs the \
+changed test on the code before your work as well.
 - The root Makefile, the contracts and everything in acceptance/ are given: do not change them.
 {_IF_WRONG}
 {self.around()}
@@ -1254,6 +1277,7 @@ says about them:
         levels: list[str] = []
 
         passing: set[tuple[str, str]] = set()  # called wrong, and green when that was last said
+        wide: list[str] = []  # tests of this piece whose query found several elements just now
 
         def contradicts(wt: Worktree, final: str, results: list[CheckResult]) -> str:
             green = []
@@ -1268,17 +1292,30 @@ says about them:
                     green.append(f"{file}::{name}")
                 else:
                     passing.discard(key)
-            return told_back(wt.path, green, results) if green else ""
+            wide[:], told = self.too_wide(t, wt, results)
+            if wide and not (ends and self.own_claims(t, wide)):
+                told.insert(
+                    0, f"{wide[0]}. That test stays: make what you added differ from the rest"
+                )
+            return "\n\n".join([*([told_back(wt.path, green, results)] if green else []), *told])
 
         def gives_up(final: str) -> str:
+            if self.own_claims(t, wide):
+                return f"a query in the test of {t.id} finds more than one element"
             wrong = self.own_claims(t, wrong_tests(final)) - passing
             return f"the worker calls the test of {t.id} wrong" if wrong else ""
+
+        def refuses(diff: str, files: list[dict[str, str]]) -> str:
+            return self.old_tests_spoiled(diff, files)
 
         self.judge_first(t, stage)
         while True:
             judge = self.cfg.repair_tests != "off" and t.id not in self.repaired
             ends = gives_up if judge and not self.no_judge() else None
-            res = self.ladder(job, stage, tasks=[piece], gives_up=ends, contradicts=contradicts)
+            wide.clear()
+            res = self.ladder(
+                job, stage, tasks=[piece], gives_up=ends, contradicts=contradicts, refuses=refuses
+            )
             if why := self.red_baseline(res):
                 self.say("      build: the project's checks do not pass before any work")
                 return res, why
@@ -1298,6 +1335,11 @@ says about them:
             lines = [x for x in lines if x not in untrue]
             # Nor after the build, where the test is red again because the change was not taken.
             self.claims = [x for x in self.claims if x not in untrue]
+            self.unheard = [x for x in self.unheard if x not in untrue]
+            if ends:  # what llm-gate saw itself is a claim like that of a builder
+                seen = self.clean(wide)
+                lines += [x for x in seen if x not in lines]
+                self.claims += [x for x in seen if x not in self.claims]
             wrong = self.own_claims(t, lines)
             if wrong and judge:
                 self.repaired.add(t.id)
@@ -1340,27 +1382,143 @@ says about them:
         )
 
     def judge_first(self, t: Task, stage: Stage) -> None:
-        """A test that takes the page apart (:func:`.page_taken`) passes with no program. One can
-        be there from before that was looked for: it is judged before a builder tries, once."""
+        """A test that takes the page apart (:func:`.page_taken`) or acts on a copy of it
+        (:func:`.acts_on_copy`) passes with no program. One can be there from before that was
+        looked for: it is judged before a builder tries, once."""
         lines = []
         for c in t.checks:
             file = c.command.partition(" ONLY=")[2]
             if not file.endswith(_JS_KINDS) or not plainfile.is_file(self.root, file):
                 continue
             text = plainfile.text(self.root, file)
-            if why := page_taken(text):
+            if why := page_taken(text) or acts_on_copy(text):
                 lines += [f"{file}::{name} — {why}" for name in read_tests(file, text).tests]
-        if t.id in self.repaired or not (wrong := self.own_claims(t, lines)):
+        if t.id in self.looked_first or not (wrong := self.own_claims(t, lines)):
             return
         if self.cfg.repair_tests == "off" or self.no_judge():
             file, _, why = lines[0].partition(" — ")
             note = f"no program may be able to pass {file.partition('::')[0]}: {why}"
             self.notices += [note] if note not in self.notices else []
             return
-        self.repaired.add(t.id)
+        self.looked_first.add(t.id)
         self.claims += [x for x in lines if x not in self.claims]
         if self.test_corrected(t, wrong, stage):
+            # The builder has not seen that test yet, and may call it wrong, once.
+            files = {PurePosixPath(x.partition("::")[0]).name for x in lines}
+            self.judged = {x for x in self.judged if PurePosixPath(x[0]).name not in files}
+            self.claims = [x for x in self.claims if _named(x)[0] not in files]
             self.say(f"      build: the test of {t.id} was corrected before {t.id} is built")
+
+    def too_wide(
+        self, t: Task, wt: Worktree, results: list[CheckResult]
+    ) -> tuple[list[str], list[str]]:
+        """The queries that wanted one element and found several after a round. In the test of
+        this piece: as :func:`.wrong_tests` has its lines, for the judge. In the test of another
+        piece, or in a unit test that was there before: what the worker is told."""
+        own: list[str] = []
+        told: list[str] = []
+        found = [(r, c) for r in results if not r.ok for c in clashes(r.output)]
+        if not found:
+            return own, told
+        now, before = files_now(wt.path), files_at(wt.path, wt.base_tree)
+        mine = {c.command.partition(" ONLY=")[2] for c in t.checks} - {""}
+
+        def places(c: Clash) -> list[tuple[str, int]]:
+            every = [*c.frames, *((f, 0) for f, _ in c.tests)]
+            return [(at, n) for f, n in every if (at := _existing(f, now, ()))]
+
+        for r, c in found:
+            at = places(c)
+            what = f"{c.says}" + (f" ({c.elements})" if c.elements else "")
+            if hit := next((x for x in at if x[0] in mine), None):
+                file, line = hit
+                why = f"its query{f' in line {line}' if line else ''} is too wide for this page: {what}"
+                names = [n for f, n in c.tests if _existing(f, now, ()) == file]
+                if "characters cut] …" in r.output:  # the others may have the same reason
+                    texts = {file: plainfile.text(wt.path, file)}
+                    names += [n for _, n in failing_tests(r.output, texts) if n not in names]
+                own += [x for n in names if (x := f"{file}::{n} — {why}") not in own]
+                continue
+            other = next((x for x in at if x[0].startswith("acceptance/")), None)
+            hit = other or next((x for x in at if x[0] in before), None)
+            if hit is None:
+                continue  # in a test of its own, which it can read and change
+            file, line = hit
+            place = f"{file}:{line}" if line else file
+            if other:
+                said = (
+                    f"You broke {r.name}: its test {place} looks for one element and finds several "
+                    f"now. {what}. That test is given: name what you added so that it finds one"
+                )
+            else:
+                source = plainfile.text(wt.path, file).splitlines()[line - 1 : line] if line else []
+                query = f" `{one_line(source[0], 200)}`" if source else ""
+                said = (
+                    f"The query in {place}{query} is too wide: it was green before your work and "
+                    f"finds several elements now. {what}. You may narrow this query to its form or "
+                    "row (`within(form).getBy…`), and change nothing else in that test"
+                )
+            if not any(x.startswith(said.partition(". ")[0]) for x in told):
+                told.append(said)
+        if len(told) > _TOLD:
+            told[_TOLD:] = [f"The same holds for {len(told) - _TOLD} more queries"]
+        return own, told
+
+    def old_tests_spoiled(self, diff: str, files: list[dict[str, str]]) -> str:
+        """Why a piece's change of unit tests that earlier pieces brought is not kept
+        (:mod:`.oldtests`). A file that is as the setup left it is nobody's test yet."""
+        judge = stage_commit(self.root, "judge", self.base)
+        before = {}
+        for f in files:
+            name = _plain(f["path"])
+            if f["change"] == "added" or name.startswith("acceptance/"):
+                continue
+            text = plainfile.text(self.root, name)
+            left = file_at(self.root, judge, name) if judge else None
+            if holds_tests(name, text) and left != plainfile.read_bytes(self.root, name):
+                before[name] = text
+        if not before:
+            return ""
+        units = [
+            Check(f"unit tests of {s.id}", f"{self.place_for(s.id).make} unit", _UNIT_S)
+            for s in self.spec.services
+            if s.path == "." or any(within(n, s.path) for n in before)
+        ]
+        if not units:
+            return ""
+        trees: list[Worktree] = []
+
+        def runs(work: str, names: Mapping[str, str]) -> CheckResult:
+            tree = Worktree.create(self.root, f"units-{secrets.token_hex(6)}", self.links)
+            trees.append(tree)
+            if work and (err := apply_diff(tree.path, work)):
+                raise WorkspaceError(f"it cannot be applied: {err}")
+            for name, text in names.items():
+                (tree.path / name).write_text(text, encoding="utf-8")
+            policy = self.rules().for_run(tree.path, links=tree.targets, returns_diff=True)
+            for c in units:
+                policy.grant("bash", c.command)
+            res = run_checks(
+                units, tree.path, policy, output_chars=_GATE_OUTPUT, deadline=self.deadline
+            )
+            bad = [r for r in res if not r.ok]
+            worst = next((r for r in bad if r.status != "fail"), (bad or res)[0])
+            return replace(worst, output="\n".join(r.output for r in res))
+
+        try:
+            tree = Worktree.create(self.root, f"units-{secrets.token_hex(6)}", self.links)
+            trees.append(tree)
+            if err := apply_diff(tree.path, diff):
+                return f"it cannot be applied: {err}"
+            after = {
+                n: plainfile.text(tree.path, n) for n in before if plainfile.is_file(tree.path, n)
+            }
+            return unproved(before, after, partial(runs, diff), partial(runs, ""))
+        except (WorkspaceError, OSError, subprocess.SubprocessError) as exc:
+            return f"nobody could look at the changed tests ({', '.join(before)}): {exc}"
+        finally:
+            for tree in trees:
+                tree.remove()
 
     def own_claims(self, t: Task, lines: Iterable[str]) -> set[tuple[str, str]]:
         """The tests in the file of this piece that ``WRONG TEST`` lines name and nobody judged

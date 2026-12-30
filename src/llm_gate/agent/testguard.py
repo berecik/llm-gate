@@ -262,9 +262,11 @@ class Change:
     shared: bool = False  # what is no test changed: it may serve other tests too
 
 
-def weakened(name: str, before: str, after: str, failing: Collection[str]) -> Change:
+def weakened(
+    name: str, before: str, after: str, failing: Collection[str], *, grows: bool = False
+) -> Change:
     """Compare a file of tests or helpers with its correction. ``failing``: the
-    tests in it that fail, the only ones that may change."""
+    tests in it that fail, the only ones that may change. ``grows``: new tests may be added."""
     out = Change()
     say = out.problems.append
     try:
@@ -274,7 +276,8 @@ def weakened(name: str, before: str, after: str, failing: Collection[str]) -> Ch
         return out
     if gone := sorted((old.names - new.names).elements()):
         say(f"{name}: a test is gone or renamed: {', '.join(gone)}")
-    if more := sorted((new.names - old.names).elements()):
+    more = sorted((new.names - old.names).elements())
+    if more and not grows:
         say(f"{name}: a test is new: {', '.join(more)}")
     if len(_LEFT_OUT.findall(after)) > len(_LEFT_OUT.findall(before)):
         say(f"{name}: it leaves tests out (skip, xfail, only, a hook or an early exit)")
@@ -282,7 +285,7 @@ def weakened(name: str, before: str, after: str, failing: Collection[str]) -> Ch
         say(f"{name}: an assertion is commented out")
     if new.asserts < old.asserts:
         say(f"{name}: it has fewer assertions ({new.asserts}, before {old.asserts})")
-    if new.always > old.always:
+    if new.always > old.always and not (more and grows):
         say(f"{name}: an assertion that cannot fail")
     for test in sorted(old.tests.keys() & new.tests.keys()):
         a, b = old.tests[test], new.tests[test]

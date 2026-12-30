@@ -159,3 +159,71 @@ def test_a_test_takes_nothing_out_of_the_page(lines: str, found: str) -> None:
         if "out of the page" in x
     ]
     assert len(said) == bool(found) and all(f"`{found}`" in x for x in said), said
+
+
+#: A control taken from a copy by a helper, as a judge once wrote it.
+ROW = """\
+const boxOf = async (title: string) => (await screen.findByText(title)).closest("li")!;
+async function row(title: string) {
+  const box = await boxOf(title);
+  const copy = box.cloneNode(true) as HTMLElement;
+  const picker = @FROM@.querySelector<HTMLElement>("select") as HTMLSelectElement;
+  copy.querySelectorAll("select").forEach((s) => s.remove());
+  return { picker, shown: copy.textContent ?? "" };
+}
+test("f1 shows", async () => {
+  const { picker } = await row("Row one");
+  const named = [...picker.options].find((o) => o.text === "Ada");
+  fireEvent.change(picker, { target: { value: named ? named.value : "Ada" } });
+  expect((await row("Row one")).shown).toContain("Ada");
+});
+"""
+COPY = "const copy = box.cloneNode(true) as HTMLElement;\n  "
+
+
+@pytest.mark.parametrize(
+    ("lines", "found"),
+    [
+        (ROW.replace("@FROM@", "copy"), "fireEvent.change(picker, "),
+        (ROW.replace("@FROM@", "box"), ""),
+        (COPY + "await user.click(within(copy).getByRole('button'));", "user.click(within(copy)"),
+        (COPY + "(copy.querySelector('a') as HTMLElement).click();", "(copy.querySelector('a')"),
+        (
+            COPY + "copy.querySelectorAll('a').forEach((a) => a.dispatchEvent(e));",
+            "a.dispatchEvent(",
+        ),
+        (
+            MOVED.replace("@COPY@", ".cloneNode(true)")
+            + "fireEvent.click(group('a').getByText('b'));",
+        )
+        + ("fireEvent.click(group(",),
+        # What was read from a copy may say which live control is meant.
+        (COPY + "const said = copy.textContent;\n  fireEvent.click(screen.getByText(said));", ""),
+        (COPY + "const { getByText } = within(box);\n  fireEvent.click(getByText(copy.id));", ""),
+        # The same name in another function is another thing.
+        (
+            (
+                "const a = () => { const x = box.cloneNode(true); return x.textContent; };\n"
+                "  const b = () => { const x = screen.getByRole('button'); fireEvent.click(x); };\n"
+                "  const c = (x: Element) => fireEvent.click(x);"
+            ),
+            "",
+        ),
+        # An element that the test made can hold the live page.
+        (
+            COPY
+            + "const at = document.createElement('div');\n  render(<App />, { container: at });\n"
+            "  fireEvent.click(at.querySelector('button')!);",
+            "",
+        ),
+    ],
+)
+def test_a_test_acts_on_the_page_and_not_on_a_copy(lines: str, found: str) -> None:
+    """An event that is sent to a copy reaches no program."""
+    whole = lines if "test(" in lines else f'test("f1 shows", async () => {{\n  {lines}\n}});\n'
+    said = [
+        x
+        for x in file_problems("acceptance/web/accept_f1.tsx", whole, Limits(), feature="f1")
+        if "acts on a copy" in x
+    ]
+    assert len(said) == bool(found) and all(f": `{found}" in x for x in said), said

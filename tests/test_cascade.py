@@ -185,6 +185,34 @@ def test_the_checks_of_others_wait_until_the_own_ones_pass(tmp_path: Path) -> No
     assert said == ["adds:fail, not run: beside", "adds:pass, beside:pass"]
 
 
+def test_a_worker_hears_what_it_broke_when_its_own_checks_stay_red(tmp_path: Path) -> None:
+    """Else a try can go on for all its rounds and nobody knows that the work of others is gone."""
+    repo = make_repo(tmp_path / "proj", BAD + "KEPT = 1\n")
+    beside = Check(
+        "feature f1", "grep KEPT calc.py || { echo 'Error: no KEPT'; false; }", after=True
+    )
+    fine = Check("feature f2", "grep -q return calc.py", after=True)
+    gone = ("edit", {"path": "calc.py", "old_string": "KEPT = 1\n", "new_string": ""})
+    back = ("edit", {"path": "calc.py", "old_string": "a + b\n", "new_string": "a + b\nKEPT = 1\n"})
+    replies = [tools(gone), text("One."), text("Two."), tools(FIX), tools(back), text("Three.")]
+    with FakeModel(by_model(gate_code_fast=replies)) as fake:
+        c = cascade(fake, repo, tmp_path, escalate_after=5, max_rounds=5)
+        c.worker = replace(c.worker, allow=(*c.worker.allow, "bash:*"))
+        c.extra_checks = [beside, fine]
+        res = c.run("fix add").data
+        told = [str(b["messages"][-1]["content"]) for b in fake.bodies]
+    said = [h["detail"] for h in hops(res, "checks")]
+    assert said == [
+        "adds:fail, not run: feature f1 feature f2",
+        "adds:fail, feature f1:fail, feature f2:pass",
+        "adds:pass, feature f1:pass, feature f2:pass",
+    ]
+    assert res["status"] == "ok" and "You broke" not in told[2]
+    head, _, own = told[3].partition("The project's checks fail")
+    assert "You broke what others built" in head and "Error: no KEPT" in head
+    assert "feature f1" in head and "feature f2" not in told[3] and "adds" in own
+
+
 # -- escalation -----------------------------------------------------------------------------
 
 

@@ -11,6 +11,7 @@ import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -60,6 +61,7 @@ from llm_gate.agent.newjudge import (
     settings_of,
     wanted_targets,
 )
+from llm_gate.agent.oldtests import unproved
 from llm_gate.agent.settings import Settings
 from llm_gate.agent.spec import (
     Contract,
@@ -1155,6 +1157,209 @@ def test_a_test_that_no_page_can_pass_is_judged_before_it_is_built(
     at = next(i for i, x in enumerate(first) if x.startswith(feature("f1")))
     assert judged(first) == judged(first[:at]) == 1
     assert "takes a part out of the page" in told and (root / F1).read_text() == PAGE
+
+
+@needs_node
+def test_a_test_corrected_before_the_build_can_be_called_wrong_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The judge may have brought the fault itself. What nobody judges is in the notices."""
+    monkeypatch.setattr(judgekit, "page_taken", lambda _: "")
+    asks: list[str] = []
+    build = rules((one(F1), files(**{F1: TAKEN})), *JUDGE, *BUILD, DOCS)
+    judge = rules(("You are the judge, not the builder", files(**{F1: PAGE})))
+
+    def pick(body: dict[str, Any], n: int) -> Reply:
+        first = str(body["messages"][1]["content"])
+        if feature("f1") in first:
+            return text(f"WRONG TEST: {F1}::f1 shows the notes — it wants 2, try {n}")
+        if "You are the judge, not the builder" not in first:
+            reply: Reply = build(body, n)
+            return reply
+        if len(body["messages"]) == 2:
+            asks.append(first)
+        kept = text(f"TEST {F1}::f1 shows the notes — kept — it says so")
+        reply = judge(body, n) if len(asks) == 1 else kept
+        return reply
+
+    cfg = NewConfig(judge_review=False, repair_tests="local", setup=sr.SetupConfig(sandbox=False))
+    with FakeModel(pick) as fake:
+        r = built(generator(fake, tmp_path, parse_spec(SPEC), cfg=cfg))
+    assert len(asks) == 2 and "it wants 2" in asks[1] and "out of the page" not in asks[1]
+    assert tries(r, "f1")[0] == ("1", 1) and "the piece f1 is not done" in r["error"]
+    unheard = [n for n in r["notices"] if "nobody judged that" in n]
+    assert unheard and all(F1 in n and "it wants 2" in n for n in unheard), r["notices"]
+
+
+@needs_node
+def test_a_correction_that_acts_on_a_copy_is_thrown_away(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(judgekit, "page_taken", lambda _: "")
+    on_copy = PAGE.replace("  expect(1)", "  fireEvent.click(li.cloneNode(true));\n  expect(1)")
+    judge = ("You are the judge, not the builder", files(**{F1: on_copy}))
+    script = rules((one(F1), files(**{F1: TAKEN})), *JUDGE, judge, *BUILD, DOCS)
+    cfg = NewConfig(judge_review=False, repair_tests="local", setup=sr.SetupConfig(sandbox=False))
+    with FakeModel(script) as fake:
+        r = built(generator(fake, tmp_path, parse_spec(SPEC), cfg=cfg))
+    assert (tmp_path / "work/p" / F1).read_text() == TAKEN
+    assert any("thrown away" in n and "acts on a copy" in n for n in r["notices"]), r["notices"]
+
+
+#: What vitest prints of a query that finds too much, its page and the places cut short.
+MANY = """\
+ FAIL  @FILE@ > @TEST@
+TestingLibraryElementError: Found multiple elements with the text of: /member/i
+
+Here are the matching elements:
+
+Ignored nodes: comments, script, style
+<input
+  id="new-member"
+/>
+
+Ignored nodes: comments, script, style
+<select
+  id="task-member"
+>
+  <option />
+</select>
+
+(If this is intentional, then use the `*AllBy*` variant of the query.)
+
+Ignored nodes: comments, script, style
+<body>
+  <main />
+</body>
+ ❯ node_modules/@testing-library/dom/dist/query-helpers.js:86:33
+ ❯ add @FILE@:3:31
+      2| const a = 1;
+ ❯ @FILE@:9:9
+"""
+
+
+def many(file: str, test: str) -> str:
+    return MANY.replace("@FILE@", file).replace("@TEST@", test)
+
+
+@needs_node
+def test_a_query_that_finds_too_much_ends_the_try_and_goes_to_the_judge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nobody says it: the output of the test does. More rounds would change nothing."""
+    clash = many("../acceptance/web/accept_f1.ts", "f1 shows the notes")
+    wide = (
+        "if grep -q two web/src/App.tsx; then\n"
+        f'if grep -q narrow {F1}; then echo " Tests  1 passed (1)"; exit 0; fi\n'
+        f"cat <<'END'\n{clash}END\nexit 1; fi\n"
+    )
+    monkeypatch.setitem(
+        globals(), "VITEST", VITEST.replace("if grep -q f1", f"{wide}if grep -q f1")
+    )
+    narrow = files(**{F1: PAGE.replace("expect(1)", "/* narrow */ expect(1)")})
+    page = (feature("f1"), files(**{"web/src/App.tsx": "export default () => 'two';\n"}))
+    script = rules(*JUDGE, ("You are the judge, not the builder", narrow), page, *BUILD, DOCS)
+    cfg = NewConfig(judge_review=False, repair_tests="local", setup=sr.SetupConfig(sandbox=False))
+    with FakeModel(script) as fake:
+        g = generator(fake, tmp_path, parse_spec(SPEC), cfg=cfg)
+        g.cascade_cfg = replace(g.cascade_cfg, escalate_after=3, max_rounds=3)
+        r = built(g)
+        told = [str(b["messages"][-1]["content"]) for b in fake.bodies]
+    assert r["error"] == BUILT, r["error"]
+    assert tries(r, "f1") == [("1", 1), ("1", 1)]
+    (ask,) = {x for x in told if x.startswith("The features of this new project are not built")}
+    for said in ("/member/i", '<input id="new-member" />', '<select id="task-member">', "line 3"):
+        assert said in ask.split("What the builders say:")[1], ask
+
+
+def test_the_worker_hears_which_query_its_work_made_too_wide(tmp_path: Path) -> None:
+    root, old = tmp_path / "at", "acceptance/web/accept_f1.ts"
+    texts = {old: PAGE, "web/tests/a.test.ts": "one\ntwo\n  getByText(/member/i)\n"}
+    for name, content in texts.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(content)
+    git(root, "init", "-q")
+    git(root, "add", "-A")
+    git(root, "commit", "-qm", "x")
+    (root / "web/tests/mine.test.ts").write_text("x")
+    wt: Any = SimpleNamespace(path=root, base_tree="HEAD")
+    with FakeModel([]) as fake:
+        g = generator(fake, tmp_path, parse_spec(SPEC))
+
+    def hears(file: str) -> tuple[list[str], list[str]]:
+        task = Task(
+            "f2",
+            "x",
+            "x",
+            checks=[Check("feature f2", "make acceptance ONLY=acceptance/web/accept_f2.ts")],
+        )
+        red = CheckResult("feature f1", "make x", "fail", output=many(file, "it shows"))
+        return g.too_wide(task, wt, [red, red])
+
+    own, (said,) = hears("../acceptance/web/accept_f1.ts")
+    assert not own and said.startswith(f"You broke feature f1: its test {old}:3 ")
+    own, (said,) = hears("tests/a.test.ts")
+    assert not own and "web/tests/a.test.ts:3 `getByText(/member/i)` is too wide" in said
+    assert "You may narrow this query to its form or row" in said and "new-member" in said
+    assert hears("tests/mine.test.ts") == ([], [])  # its own, of this piece
+
+
+OLD_UNIT = """\
+def test_one_answer():
+    known = next(x for x in open("api/api/__main__.py") if x.startswith("KNOWN"))
+    assert known.count(@WHAT@
+"""
+
+
+@pytest.mark.parametrize(
+    ("change", "why"),
+    [
+        ("\"'GET'\") == 1", ""),
+        ('"\'") == 4', "is red on the code before this work"),
+    ],
+)
+def test_an_old_unit_test_may_only_be_narrowed(tmp_path: Path, change: str, why: str) -> None:
+    """The test of f2 is green until f3 adds a second method."""
+    test = "api/tests/test_two.py"
+    old = OLD_UNIT.replace("@WHAT@", '"\'") == 2')
+    f2 = files(**{"api/api/__main__.py": server("GET"), test: old})
+    api = {"api/api/__main__.py": server("GET", "POST")}
+    f3 = files(**api, **{test: OLD_UNIT.replace("@WHAT@", change)})
+    with FakeModel(
+        rules(*JUDGE[2:], (feature("f2"), f2), (feature("f3"), f3), *BUILD, DOCS)
+    ) as fake:
+        r = built(generator(fake, tmp_path, alone("f2", "f3")))
+        told = "\n".join(str(b["messages"][-1]["content"]) for b in fake.bodies)
+    now = tmp_path / "work/p" / test
+    if why:
+        assert "the piece f3 is not done" in r["error"] and why in r["error"], r["error"]
+        assert "the change was not taken" in told and now.read_text() == old
+    else:
+        assert r["error"] == BUILT and now.read_text() != old, r["error"]
+
+
+def test_what_is_an_edit_of_an_old_test() -> None:
+    old = 'import { a } from "./a";\ntest("one", () => {\n  expect(a()).toBe(1);\n});\n'
+    more = old.replace("{ a }", "{ a, b }") + 'test("two", () => {\n  expect(b()).toBe(1);\n});\n'
+    green = CheckResult("unit", "x", "pass")
+
+    def looks(new: str, now: CheckResult = green) -> tuple[str, list[str]]:
+        ran: list[str] = []
+
+        def run(which: str) -> Any:
+            return lambda _: ran.append(which) or (now if which == "new" else green)
+
+        return unproved({"a.test.ts": old}, {"a.test.ts": new}, run("new"), run("old")), ran
+
+    assert looks(more) == ("", [])  # a new test beside it needs no proof
+    changed = more.replace("expect(a())", "expect(a(1))")
+    why, ran = looks(changed)
+    assert "one does not fail, but was changed" in why and ran == ["new"]
+    red = CheckResult("unit", "x", "fail", output=" FAIL  a.test.ts > one\nError: x")
+    assert looks(changed, red) == ("", ["new", "old"])
+    gone = unproved({"a.test.ts": old}, {}, lambda _: green, lambda _: green)
+    assert "a.test.ts: it is gone" in gone
+    assert "fewer assertions" in looks(changed.replace("expect(a(1))", "a(1)"), red)[0]
 
 
 def test_a_resumed_piece_keeps_the_tests_of_an_earlier_run_green(tmp_path: Path) -> None:

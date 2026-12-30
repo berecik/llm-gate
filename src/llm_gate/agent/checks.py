@@ -45,6 +45,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 from llm_gate.agent import plainfile, plainyaml
+from llm_gate.agent.clash import shortened
 from llm_gate.agent.permissions import Decision, Policy, allow_options, unknown_key
 from llm_gate.agent.procgroup import start_group, stop_group
 from llm_gate.agent.tools import _cap, _kill, _shell, child_env
@@ -99,7 +100,7 @@ class Check:
     timeout_s: float = DEFAULT_TIMEOUT_S
     cwd: str = ""  # a folder of the project that it runs in; "" = its root
     #: What it looks at is not what the work is about, only what it must not break: after a round
-    #: of a cascade it is run when all others pass.
+    #: of a cascade it is run when all others pass, or when one was red for a whole round before.
     after: bool = False
 
     @property
@@ -393,6 +394,11 @@ def _contained(res: CheckResult, box: Box, outside: bool) -> CheckResult:
     return replace(res, output=text.strip())
 
 
+def _shown(out: bytes, chars: int) -> str:
+    text = out.decode("utf-8", errors="replace")
+    return _cap(shortened(text) if len(text) > chars else text, chars)
+
+
 def _run(
     check: Check,
     argv: list[str],
@@ -415,7 +421,7 @@ def _run(
         stop_group(proc)  # what it left in the background
     except subprocess.TimeoutExpired:
         out = _kill(proc)
-        text = _cap(out.decode("utf-8", errors="replace"), output_chars)
+        text = _shown(out, output_chars)
         return CheckResult(
             check.name,
             check.shown,
@@ -427,7 +433,7 @@ def _run(
     except KeyboardInterrupt:  # its own process group: the terminal's Ctrl-C misses it
         _kill(proc)
         raise
-    text = _cap(out.decode("utf-8", errors="replace"), output_chars)
+    text = _shown(out, output_chars)
     return CheckResult(
         check.name,
         check.shown,

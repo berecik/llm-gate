@@ -470,8 +470,9 @@ another length is a question under `notices` (*is this number right?*). Nothing 
 
 **The build follows the features** when each has a test file of its own: one task for each, those of a service that others use first, and each
 behind the features it `needs`. No planner is asked. A task is done when the project's checks and *its own* test are green, and the tests of
-the features built before it still are, those of an earlier run too. These are run only once the project's checks and its own test are green:
-a round that is red anyway does not wait for them. Only features whose test is red become tasks.
+the features built before it still are, those of an earlier run too. These are run once the project's checks and its own test are green:
+a first round that is red anyway does not wait for them. When one of its own has been red for a whole round, they are run after every round, and the builder
+is told in a few lines which of them it broke (*You broke what others built: …*). Only features whose test is red become tasks.
 
 Each task is a *piece*: it has a ladder of its own, and when that ends well its work is committed at once (*a part of the build: f1*), before the
 next piece starts. A piece that ends red at the fast local model is built once more, from the state before it, at the deep one (when there is
@@ -494,8 +495,25 @@ commit names it. When the reviewer asks for more than the builders could do, the
 the state of the run (a notice names it), `error` has what the reviewer asked for, and `--resume` builds that piece again. With a service that no
 template fits, or with a model's judge, a planner splits the job as before.
 
-A test that takes the page apart (§9) passes with no program. One from before llm-gate looked for that is held against the specification before
-its piece is built, once in a run and as `new.repair_tests` allows; with `off` a notice names it.
+**A query that finds too much.** A test that looks for `/add/i` on the whole page is green until another feature adds a second such button. llm-gate
+reads that from the output of a red check (Testing Library: *Found multiple elements with …*) after every round, with the file and the line of the query:
+
+* in the piece's own acceptance test: the try ends after that round, as after a `WRONG TEST` line, and the judge gets the test with the elements that
+  the query found. When nobody may judge it (any more), the builder is told to make its own names differ;
+* in the acceptance test of another piece: the builder is told which feature it broke, and no judge is asked;
+* in a unit test that was there before the piece: the builder is told the file and the line, and that it may narrow this one query to its form or row.
+
+**Unit tests of earlier pieces.** A piece may add test files, and tests to a file. It may change or delete a test that an earlier piece brought only with a proof,
+which llm-gate looks for when the piece is green: the test failed with the new work, the changed one has no fewer assertions and no way past them (as for a
+corrected acceptance test), and it is green on the code before the piece as well. Else the change is not taken, and the builder does the
+piece once more with the reason. This holds for test files in Python, JavaScript, TypeScript and Go. Not looked at are helpers without a test of their own (`conftest.py`),
+and lines that are only added outside of the tests.
+
+A test that takes the page apart or acts on a copy of it (§9) passes with no program. One from before llm-gate looked for that is held against the specification before
+its piece is built, once in a run and as `new.repair_tests` allows; with `off` a notice names it. That does not use up the one dispute of the
+piece: when the test was corrected, its builder may still call it wrong once.
+
+A `WRONG TEST` line that no judge looked at in the run is in `notices`.
 
 **A feature without a test does not stop the others.** When a test was dropped (§9) and at least one other feature has a good one, the judge
 stage ends, and its `detail` names the feature. The build then makes all features that have a test and need none that is without. The rest waits,
@@ -1060,7 +1078,9 @@ these rules, which llm-gate checks before it runs it:
 * no address but this machine's and the reserved example names;
 * in JavaScript and TypeScript no stand-in for `fetch` that answers every address alike (§4);
 * there, too, nothing that takes a part out of the page to look at it (`x.remove()`, `holder.appendChild(x)`): the page has lost that
-  part then. A copy (`x.cloneNode(true)`) and what the test made itself may be changed.
+  part then. A copy (`x.cloneNode(true)`) and what the test made itself may be changed, to read what is left;
+* there, too, no event on such a copy (`fireEvent.change(copy.querySelector("select"), …)`, `user.click(…)`, `x.click()`): the page never hears of it, so no program can
+  pass. A control is followed through the variables and helpers of the file. A correction by the judge of §4 with this fault, or the one before, is thrown away.
 
 In TypeScript, when the module has a `tsconfig.json`, its own compiler reads the test too. A value of a wrong type sends the file back like an error
 of syntax, with the compiler's reason; what is only not built yet does not. The writer may run the same check, `make -f acceptance/<id>.mk types`, and exactly

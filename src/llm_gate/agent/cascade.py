@@ -76,6 +76,7 @@ from llm_gate.agent.checks import (
     failure_report,
     run_checks,
 )
+from llm_gate.agent.clash import main_lines
 from llm_gate.agent.client import ChatClient, GateAway
 from llm_gate.agent.gate import find_waiting
 from llm_gate.agent.gitrun import run_git
@@ -187,6 +188,8 @@ form:
 _START_ANEW = ("upstream_error", "context_full")
 #: How much of what a cut worker left behind goes into the next round's prompt.
 _NOTE_CHARS = 1500
+#: Red checks of others that a worker is shown beside its own ones.
+_BROKEN = 3
 _NOTE_FILES = 20
 
 #: Risk areas: a change touching one of these (by path, or by a line it adds
@@ -829,6 +832,18 @@ def fix_prompt(results: list[CheckResult], note: str = "") -> str:
     )
 
 
+def broken_words(red: Sequence[CheckResult]) -> str:
+    """What the change of a round broke of the work of others, in short: its own red checks
+    are shown in full."""
+    rows = [f"- {r.name}: `{r.command}`\n{main_lines(r.output)}" for r in red[:_BROKEN]]
+    if more := [r.name for r in red[_BROKEN:]]:
+        rows.append(f"- and {', '.join(more)}")
+    return (
+        "You broke what others built: these checks were green before your work and are red now. "
+        "They have to be green again at the end.\n" + "\n".join(rows)
+    )
+
+
 def generated_prompt(left: str, results: list[CheckResult]) -> str:
     """For a worker that waited for generated files: they are made now."""
     out = (
@@ -1051,8 +1066,9 @@ class Cascade:
     #: worker says; ``""`` = go on. It ends the chain, but for a change whose checks pass.
     gives_up: Callable[[str], str] | None = None
     #: Asked before that, with the worktree, the last reply and the results of the checks: what
-    #: to tell the worker whose reply the checks contradict; ``""`` = nothing. It is told once
-    #: in a run, with what the next round gets anyhow.
+    #: to tell the worker: that the checks contradict its reply, or what a red one means;
+    #: ``""`` = nothing. The same words are told once in a run, with what the next round gets
+    #: anyhow. Also asked, as ``gives_up`` is, when the reply is empty.
     contradicts: Callable[[Worktree, str, list[CheckResult]], str] | None = None
     #: Asked after each round whose checks are red, with the worktree, the round's last reply and
     #: the results: does an existing test stand in the way? What it says ends the chain at once,
@@ -1240,6 +1256,27 @@ class Cascade:
                 closing=CLOSING,
             )
 
+        beside = {c.shown for c in checks if c.after}
+
+        def own_part(results: list[CheckResult]) -> list[CheckResult]:
+            """What the next round is about: the task's own checks, and those of others alone when
+            these pass."""
+            own = [r for r in results if r.command not in beside]
+            return results if all_pass(own) else own
+
+        def broke(results: list[CheckResult]) -> str:
+            """The checks of others that are red beside the task's own ones."""
+            if all_pass([r for r in results if r.command not in beside]):
+                return ""
+            was_red = {r.command for r in st.before if not r.ok}
+            red = [
+                r
+                for r in results
+                if r.command in beside and r.status == "fail"
+                if r.command not in was_red
+            ]
+            return broken_words(red) if red else ""
+
         def checks_now(role: str = "checks") -> list[CheckResult]:
             t0 = time.monotonic()
             chars, later = cfg.checks_output_chars, [c for c in checks if c.after]
@@ -1247,10 +1284,12 @@ class Cascade:
             res = run_checks(now, root, policy, output_chars=chars, deadline=deadline)
             said = [f"{r.name}:{r.status}" for r in res]
             if role != "baseline" and later:
-                if all_pass(res):
+                # Red for a whole round: what the work broke elsewhere may be the reason, or be
+                # mended with it. The first round begins sooner without them.
+                if all_pass(res) or st.own_red:
                     res += run_checks(later, root, policy, output_chars=chars, deadline=deadline)
                     said = [f"{r.name}:{r.status}" for r in res]
-                else:  # red anyway: the next round begins sooner without them
+                else:
                     said.append(f"not run: {' '.join(c.name for c in later)}")
             verdict = "pass" if all_pass(res) else "fail"
             trace.hop(
@@ -1581,6 +1620,7 @@ class Cascade:
                     st.session = wr.session or st.session
                     results = judge_round()
                     st.last_checks = results
+                    st.own_red = not all_pass([r for r in results if r.command not in beside])
                     generator_end(level)  # a check may have done it, too
                     judged = bool(checks or results)  # a generator can fail without any check
                     st.red = st.red or (now != wt.base_tree and not all_pass(results))
@@ -1588,9 +1628,9 @@ class Cascade:
                         all_pass(results) and not undone if judged else wr.stop_reason == "done"
                     )
                     untrue = ""
-                    if self.contradicts and wr.final:
+                    if self.contradicts:
                         untrue = self.contradicts(wt, wr.final, results)
-                    why_not = self.gives_up(wr.final) if self.gives_up and wr.final else ""
+                    why_not = self.gives_up(wr.final) if self.gives_up else ""
                     if why_not and (not passed or now == wt.base_tree):
                         raise _End(level, why_not, {"kind": "not_open", "why": why_not})
                     in_the_way = self.blocked if wr.final and not all_pass(results) else None
@@ -1654,15 +1694,17 @@ class Cascade:
                     )
                     stalled = wr.stop_reason == "no_progress"
                     st.prompt = (
-                        undone_prompt(task, wr, results)
+                        undone_prompt(task, wr, own_part(results))
                         if undone and (stalled or all_pass(results))
-                        else fix_prompt(results)
+                        else fix_prompt(own_part(results))
                         if judged
                         else "You did not finish the task. Continue it and finish with a summary."
                     )
-                    if untrue and not st.contradicted:
-                        st.contradicted = True
+                    if untrue and untrue not in st.contradicted:
+                        st.contradicted.add(untrue)
                         st.prompt = f"{untrue}\n\n{st.prompt}"
+                    if said := broke(results):
+                        st.prompt = f"{said}\n\n{st.prompt}"
                     # One that only read does so again: the next level gets what it found.
                     # Where there is none, the note is worth another try here.
                     helper = may_ask() and st.supervisor_calls < cfg.max_supervisor_calls
@@ -2069,7 +2111,8 @@ class _State:
     last_error: str = ""
     undone: str = ""  # the stop reason of a last worker that was cut with nothing changed
     edited: bool = False  # in some round a file was changed, also when it was changed back
-    contradicted: bool = False  # a worker was told what Cascade.contradicts says
+    contradicted: set[str] = field(default_factory=set)  # what Cascade.contradicts said
+    own_red: bool = False  # after the last round a check was red that is not of another task
     red: bool = False  # the checks failed on a change of some round
     second_look: bool = False  # the next level looks, or looked (Cascade.climb_no_change)
     word_stands: bool = False  # it was cut without a change: the level before had said "done"

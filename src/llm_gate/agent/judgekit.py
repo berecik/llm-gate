@@ -28,6 +28,7 @@ from typing import Any
 
 from llm_gate.agent import plainfile
 from llm_gate.agent.checks import _MAKE_TARGET
+from llm_gate.agent.copyacts import acts_on_copy
 from llm_gate.agent.fetchstub import fetch_problem
 from llm_gate.agent.stubs import new_stub
 from llm_gate.agent.testguard import _ANSI, _LEX, _blank, read_tests, readable
@@ -1683,8 +1684,11 @@ def _node(
             packages += (
                 " What a page loads is there later than the page: wait for it (`await "
                 "screen.findBy…`, `await waitFor(…)`), never read it at once. A test only looks at "
-                "the page: what it moves or removes there is gone for the page too, so change a "
-                "copy (`.cloneNode(true)`). An option of a select is known by its text alone: find "
+                "the page: what it moves or removes there is gone for the page too. Read from a copy "
+                "(`.cloneNode(true)`) if you must cut a part out; click and change only the live "
+                "control, for the page never hears of an event on a copy. Look for a control inside "
+                "its form or row (`within(form).getBy…`), never page-wide: other features add more "
+                "controls with similar names. An option of a select is known by its text alone: find "
                 "the option with that text and set the select to its `value`, whatever that is."
             )
     return Kit(
@@ -2103,8 +2107,8 @@ def file_problems(
                 f"`{one_line(m[0], 60)}`: a list of the DOM is no array and has no `{m['call'] or m['call2']}`; "
                 "write `Array.from(…)` around it first"
             )
-        if kind in _JS_KINDS and (said := page_taken(text)):
-            out.append(said)
+        if kind in _JS_KINDS:
+            out += [said for said in (page_taken(text), acts_on_copy(text)) if said]
     if hosts := sorted({h for h in _URL.findall(text) if not _LOCAL.fullmatch(h)}):
         out.append(f"it names {', '.join(hosts[:3])}: tests use no network but 127.0.0.1")
     if feature and not tests:
@@ -2162,8 +2166,8 @@ def page_taken(text: str) -> str:
             line, at = code.count("\n", 0, m.start("call")) + 1, m.start("call")
             return (
                 f"line {line}: `{one_line(text[at : m.end('call')], 60)}` takes a part out of the page, "
-                "and the page has lost it then: a test only looks. Copy that part first with "
-                "`.cloneNode(true)` and change the copy"
+                "and the page has lost it then: a test only looks. Read from a copy "
+                "(`.cloneNode(true)`) if you must cut a part out; click and change only the live control"
             )
     return ""
 

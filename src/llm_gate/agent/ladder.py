@@ -869,6 +869,9 @@ class Ladder:
     gives_up: Callable[[str], str] | None = None  # as in Cascade, for every task
     #: As in Cascade, for every task; called from several threads.
     contradicts: Callable[[Worktree, str, list[CheckResult]], str] | None = None
+    #: Asked about the change of a task whose checks pass, as a diff and its files: why it is
+    #: not taken; ``""`` = it is. As for a protected file, the task is done once more then.
+    refuses: Callable[[str, list[dict[str, str]]], str] | None = None
     #: What the job asks for and a planner may not leave out: each of these files is in one of
     #: its tasks, else the plan goes back once, and then this very task is added.
     must: list[Task] = field(default_factory=list)
@@ -1894,6 +1897,8 @@ class _Run:
                 o.error = "the change touches .llm-gate/ (the project's checks and permissions)"
                 return o
             touched = self.broken_rules(o.files, o.diff, task) or foreign or self.emptied(o)
+            if self.ladder.refuses and o.diff.strip():
+                touched = touched or self.ladder.refuses(o.diff, o.files)
             if touched and (tests := self.refused_for_tests(o)):
                 o.status, o.error, o.blocked_by = "failed", blocking.in_words(tests), tests
                 return o

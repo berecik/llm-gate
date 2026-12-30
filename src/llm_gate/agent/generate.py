@@ -78,9 +78,10 @@ from llm_gate.agent.checks import (
     discover,
     run_checks,
 )
+from llm_gate.agent.copyacts import acts_on_copy
 from llm_gate.agent.docsclaims import doubtful_counts, false_claims
 from llm_gate.agent.headless import SetupError
-from llm_gate.agent.judgekit import Facts, runner_names
+from llm_gate.agent.judgekit import _JS_KINDS, Facts, page_taken, runner_names
 from llm_gate.agent.ladder import Ladder, LadderConfig, Rules, Task, _plain
 from llm_gate.agent.permissions import Policy, merge_by_rule, parse_rule, path_matches
 from llm_gate.agent.settings import Settings, user_permissions_file
@@ -132,6 +133,8 @@ _MEND = "the whole judge"
 _CONTRACTS = "the contracts"
 #: Characters of a worker's last reply, and of each failing check, in the result.
 _FOUND_CHARS = 1500
+#: Claims about tests that nobody judged, each with a notice of its own.
+_UNHEARD = 10
 #: Who may correct a wrong acceptance test (``new.repair_tests``).
 REPAIRS = ("off", "local", "supervised")
 _DISPUTE = "the disputed tests"
@@ -733,6 +736,9 @@ whether the test or the product is wrong. The product is no evidence: that it be
 way does not make that way right.
 - Change a test only when it contradicts the specification or itself, and change only what is \
 wrong in it. When the product is wrong, or you are not sure, keep the test as it is.
+- A query over the whole page that also finds what another feature needs is a fault of the test: \
+look for the control inside its form or row. Before you keep a test, check that it can pass \
+together with the other acceptance tests, on one page.
 - Never weaken a test to match the product. Never delete, rename, add or skip a test, and never \
 take an assertion out.
 - You may change only these files, and of the tests in them only the failing ones: \
@@ -1218,6 +1224,7 @@ class Generator:
         self.red = ""  # what `make acceptance` said last
         self.claims: list[str] = []  # the tests that the builders call wrong
         self.judged: set[tuple[str, str]] = set()  # tests that a dispute decided: file, name
+        self.unheard: list[str] = []  # the claims of this run that no dispute was about
 
     # -- the run -------------------------------------------------------------------------
     def run(self) -> GenerateResult:
@@ -1379,6 +1386,13 @@ class Generator:
         fetched = bool(getattr(getattr(self.worker, "web", None), "fetched", False))
         if fetched and contained.FETCHED not in self.notices:
             self.notices.append(contained.FETCHED)
+        self.notices += [
+            f"a builder calls an acceptance test wrong, and nobody judged that: {_end_of(x)}"
+            for x in self.unheard[:_UNHEARD]
+        ]
+        if (more := len(self.unheard) - _UNHEARD) > 0:
+            self.notices.append(f"builders called acceptance tests wrong {more} more times")
+        self.unheard = []
         if self._rules is not None and self._rules.box is not None:
             self._rules.box.drop()
         return GenerateResult(
@@ -1542,10 +1556,11 @@ class Generator:
         limit_s: float = math.inf,
         gives_up: Callable[[str], str] | None = None,
         contradicts: Callable[[Worktree, str, list[CheckResult]], str] | None = None,
+        refuses: Callable[[str, list[dict[str, str]]], str] | None = None,
     ) -> dict[str, Any]:
         """``red``: the checks fail now, and making them pass is the job. ``tasks``: the split,
         so that no planner is asked. ``limit_s``: its time. ``gives_up`` and
-        ``contradicts``: as in Cascade."""
+        ``contradicts``: as in Cascade; ``refuses``: as in Ladder."""
         if not discover(self.root)[0]:
             raise StageError("the project has no checks, so nothing could judge the work")
         c = self.ladder_cfg
@@ -1580,6 +1595,7 @@ class Generator:
                 tidy=tidy,
                 gives_up=self.gives_up if red else gives_up,
                 contradicts=contradicts,
+                refuses=refuses,
                 must=[] if red or tasks is not None else self.must_change(),
             )
             .run(job)
@@ -1648,12 +1664,9 @@ class Generator:
 
     def account(self, res: dict[str, Any], stage: Stage, task: str = "") -> None:
         stage.add(res)
-        said = [
-            line
-            for t in res.get("tasks") or []
-            for line in self.clean(t.get("wrong_tests") or [])
-            if line not in self.claims
-        ]
+        lines = [x for t in res.get("tasks") or [] for x in self.clean(t.get("wrong_tests") or [])]
+        self.unheard += [x for x in lines if x not in self.unheard]
+        said = [x for x in dict.fromkeys(lines) if x not in self.claims]
         if said:
             self.claims += said
             write_state(self.root, {**read_state(self.root), "claims": self.claims})
@@ -2218,6 +2231,7 @@ class Generator:
         them; then the answer is a notice too, for the run goes on without it."""
         why = self.settled(stage, said, built)
         if said:
+            self.heard(said)
             self.judged |= said
             if why:
                 names = ", ".join(f"{f}::{t}" for f, t in sorted(said)[:5])
@@ -2267,6 +2281,7 @@ class Generator:
                 return "all that fail were held against the specification already"
             return "they do not fail, or are no tests of the project"
         self.judged |= bad
+        self.heard(bad)
         allowed = used_by(files, {f for f, _ in bad})
         # An early refusal; the change itself is looked at in repair_problem(). `*` is
         # every file at the top, a new one too.
@@ -2342,6 +2357,13 @@ class Generator:
             self.notices.append(f"{name} was corrected by {by} (commit {where}): {_end_of(own)}")
         return ""
 
+    def heard(self, tests: Iterable[tuple[str, str]]) -> None:
+        """What was said of these tests has its answer."""
+        names = {(Path(f).name, t) for f, t in tests}
+        self.unheard = [
+            x for x in self.unheard if (Path((of := named_test(x))[0]).name, of[1]) not in names
+        ]
+
     def claims_about(self, bad: Iterable[tuple[str, str]]) -> list[str]:
         """What was said of these tests; all that was said when nothing names one of them."""
         names = {(Path(f).name, t) for f, t in bad}
@@ -2394,6 +2416,9 @@ class Generator:
                 new[name] = plainfile.read_bytes(tree.path, name).decode("utf-8")
                 failing = {t for f, t in bad if f == name}
                 changes[name] = weakened(name, files[name], new[name], failing)
+                if name.endswith(_JS_KINDS):  # no program can pass it: the same fault again
+                    said = page_taken(new[name]) or acts_on_copy(new[name])
+                    changes[name].problems += [f"{name}, {said}"] if said else []
             changed = [(n, t) for n, c in changes.items() for t in c.tests]
             shared = [(n, "") for n, c in changes.items() if c.shared]
             every = [*changed, *shared]

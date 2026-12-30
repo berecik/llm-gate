@@ -50,9 +50,9 @@ def files_at(root: Path, tree: str) -> set[str]:
 
 
 def _existing(said: str, before: Collection[str], new: Collection[str]) -> str:
-    """The file that a worker means, as it was there before the task; ``""`` = there was none.
-    A runner that works in a folder of the project names its files from there."""
-    name = posixpath.normpath(said)
+    """The file that a worker or a runner means, as it was there before the task; ``""`` = there
+    was none. A runner that works in a folder of the project names its files from there."""
+    name = re.sub(r"^(?:\.\./)+", "", posixpath.normpath(said))
     if name in before:
         return name
     if name in new:
