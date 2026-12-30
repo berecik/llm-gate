@@ -104,7 +104,7 @@ class Generators:
                 wrong = ["new.setup.sandbox is false, and a generator runs only in the sandbox"]
             elif why := setup_run.sandbox_problem(cfg):
                 wrong = [f"no generator can run: {why}"]
-        closed_too = closed_anyway(entries(project, tree), every, rules, closed)
+        closed_too = closed_anyway(entries(project, tree), [e.gen for e in every], rules, closed)
         wrong += [f"{gid}: {why}" for gid, why in closed_too]
         if wrong:
             raise SetupError(f"{GENERATORS_FILE}: " + "; ".join(wrong))
@@ -136,7 +136,7 @@ class Generators:
                 "owns": e.gen.owns,
                 "owns_files": e.gen.owns_files,
                 "inputs": list(e.inputs),
-                "scratch": list(e.scratch),
+                "scratch": e.gen.scratch,
                 "network": e.gen.network,
                 "approved": e.gen.approved,
                 "approved_on": self.when.get(e.gen.id, "") if e.gen.approved else "",
@@ -167,7 +167,6 @@ class Generators:
             runner=self.runner,
             notices=notices,
             ignored={} if ignored is None else ignored,
-            scratch={e.gen.id: e.scratch for e in self.all},
         )
 
     def for_task(self) -> TaskGenerators:
@@ -311,7 +310,7 @@ def words_missing(said: Iterable[tuple[LadderGenerator, str, str]]) -> list[tupl
 
 def closed_anyway(
     known: Iterable[str],
-    every: Sequence[LadderGenerator],
+    every: Sequence[owned.TreeGenerator],
     rules: Policy,
     closed: Mapping[str, Sequence[str]],
 ) -> list[tuple[str, str]]:
@@ -321,13 +320,13 @@ def closed_anyway(
     denied = [p for pats in rules._layers("deny", "write").values() for p in pats]
     lists["a deny rule for write in the permissions"] = denied
     known, out = list(known), list[tuple[str, str]]()
-    for e in every:
-        for place in (*e.gen.everything, *e.scratch):
-            does = "owns" if place in e.gen.everything else "builds in"
+    for g in every:
+        for place in (*g.everything, *g.scratch):
+            does = "owns" if place in g.everything else "builds in"
             files = [n for n in known if owned.within(n, place)]
             for what, globs in lists.items():
-                if hit := next((g for g in globs if _meets(g, place, files, rules.root)), ""):
-                    out.append((e.gen.id, f"it {does} {place}, which {what} closes ({hit!r})"))
+                if hit := next((x for x in globs if _meets(x, place, files, rules.root)), ""):
+                    out.append((g.id, f"it {does} {place}, which {what} closes ({hit!r})"))
     return out
 
 
@@ -498,7 +497,7 @@ class TaskGenerators:
     def _writer_of(self, name: str) -> LadderGenerator:
         found = self.of.whose(name)
         return found or next(
-            e for e in self.of.active if _in(name, e.scripts) or _in(name, e.scratch)
+            e for e in self.of.active if _in(name, e.scripts) or _in(name, e.gen.scratch)
         )
 
     def _writer(self, place: str) -> str:
@@ -528,9 +527,8 @@ class TaskGenerators:
         """A folder for build output that git does not ignore any more, and what is wrong: that
         output would be in the change."""
         root = self.wt.path
-        for s in (s for e in self.of.active for s in e.scratch if not owned.link_in(root, s)):
-            args = ("check-ignore", "-q", "--no-index", "--", f"{s}/x")
-            if git(root, *args, check=False).returncode == 1:
+        for s in (s for e in self.of.active for s in e.gen.scratch if not owned.link_in(root, s)):
+            if not owned.ignored(root, s):
                 return s, (
                     f"Since your change git does not ignore {s}/ any more, where a command of the "
                     "project leaves its build output, so that would be in your change. Change "

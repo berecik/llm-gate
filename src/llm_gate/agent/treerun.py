@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from llm_gate.agent import owned, setup_env, starts
+from llm_gate.agent.artifacts import MANIFESTS
 from llm_gate.agent.gitrun import run_git
 from llm_gate.agent.judgekit import database_problem
 from llm_gate.agent.permissions import Policy
@@ -69,6 +70,8 @@ _GIT_CLOSED = (
 _READ_ONLY = re.compile("read-only file system", re.IGNORECASE)
 
 
+#: Lock files of package managers: a tool rewrites one when it does not fit the manifest.
+_LOCKS = frozenset({*MANIFESTS, "go.sum"})
 #: Said of a linked folder that a command wants to write in.
 _LINKED = "is linked from the project, so a command can read it here and not write in it"
 
@@ -218,6 +221,20 @@ def take_back(
     return ""
 
 
+def _locked(names: Sequence[str]) -> str:
+    """What a person can do about the lock files among ``names``; ``""`` = there is none."""
+    if not (found := [n for n in names if Path(n).name in _LOCKS]):
+        return ""
+    return (
+        f".\nA tool that it calls rewrote {', '.join(found[:5])}: very likely a package was added or "
+        "changed, and the lock file did not fit any more. A generator may not own a lock file. Let "
+        "its script run the tool locked (such as `cargo build --locked`), so that this fails at "
+        "once and says why, and update the lock file by hand before the run. In a ladder you can "
+        "also name the lock file under `owner_review` in .llm-gate/protected.yaml: a task may then "
+        "change it, and waits for you"
+    )
+
+
 def _ignored_note(gid: str, names: Sequence[str]) -> str:
     more = f" and {len(names) - 5} more" if len(names) > 5 else ""
     return (
@@ -253,8 +270,6 @@ class TreeRun:
     notices: list[str] = field(default_factory=list)
     #: id → the files in its places that git ignores, of all runs that share ``notices``.
     ignored: dict[str, list[str]] = field(default_factory=dict)
-    #: id → folders for its build output, which git ignores: not looked at, not taken back.
-    scratch: Mapping[str, Sequence[str]] = field(default_factory=dict)
     undo: Callable[[Guard], str] | None = None  # instead of :func:`take_back`
     settle: Callable[[], None] = lambda: None  # after a run before the build, ahead of the look
     refused: Callable[[SetupResult], None] = lambda _r: None  # hears of a refused command
@@ -290,7 +305,7 @@ class TreeRun:
         return self._guarded(g, f"the generator {g.id}")
 
     def _guarded(self, g: owned.TreeGenerator, what: str) -> Guard:
-        places, aside = [*g.owns, *g.owns_files], self.scratch.get(g.id, ())
+        places, aside = [*g.owns, *g.owns_files], g.scratch
         try:
             unshare(self.root, [p for p in places if not owned.link_in(self.root, p)])
             unshare(self.root, [p for p in aside if not owned.link_in(self.root, p)], inner=True)
@@ -314,7 +329,7 @@ class TreeRun:
         for f in g.owns_files:
             if why := owned.file_problem(self.root, f, rules):
                 raise TreeError(f"the generator {g.id} may not own {f}: it {why}")
-        for s in self.scratch.get(g.id, ()):
+        for s in g.scratch:
             if link := owned.link_in(self.root, s):
                 why = (
                     f"{link} {_LINKED}; name it under `scratch` or link it, not both"
@@ -322,6 +337,8 @@ class TreeRun:
                     else f"{link} is a link"
                 )
                 raise TreeError(f"the generator {g.id} cannot build in {s}: {why}")
+            if not owned.ignored(self.root, s):
+                raise TreeError(f"the generator {g.id} cannot build in {s}: git does not ignore it")
 
     def _read_only_link(self, output: str, cwd: str) -> str:
         """The linked folder that ``output`` names where it says that something is read-only."""
@@ -472,7 +489,7 @@ class TreeRun:
                 row["status"] = "wrote elsewhere"
                 wrong.append(
                     f"the generator {g.id} {what}: {', '.join(names[:5])}. All that it did was "
-                    "thrown away"
+                    "thrown away" + _locked(names)
                 )
 
         more = f" and {self.own}/" if self.own else ""

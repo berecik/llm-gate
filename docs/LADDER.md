@@ -715,7 +715,7 @@ It asks no model, runs no check, makes no worktree, takes no GPU slot and writes
 | `protected.yaml` | there is none or it can be read | `fail` |
 | `review.md` | (only when there is one) it can be used | `fail` |
 | `generators.yaml` | (only when there is one, §13) it can be read | `fail`: malformed, or ignored by git |
-| `generator ID` | (for each entry) you approved it, on that day, or refused it; it is **not** run | `warn`: it has the network, it needs a database and no socket is here now, tracked files in its places do not look generated, a linked folder that is no `.venv` or `node_modules` and that it may want to write in, an empty package cache for a lock file of the project (offline only, §13; whether this generator needs it is not known), a script that calls git, no `check`, no `inputs`; `fail`: no word of yours or one that does not count any more, a place that it cannot own or that another rule closes, a `scratch` folder that is linked, no sandbox, a missing program |
+| `generator ID` | (for each entry) you approved it, on that day, or refused it; it is **not** run | `warn`: it has the network, it needs a database and no socket is here now, tracked files in its places do not look generated, a linked folder that is no `.venv` or `node_modules` and that it may want to write in, an empty package cache for a lock file of the project that it may need (offline only, §13), a script that calls git, no `check`, no `inputs`; `fail`: no word of yours or one that does not count any more, a place that it cannot own or that another rule closes, a `scratch` folder that is linked, no sandbox, a missing program |
 | `generated places` | (never; only there at the command level `contained` when the project has generators) | `warn`: the checks can only read those places, so a check that generates anew fails. Which one does is not known, since none is run |
 | `tasks` | (with `--tasks`) the file is valid, `focus` and `check` included | `fail` |
 | `check of ID` | (for a task with a `check`, §8) the rules allow this command; it is **not** run, so whether it is red now is not said | `fail`, with the `--allow` that it needs |
@@ -755,8 +755,8 @@ generators:
     why: the client follows the models
 ```
 
-`cwd` may be given too. The keys mean what they mean for `llm-gate add`, and the same places cannot be owned. `inputs` and
-`scratch` are new here, and `when` is refused. An `approved` in the file is ignored: only you approve, on your machine.
+`cwd` may be given too. The keys mean what they mean for `llm-gate add`, and the same places cannot be owned. `inputs` is
+new here, and `when` is refused. An `approved` in the file is ignored: only you approve, on your machine.
 Refused as well: a script that git does not have as a plain file, one that lies in an owned place, and
 an owned place that git ignores.
 
@@ -776,6 +776,11 @@ first run builds from nothing; that counts in `new.setup.timeout_s` and in the t
 what it leaves may end up in what is generated, as anything that it changes in the `inputs`. When a task changes `.gitignore` so
 that git does not ignore the folder any more, the worker is told to put that right first.
 
+**A lock file that was rewritten.** When a task adds or changes a package, the tool that a generator calls may rewrite `Cargo.lock`,
+`package-lock.json` or another lock file. That is a write outside its places, so all that it did is thrown away and the task ends. A generator may not own a lock
+file: it decides what is installed. Let the script run the tool locked (`cargo build --locked`, for example), so that it fails at once and says
+why, and update the lock file by hand before the run. Or name the lock file under `owner_review` (§10): a task may then change it, and that change waits for you.
+
 **Without the network.** A generator with `network: false` or `database` finds only the packages that are already in the package cache of
 llm-gate (`<state>/agent/package-cache`), or installed in the project and linked (`links`, §12). cargo, npm, uv and pip are told that they are offline
 (`CARGO_NET_OFFLINE`, `npm_config_offline`, `UV_OFFLINE`, `PIP_NO_INDEX`), so they fail at once and do not try for minutes. (`dart pub` has no such
@@ -792,6 +797,9 @@ GOPATH=$CACHE/go go mod download                  # Go
 
 `npm ci`, `uv sync` and `pub get` also change what is installed where you call them; do it in another clone when that
 matters. pip does not install from its cache without an index: install into the `.venv` of the project.
+
+`--check` warns of an empty cache only for a tool that the text of a script calls (`cargo …`, `npm …`, `uv …`, `dart …`, `go build`), or when
+a `scratch` folder lies beside its lock file. Even then the generator only *may* need it. A tool that is called in another way, by a program that the script starts, is not seen.
 
 **Without git.** In a worktree `.git` is a file that names a folder elsewhere, and that folder is not in the sandbox: it has the
 history, other branches and earlier attempts, which are not for code that agents may have written (the same holds for `llm-gate add`).

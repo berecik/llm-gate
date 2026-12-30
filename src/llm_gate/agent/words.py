@@ -11,12 +11,14 @@ from dataclasses import asdict, dataclass, field
 from datetime import date
 from typing import Any
 
+from llm_gate.agent.owned import TreeGenerator
+
 #: The kinds of entries.
 PATCH, GENERATOR = "patch", "generator"
 #: What an entry does. The other fields are its id and its reasons.
 _ACTS = {
     PATCH: ("service", "files", "change", "installs_app"),
-    GENERATOR: ("command", "cwd", "check", "owns", "owns_files", "when", "network"),
+    GENERATOR: ("command", "cwd", "check", "owns", "owns_files", "scratch", "when", "network"),
 }
 #: Texts in which more spaces are the same thing.
 _SPACED = ("command", "check", "change")
@@ -24,7 +26,8 @@ _SPACED = ("command", "check", "change")
 
 def row_of(entry: Any) -> dict[str, Any]:
     """The entry without the word on it."""
-    return {k: v for k, v in asdict(entry).items() if k != "approved"}
+    row = entry.as_dict() if isinstance(entry, TreeGenerator) else asdict(entry)
+    return {k: v for k, v in row.items() if k != "approved"}
 
 
 def mark_of(row: dict[str, Any]) -> str:

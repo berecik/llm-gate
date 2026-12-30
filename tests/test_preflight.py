@@ -253,15 +253,17 @@ def test_a_generator_that_would_stop_a_run_or_surprise(
 
 @pytest.mark.usefixtures("sandbox")
 def test_an_empty_package_cache_is_said(look: Look, repo: Path) -> None:
-    """Of what the project locks, when the generator is offline and nothing is installed here."""
+    """Of what the project locks and the script names, when the generator is offline and nothing is
+    installed here."""
+    calls = {**WELL, "script": "npm run api\n(cd x && cargo build)\n"}
     write(".gitignore", "node_modules/\n")(repo)
     write("app/package-lock.json", "{}")(repo)
     write("Cargo.lock", '[[package]]\nname = "own"\n')(repo)
-    generator(repo, "approve", **WELL)
+    generator(repo, "approve", **calls)
     code, got = look()
     said = detail(got, "generator codegen")
     assert (code, rows(got)["generator codegen"]) == (0, "warn")
-    assert "npm" in said and "npm ci" in said and "LADDER.md" in said
+    assert "it may need" in said and "npm" in said and "npm ci" in said and "LADDER.md" in said
     assert "cargo" not in said  # its only package is the project's own
     write("Cargo.lock", '[[package]]\nname = "x"\nsource = "registry+x"\n')(repo)
     (repo / "app/node_modules").mkdir()
@@ -272,8 +274,22 @@ def test_an_empty_package_cache_is_said(look: Look, repo: Path) -> None:
     (cargo / "registry").mkdir()
     assert rows(look()[1])["generator codegen"] == "ok"
     (cargo / "registry").rmdir()
-    generator(repo, "approve", **WELL, network=True)
+    generator(repo, "approve", **calls, network=True)
     assert "cache" not in detail(look()[1], "generator codegen")
+
+
+@pytest.mark.usefixtures("sandbox")
+def test_a_package_manager_that_nothing_points_to_is_not_named(look: Look, repo: Path) -> None:
+    write(".gitignore", "target/\n")(repo)
+    write("app/pubspec.lock", "packages: {}\n")(repo)
+    write("core/Cargo.lock", '[[package]]\nname = "x"\nsource = "registry+x"\n')(repo)
+    quiet = {**WELL, "script": "# dart run x\necho 'go on'\n", "inputs": ["app/**", "core/**"]}
+    generator(repo, "approve", **quiet)
+    assert rows(look()[1])["generator codegen"] == "ok"
+    # It builds beside that lock file: its script may call the tool through another program.
+    generator(repo, "approve", **quiet, scratch=["core/target"])
+    said = detail(look()[1], "generator codegen")
+    assert "cargo fetch" in said and "dart pub" not in said
 
 
 @pytest.mark.usefixtures("sandbox")

@@ -120,6 +120,14 @@ def test_scratch_is_part_of_the_yes_and_changes_no_older_one(tmp_path: Path) -> 
     assert word(root) == ("changed", "scratch")
 
 
+def test_a_yes_to_an_entry_with_scratch_stays_one(tmp_path: Path) -> None:
+    """As the version wrote it that knew the key in a ladder alone."""
+    root = project(tmp_path / "p", scratch=["front/target"])
+    (e,) = laddergen.load(root, tree := snapshot(root))
+    old = "d9b7af3aa031a9ab95f6a3e5241e3c6e802f0dc164e9a986f73b05ea74ecb580"
+    assert laddergen.digest(laddergen._content(e, owned.Tracked(root, tree))) == old
+
+
 def test_only_a_person_says_yes(tmp_path: Path) -> None:
     root = project(tmp_path / "p", approved=True)
     code, said = command(root, "approve", "codegen")

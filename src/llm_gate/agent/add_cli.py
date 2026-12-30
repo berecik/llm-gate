@@ -47,6 +47,7 @@ from llm_gate.agent.handover import has_readme
 from llm_gate.agent.headless import ResultParser, SetupError, load_settings, wants_json
 from llm_gate.agent.interview import Interview, InterviewError, find_object, reader
 from llm_gate.agent.ladder import LadderConfig, check_branch
+from llm_gate.agent.ladder import Rules as Protected
 from llm_gate.agent.modulespec import (
     READS,
     ModuleSpec,
@@ -78,6 +79,7 @@ from llm_gate.agent.new_cli import (
 from llm_gate.agent.permissions import Policy, parse_rule
 from llm_gate.agent.procgroup import orderly_stop
 from llm_gate.agent.projectmap import ProjectMap, inspect_project, look, verified_routes
+from llm_gate.agent.roundgen import closed_anyway
 from llm_gate.agent.settings import Settings, user_permissions_file
 from llm_gate.agent.setup_run import PROBED, interpreter_problem, named_links
 from llm_gate.agent.spec import ProjectSpec, SpecError
@@ -153,7 +155,8 @@ generator, and write under "assumptions": the person has to commit a script with
 it as a generator: LINE. "when" may also have "before_setup": before \
 the setup commands. After the build it has no network unless "network" is true. A generated \
 file that lies among other files is named alone, under "owns_files": ["app/src/bridge.rs"], never \
-its folder. A step that needs two commands is two generators: they run in the order of the list, \
+its folder. Build output that it leaves elsewhere, in a folder that git ignores, goes under \
+"scratch": ["front/target"]. A step that needs two commands is two generators: they run in the order of the list, \
 also in the same service. The person decides on each one. Most modules need none: leave the list \
 empty
 - "constraints", "assumptions": lists of sentences
@@ -604,11 +607,34 @@ class AddCommand(NewCommand):
             f"generators: {f} is kept from every change by .llm-gate/protected.yaml"
             for f in kept_files(self.root, self.root, self.base, single)
         ]
+        folders += self.scratch_problems(spec, tracked, rules)
         return folders + [
             f"generators {g.id}: {f} {why}"
             for g in spec.generators
             for f in g.owns_files
             if not owned.file_name_problem(f) and (why := owned.file_problem(self.root, f, rules))
+        ]
+
+    def scratch_problems(
+        self, spec: ModuleSpec, tracked: owned.Tracked, rules: Policy
+    ) -> list[str]:
+        """Folders for build output that cannot be, as for the generators of a ladder."""
+        builds = [replace(g, owns=[], owns_files=[]) for g in spec.generators if g.scratch]
+        if not builds:
+            return []
+        agents = dict.fromkeys(agents_write(spec, set(self.names)), "the agents of this run")
+        taken = [*owned.places_of(spec.generators), *agents.items()]
+        out = [
+            f"generators {g.id}: {s} {why}"
+            for g in builds
+            for s in g.scratch
+            if (why := owned.scratch_problem(self.root, s, tracked, taken, rules))
+        ]
+        kept = Protected.load(self.root, self.root, self.base)
+        closed = {"never": kept.never, "append_only": kept.append_only}
+        return out + [
+            f"generators {gid}: {why}"
+            for gid, why in closed_anyway(tracked.files, builds, rules, closed)
         ]
 
     def lacking(self, spec: ProjectSpec) -> list[str]:

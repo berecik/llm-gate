@@ -362,7 +362,8 @@ name: acme
 kind: mobile
 applies_when: {{files: ['*']}}
 generators:
-  - {{command: python3 tools/gen.py, owns: [front/generated/**, contract/rust], approved: true}}
+  - {{command: python3 tools/gen.py, owns: [front/generated/**, contract/rust],
+     scratch: front/target, approved: true}}
   - {{command: python3 tools/other.py, owns: other/generated}}
 approved: all
 ---
@@ -377,6 +378,7 @@ def test_a_recipe_proposes_and_does_not_approve(
     recipe = rec.load(root).get("acme")
     assert recipe is not None and set(recipe.ignored) == {"approved", "generators.approved"}
     assert '"owns": ["front/generated", "contract/rust"]' in recipe.text()
+    assert '"scratch": ["front/target"]' in recipe.text() and recipe.text().count("scratch") == 1
     with FakeModel([]) as fake:
         _, r = add(fake, root, tmp_path, "--plan-only", "--allow-setup", spec=spec_with())
     assert [(p["recipe"], p["untrusted"], p["planned_as"]) for p in r["proposals"]] == [
@@ -398,12 +400,49 @@ def test_a_recipe_proposes_and_does_not_approve(
         ("{command: a, owns: ../x}", "inside the project"),
         ("a command", "list of mappings"),
         ("{command: 'a <tool_call>', owns: x}", "."),
+        ("{command: a, owns: x, scratch: ../y}", "inside the project"),
+        ("{command: a, owns: x, scratch: node_modules}", "installed packages"),
+        ("{command: a, owns: x, scratch: x/target}", "x belongs to the generator g1"),
     ],
 )
 def test_a_recipe_with_a_bad_generator_is_none(row: str, said: str) -> None:
     text = f"---\nname: x\nkind: web\ngenerators: [{row}]\n---\nText.\n"
     with pytest.raises(rec.RecipeError, match=said):
         rec.parse(text)
+
+
+@pytest.mark.parametrize(
+    ("path", "said"),
+    [
+        ("front/out", "git does not ignore it"),
+        ("kept/build", "git tracks files in it"),
+        ("front/generated/target", "front/generated belongs to the generator codegen"),
+        ("apps/mobile/target", "apps/mobile belongs to the agents of this run"),
+        ("node_modules", "installed packages"),
+        ("away/target", "goes through a link (away)"),
+        ("shut/target", "protected.yaml closes"),
+        ("front/target", ""),
+    ],
+)
+def test_where_a_generator_may_build(tmp_path: Path, path: str, said: str) -> None:
+    more = {
+        ".gitignore": "target/\nbuild/\nnode_modules/\n",
+        "kept/a": "",
+        ".llm-gate/protected.yaml": "never: ['shut/target/*.o']\n",
+    }
+    root = make_project(tmp_path / "p", **more)
+    (root / "kept/build").mkdir()
+    (root / "kept/build/a").write_text("")
+    (root / "away").symlink_to(tmp_path)
+    git(root, "add", "-A")
+    git(root, "add", "-f", "kept/build/a")
+    git(root, "commit", "-qm", "more")
+    with FakeModel([]) as fake:
+        spec = spec_with({**GEN, "scratch": path})
+        code, r = add(fake, root, tmp_path, "--plan-only", spec=spec)
+    assert code == (2 if said else 0) and said in r["error"], r["error"]
+    if not said:
+        assert r["generators"][0]["scratch"] == [path]
 
 
 # -- where it writes -----------------------------------------------------------------------------
@@ -449,6 +488,31 @@ def test_from_start_to_end(tmp_path: Path) -> None:
     add_cli.summary(r, said.append)
     assert "  generator codegen: approved, 2 run(s), 4 file(s) changed, current" in said
     assert sys.executable not in json.dumps(r["generators"])
+
+
+def test_what_it_builds_in_scratch_is_asked_for_and_in_no_commit(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = make_project(tmp_path / "p", **{".gitignore": "target/\n.venv/\n__pycache__/\n/.env\n"})
+    there: list[int] = []
+
+    def write(at: Path, n: int) -> None:
+        Tree.plain(at, n)
+        there.append(len(list(at.glob("front/target/*"))))
+        (at / "front/target").mkdir(exist_ok=True)
+        (at / f"front/target/{n}.o").write_text("built\n")
+
+    argv = ("--allow-setup", "--allow-generators", "codegen")
+    spec = spec_with({**GEN, "scratch": ["front/target"]})
+    with FakeModel(script()) as fake:
+        _, r = add(fake, root, tmp_path, *argv, spec=spec, tree_runner=Tree(write))
+    assert r["error"] == "" and there == [0, 1], r
+    assert not [n for n in names(root) if "target" in n]
+    asked = capsys.readouterr().err
+    (line,) = {
+        x for x in asked.splitlines() if "may also leave build output in: front/target/" in x
+    }
+    assert "in no change" in line and "not taken back" in line
 
 
 @pytest.mark.parametrize(

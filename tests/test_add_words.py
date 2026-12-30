@@ -15,7 +15,7 @@ import pytest
 import yaml
 from agent_fake import FakeModel, text
 from test_add_generators import Tree, spec_with
-from test_add_module import SPEC, _quick_git  # noqa: F401 — autouse fixture
+from test_add_module import SPEC, _quick_git, make_project  # noqa: F401 — autouse fixture
 from test_add_openings import GEN
 from test_add_resume import commit, failing, go, in_setup
 from test_cascade import _env  # noqa: F401 — autouse fixture
@@ -24,8 +24,9 @@ from test_new_project import CLI, FIXTURES, cli, git
 from llm_gate.agent import add_cli, new_cli, owned
 from llm_gate.agent import setup_run as sr
 from llm_gate.agent.generate import replace_file, stages_done, state_file
-from llm_gate.agent.modulespec import Patch
-from llm_gate.agent.words import PATCH, Words
+from llm_gate.agent.modulespec import Patch, parse_module, spec_mark
+from llm_gate.agent.projectmap import inspect_project
+from llm_gate.agent.words import GENERATOR, PATCH, Words, mark_of, row_of, rows_problem
 
 P1: dict[str, Any] = SPEC["patches"][0]
 SETUP: list[dict[str, Any]] = SPEC["setup"]
@@ -566,6 +567,41 @@ def test_agents_are_told_of_what_cannot_run_apart_from_what_was_refused() -> Non
     refused, cannot = owned.for_agents([a, b], {b.mark(): "x"}).split("\n\n")
     assert refused.startswith("The owner refused these commands") and a.command in refused
     assert cannot.startswith("These commands cannot run here") and b.command in cannot
+
+
+# -- words of a version that did not know `scratch` -------------------------------------------------------
+
+
+def test_words_from_before_scratch_still_count(tmp_path: Path) -> None:
+    """Row and marks as that version wrote them for this entry."""
+    row = {"id": "codegen", "command": "python3 tools/gen.py", "cwd": ".", "check": ""}
+    row |= {"owns": ["front/generated", "contract/rust"], "when": ["setup", "after_build"]}
+    row |= {"network": False, "why": "the client follows the models", "owns_files": []}
+    mark = "25ccb033556d17dc9980dfdfbf76267827c7072fbedd1390ecd0fca9ddf9bea7"
+    entry = spec_with()["generators"][0]
+    (now,), (more,) = owned.parse([entry]), owned.parse([{**entry, "scratch": ["front/target"]}])
+    assert (row_of(now), mark_of(row_of(now))) == (row, mark)
+    assert now.mark() == "2e53c47ecaca5b6405a0a4d698d2cc58dd6eb91a5f04873656d31308fb4719cb"
+    # `taken` in add.json: the mark of the whole specification.
+    root = make_project(tmp_path / "p")
+    whole = "21afe49aecf79f8668373fe80355ffcb2a2288fc107d28a8666dbf72fa9f594c"
+    assert spec_mark(parse_module(spec_with(), inspect_project(root))) == whole
+    for said in (True, False):
+        old = {"kind": GENERATOR, "id": "codegen", "mark": mark, "entry": row, "approved": said}
+        rows = [{**old, "when": "2026-01-01"}]
+        assert rows_problem(rows) == ""
+        found = Words(rows).same(GENERATOR, now)
+        assert found is not None and found["approved"] is said
+        assert Words(rows).same(GENERATOR, more) is None  # another entry: a new question
+
+
+def test_a_run_whose_state_is_from_before_scratch_goes_on(tmp_path: Path) -> None:
+    root, kept = in_setup(tmp_path, spec(GENS["same"]), "--allow-generators", "all")
+    assert "scratch" not in json.dumps(state(kept)) + kept.read_text()
+    head = git(kept.parents[2], "rev-parse", "HEAD")
+    _, r, _ = go(root, tmp_path, tree_runner=(tree := Tree()), setup_runner=failing)
+    assert r["error"].startswith("setup:") and tree.calls == [], r  # it is not asked, nor run again
+    assert git(kept.parents[2], "rev-parse", "HEAD") == head and words(kept) == [("codegen", True)]
 
 
 # -- what the agents are told of patches ------------------------------------------------------------------

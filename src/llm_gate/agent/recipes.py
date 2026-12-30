@@ -155,8 +155,11 @@ def _generators(v: Any) -> tuple[owned.TreeGenerator, ...]:
         for f in g.owns_files:
             if why := owned.file_name_problem(f):
                 raise RecipeError(f"generators {g.id}: {f} {why}")
+        for s in g.scratch:
+            if why := owned.scratch_name_problem(s, owned.places_of(out)):
+                raise RecipeError(f"generators {g.id}: {s} {why}")
         # Shown to a person and to a model: no look-alike marks, no long text.
-        texts = (g.command, g.check, g.why, *g.everything, g.cwd)
+        texts = (g.command, g.check, g.why, *g.everything, *g.scratch, g.cwd)
         if any(one_line(t, 400) != " ".join(t.split()) for t in texts):
             raise RecipeError(f"generators {g.id}: a text is too long or has characters of a mark")
     return tuple(out)

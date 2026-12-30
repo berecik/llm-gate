@@ -53,15 +53,19 @@ _UNFINISHED = {
     "CHERRY_PICK_HEAD": "cherry-pick",
     "REVERT_HEAD": "revert",
 }
-#: Lock file → the folder in the package cache where an offline command looks, how to fill it, and
-#: the folder that serves as well when it is linked.
+#: Lock file → the folder in the package cache where an offline command looks, how to fill it,
+#: the folder that serves as well when it is linked, and how a script calls the tool.
 _PACKAGES = {
-    "Cargo.lock": ("cargo", "CARGO_HOME={} cargo fetch --locked", ""),
-    "package-lock.json": ("npm", "npm_config_cache={} npm ci", "node_modules"),
-    "uv.lock": ("uv", "UV_CACHE_DIR={} uv sync --locked", ".venv"),
-    "pubspec.lock": ("pub", "PUB_CACHE={} dart pub get", ""),
-    "go.sum": ("go", "GOPATH={} go mod download", ""),
+    "Cargo.lock": ("cargo", "CARGO_HOME={} cargo fetch --locked", "", r"cargo"),
+    "package-lock.json": ("npm", "npm_config_cache={} npm ci", "node_modules", r"np[mx]"),
+    "uv.lock": ("uv", "UV_CACHE_DIR={} uv sync --locked", ".venv", r"uvx?"),
+    "pubspec.lock": ("pub", "PUB_CACHE={} dart pub get", "", r"dart|flutter"),
+    "go.sum": ("go", "GOPATH={} go mod download", "", r"go"),
 }
+#: … in a line that is no comment, with a word or an option after it: also as the words of a list.
+_CALLS = r"^(?!\s*(?:#|//)).*(?<![\w.-])(?:{})[\"']?,?[ \t]+[\"']?{}"
+#: ``go`` is a word of English, too.
+_GO_ON = r"(?:build|generate|get|install|list|mod|run|test|tool|vet)\b"
 #: A call of git that needs a repository, in a line of a script that is no comment: also as the
 #: words of a list, ``["git", "ls-files"]``.
 _ASKS_GIT = re.compile(
@@ -358,7 +362,9 @@ class _Look:
         wrong += roundgen.words_missing(said)
         if self.policy is not None:
             closed = {"never": self.never, "append_only": self.append_only}
-            wrong += roundgen.closed_anyway(tracked.files, found, self.policy, closed)
+            wrong += roundgen.closed_anyway(
+                tracked.files, [e.gen for e in found], self.policy, closed
+            )
         when, out = laddergen.days(root), []
         for e, word, _ in said:
             g, item = e.gen, f"generator {e.gen.id}"
@@ -390,7 +396,7 @@ class _Look:
             user = user_permissions_file()
             if why := setup_run.refusal(line, root, self.s.permissions, user, step.cwd):
                 out.append(f"`{step.command}`: {why}")
-        for s in e.scratch:
+        for s in e.gen.scratch:
             if link := next((d for d in self.links if owned.within(s, d)), ""):
                 out.append(
                     f"it builds in {s}, and {link} is linked into the worktree, where a command can "
@@ -402,14 +408,20 @@ class _Look:
             )
         return [x for x in out if x]
 
-    def no_packages(self, files: Iterable[str]) -> str:
+    def no_packages(self, e: LadderGenerator, files: Iterable[str]) -> str:
         """The package managers of the project, by its lock ``files``, for which an offline command
-        finds nothing here. Whether a generator needs one cannot be told."""
+        finds nothing here. Only those that a script of ``e`` names, or beside whose lock file it
+        builds: a lock file alone, also among its inputs, says nothing of what it calls."""
+        text = "\n".join(plainfile.text(self.project, s) for s in e.scripts)
+        builds = [Path(s).parent for s in e.gen.scratch]
         out = {}
         for p in map(Path, sorted(files)):
             if (row := _PACKAGES.get(p.name)) is None:
                 continue
-            name, fill, installed = row
+            name, fill, installed, tool = row
+            call = _CALLS.format(tool, _GO_ON if name == "go" else r"[\w@+-]")
+            if p.parent not in builds and not re.search(call, text, re.MULTILINE):
+                continue
             at = setup_run.cache_dir() / name
             if installed and (p.parent / installed).as_posix() in self.links:
                 continue
@@ -423,7 +435,8 @@ class _Look:
             return ""
         return (
             "it runs without the network, and llm-gate's package cache has nothing for "
-            f"{', '.join(out.values())}: when it needs one, fill that first (docs/LADDER.md §13)"
+            f"{', '.join(out.values())}. By its script, or by a lock file beside its `scratch`, it "
+            "may need that: then fill it first (docs/LADDER.md §13)"
         )
 
     def asks_git(self, e: LadderGenerator) -> str:
@@ -439,7 +452,7 @@ class _Look:
         if g.databases and not setup_run.database_sockets():
             out.append("it needs a database, and no socket of one is here now")
         if not g.online:
-            out.append(self.no_packages(files))
+            out.append(self.no_packages(e, files))
         if script := self.asks_git(e):
             out.append(
                 f"{script} calls git, and a generator has no git repository in its sandbox, so that "

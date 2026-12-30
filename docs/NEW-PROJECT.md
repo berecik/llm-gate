@@ -1225,6 +1225,7 @@ must not write them. Such a command goes under `generators`:
 | `cwd` | where it runs, inside the project; default `.`. The script is named from the project's root all the same |
 | `owns` | the folders that it alone writes, relative to the project. `front/generated` and `front/generated/**` mean the same; other globs are refused |
 | `owns_files` | single files that it alone writes, for a generated file that lies among others: `[front/core/src/bridge.rs]`. One of `owns` and `owns_files` is needed |
+| `scratch` | folders for its build output, for a command that compiles something: `[front/target]`. See "Build output", below |
 | `check` | a command of the same form that exits 0 when these folders are current |
 | `when` | any of `before_setup` (in the setup stage, ahead of the setup commands: a scaffold that they install into), `setup` (after them) and `after_build` (after every build round). Default: `[setup, after_build]` |
 | `network` | `true` = with the network after the build and for `check` as well; `database` = never the network, in no stage, but the sockets of the database servers of this computer ("A generator that needs a database", below); default `false` |
@@ -1233,6 +1234,15 @@ must not write them. Such a command goes under `generators`:
 **Several commands** run in the order of the list. A step that needs two commands is two generators, also in the same service: one that writes a folder of
 bindings, and after it one that writes the file which joins them. They only may not own the same place. List both: a second command that
 the project's script does not run leaves its file behind, and the service does not compile any more.
+
+**Build output.** Without `scratch` a build folder is a write outside the generator's places, and all that it did is thrown away. A
+`scratch` folder is one that git ignores and tracks nothing in. It may not overlap an owned place or what the agents of this run write (the
+module's folder too, where a generator may write anyway), go through a link, or be closed by your rules or `.llm-gate/protected.yaml`. What the
+command leaves there is in no commit, is not looked at and is not taken back, also when the command fails, so its next run finds it.
+The question names these folders, and a yes covers them.
+
+**A lock file that was rewritten** (`Cargo.lock`, `package-lock.json`, …) is a write outside its places too, and a generator may not own one. Let
+the script run the tool locked, and update the lock file by hand before the run.
 
 **Your word.** You are asked about each one, apart from the setup commands and the patches, with
 its command, its check, its folders and its single files. A command, check, folder or file with a letter beyond ASCII is shown a

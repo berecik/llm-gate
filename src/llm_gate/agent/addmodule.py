@@ -553,7 +553,7 @@ class AddGenerator(KitJudge):
             "taken": self.taken or before,
             "setup": [[s.cwd, s.command] for s in self.module.setup],
             "patches": [asdict(p) for p in self.module.patches],
-            "generators": [asdict(g) for g in self.module.generators],
+            "generators": [g.as_dict() for g in self.module.generators],
             "path": self.module.path,
             "words": self.words(),
             "cannot_run": self.cannot_run,
@@ -1064,7 +1064,7 @@ class AddGenerator(KitJudge):
         good = {
             g.id
             for g in self.module.generators
-            if g.approved and old.get(g.id) == {**asdict(g), "approved": None}
+            if g.approved and old.get(g.id) == {**g.as_dict(), "approved": None}
         }
         same = {g.id: g.mark() for g in self.module.generators if g.id in good}
         for r in self.runs:  # an older llm-gate did not say of which command a run was

@@ -48,9 +48,28 @@ def test_a_write_elsewhere_is_taken_back_without_a_module(tmp_path: Path) -> Non
     row: dict[str, Any] = {"status": "failed"}
     kept: list[Any] = []
     before = there()
-    with pytest.raises(TreeError, match=r"outside its folders \(out/\): calc.py, new/planted.txt"):
+    with pytest.raises(
+        TreeError, match=r"outside its folders \(out/\): calc.py, new/planted.txt"
+    ) as e:
         run.run(g, run.guard_for(g), row, after_agents=True, keep=kept.append)
+    assert str(e.value).endswith("All that it did was thrown away")
     assert (row["status"], row["files"], kept, there()) == ("wrote elsewhere", 0, [], before)
+
+    # A lock file: what a person can do. (A generator may not own one.)
+    foreign[:] = [*(f"x{n}" for n in range(6)), "z/Cargo.lock"]
+    with pytest.raises(TreeError) as lock:
+        run.run(g, run.guard_for(g), row, after_agents=True, keep=kept.append)
+    said = str(lock.value)
+    for x in (
+        "rewrote z/Cargo.lock",
+        "package",
+        "may not own",
+        "locked",
+        "by hand",
+        "owner_review",
+    ):
+        assert x in said, said
+    assert "owns_files" not in said and there() == before
 
     foreign.clear()
     run.run(g, run.guard_for(g), row, after_agents=True, keep=kept.append)
@@ -63,7 +82,9 @@ def test_scratch_is_left_alone_and_leads_nowhere(tmp_path: Path) -> None:
     (root / ".gitignore").write_text("build/\n")
     git(root, "add", "-A")
     git(root, "commit", "-qm", "the script")
-    (g,) = owned.parse([{"id": "g", "command": "sh gen.sh", "owns": ["out"]}])
+    (g,) = owned.parse(
+        [{"id": "g", "command": "sh gen.sh", "owns": ["out"], "scratch": ["new/build"]}]
+    )
     g.approved = True
     build = root / "new/build"
 
@@ -74,7 +95,7 @@ def test_scratch_is_left_alone_and_leads_nowhere(tmp_path: Path) -> None:
         (root / "new/planted").write_text("x")
         return SetupResult(step.command, step.cwd, "ok", 0)
 
-    run = TreeRun(root, tmp_path / "guard", SetupConfig(sandbox=False), commit="HEAD", deadline=math.inf, runner=writes, scratch={"g": ["new/build"]})  # fmt: skip
+    run = TreeRun(root, tmp_path / "guard", SetupConfig(sandbox=False), commit="HEAD", deadline=math.inf, runner=writes)  # fmt: skip
     row: dict[str, Any] = {"status": "failed"}
     with pytest.raises(TreeError, match="outside its folders .*: new/planted. All"):
         run.run(g, run.guard_for(g), row, after_agents=True, keep=lambda _c: None)
@@ -87,4 +108,9 @@ def test_scratch_is_left_alone_and_leads_nowhere(tmp_path: Path) -> None:
     shutil.rmtree(build)
     build.symlink_to(root)
     with pytest.raises(TreeError, match="new/build is a link"):
+        run.may_own(g, None)
+    build.unlink()
+    run.may_own(g, None)
+    (root / ".gitignore").write_text("")
+    with pytest.raises(TreeError, match="git does not ignore it"):
         run.may_own(g, None)

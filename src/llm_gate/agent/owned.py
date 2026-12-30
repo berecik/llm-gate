@@ -103,6 +103,8 @@ class TreeGenerator:
     why: str = ""
     approved: bool | None = None
     owns_files: list[str] = field(default_factory=list)  # single files, beside the folders
+    #: Folders for its build output, which git ignores: in no change, and not taken back.
+    scratch: list[str] = field(default_factory=list)
 
     @property
     def online(self) -> bool:
@@ -153,6 +155,12 @@ class TreeGenerator:
     def status(self) -> str:
         return {True: "approved", False: "refused", None: "not approved"}[self.approved]
 
+    def as_dict(self) -> dict[str, Any]:
+        """Every field. ``scratch`` only when it says something: words, marks and specifications
+        that were stored before there was this key still count."""
+        row = asdict(self)
+        return row if self.scratch else {k: v for k, v in row.items() if k != "scratch"}
+
     def mark(self) -> str:
         """Another one for each other definition."""
         said = json.dumps(self.row(), sort_keys=True)
@@ -160,7 +168,7 @@ class TreeGenerator:
 
     def row(self) -> dict[str, Any]:
         """How a plan and a result name it."""
-        row = {k: v for k, v in asdict(self).items() if k != "approved"}
+        row = {k: v for k, v in self.as_dict().items() if k != "approved"}
         return row if self.owns_files else {k: v for k, v in row.items() if k != "owns_files"}
 
 
@@ -219,13 +227,14 @@ def parse(rows: Any, where: str = "generators") -> list[TreeGenerator]:
         network = r.get("network", False)
         if not (isinstance(network, bool) or network == DATABASE):
             raise SpecError(f"{at}.network must be true or false, or the word {DATABASE}")
-        single = r.get("owns_files")
-        for key, said in (("owns", owns), ("owns_files", single)):
+        single, scratch = r.get("owns_files"), r.get("scratch")
+        for key, said in (("owns", owns), ("owns_files", single), ("scratch", scratch)):
             each = said if isinstance(said, list) else [said]
             if any(isinstance(x, str) and not x.strip() for x in each):
                 raise SpecError(f"{at}.{key}: an empty name")
         folders = _texts([owns] if isinstance(owns, str) else owns, f"{at}.owns")
         files = _texts([single] if isinstance(single, str) else single, f"{at}.owns_files")
+        builds = _texts([scratch] if isinstance(scratch, str) else scratch, f"{at}.scratch")
         out.append(
             TreeGenerator(
                 _id(r.get("id") or f"g{i}", f"{at}.id"),
@@ -237,6 +246,7 @@ def parse(rows: Any, where: str = "generators") -> list[TreeGenerator]:
                 network,
                 _text(r.get("why"), f"{at}.why"),
                 owns_files=list(dict.fromkeys(_file(f, f"{at}.owns_files") for f in files)),
+                scratch=list(dict.fromkeys(_folder(s, f"{at}.scratch") for s in builds)),
             )
         )
     _unique([g.id for g in out], where)
@@ -490,9 +500,36 @@ def place_problem(root: Path, path: str, rules: Policy | None = None) -> str:
     return ""
 
 
-def scratch_problem(root: Path, path: str, rules: Policy | None = None) -> str:
-    """Why a command may not leave its build output in the folder ``path``; ``""`` = it may."""
+def scratch_name_problem(path: str, taken: Iterable[tuple[str, str]]) -> str:
+    """Why no command may leave its build output in the folder ``path``, by names alone; ``""`` =
+    it may. ``taken``: places, and whose they are."""
     if why := name_problem(path):
+        return why
+    if hit := next(((o, whose) for o, whose in taken if overlap(path, o)), None):
+        return f"overlaps {hit[0]}, and {hit[0]} belongs to {hit[1]}"
+    return ""
+
+
+def places_of(generators: Iterable[TreeGenerator]) -> list[tuple[str, str]]:
+    """What they own, and whose it is."""
+    return [(o, f"the generator {g.id}") for g in generators for o in g.everything]
+
+
+def ignored(root: Path, folder: str) -> bool:
+    """Does git ignore what is in ``folder``, also when it tracks something there?"""
+    args = ("check-ignore", "-q", "--no-index", "--", f"{folder}/x")
+    return git(root, *args, check=False).returncode == 0
+
+
+def scratch_problem(
+    root: Path,
+    path: str,
+    tracked: Tracked,
+    taken: Iterable[tuple[str, str]],
+    rules: Policy | None = None,
+) -> str:
+    """The same by what is there now: a link, a file, or what git would have in a change."""
+    if why := scratch_name_problem(path, taken):
         return why
     if link := link_in(root, path):
         return f"goes through a link ({link})"
@@ -502,6 +539,10 @@ def scratch_problem(root: Path, path: str, rules: Policy | None = None) -> str:
         return "is closed by your permission rules"
     if os.path.lexists(root / path) and not (root / path).is_dir():
         return "is a file, not a folder"
+    if any(within(n, path) for n in (*tracked.files, *tracked.links)):
+        return "cannot be scratch: git tracks files in it"
+    if not ignored(root, path):
+        return "cannot be scratch: git does not ignore it, so it would be part of a change"
     return ""
 
 
@@ -610,6 +651,22 @@ def runs_agents_code(
     return ""
 
 
+def scratch_shown(g: TreeGenerator) -> list[str]:
+    """What the person is told of its ``scratch``."""
+    if not g.scratch:
+        return []
+    folders = ", ".join(f"{s}/" for s in g.scratch)
+    said = (
+        f"  This command may also leave build output in: {folders}. git ignores that, so it is in "
+        "no change; nobody looks at it and it is not taken back, also when the command fails. "
+        "Later runs of the command and the checks of the same task find it there"
+    )
+    out = [said]
+    for s in g.scratch:
+        out += escaped("a folder", s)
+    return out
+
+
 def shown(
     g: TreeGenerator,
     module: str,
@@ -637,6 +694,7 @@ def shown(
     if g.owns_files:
         files = ", ".join(g.owns_files)
         out.append(f"  This command may replace each of these single files as a whole: {files}")
+    out += scratch_shown(g)
     for o in g.owns:
         out += escaped("a folder", o)
     for o in g.owns_files:
@@ -751,6 +809,7 @@ __all__ = [
     "file_problem",
     "for_agents",
     "hooks_folder",
+    "ignored",
     "link_in",
     "looks_like_test",
     "marked",
@@ -761,7 +820,10 @@ __all__ = [
     "owners",
     "parse",
     "place_problem",
+    "places_of",
+    "scratch_name_problem",
     "scratch_problem",
+    "scratch_shown",
     "script_of",
     "secret_place",
     "shown",

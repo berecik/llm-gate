@@ -128,6 +128,7 @@ class ModuleSpec(ProjectSpec):
         for k in ("services", "name", "privacy", "kind", "port", "inside", "version"):
             d.pop(k)
         d["features"] = feature_rows(self.features)
+        d["generators"] = [g.as_dict() for g in self.generators]
         module = asdict(self.services[0]) if self.services else {}
         if module:
             module["kind"] = self.kind
