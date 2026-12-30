@@ -435,3 +435,22 @@ def test_a_command_cannot_read_the_environment_of_its_caller(
         pytest.skip("no user namespaces here")
     for output in (*(r.output for r in ran), alone.output):
         assert "PATH=" in output and "canary" not in output
+
+
+@needs_bwrap
+def test_a_folder_named_by_a_link(tmp_path: Path) -> None:
+    """The link is one there too, also where the sandbox has it itself; all is read-only."""
+    root, real, tool = tmp_path / "p", tmp_path / "real", tmp_path / "tool"
+    for d in (root, real, tool):
+        d.mkdir()
+    (real / "x").write_text("x")
+    links = [tmp_path / "far", tool / "near", root / "own"]
+    for link in links:
+        link.symlink_to(real)
+    names = " ".join(f"{p}/x" for p in (real, *links))
+    cfg = sr.SetupConfig(tool_dirs=[str(tool)])
+    step = SetupStep(
+        f"cat {names}; for f in {names}; do echo y 2>/dev/null > $f || echo -; done; realpath {names}"
+    )
+    r = sr.run_step(step, root, cfg, time.monotonic() + 60, network=False, ro=links)
+    assert (r.status, r.output.split()) == ("ok", ["xxxx-", *"---", *[f"{real}/x"] * 4]), r

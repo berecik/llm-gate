@@ -365,6 +365,26 @@ def _offline_database_hint(output: str) -> str:
     )
 
 
+def link_hops(at: Path) -> list[Path]:
+    """The places that a link leads through, the last one too: a folder above it may be a
+    link, and it then has another name than the real one."""
+    out: list[Path] = []
+    for _ in range(20):
+        if not at.is_symlink():
+            break
+        at = Path(os.path.normpath(at.parent / os.readlink(at)))
+        out.append(at)
+    return out
+
+
+def _links(ro: Sequence[Path], shown: Iterable[Path]) -> list[str]:
+    """The names in ``ro`` that are links, for bwrap: links to the real folders in the sandbox
+    too. Not one that is there anyway, below one of ``shown`` or of the others."""
+    has = {*shown, *ro, *(p.resolve() for p in ro)}
+    links = [p for p in dict.fromkeys(ro) if p != p.resolve() and has.isdisjoint(p.parents)]
+    return [x for p in links for x in ("--symlink", str(p.resolve()), str(p))]
+
+
 def sandbox_argv(
     root: Path,
     cwd: Path,
@@ -379,12 +399,14 @@ def sandbox_argv(
     """The bwrap command line: the harness's sandbox with the network (and, when
     the setting says so, the sockets of local database servers), plus the
     package cache and ``writable_dirs`` (writable) and the project's own rules and git
-    (read-only). ``ro``: more folders it may read. ``after_agents`` and ``databases``: see
-    :func:`run_step`."""
+    (read-only). ``ro``: more folders it may read, a link among them is
+    there as one. ``after_agents`` and ``databases``: see :func:`run_step`."""
     _one_of(network, databases)
     root = root.resolve()
     cache = _cache()
     dirs = cfg.dirs()
+    ro = [p.absolute() for p in ro]
+    shown = [root, *map(Path, _BWRAP_SEES), *dirs, *(d.resolve() for d in dirs)]
     env = _sandbox_env(cache, cfg, network=network)
     if after_agents:
         env["XDG_CACHE_HOME"] = "/tmp/cache"
@@ -392,7 +414,8 @@ def sandbox_argv(
     argv = sandbox.argv(
         root,
         ["/bin/bash", "-c", command],
-        ro=[*dirs, *ro],
+        ro=[*dirs, *dict.fromkeys(p.resolve() for p in ro)],
+        under=_links(ro, shown),
         env=env,
         cwd=cwd,
         network=network,
@@ -930,6 +953,7 @@ __all__ = [
     "dependency_dirs",
     "drop_nested_repos",
     "interpreter_problem",
+    "link_hops",
     "links_given",
     "links_wanted",
     "missing_programs",

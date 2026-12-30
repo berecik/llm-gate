@@ -766,3 +766,36 @@ def test_a_real_generator_in_a_task(tmp_path: Path) -> None:
     res = run(root, tmp_path, setup_run.run_step, model, "a", allow=allow)
     assert statuses(res) == {"a": "ok"}, res["tasks"]
     assert git(root, "show", f"night:{BINDING}").split() == ["#", "generated", "id", "name"]
+
+
+@needs_bwrap
+def test_a_real_generator_reads_a_linked_folder(tmp_path: Path) -> None:
+    """From the worktrees of a worktree, where the link leads through the one of the integration;
+    here the folder of the project is a link as well. In the proof it runs on the old code."""
+    make = f"{{ sh kit/head.sh; cat {MODEL}; }}"
+    script = (
+        f'if [ "$1" = --check ]; then {make} | cmp - {BINDING}; exit; fi\n'
+        f"for d in kit $(readlink kit) {tmp_path}/shared; do touch $d/x 2>/dev/null && exit 3; done\n"
+        f"{make} > {BINDING}\n"
+    )
+    checks = f"checks:\n  - {{name: tests, command: {PYTEST!r}}}\n"
+    files = {"tools/gen.sh": script, ".llm-gate/checks.yaml": checks, ".gitignore": "/kit\n"}
+    files |= {"calc.py": BAD, "tests/test_old.py": OLD_TEST}
+    root = built(
+        tmp_path / "p",
+        files=files,
+        check="sh tools/gen.sh --check",
+        inputs=["backend/**", "tests/**"],
+    )
+    (tmp_path / "shared").mkdir()
+    (tmp_path / "shared/head.sh").write_text("echo '# generated'\n")
+    (root / "kit").symlink_to(tmp_path / "shared")
+    new = ("write", {"path": "tests/test_new.py", "content": CATCHES})
+    turn = tools(new, ("write", {"path": MODEL, "content": "id\nname\n"}), FIX)
+    how: dict[str, Any] = {"allow": (f"bash:{PYTEST}",), "link": ["kit"]}
+    asked = [task("a", reproduce=True)]
+    res = run(root, tmp_path, setup_run.run_step, rules(("DO-a", turn)), tasks=asked, **how)
+    assert statuses(res) == {"a": "ok"}, (res["error"], res["tasks"])
+    assert res["tasks"][0]["proof"]["status"] == "proved", res["tasks"][0]["proof"]
+    assert git(root, "show", f"night:{BINDING}").split() == ["#", "generated", "id", "name"]
+    assert os.listdir(tmp_path / "shared") == ["head.sh"]

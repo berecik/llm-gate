@@ -392,18 +392,6 @@ def _installation(program: Path, kind: str) -> Path | None:
     return top if any(top.glob(_KNOWN_BY[kind])) else None
 
 
-def _link_hops(at: Path) -> list[Path]:
-    """The places that a link leads through, the last one too: a folder above it may be a
-    link, and it then has another name than the real one."""
-    out: list[Path] = []
-    for _ in range(20):
-        if not at.is_symlink():
-            break
-        at = Path(os.path.normpath(at.parent / os.readlink(at)))
-        out.append(at)
-    return out
-
-
 def _toolchains(linked: Iterable[Path]) -> tuple[list[tuple[Path, Path]], list[str]]:
     """Languages in the home folder: (what, where it is seen) and more of ``PATH``. The
     Pythons of the linked environments, and what ``PATH`` finds."""
@@ -415,7 +403,7 @@ def _toolchains(linked: Iterable[Path]) -> tuple[list[tuple[Path, Path]], list[s
             continue
         seen[top, top] = None
         # uv links `cpython-3.12-…` to the release that it stands for.
-        for hop in _link_hops(python):
+        for hop in setup_run.link_hops(python):
             name = hop.parent.parent
             if name != top and os.path.realpath(name) == str(top):
                 seen[top, name] = None
@@ -1204,7 +1192,9 @@ class Box:
         for name, real in self.policy.links.items():
             at = self.root / name
             if at.is_symlink() and os.path.realpath(at) == str(real):
-                tools += [(real, hop) for hop in _link_hops(at) if not _under(hop, [self.root])]
+                tools += [
+                    (real, hop) for hop in setup_run.link_hops(at) if not _under(hop, [self.root])
+                ]
         # The project's rules know the folder of a link by the path that git's worktree has.
         base = os.environ.get("PATH", os.defpath) if self.level == "open" else self.cfg.path()
         env["PATH"] = ":".join(dict.fromkeys([*path, *base.split(":")]))

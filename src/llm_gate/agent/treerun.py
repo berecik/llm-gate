@@ -26,6 +26,7 @@ from llm_gate.agent.settings import user_permissions_file
 from llm_gate.agent.setup_run import (
     SetupConfig,
     SetupResult,
+    link_hops,
     refusal,
     run_setup,
     run_step,
@@ -247,6 +248,13 @@ class TreeRun:
     def linked(self) -> list[str]:
         return [d for d in self.links if (self.root / d).is_symlink()]
 
+    def readable(self) -> list[Path]:
+        """:attr:`ro`, and each place that a link to one of them leads through: that of a worktree
+        of a worktree leads through the other one's, which the sandbox does not have."""
+        real = [p.resolve() for p in self.ro()]
+        hops = [h for d in self.linked() for h in link_hops(self.root / d) if h.resolve() in real]
+        return list(dict.fromkeys([*real, *hops]))
+
     def guard(
         self,
         what: str,
@@ -347,7 +355,7 @@ class TreeRun:
         be read, for a generator that is part of it. ``after_agents``: see :func:`.run_step`. The
         script is started by its place in the worktree, and only when it is the one of
         ``commit``."""
-        ro = list(self.ro())
+        ro = self.readable()
         user = user_permissions_file()
         line = self.script_line(g, step)
 
