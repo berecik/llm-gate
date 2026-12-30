@@ -29,7 +29,7 @@ from llm_gate.agent.settings import Settings
 from llm_gate.agent.setup_run import SetupConfig, SetupResult
 from llm_gate.agent.trace import Trace
 from llm_gate.agent.treeguard import entries, put, scan
-from llm_gate.agent.treerun import TreeError, TreeRun, diff_rows
+from llm_gate.agent.treerun import TreeError, TreeRun, diff_rows, surroundings
 from llm_gate.agent.webtext import one_line
 from llm_gate.agent.webtools import WebJob
 from llm_gate.agent.workspace import (
@@ -69,9 +69,10 @@ class Generators:
     rules: Policy
     runner: Runner
     web: WebJob  # what all rounds of the job share: may Claude still see it?
-    #: id → were its files current at the start, and at the end? Not there = nobody looked.
-    before: dict[str, bool] = field(default_factory=dict)
-    after: dict[str, bool] = field(default_factory=dict)
+    #: id → were its files current at the start, and at the end? Not there = nobody looked,
+    #: ``None`` = it could not be told.
+    before: dict[str, bool | None] = field(default_factory=dict)
+    after: dict[str, bool | None] = field(default_factory=dict)
     #: What the tasks of the run have to say, and for :attr:`.TreeRun.ignored`.
     notices: list[str] = field(default_factory=list)
     ignored: dict[str, list[str]] = field(default_factory=dict)
@@ -175,35 +176,41 @@ class Generators:
 
     def stale(self, wt: Worktree, deadline: float, trace: Trace) -> dict[str, CheckResult | None]:
         """id → why the files of an approved generator are not current in ``wt``, ``None`` = they
-        are: by its ``check``, else by a run. ``wt`` is thrown away afterwards, and nothing of it
-        goes into the work, so this does not say that the job read outside."""
+        are: by its ``check``, else by a run. With the status ``error`` that could not be told: the
+        command did not get to its end, or failed for what is around it. ``wt`` is thrown away
+        afterwards, and nothing of it goes into the work, so this does not say that the job read
+        outside."""
         out: dict[str, CheckResult | None] = {}
         run = self.tree_run(wt, deadline, [])
         for e in self.active:
             g, started, why = e.gen, time.monotonic(), ""
+            status, code = "fail", None
             try:
                 run.may_own(g, self.rules)
                 if g.check:
                     r = run.look(g)
-                    only = f"Only `{g.command}` writes {g.folders}"
-                    why = "" if r.status == "ok" else f"{r.status}\n{r.output}\n{only}"
+                    if surroundings(r):
+                        status, why = "error", f"{r.status}\n{r.output}"
+                    elif r.status != "ok":
+                        only = f"Only `{g.command}` writes {g.folders}"
+                        code, why = r.exit_code, f"{r.status}\n{r.output}\n{only}"
                 elif wrote := self._writes(run, g):
                     why = (
                         f"`{g.command}` changed {_some(wrote)}. (One that writes something else each "
                         "time needs a `check`.)"
                     )
             except TreeError as exc:
-                why = str(exc)
+                status, why = "error", str(exc)
             seconds = round(time.monotonic() - started, 2)
             said = redact(why)[-_TAIL:]
             line = g.check or g.command
             out[g.id] = (
-                CheckResult(f"generator {g.id}", line, "fail", None, seconds, said) if why else None
+                CheckResult(f"generator {g.id}", line, status, code, seconds, said) if why else None
             )
             trace.hop(
                 level="0",
                 role="generate",
-                verdict="not current" if why else "current",
+                verdict="current" if not why else "not current" if status == "fail" else "not told",
                 seconds=seconds,
                 detail=f"{g.id}: {said}"[:400],
             )
@@ -644,6 +651,8 @@ class TaskGenerators:
             self.late = True
             return
         else:
+            if run.fault == "around" and said["status"] == "failed":
+                error = f"for what is around it, not for the change: {error}"
             self._stop(error)
             return
         self._failed = (g.id, now, self.red)

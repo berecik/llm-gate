@@ -385,7 +385,7 @@ shows the ladder, then its cascades (`--json`: the ladder's records only).
 * `owner_review`: only there when a change waits for the owner (§10): `tasks` (their ids), `files`, `skipped` (the ids of the tasks that
   need them) and `rest`, the status that the ladder would have without them (`ok`, `unreviewed`, `no_change`, `failed`, `interrupted`);
 * `generators`: only there when the project has a file for them (§13): `[{id, command, owns, owns_files, inputs, scratch, network, approved,
-  approved_on, current_before, current_after}]`, where the last two are `true`, `false`, or `null` when nobody looked;
+  approved_on, current_before, current_after}]`, where the last two are `true`, `false`, or `null` when nobody looked or it could not be told;
 * `levels` (the ladder's own hops), `by_level`, `cost` and `cost_by_route`
   ([CASCADE.md](CASCADE.md) §7), all with every task's; `purpose`;
 * `chain_end`, `privacy`, `checks`, `checks_before`, `checks_source`,
@@ -416,7 +416,7 @@ when nothing was changed, its change was not proved or too big, an existing test
 | `blocked_by_test` | the task needs an existing test changed that the project protects (§3); `blocked_by` names it, and `diff` has what the worker did |
 | `links_changed` | files in a folder that the worktree only links to, such as `node_modules`, changed while the task ran (§3), so its change was not taken; `links_changed` names the folders, and `diff` has what the worker did |
 | `generator_failed` | a generator of the project (§13) failed after the last round or could not run; `generators` of the task says which and why, and `diff` has what the worker did |
-| `already_green` | the task's own `check` (§8) passed before any work, so nothing was done and no model was asked |
+| `already_green` | the task's own `check` (§8) passed before any work, so nothing was done and no model was asked. Either it is done already, or the check does not really run here: a notice has the end of its output |
 | `too_big` | the change was over a limit of size (§3), so it was not taken |
 | `out_of_steps` | the last worker was cut before it changed anything: steps, time, context, no progress, or a model server that broke off; `worker_end` says which |
 | `other` | none of these: Claude approved without an edit, or a change was not taken for another reason (a protected file, a conflict) and the next try changed nothing |
@@ -518,7 +518,13 @@ file of several thousand lines to find it:
 * The command runs when the task's turn comes, before any model, on an unchanged copy like the one that the task works in.
   **Red** (it fails, or takes too long): its output, shortened like that of other checks, is in the worker's first message, and it is
   one of the checks of each round, beside the project's. **Green**: there is nothing to do. The task is `no_change` with
-  `no_change_class` `already_green`, no model is asked, and no review is wanted because of it.
+  `no_change_class` `already_green`, no model is asked, and no review is wanted because of it. A notice has the end of what the
+  command printed: read it when you know that the work is not done.
+* **A check that cannot fail proves nothing.** Some tools, or the scripts that start them, print an error and still exit 0, for example
+  because the sandbox of the level `contained` lacks something. Such a check of the project is green before the work and after it,
+  and llm-gate cannot tell. A `check` of the task is the guard: it has to be red before the work, so one that does not run
+  ends the task as `already_green` and is not taken for a success. For the project's own checks, break something once and see
+  them fail at the level that you use, or let the script fail when no test ran.
 * From then on it holds as the project's checks do: for the tasks after it and for the whole change. In `checks` it is called
   `check of <id>`.
 * It runs under the rules of every check. One that they refuse or would ask about is a usage error before any
@@ -709,7 +715,7 @@ It asks no model, runs no check, makes no worktree, takes no GPU slot and writes
 | `protected.yaml` | there is none or it can be read | `fail` |
 | `review.md` | (only when there is one) it can be used | `fail` |
 | `generators.yaml` | (only when there is one, §13) it can be read | `fail`: malformed, or ignored by git |
-| `generator ID` | (for each entry) you approved it, on that day, or refused it; it is **not** run | `warn`: it has the network, it needs a database and no socket is here now, tracked files in its places do not look generated, a linked folder that is no `.venv` or `node_modules` and that it may want to write in, no `check`, no `inputs`; `fail`: no word of yours or one that does not count any more, a place that it cannot own or that another rule closes, a `scratch` folder that is linked, no sandbox, a missing program |
+| `generator ID` | (for each entry) you approved it, on that day, or refused it; it is **not** run | `warn`: it has the network, it needs a database and no socket is here now, tracked files in its places do not look generated, a linked folder that is no `.venv` or `node_modules` and that it may want to write in, an empty package cache for a lock file of the project (offline only, §13; whether this generator needs it is not known), a script that calls git, no `check`, no `inputs`; `fail`: no word of yours or one that does not count any more, a place that it cannot own or that another rule closes, a `scratch` folder that is linked, no sandbox, a missing program |
 | `generated places` | (never; only there at the command level `contained` when the project has generators) | `warn`: the checks can only read those places, so a check that generates anew fails. Which one does is not known, since none is run |
 | `tasks` | (with `--tasks`) the file is valid, `focus` and `check` included | `fail` |
 | `check of ID` | (for a task with a `check`, §8) the rules allow this command; it is **not** run, so whether it is red now is not said | `fail`, with the `--allow` that it needs |
@@ -787,6 +793,12 @@ GOPATH=$CACHE/go go mod download                  # Go
 `npm ci`, `uv sync` and `pub get` also change what is installed where you call them; do it in another clone when that
 matters. pip does not install from its cache without an index: install into the `.venv` of the project.
 
+**Without git.** In a worktree `.git` is a file that names a folder elsewhere, and that folder is not in the sandbox: it has the
+history, other branches and earlier attempts, which are not for code that agents may have written (the same holds for `llm-gate add`).
+So `git ls-files` or `git rev-parse` in a script works by hand and fails in a ladder (*not a git repository*, or *gitfile does not point to a valid repository*). List files with
+`find` or a glob, and find the root of the project by the place of the script. `--check` warns when the text of a script calls git;
+it does not look into what the script calls.
+
 * **What a yes covers:** the entry with its `inputs` and `scratch`, and the content and mode of the scripts that `command` and
   `check` start. When one of these changes, or `new.setup.pass_env` names more variables for a generator that gets
   them, the yes does not count any more. It does **not** cover the files that the scripts call, import or read.
@@ -813,7 +825,12 @@ writes something else each time, such as a date, needs a `check`.) A project in 
   that is not its own. Run the command yourself and commit what it writes.
 * Red at the end: `failed`, `chain_end.cut.kind` `generator`, and no more task for it, since no worker may mend it. Most often `inputs`
   does not name all that the command reads. A `--branch` is written all the same, as for red checks.
-* In both cases `checks` has a row `generator ID`. `current_before` and `current_after` in the result say what was found.
+* When the command could not look, the run ends in the same way, but the error says that it *could not be told* and why, with the last
+  lines of the output. That is so when it ran too long or did not start, and when its output reads like a fault of what is around it: a
+  program or a package is missing, no network, a place is read-only, no git. Any other exit code but 0 counts as "not current", since llm-gate
+  does not know what the codes of a tool mean; the error has the code and the output.
+* In all these cases `checks` has a row `generator ID`, with the status `fail`, or `error` when it could not be told. `current_before` and
+  `current_after` in the result say what was found.
 
 A generator that you refused does not run, and its files stay as they are for the whole run.
 
@@ -831,7 +848,7 @@ A generator that you refused does not run, and its files stay as they are for th
    task in `.gitignore` that would hide generated files from git, and for one in `.gitattributes` by which git would keep other bytes of them
    than were written, or show and count none (`text`, `eol`, `crlf`, `ident`, `filter`, `diff`).
 4. When no worker can mend it (it ran too long, wrote outside its places, a program or a package is missing, a place is read-only, a host cannot be
-   reached, the sandbox did not start), the task ends at
+   reached, it asked git, the sandbox did not start), the task ends at
    once: `failed`, `no_change_class` `generator_failed`, `chain_end.cut.kind` `generator`. The other tasks go on.
 5. When the change is taken, its owned places have to be exactly what the runs of llm-gate left there. Else it is not taken, as for a
    protected file.

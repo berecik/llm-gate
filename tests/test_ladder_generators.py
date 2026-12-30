@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -492,6 +493,7 @@ def test_what_no_worker_can_mend_ends_the_task(
     assert (t["status"], t["no_change_class"]) == ("failed", "generator_failed")
     assert (t["rounds"], len(gen.calls)) == (1, 1) and t["generators"][0]["status"] == status
     assert res["chain_end"]["cut"]["kind"] == "generator"
+    assert ("not for the change" in t["error"]) is (status == "failed")
     assert [f["path"] for f in t["files_changed"]] == [MODEL]  # nothing of it stayed
 
 
@@ -696,7 +698,33 @@ def test_stale_files_stop_the_run_before_a_model(
     red = [c for c in res["checks"] if c["status"] != "pass"]
     assert [c["name"] for c in red] == ["generator codegen"]
     assert "sh tools/gen.sh" in res["error"] and "--fix-baseline" not in res["error"]
-    assert ("a.txt is old" if check else BINDING) in res["error"]
+    assert ("(exit 1)\n$ sh tools/look.sh --check\nfailed\na.txt is old" if check else BINDING) in res["error"]  # fmt: skip
+    assert "generated files are not current" in res["error"]
+
+
+@pytest.mark.parametrize("end", [False, True])
+def test_a_check_that_could_not_look_is_not_called_stale(
+    tmp_path: Path, in_sandbox: None, end: bool
+) -> None:
+    """Before any work, and at the ``end`` of a run whose first look was good."""
+
+    class Blind(Gen):
+        def __call__(self, step: Any, *args: Any, **kw: Any) -> SetupResult:
+            got = super().__call__(step, *args, **kw)
+            if "--check" not in step.command or self.looks <= end:
+                return got
+            return replace(got, status="failed", exit_code=4, output="no foo: offline mode is on")
+
+    root = built(tmp_path / "p")
+    script = rules(("DO-a", write(MODEL, "id\nname\n")))
+    res = run(root, tmp_path, Blind(), script, "a", top=[Verdict("approve")])
+    cut = res["chain_end"]["cut"]
+    assert (res["status"], cut["kind"]) == ("failed", "generator" if end else "baseline_failed")
+    for said in (res["error"], cut["why"]):
+        assert "could not be told" in said and "no foo: offline mode is on" in said
+        assert "not current" not in said and "`inputs`" not in said
+    (row,) = res["generators"]
+    assert (row["current_before"], row["current_after"]) == (True if end else None, None)
 
 
 @pytest.mark.parametrize("breaks", [False, True])
@@ -799,3 +827,24 @@ def test_a_real_generator_reads_a_linked_folder(tmp_path: Path) -> None:
     assert res["tasks"][0]["proof"]["status"] == "proved", res["tasks"][0]["proof"]
     assert git(root, "show", f"night:{BINDING}").split() == ["#", "generated", "id", "name"]
     assert os.listdir(tmp_path / "shared") == ["head.sh"]
+
+
+@needs_bwrap
+@pytest.mark.parametrize("where", ["command", "check"])
+def test_a_real_generator_has_no_git(tmp_path: Path, where: str) -> None:
+    """A worktree's git folder is not in the sandbox: said so, and no worker is asked to mend it."""
+    asks = "git ls-files backend >/dev/null || exit 1\n"
+    script = (
+        f'if [ "$1" = --check ]; then\n{asks if where == "check" else ""}exit 0; fi\n'
+        f"{asks}cp {MODEL} {BINDING}\n"
+    )
+    root = built(tmp_path / "p", files={"tools/gen.sh": script}, check="sh tools/gen.sh --check")
+    assert git(root, "ls-files", "backend").strip() == MODEL  # by hand it works
+    model = rules(("DO-a", write(MODEL, "id\nname\n")))
+    res = run(root, tmp_path, setup_run.run_step, model, "a", cascade=TWICE)
+    assert "/.git" in res["error"] and "has no git repository" in res["error"], res["error"]
+    if where == "check":
+        assert res["stop_reason"] == "baseline_failed" and "could not be told" in res["error"]
+        return
+    (t,) = res["tasks"]
+    assert (t["no_change_class"], t["rounds"]) == ("generator_failed", 1)

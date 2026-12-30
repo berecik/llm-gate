@@ -55,6 +55,7 @@ def test_a_red_check_goes_into_the_prompt_and_holds_to_the_end(tmp_path: Path) -
 def test_a_green_check_means_that_nothing_is_done(tmp_path: Path) -> None:
     repo = project(tmp_path)
     (repo / "a.txt").write_text("a\n")
+    (repo / "probe.sh").write_text("test -e a.txt || exit 1\necho nothing to see\n")
     with FakeModel(rules(("DO-b", B))) as fake:
         lad = ladder(fake, repo, tmp_path, allow=ALLOW)
         res = go(lad, tmp_path, [task("a", **IT)])
@@ -66,6 +67,9 @@ def test_a_green_check_means_that_nothing_is_done(tmp_path: Path) -> None:
     )
     assert t["check"] == {"command": PROBE, "before": "green", "after": "green"}
     assert (t["attempts"], t["error"], t["levels_tried"]) == (0, "", [])
+    # A tool that does not run and exits 0 looks the same: only its output tells.
+    (said,) = [n for n in res["notices"] if "task a" in n]
+    assert "does not really run here" in said and "nothing to see" in said
     # The command says that nothing is to do: no review is wanted for that, as for a worker's word.
     assert both["status"] == "ok" and statuses(both) == {"a": "no_change", "b": "ok"}
 

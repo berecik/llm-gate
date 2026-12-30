@@ -444,7 +444,8 @@ def _not_mended(r: dict[str, Any], t: dict[str, Any]) -> list[str]:
         why = f"an existing test stands in the way, and the project protects it: {tests}"
         advice = "read that test; when it is wrong, --may-change-tests lets the fix change it"
     elif cls == "already_green":
-        why = f"`{t['check']['command']}` passes already, so nothing was done"
+        why = f"`{t['check']['command']}` passes already, so nothing was done: either it "
+        why += "is mended, or that command does not really run here"
     elif cls:
         why = _WHY.get(cls, NO_CHANGE_CLASS.get(cls, cls))
     elif still := [c["name"] for c in t.get("checks", []) if c["status"] != "pass"]:

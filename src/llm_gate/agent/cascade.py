@@ -165,7 +165,8 @@ NO_CHANGE_CLASS = {
     "not_reproduced": "no new test fails on the code as it was, so the change was not taken",
     "blocked_by_test": "the task needs an existing test changed that the project protects",
     "links_changed": "a program wrote into the project's installed packages, through a link",
-    "already_green": "the task's own check passed before any work, so nothing was done",
+    "already_green": "the task's own check passed before any work, so nothing was done: either it is "
+    "done already, or the check does not really run here",
     "too_big": "the change was over the limit of files or lines, so it was not taken",
     "generator_failed": "a code generator of the project failed or could not run after the change",
     "out_of_steps": "the worker was cut (steps, time, context, no progress) without a change",

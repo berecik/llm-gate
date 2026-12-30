@@ -7,8 +7,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, TextIO
@@ -52,6 +53,22 @@ _UNFINISHED = {
     "CHERRY_PICK_HEAD": "cherry-pick",
     "REVERT_HEAD": "revert",
 }
+#: Lock file → the folder in the package cache where an offline command looks, how to fill it, and
+#: the folder that serves as well when it is linked.
+_PACKAGES = {
+    "Cargo.lock": ("cargo", "CARGO_HOME={} cargo fetch --locked", ""),
+    "package-lock.json": ("npm", "npm_config_cache={} npm ci", "node_modules"),
+    "uv.lock": ("uv", "UV_CACHE_DIR={} uv sync --locked", ".venv"),
+    "pubspec.lock": ("pub", "PUB_CACHE={} dart pub get", ""),
+    "go.sum": ("go", "GOPATH={} go mod download", ""),
+}
+#: A call of git that needs a repository, in a line of a script that is no comment: also as the
+#: words of a list, ``["git", "ls-files"]``.
+_ASKS_GIT = re.compile(
+    r"^(?!\s*(?:#|//)).*(?<![\w./-])git[\"']?,?\s+[\"']?"
+    r"(?:-C\b|ls-files|ls-tree|rev-parse|rev-list|log|describe|diff|status|show|grep|cat-file|archive)",
+    re.MULTILINE,
+)
 
 
 @dataclass(frozen=True)
@@ -354,7 +371,7 @@ class _Look:
                 why = f"refused on {when[g.id]}: it does not run, and its files stay as they are"
                 out.append(Item(item, "ok", why))
             else:
-                doubts = self.doubts(e)
+                doubts = self.doubts(e, tracked.files)
                 yes = f"approved on {when[g.id]}"
                 out.append(Item(item, "warn" if doubts else "ok", "; ".join([yes, *doubts])))
         return out
@@ -385,13 +402,49 @@ class _Look:
             )
         return [x for x in out if x]
 
-    def doubts(self, e: LadderGenerator) -> list[str]:
+    def no_packages(self, files: Iterable[str]) -> str:
+        """The package managers of the project, by its lock ``files``, for which an offline command
+        finds nothing here. Whether a generator needs one cannot be told."""
+        out = {}
+        for p in map(Path, sorted(files)):
+            if (row := _PACKAGES.get(p.name)) is None:
+                continue
+            name, fill, installed = row
+            at = setup_run.cache_dir() / name
+            if installed and (p.parent / installed).as_posix() in self.links:
+                continue
+            if at.is_dir() and any(at.iterdir()):
+                continue
+            # Its own packages are in there too, without a source.
+            if name == "cargo" and "\nsource = " not in plainfile.text(self.project, p):
+                continue
+            out[name] = f"{name} (`{fill.format(at)}`)"
+        if not out:
+            return ""
+        return (
+            "it runs without the network, and llm-gate's package cache has nothing for "
+            f"{', '.join(out.values())}: when it needs one, fill that first (docs/LADDER.md §13)"
+        )
+
+    def asks_git(self, e: LadderGenerator) -> str:
+        """The first of its scripts that calls git, by its text."""
+        texts = ((s, plainfile.text(self.project, s)) for s in e.scripts)
+        return next((s for s, text in texts if _ASKS_GIT.search(text)), "")
+
+    def doubts(self, e: LadderGenerator, files: Iterable[str]) -> list[str]:
         g = e.gen
         out = [owned.warning(owned.unmarked(self.project, g.everything))]
         if g.online:
             out.append("it runs code of agents with the network, and the job then stays local")
         if g.databases and not setup_run.database_sockets():
             out.append("it needs a database, and no socket of one is here now")
+        if not g.online:
+            out.append(self.no_packages(files))
+        if script := self.asks_git(e):
+            out.append(
+                f"{script} calls git, and a generator has no git repository in its sandbox, so that "
+                "may fail: `find` or a glob lists files"
+            )
         # What is installed is there to be read; other tools keep a state in their folder.
         links = [d for d in self.links if Path(d).name not in (".venv", "node_modules")]
         if links := [d for d in links if not any(owned.within(d, o) for o in g.owns)]:

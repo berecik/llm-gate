@@ -1437,7 +1437,7 @@ the ladder's, and nothing here changes them.
 
 | Option | |
 |---|---|
-| `--check COMMAND` | a command that fails now and has to pass at the end (`check`, [LADDER.md](LADDER.md) §8). When it passes already, nothing is done (exit code 4) |
+| `--check COMMAND` | a command that fails now and has to pass at the end (`check`, [LADDER.md](LADDER.md) §8). When it passes already, nothing is done (exit code 4): it is mended, or the command does not really run here |
 | `--file PATH`, `PATH:SYMBOL`, `PATH:FIRST-LAST` | where the fault is (repeatable). With a symbol (Python) or lines the worker gets that code with the task (`focus`), at most 8 of them; a path alone is a hint (`files`) |
 | `--branch NAME` | default `fix/<first words>-<short id>` |
 | `--apply` | also apply the change to your working tree, by the ladder's rules: `ok` and `unreviewed` results only |

@@ -123,6 +123,7 @@ from llm_gate.agent.supervisor import (
     verdict_from,
 )
 from llm_gate.agent.trace import LEVELS, Trace, read, subscription_calls_today
+from llm_gate.agent.webtext import one_line
 from llm_gate.agent.webtools import known_values, without_values
 from llm_gate.agent.workspace import (
     Diff,
@@ -1329,7 +1330,7 @@ class _Run:
             self.seen_stale[tree] = found
         found = self.seen_stale[tree]
         now = made.after if end else made.before
-        now.update({gid: r is None for gid, r in found.items()})
+        now.update({k: None if r and r.status == "error" else not r for k, r in found.items()})
         return [r for r in found.values() if r]
 
     def look_before(self, task: Task) -> _Attempt | None:
@@ -1352,6 +1353,12 @@ class _Run:
         )
         if res.ok:
             self.looked[task.id] = res
+            end = one_line(" ".join(redact(res.output).splitlines()[-3:])[-300:], 300)
+            self.notices.append(
+                f"task {task.id}: its check `{check.command}` passed before any work. Either it is "
+                "done already, or the check does not really run here: a tool that fails and still "
+                f"exits 0 looks the same. It printed {f'at the end: {end}' if end else 'nothing'}"
+            )
             return _Attempt(None, "", False, already_green=True)
         if self.meter.left() <= 0:  # it had no time: that says nothing
             return _Attempt(None, f"stopped: {self.meter.reason}", True)
@@ -2268,8 +2275,11 @@ class _Run:
                 error = f"{BASELINE_FAILED}: {failed['why']}\n{failure_report(there)[-1500:]}"
                 return self.finish("failed", BASELINE_FAILED, error, failed)
             if old := self.stale():
-                why = f"before any work {_not_current(old)}. Mend that and commit it first"
-                self.planned_by["why"] = "generated files are not current"
+                why = (
+                    f"before any work {_not_current(old)}. Mend what the output names first; when "
+                    "it says that the files are old, run the generator and commit what it writes"
+                )
+                self.planned_by["why"] = _reason(old)
                 self.before = self.last = [*self.before, *old]
                 self.final_checks = "fail"
                 error = f"{BASELINE_FAILED}: {why}\n{failure_report(old)[-1500:]}"
@@ -2446,13 +2456,13 @@ class _Run:
                 error = "the checks pass but nothing was changed"
                 return "no_change", "nothing was changed", error, None
             if old := self.stale(end=True):  # no worker may write these files, nor the inputs
-                why = (
-                    f"with the change {_not_current(old)}. Do the `inputs` name all that it reads?"
-                )
+                why = f"with the change {_not_current(old)}"
+                if any(r.status == "fail" for r in old):
+                    why += ". Do the `inputs` name all that it reads?"
                 self.last, self.final_checks = [*self.last, *old], "fail"
                 error = f"{why}\n{failure_report(old)[-1500:]}"
                 cut = {"kind": "generator", "why": why}
-                return "failed", "generated files are not current", error, cut
+                return "failed", _reason(old), error, cut
             self.wanted = again + [
                 f"task {o.task.id} changed nothing ({o.task.title})"
                 for o in self.outcomes
@@ -2845,8 +2855,27 @@ def _by_level(hops: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return _merge_levels({str(h["level"]): {**h, "hops": 1}} for h in hops)
 
 
+def _reason(old: Sequence[CheckResult]) -> str:
+    """In short, for what :meth:`.Generators.stale` found."""
+    if any(r.status == "fail" for r in old):
+        return "generated files are not current"
+    return "it could not be told whether generated files are current"
+
+
 def _not_current(old: Sequence[CheckResult]) -> str:
-    return f"generated files are not current: {', '.join(f'{r.name} (`{r.command}`)' for r in old)}"
+    """The generators whose files are old, and those of which that could not be told, with the
+    last lines of their output."""
+    stale = [f"{r.name} (`{r.command}`)" for r in old if r.status == "fail"]
+    blind = [r for r in old if r.status == "error"]
+    out = [f"generated files are not current: {', '.join(stale)}"] if stale else []
+    if blind:
+        ends = [" ".join(r.output.splitlines()[-3:])[-400:] for r in blind]
+        rows = [
+            f"{r.name} (`{r.command}`): {one_line(x, 400)}"
+            for r, x in zip(blind, ends, strict=True)
+        ]
+        out.append(f"{_reason(blind)}, because the command failed to look: {'; '.join(rows)}")
+    return ", and ".join(out)
 
 
 def _merge_levels(parts: Iterable[dict[str, dict[str, Any]]]) -> dict[str, dict[str, Any]]:

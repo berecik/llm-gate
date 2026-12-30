@@ -26,11 +26,11 @@ from llm_gate.agent.settings import user_permissions_file
 from llm_gate.agent.setup_run import (
     SetupConfig,
     SetupResult,
-    link_hops,
     refusal,
     run_setup,
     run_step,
     step_key,
+    through_links,
 )
 from llm_gate.agent.spec import SetupStep
 from llm_gate.agent.treeguard import (
@@ -54,8 +54,17 @@ _AROUND = re.compile(
     r"|authentication failed|access denied|read-only file system|network is unreachable"
     r"|could(?: not|n't) resolve host"
     # cargo, npm and uv, for a package that is not in the cache of the sandbox
-    r"|offline mode|--offline was specified|ENOTCACHED|network (?:was|is) disabled",
+    r"|offline mode|--offline was specified|ENOTCACHED|network (?:was|is) disabled"
+    r"|not a git repository|\bgitfile\b",
     re.IGNORECASE,
+)
+#: The words of git for a ``.git`` that leads nowhere are others in each of its versions.
+_NO_GIT = re.compile(r"not a git repository|\bgitfile\b", re.IGNORECASE)
+#: As for the commands of a worker: other branches and earlier attempts are not for code that
+#: agents may have written.
+_GIT_CLOSED = (
+    "a generator has no git repository in its sandbox: list files with `find` or a glob "
+    "(docs/LADDER.md §13)"
 )
 _READ_ONLY = re.compile("read-only file system", re.IGNORECASE)
 
@@ -66,6 +75,13 @@ _LINKED = "is linked from the project, so a command can read it here and not wri
 
 class TreeError(Exception):
     """The command did not run, or what it did was taken back; the message says why."""
+
+
+def surroundings(r: SetupResult) -> bool:
+    """Did it fail for what is around it, as far as its end and its output tell?"""
+    if r.status != "failed" or r.exit_code == 127:
+        return r.status != "ok"
+    return bool(_AROUND.search(r.output) or database_problem(r.output))
 
 
 # -- what changed ----------------------------------------------------------------------------
@@ -249,11 +265,8 @@ class TreeRun:
         return [d for d in self.links if (self.root / d).is_symlink()]
 
     def readable(self) -> list[Path]:
-        """:attr:`ro`, and each place that a link to one of them leads through: that of a worktree
-        of a worktree leads through the other one's, which the sandbox does not have."""
-        real = [p.resolve() for p in self.ro()]
-        hops = [h for d in self.linked() for h in link_hops(self.root / d) if h.resolve() in real]
-        return list(dict.fromkeys([*real, *hops]))
+        """:attr:`ro`, and each place that a link to one of them leads through."""
+        return through_links(self.root, self.linked(), self.ro())
 
     def guard(
         self,
@@ -330,6 +343,12 @@ class TreeRun:
         ends = [d for d in links if named(Path(d).name)]
         return ends[0] if len(ends) == 1 else ""
 
+    def _hints(self, r: SetupResult) -> list[str]:
+        """What a failed command could not know about its sandbox."""
+        link = self._read_only_link(r.output, r.cwd)
+        git_asked = _NO_GIT.search(r.output)
+        return [f"{link} {_LINKED}"] * bool(link) + [_GIT_CLOSED] * bool(git_asked)
+
     def script_line(self, g: owned.TreeGenerator, step: SetupStep) -> str:
         """How the script of ``step`` is started now. :class:`TreeError` when it is not the
         person's any more: a yes was for the code that they had."""
@@ -388,6 +407,8 @@ class TreeRun:
         try:
             step = SetupStep(g.check, g.cwd)
             r = self.step(g, step, network=g.online, after_agents=True)
+            if r.status != "ok":
+                r = replace(r, output="\n".join([r.output, *self._hints(r)]))
         finally:
             more = self.taken_back(guard)
         if more:
@@ -437,15 +458,13 @@ class TreeRun:
         now, wrong = scan(self.root), []
         self.fault = ""
         if r.status != "ok":
-            around = r.status != "failed" or r.exit_code == 127 or _AROUND.search(r.output)
-            self.fault = "around" if around or database_problem(r.output) else "code"
+            self.fault = "around" if surroundings(r) else "code"
             if r.status == "refused":
                 self.refused(r)
             wrong.append(
                 f"the generator {g.id}, `{r.command}` in {r.cwd}: {r.status}\n{r.output[-2000:]}"
             )
-            if link := self._read_only_link(r.output, r.cwd):
-                wrong.append(f"{link} {_LINKED}")
+            wrong += self._hints(r)
 
         def bad(what: str, names: list[str]) -> None:
             if names:
@@ -513,5 +532,6 @@ __all__ = [
     "diff_rows",
     "passed_in_files",
     "secrets_in",
+    "surroundings",
     "take_back",
 ]

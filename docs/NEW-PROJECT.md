@@ -1327,6 +1327,8 @@ script was changed*) and nothing runs. A file that git changes when it checks it
 module runs what the module declares, and agents wrote that. The question says so for each generator that runs after the build or has a
 `check`, and for one whose `cwd` or arguments name a place where agents write.
 
+The script has no git repository in its sandbox, so `git ls-files` and the like fail there ([LADDER.md](LADDER.md) §13, *Without git*).
+
 A model that drafts the plan may only propose such scripts that are there. Another line goes back to it once; then it is left out, and a
 notice gives you the line for your script.
 

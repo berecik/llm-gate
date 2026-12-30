@@ -166,7 +166,7 @@ def test_a_project_that_would_stop_a_run(
 
 def generator(repo: Path, answer: str = "", **change: Any) -> None:
     """A project with one generator; ``answer``: what the person says to it."""
-    write("tools/gen.sh", "true\n")(repo)
+    write("tools/gen.sh", change.pop("script", "true\n"))(repo)
     entry = {"id": "codegen", "command": "sh tools/gen.sh", "owns": ["out"], **change}
     write(".llm-gate/generators.yaml", json.dumps({"generators": [entry]}))(repo)
     if answer:
@@ -218,6 +218,14 @@ def test_a_generator_without_a_yes(look: Look, repo: Path) -> None:
         (None, {"network": "database"}, "codegen", "warn", "no socket"),
         (None, {"check": "", "inputs": []}, "codegen", "warn", "`check`"),
         (None, {"command": "node tools/gen.sh"}, "codegen", "fail", "node is not"),
+        (
+            None,
+            {"script": "# git log\nfor f in $(git ls-files); do :; done\n"},
+            "codegen",
+            "warn",
+            "tools/gen.sh calls git",
+        ),
+        (None, {"script": "# git log\ncat .git/x; echo legit log\n"}, "codegen", "ok", ""),
     ],
     ids=lambda x: x if isinstance(x, str) else "",
 )
@@ -241,6 +249,31 @@ def test_a_generator_that_would_stop_a_run_or_surprise(
     item = f"generator {item}" if item else "generators.yaml"
     assert (rows(got)[item], code) == (status, NOT_READY if status == "fail" else 0), got["items"]
     assert why in detail(got, item)
+
+
+@pytest.mark.usefixtures("sandbox")
+def test_an_empty_package_cache_is_said(look: Look, repo: Path) -> None:
+    """Of what the project locks, when the generator is offline and nothing is installed here."""
+    write(".gitignore", "node_modules/\n")(repo)
+    write("app/package-lock.json", "{}")(repo)
+    write("Cargo.lock", '[[package]]\nname = "own"\n')(repo)
+    generator(repo, "approve", **WELL)
+    code, got = look()
+    said = detail(got, "generator codegen")
+    assert (code, rows(got)["generator codegen"]) == (0, "warn")
+    assert "npm" in said and "npm ci" in said and "LADDER.md" in said
+    assert "cargo" not in said  # its only package is the project's own
+    write("Cargo.lock", '[[package]]\nname = "x"\nsource = "registry+x"\n')(repo)
+    (repo / "app/node_modules").mkdir()
+    cargo = setup_run.cache_dir() / "cargo"
+    cargo.mkdir(parents=True)
+    said = detail(look()[1], "generator codegen")
+    assert "cargo fetch" in said and "npm" not in said
+    (cargo / "registry").mkdir()
+    assert rows(look()[1])["generator codegen"] == "ok"
+    (cargo / "registry").rmdir()
+    generator(repo, "approve", **WELL, network=True)
+    assert "cache" not in detail(look()[1], "generator codegen")
 
 
 @pytest.mark.usefixtures("sandbox")

@@ -1674,6 +1674,9 @@ def test_an_option_is_not_taken_for_one_that_looks_like_it(
 
 
 def test_a_question_is_said_whole_or_refused(node: Node, post: Any) -> None:
+    # The door asks at the clock's time and sweeps what closed long before it: nothing here.
+    node.settings["questions_keep_days"] = 10**6
+    node.write()
     options = ["Throw the branch away", "Begin again from the main one", "Wait"]
     text = "Shall I remove the old build folders? " + "They are not needed. " * 5
     q = n.ask(text + "This deletes every database backup.", options, now=DAY)

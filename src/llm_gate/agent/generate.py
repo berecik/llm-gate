@@ -96,6 +96,7 @@ from llm_gate.agent.setup_run import (
     run_setup,
     run_step,
     stale_sources,
+    through_links,
 )
 from llm_gate.agent.spec import SPEC_FILE, ProjectSpec, Service, decided, needs_all
 from llm_gate.agent.supervisor import Supervisor
@@ -1803,9 +1804,9 @@ class Generator:
 
     def uv_lock(self, lock: Path, base: str) -> str:
         """Renew it in a copy, in the sandbox without a network."""
-        links = [(self.root / d).resolve() for d in self.links]
         tree = Worktree.create(self.root, f"lock-{secrets.token_hex(6)}", self.links)
         try:
+            links = through_links(tree.path, tree.linked, tree.targets.values())
             command = f"cd {shlex.quote(str(lock.parent))} && {{ {UV_LOCK}; }}"
             res = run_offline(command, tree.path, self.cfg.setup, self.deadline, ro=links)
             if res.status not in ("ok", "failed") or res.exit_code == 127:

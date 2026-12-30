@@ -15,6 +15,7 @@ import time
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -920,6 +921,28 @@ def test_run_offline_has_no_network_and_cannot_write_the_rules(tmp_path: Path) -
     assert run("touch .llm-gate/x") == "failed"
     assert run(f"test -d {deps}") == "ok" and run(f"touch {deps}/x") == "failed"
     assert run("test $(tail -n +3 /proc/net/dev | grep -vc ' lo:') = 0") == "ok"
+
+
+@needs_bwrap
+def test_the_lock_step_reads_what_is_linked_twice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """During an ``add`` it runs in a worktree of a worktree, whose link leads through the other's."""
+    project, root = tmp_path / "p", tmp_path / "add"
+    (project / ".venv").mkdir(parents=True)
+    (project / ".venv/lock").write_text("version = 1\n")
+    (project / ".gitignore").write_text(".venv\n")
+    (project / "uv.lock").write_text("version = 0\n")
+    git(project, "init", "-q")
+    git(project, "add", "-A")
+    git(project, "commit", "-qm", "all")
+    git(project, "worktree", "add", "-q", "--detach", str(root))
+    (root / ".venv").symlink_to(project / ".venv")
+    monkeypatch.setattr(generate, "UV_LOCK", "cp .venv/lock uv.lock")
+    cfg = SimpleNamespace(setup=sr.SetupConfig())
+    gen: Any = SimpleNamespace(root=root, links=[".venv"], cfg=cfg, deadline=time.monotonic() + 60, notices=[])  # fmt: skip
+    assert generate.Generator.uv_lock(gen, Path("uv.lock"), "HEAD") == ""
+    assert (root / "uv.lock").read_text() == "version = 1\n"
 
 
 @pytest.mark.parametrize(

@@ -377,6 +377,15 @@ def link_hops(at: Path) -> list[Path]:
     return out
 
 
+def through_links(root: Path, links: Iterable[str], real: Iterable[Path]) -> list[Path]:
+    """What a command in ``root`` has to be able to read for its ``links`` to lead to the folders
+    ``real``: those, and each place on the way. The link of a worktree of a worktree leads
+    through the other one's, which a sandbox does not have."""
+    ends = [p.resolve() for p in real]
+    hops = [h for d in links for h in link_hops(root / d) if h.resolve() in ends]
+    return list(dict.fromkeys([*ends, *hops]))
+
+
 def _links(ro: Sequence[Path], shown: Iterable[Path]) -> list[str]:
     """The names in ``ro`` that are links, for bwrap: links to the real folders in the sandbox
     too. Not one that is there anyway, below one of ``shown`` or of the others."""
@@ -970,6 +979,7 @@ __all__ = [
     "shipped_install_denies",
     "stale_sources",
     "step_key",
+    "through_links",
     "unlinked_hint",
     "worktree_links",
 ]
