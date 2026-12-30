@@ -27,7 +27,8 @@ clients (``POST /v1/messages``) — see ``anthropic.py``.
 ``llm-gate new …`` makes a new project (:mod:`llm_gate.agent.new_cli`),
 ``llm-gate add …`` adds a module to an existing one (:mod:`llm_gate.agent.add_cli`),
 ``llm-gate clients …`` gives other machines tokens of their own (:mod:`llm_gate.gateway.clients_cli`),
-``llm-gate recipes …`` shows what both know about stacks (:mod:`llm_gate.agent.recipes`) and
+``llm-gate recipes …`` shows what both know about stacks (:mod:`llm_gate.agent.recipes`),
+``llm-gate generators …`` keeps your word on the generators of a project (:mod:`llm_gate.agent.laddergen`) and
 ``llm-gate health`` (or ``doctor``) is the health check (:mod:`llm_gate.health`), not the gateway;
 ``llm-gate --help`` shows this text, and
 every other invocation starts the gateway as before.
@@ -115,6 +116,10 @@ def main(argv: list[str] | None = None) -> int:
         from llm_gate.agent.recipes import main as recipes_main
 
         return recipes_main(list(args[1:]))
+    if args[:1] == ["generators"]:  # `llm-gate generators …` — the person's word on each
+        from llm_gate.agent.laddergen import main as generators_main
+
+        return generators_main(list(args[1:]))
     if args[:1] in (["health"], ["doctor"]):  # one command: look at the running stack
         from llm_gate.health import main as health_main
 

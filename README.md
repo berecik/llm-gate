@@ -66,7 +66,8 @@ product: one maintainer, no stability promises yet.
 * **A ladder.** `llm-gate code --ladder -p JOB` splits work between levels of
   agents: a planner splits the job into tasks, each task runs as a cascade in
   its own worktree, and the whole change is checked, then reviewed when it is
-  risky or large. See [docs/LADDER.md](docs/LADDER.md).
+  risky or large. `llm-gate generators` keeps your word on the code generators that a project
+  names; the ladder does not run them yet. See [docs/LADDER.md](docs/LADDER.md).
 * **New projects.** `llm-gate new DIR` talks with you about what you want to
   build, without templates or fixed questions, and builds it from the
   specification you confirm: checks and acceptance tests first, then the
@@ -187,7 +188,7 @@ read. Hardened example units, backup and upgrades:
 * [docs/MEMORY.md](docs/MEMORY.md) — `llm-gate memory`: the notes the agent keeps about the machine, the project and the folder
 * [docs/CLAUDE-CODE.md](docs/CLAUDE-CODE.md) — `llm-gate code --claude`: Claude Code on the gate
 * [docs/CASCADE.md](docs/CASCADE.md) — the cascade: levels, policy, privacy, costs, MCP worker tools
-* [docs/LADDER.md](docs/LADDER.md) — the ladder: a job split into tasks, one cascade each
+* [docs/LADDER.md](docs/LADDER.md) — the ladder: a job split into tasks, one cascade each; `llm-gate generators`: which code generators you approve
 * [docs/NEW-PROJECT.md](docs/NEW-PROJECT.md) — `llm-gate new` and `llm-gate add`: a new project, or a new module, after a conversation
 * [docs/RECIPES.md](docs/RECIPES.md) — recipes: what a framework tells llm-gate about its stack
 * [docs/EVAL.md](docs/EVAL.md) — `llm-gate-eval`: held-out lock, tasks, the fixed loop, result files

@@ -717,3 +717,46 @@ that cannot be meant. `--output json` prints `version`, `kind: "preflight"`, `sc
   otherwise there.
 * Not looked at: whether the checks pass, whether a model answers well, Claude's login and budget.
 * `llm-gate code --claude --check` is another command: it tests the route of the Claude Code launcher.
+
+## 13. Code generators: `.llm-gate/generators.yaml`
+
+**A ladder does not use this file yet.** You can write it and give your word now; until a later version
+reads it, generated files are files like all others for a ladder, and nothing runs a generator there.
+(`llm-gate add` has generators of its own, in the specification of a module: [NEW-PROJECT.md](NEW-PROJECT.md) §9.)
+
+The file names the commands that write whole folders of the project:
+
+```yaml
+generators:
+  - id: codegen
+    command: sh tools/gen.sh                 # INTERPRETER FILE … or ./FILE …, a script of the project
+    owns: [client/src/generated]             # folders that only this command writes
+    owns_files: []                           # single files, the same
+    check: sh tools/gen.sh --check           # optional: exits 0 when they are current
+    inputs: ["backend/**/models.py"]         # what it reads, as globs (§10); left out = any other file
+    network: false                           # true, or the word database
+    why: the client follows the models
+```
+
+`cwd` may be given too. The keys mean what they mean for `llm-gate add`, and the same places cannot be owned. `inputs` is
+new here, and `when` is refused. An `approved` in the file is ignored: only you approve, on your machine.
+Refused as well: a script that git does not have as a plain file, one that lies in an owned place, and
+an owned place that git ignores.
+
+```sh
+llm-gate generators                  # what the file names, and what you said to it
+llm-gate generators approve codegen  # shows it and asks; needs a terminal
+llm-gate generators refuse codegen   # keeps a no; also takes a yes back
+```
+
+The file and the scripts are read as they are in the working tree, committed or not, as a ladder takes them.
+
+* **What a yes covers:** the entry with its `inputs`, and the content and mode of the scripts that `command` and
+  `check` start. When one of these changes, or `new.setup.pass_env` names more variables for a generator that gets
+  them, the yes does not count any more. It does **not** cover the files that the scripts call, import or read.
+* **Where it is kept:** `<state>/agent/generator-words.json`, by the path of the main checkout and a random mark in its
+  `.git/llm-gate/generators`. So it holds in every worktree of this repository, and not in a clone or in
+  another repository at the same path.
+* With `new.setup.sandbox: false` no generator can be approved: it would run the code of agents with all of your rights.
+
+Exit code 0; 1 when you did not say yes; 2 when the file cannot be used or nobody can be asked.

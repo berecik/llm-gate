@@ -79,7 +79,6 @@ from llm_gate.agent.checks import (
     run_checks,
 )
 from llm_gate.agent.docsclaims import doubtful_counts, false_claims
-from llm_gate.agent.gitrun import run_git
 from llm_gate.agent.headless import SetupError
 from llm_gate.agent.judgekit import Facts, runner_names
 from llm_gate.agent.ladder import Ladder, LadderConfig, Rules, Task, _plain
@@ -108,6 +107,7 @@ from llm_gate.agent.testguard import (
 )
 from llm_gate.agent.topics import INTERVIEWS
 from llm_gate.agent.trace import LEVELS
+from llm_gate.agent.treerun import passed_in_files
 from llm_gate.agent.workspace import (
     _GIT_ID,
     WorkspaceError,
@@ -1854,26 +1854,7 @@ class Generator:
         those that git would take now and, with ``among``, that are named there. What the same
         file held in ``before`` is no news. Nothing is put into git for this."""
         passed = self.cfg.setup.passed()
-        values = {os.fsencode(v): name for v, name in setup_env.searched(passed).items()}
-        if not values:
-            return ""
-        patterns = [f"--exclude={p}" for p in self.leaves]
-        listed = git(self.root, "ls-files", "-moz", "--exclude-standard", *patterns).stdout
-        names, out = {n for n in listed.split("\0") if n}, []
-        for n in sorted(names if among is None else names.intersection(among)):
-            p = self.root / n
-            try:
-                data = os.fsencode(os.readlink(p)) if p.is_symlink() else p.read_bytes()
-            except OSError:  # gone, or a folder
-                continue
-            for value, name in values.items():
-                if value not in data and value not in os.fsencode(n):
-                    continue
-                old = run_git(self.root, ["cat-file", "blob", f"{before}:{n}"])
-                if old.returncode or value not in old.stdout:
-                    shown = setup_env.mask(os.fsencode(n), passed).decode("utf-8", "replace")
-                    out.append(f"{shown} holds the value of the secret {name}")
-        return "; ".join(dict.fromkeys(out))
+        return passed_in_files(self.root, passed, before, among, self.leaves)
 
     def drop_repositories(self) -> list[str]:
         return drop_nested_repos(self.root)
