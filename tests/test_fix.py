@@ -207,5 +207,10 @@ def test_a_line_that_cannot_be_meant_is_a_usage_error(site: Site, wrong: list[st
     assert code == 2 and json.loads(out)["stop_reason"] == "usage"
 
 
+def test_link_reaches_the_ladder(site: Site) -> None:
+    code, out = site.fix(WORDS, "--link", "no/such/folder", "--output", "json")
+    assert code != 0 and "no/such/folder" in out and site.fake.bodies == []
+
+
 def test_the_help_lists_the_command(capsys: Any) -> None:
     assert main(["--help"]) == 0 and "llm-gate fix" in capsys.readouterr().out

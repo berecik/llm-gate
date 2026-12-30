@@ -1438,7 +1438,7 @@ the ladder's, and nothing here changes them.
 | `--plan-only` | show the task and stop, exit code 0: no model, no preflight. The commands below are still tried |
 | `--no-reproduce` | take a change without such a test |
 | `--may-change-tests` | the fix may change existing tests that the project keeps `append_only` (`may_change_tests`) |
-| `--max-usd X`, `--local-only`, `--commands LEVEL` | as for `llm-gate code` |
+| `--max-usd X`, `--local-only`, `--commands LEVEL`, `--link WHAT` | as for `llm-gate code` |
 | `--output json` | the ladder's result ([LADDER.md](LADDER.md) §6) with `fix` beside it |
 
 **A command in backticks** becomes the check when it is red now. To find out, it is **run once**, in an unchanged worktree and under

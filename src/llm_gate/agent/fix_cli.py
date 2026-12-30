@@ -117,6 +117,14 @@ def parser() -> ResultParser:
         default="",
         help="worker commands that no rule allows, as for llm-gate code",
     )
+    p.add_argument(
+        "--link",
+        action="append",
+        default=[],
+        metavar="WHAT",
+        help="installed folders in the worktree: auto, none, or a folder (repeatable), as for "
+        "llm-gate code",
+    )
     p.add_argument("--output", choices=("text", "json"), default="text")
     return p
 
@@ -259,6 +267,7 @@ class _Fix:
         root = find_root(cwd)
         words = " ".join(a.words).strip()
         how = {"local_only": a.local_only, "max_usd": a.max_usd, "commands": a.commands}
+        how["link"] = tuple(a.link)
         try:
             if a.max_usd is not None:
                 amount(a.max_usd, "--max-usd")
