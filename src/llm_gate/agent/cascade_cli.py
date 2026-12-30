@@ -26,6 +26,7 @@ from llm_gate.agent.cascade import (
 )
 from llm_gate.agent.checks import ChecksError
 from llm_gate.agent.headless import SetupError, load_settings
+from llm_gate.agent.laddergen import GENERATORS_FILE
 from llm_gate.agent.procgroup import orderly_stop, signals_held
 from llm_gate.agent.setup_run import links_given
 from llm_gate.agent.webtext import printable
@@ -133,6 +134,11 @@ def _run(
         cascade = cascade or cascade_for(cwd, **options)
         with cascade.slot or nullcontext():
             result = cascade.run(task).data
+        if (find_root(cwd) / GENERATORS_FILE).is_file():
+            result["notices"].append(
+                f"{GENERATORS_FILE} is for ladders only: no generator ran, and what one owns was "
+                "open to the worker"
+            )
     except SlotBusy as exc:
         return usage(str(exc), output, out, status="busy")
     except (SetupError, WorkspaceError, ChecksError, ValueError) as exc:

@@ -179,6 +179,7 @@ limits at the start. A change over one is given back once, with the word to make
 
 * The limits hold for each task by itself, also for those that the ladder adds (steps 6 and 7), and not for the work of
   `llm-gate new` and `add`. All files count, tests too: leave room for them. A renamed file counts as two, and a binary file has no lines.
+  Only what a generator of the project wrote (§13) does not count, here and in `stat`.
 * `stat` in each task's result says the size, with or without a limit.
 
 **When an existing test stands in the way.** A project may protect its tests (§10), and one of
@@ -230,7 +231,8 @@ Tasks are not reviewed one by one: a risky line would be paid for twice.
 **Review triggers** are the cascade's ([CASCADE.md](CASCADE.md) §2), applied to
 the whole change, and: a task the planner calls high-risk; a task that changed
 nothing; a change to the checks' configuration (`pyproject.toml`, `Makefile`,
-`package.json`, `conftest.py` and similar); tests removed or renamed.
+`package.json`, `conftest.py` and similar); tests removed or renamed. What a generator of the project wrote (§13)
+fires none of them.
 
 **The local review.** When a review is wanted and Claude may not be asked (the privacy class,
 `--local-only`, private weights, a command that could read outside the project), a local model
@@ -371,6 +373,8 @@ shows the ladder, then its cascades (`--json`: the ladder's records only).
   (`file::name`, those that failed on the old code), `red_before`, `error`, `seconds`; of the last change that was looked at, so not
   there without `reproduce` or without a change), `blocked_by` (§3; only there when existing tests ended the task),
   `links_changed` (§3; only there when the task ended for writing into linked folders),
+  `generators` (§13; only there when one ran or something in its places was put back: `[{id, status, runs, seconds, files, added,
+  removed, put_back, output_tail}]` of the last try, where `status` is `ok`, `failed`, `timeout`, `refused`, `wrote elsewhere`, or `""` when none ran),
   `tests_changed` (§3; only there with `may_change_tests`), `owner_review` (§10: the files that only the owner may accept) and `owner_branch`
   (§10, in the shape of `branch`; both only there for such a task), `focus` (§8; only there when the task has one: each entry with
   `given_lines`, the lines that the worker was given, such as `"120-150"` or `""`, and a `notice` when that is not all that was asked for),
@@ -379,6 +383,8 @@ shows the ladder, then its cascades (`--json`: the ladder's records only).
   `after` is from the task's own worktree with its last change);
 * `owner_review`: only there when a change waits for the owner (§10): `tasks` (their ids), `files`, `skipped` (the ids of the tasks that
   need them) and `rest`, the status that the ladder would have without them (`ok`, `unreviewed`, `no_change`, `failed`, `interrupted`);
+* `generators`: only there when the project has a file for them (§13): `[{id, command, owns, owns_files, inputs, network, approved,
+  approved_on}]`;
 * `levels` (the ladder's own hops), `by_level`, `cost` and `cost_by_route`
   ([CASCADE.md](CASCADE.md) §7), all with every task's; `purpose`;
 * `chain_end`, `privacy`, `checks`, `checks_before`, `checks_source`,
@@ -397,7 +403,7 @@ shows the ladder, then its cascades (`--json`: the ladder's records only).
   read it after the first night to choose your `--allow` options.
 
 `no_change_class` is `""` when the task left a change or no worker answered, else one of these. A `failed` task has one too
-when nothing was changed, its change was not proved or too big, an existing test stood in the way or it wrote into linked folders. All levels and rounds of the task count, not only the last. More values may come.
+when nothing was changed, its change was not proved or too big, an existing test stood in the way, it wrote into linked folders or a generator failed. All levels and rounds of the task count, not only the last. More values may come.
 `no_change_reason` stays `said_done` when the second look (§3) was cut: level 1 did say it.
 
 | `no_change_class` | |
@@ -408,6 +414,7 @@ when nothing was changed, its change was not proved or too big, an existing test
 | `not_reproduced` | with `reproduce` (§3): no new test failed on the code as it was, so the change was not taken; or the next try then changed nothing |
 | `blocked_by_test` | the task needs an existing test changed that the project protects (§3); `blocked_by` names it, and `diff` has what the worker did |
 | `links_changed` | files in a folder that the worktree only links to, such as `node_modules`, changed while the task ran (§3), so its change was not taken; `links_changed` names the folders, and `diff` has what the worker did |
+| `generator_failed` | a generator of the project (§13) failed after the last round or could not run; `generators` of the task says which and why, and `diff` has what the worker did |
 | `already_green` | the task's own `check` (§8) passed before any work, so nothing was done and no model was asked |
 | `too_big` | the change was over a limit of size (§3), so it was not taken |
 | `out_of_steps` | the last worker was cut before it changed anything: steps, time, context, no progress, or a model server that broke off; `worker_end` says which |
@@ -720,11 +727,10 @@ that cannot be meant. `--output json` prints `version`, `kind: "preflight"`, `sc
 
 ## 13. Code generators: `.llm-gate/generators.yaml`
 
-**A ladder does not use this file yet.** You can write it and give your word now; until a later version
-reads it, generated files are files like all others for a ladder, and nothing runs a generator there.
-(`llm-gate add` has generators of its own, in the specification of a module: [NEW-PROJECT.md](NEW-PROJECT.md) §9.)
-
-The file names the commands that write whole folders of the project:
+The file names the commands that write whole folders of the project. A ladder (also `llm-gate fix`, and a job with a ladder)
+runs them after a round of a task that changed what they read, so that the checks and the next task see what follows from it.
+A plain `--cascade` runs none and says so in `notices`. `llm-gate new` and `add` do not read this file: `add` has generators
+of its own, in the specification of a module ([NEW-PROJECT.md](NEW-PROJECT.md) §9).
 
 ```yaml
 generators:
@@ -760,3 +766,45 @@ The file and the scripts are read as they are in the working tree, committed or 
 * With `new.setup.sandbox: false` no generator can be approved: it would run the code of agents with all of your rights.
 
 Exit code 0; 1 when you did not say yes; 2 when the file cannot be used or nobody can be asked.
+
+**Before any work** a ladder ends with exit code 2 (`stop_reason: "usage"`) when
+
+* an entry has no word of yours, or changed since: approve or refuse it;
+* `new.setup.sandbox` is false or there is no sandbox here, unless all entries are refused;
+* an owned place is closed by `never` or `append_only` (§10) or by a deny rule for `write`: the generator could not write there either.
+
+A generator that you refused does not run, and its files stay as they are for the whole run.
+
+**In a task**
+
+1. No worker writes in an owned place or in a script of an approved generator. The write tools refuse it, and at the command level
+   `contained` these files are read-only. What a command or a check changed there all the same is put back after the round. The worker
+   is told so, and `put_back` in the result names the files. A link in place of an owned folder, or of a folder above it, ends the task.
+2. After each round, also after one of Claude at level 2, each generator runs whose `inputs` changed since its last good run, in the
+   order of the file. What an earlier one wrote counts as changed. It runs in the sandbox, with the scripts as you approved
+   them, within the time of the task. Then the checks run.
+3. When the command fails with an exit code, its output takes the place of the checks, and the worker gets it as it gets a red
+   check. Everything that the run wrote is taken back. The same goes for an ignore rule of the task that would hide generated files from git.
+4. When no worker can mend it (it ran too long, wrote outside its places, a program is missing, the sandbox did not start), the task ends at
+   once: `failed`, `no_change_class` `generator_failed`, `chain_end.cut.kind` `generator`. The other tasks go on.
+5. When the change is taken, its owned places have to be exactly what the runs of llm-gate left there. Else it is not taken, as for a
+   protected file.
+
+* While a generator is approved, tasks run one after the other whatever `ladder.parallel` says.
+* The generated files are in the same commit as the work that they follow from; it has a line `llm-gate-generator: ID` for each.
+* A reviewer, and Claude at level 2, gets the diff of what was written by hand, and of the generated files the names and
+  the numbers of lines, with the word that their content was not shown.
+* One with `network: true` or `database` may bring in what is not of the project. From its first run on the job stays with local
+  models (`privacy.read_outside`; with `true` also `fetched`), so Claude does not review it.
+* Migrations are the worker's: they are written once and kept, not generated anew.
+* At `contained` each closed file is one mount, and a sandbox takes some thousands of them. With more generated files than that (about 2800) the checks before any
+  work end with `more than the sandbox can close`.
+* llm-gate checks *where* a generator writes, not *what*. A worker decides what it reads, so also what comes out.
+
+**Not there yet:**
+
+* Nobody looks whether the generated files are current at the start or at the end of a run. `check` is only part of your word; give the command
+  in `.llm-gate/checks.yaml` too when it should count.
+* The proof of a repair (`reproduce`, §3) does not generate anew for the old code, and a generated test file counts there as a new test.
+* A task gets no extra round for code that needs the generated files first: when the checks pass after its round, it is over.
+* `llm-gate code --check` (§12) says nothing about generators.

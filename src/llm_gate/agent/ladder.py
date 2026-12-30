@@ -100,8 +100,15 @@ from llm_gate.agent.permissions import path_matches, refused_by_rule
 from llm_gate.agent.procgroup import all_stopped, run_group
 from llm_gate.agent.proof import Proof, is_test_file, prove
 from llm_gate.agent.reviewrules import review_rules, tracked_text
+from llm_gate.agent.roundgen import Generators, TaskGenerators
 from llm_gate.agent.settings import NoGateError, Settings
-from llm_gate.agent.setup_run import Links, links_wanted, unlinked_hint, worktree_links
+from llm_gate.agent.setup_run import (
+    Links,
+    SetupResult,
+    links_wanted,
+    unlinked_hint,
+    worktree_links,
+)
 from llm_gate.agent.supervisor import (
     PROMPT_CHARS,
     Request,
@@ -863,6 +870,9 @@ class Ladder:
     #: What the job asks for and a planner may not leave out: each of these files is in one of
     #: its tasks, else the plan goes back once, and then this very task is added.
     must: list[Task] = field(default_factory=list)
+    #: What runs the generators of ``.llm-gate/generators.yaml`` (:func:`.run_step`). ``None`` = the
+    #: file is not read: ``llm-gate new`` and ``add`` have generators of their own.
+    generators: Callable[..., SetupResult] | None = None
     say: Callable[[str], None] | None = None  # as in Cascade, also of every task
     on_start: Callable[[str, Worktree], None] | None = None
 
@@ -920,6 +930,14 @@ class _Outcome:
     stat: dict[str, int] = field(default_factory=dict)  # of the last change
     check: dict[str, str] = field(default_factory=dict)  # what its own check said
     links: list[str] = field(default_factory=list)  # it ended for writing into these
+    generators: list[dict[str, Any]] = field(default_factory=list)  # what they did
+    no_generator: bool = False  # it ended because one failed or could not run
+    #: Of the last change, what no generator wrote: the diff and its files; ``None`` = all of it.
+    by_hand: tuple[str, list[dict[str, str]]] | None = None
+
+    @property
+    def own(self) -> tuple[str, list[dict[str, str]]]:
+        return (self.diff, self.files) if self.by_hand is None else self.by_hand
 
     def as_dict(self) -> dict[str, Any]:
         last = self.results[-1] if self.results else {}
@@ -956,6 +974,7 @@ class _Outcome:
             **({"proof": self.proof.to_dict()} if self.proof else {}),
             **({"blocked_by": self.blocked_by} if self.blocked_by else {}),
             **({"links_changed": self.links} if self.links else {}),
+            **({"generators": self.generators} if self.generators else {}),
             **({"tests_changed": self.tests_changed()} if self.task.may_change_tests else {}),
             **({"owner_review": self.owner_files} if self.owner_files else {}),
             **({"owner_branch": self.owner_branch} if self.owner_branch else {}),
@@ -965,7 +984,7 @@ class _Outcome:
 
     def tests_changed(self) -> list[str]:
         """The test files of the last change that were there before it."""
-        names = [_plain(f["path"]) for f in self.files if f["change"] != "added"]
+        names = [_plain(f["path"]) for f in self.own[1] if f["change"] != "added"]
         return [n for n in names if is_test_file(n)]
 
     def no_change_class(self, last: Mapping[str, Any]) -> str:
@@ -974,6 +993,8 @@ class _Outcome:
             return "links_changed"
         if self.blocked_by:
             return "blocked_by_test"
+        if self.no_generator:
+            return "generator_failed"
         if self.unproved:
             return "not_reproduced"
         if self.already_green:
@@ -994,6 +1015,7 @@ class _Attempt:
     blocked_by: list[dict[str, Any]] = field(default_factory=list)  # existing tests ended it
     already_green: bool = False  # its own check passed: there was nothing to run
     links: list[str] = field(default_factory=list)  # linked folders that changed meanwhile
+    made: TaskGenerators | None = None  # the generators of the project, as this try left them
 
 
 class _Run:
@@ -1039,6 +1061,17 @@ class _Run:
                     raise SetupError(f"task {t.id}: focus: {why}")
             if t.check and (kept := not_run(t.check, wt.path, self.policy)):
                 raise SetupError(f"task {t.id}: check: {t.check.shown}: {kept.output}")
+        self.generators: Generators | None = None
+        if ladder.generators is not None:
+            self.generators = Generators.load(
+                project,
+                wt.base_tree,
+                s,
+                self.policy,
+                {"never": self.protected, "append_only": self.rules.append_only},
+                ladder.generators,
+                ladder.worker.web,
+            )
         self.review_rules = review_rules(project, wt.path, wt.base_tree)
         self.ruled = False  # a reviewer who had them answered
         self.held: set[str] = set()  # tasks whose change waits for the owner, and what needs them
@@ -1211,8 +1244,9 @@ class _Run:
     def closed_worker(self) -> LocalWorker:
         """The worker of a task: an early refusal of what no task may write. The change itself
         is looked at in :meth:`integrate`."""
-        deny = (*self.worker.deny, *(f"write:{p}" for p in self.protected))
-        return replace(self.worker, deny=deny) if self.protected else self.worker
+        closed = (*self.protected, *(self.generators.closed if self.generators else ()))
+        deny = (*self.worker.deny, *(f"write:{p}" for p in closed))
+        return replace(self.worker, deny=deny) if closed else self.worker
 
     def parent(self, task: str, checks: Iterable[Check]) -> Parent:
         """What a cascade in this run is told about it."""
@@ -1315,6 +1349,13 @@ class _Run:
         closed = ""
         if self.protected:
             closed = f"\n\nNo task can change these files, so give none that would: {', '.join(self.protected[:60])}."
+        for e in self.generators.all if self.generators else ():
+            when = "llm-gate runs it after each task that changes what it reads"
+            how = when if e.gen.approved else "it does not run here"
+            closed += (
+                f"\n\nOnly the command `{e.gen.command}` writes these files, and {how}: "
+                f"{e.gen.folders}. Give no task that would change one by hand."
+            )
         req = Request(
             "split",
             self.job + closed,
@@ -1535,6 +1576,8 @@ class _Run:
         does the first one while the checks are red (it may be the repair)."""
         waiting = {t.id for t in pending}
         ready = [t for t in pending if waiting.isdisjoint(t.depends_on)]
+        if self.generators and self.generators.active:
+            return ready[:1]  # two changes of what a generator reads never fit together
         if self.ladder.tasks is not None:
             mending = pending[0] is self.tasks[0] and not all_pass(self.broken)
             if mending or not ready[0].files:
@@ -1626,6 +1669,8 @@ class _Run:
             note = f"{red}\n\n{note}" if note else red
         if most := self.size_words():
             keep = f"Keep the change small: it is taken only with {most} (added and removed)."
+            if self.generators and self.generators.active:
+                keep += " What a generator writes does not count."
             note = f"{keep}\n\n{note}" if note else keep
         if self.wants_proof(task):
             note = f"{_REPRODUCE}\n\n{note}" if note else _REPRODUCE
@@ -1653,6 +1698,9 @@ class _Run:
         if protected := self.protected:
             keep = f"Do not change, add or delete these files: {', '.join(protected)}."
             note = f"{keep}\n\n{note}" if note else keep
+        if self.generators and (keep := self.generators.told()):
+            note = f"{keep}\n\n{note}" if note else keep
+        made = TaskGenerators(self.generators) if self.generators else None
         found: list[dict[str, Any]] = []
 
         def blocked(wt: Worktree, final: str, results: list[CheckResult]) -> str:
@@ -1688,6 +1736,7 @@ class _Run:
             gives_up=self.ladder.gives_up,
             contradicts=self.ladder.contradicts,
             blocked=blocked if self.hears_claims() else None,
+            generators=made,
             say=self.ladder.say,
         )
         focus = self.show_focus(task) if task.focus else ""
@@ -1698,7 +1747,7 @@ class _Run:
         except (SetupError, OSError, ValueError, WorkspaceError, subprocess.SubprocessError) as exc:
             error = f"{type(exc).__name__}: {exc}"[:400]
         late = self.out_of_time(res)
-        return _Attempt(res, error, late, found, links=changed(before, marks(links)))
+        return _Attempt(res, error, late, found, links=changed(before, marks(links)), made=made)
 
     def links_at_risk(self) -> dict[str, Path]:
         """The linked folders that a program of a task could write into. The sandbox of the
@@ -1785,6 +1834,7 @@ class _Run:
                 if n not in self.notices:
                     self.notices.append(n)
             o.diff, o.files = res["diff"], res["files_changed"]
+            foreign = self.look_at_generated(o, a.made)
             if a.late:
                 o.status, o.error = "dropped", f"stopped: {self.meter.reason}"
                 return o
@@ -1795,6 +1845,7 @@ class _Run:
             if res["status"] not in DONE:
                 o.status, o.error = "failed", res["error"] or res["stop_reason"]
                 o.blocked_by = a.blocked_by
+                o.no_generator = a.made is not None and a.made.failed
                 return o
             if res.get("no_change_reason") == "ran_out":
                 # Nobody said that nothing has to change: what needs this task has to wait.
@@ -1808,7 +1859,7 @@ class _Run:
                 o.status = "failed"
                 o.error = "the change touches .llm-gate/ (the project's checks and permissions)"
                 return o
-            touched = self.broken_rules(o.files, o.diff, task) or self.emptied(o)
+            touched = self.broken_rules(o.files, o.diff, task) or foreign or self.emptied(o)
             if touched and (tests := self.refused_for_tests(o)):
                 o.status, o.error, o.blocked_by = "failed", blocking.in_words(tests), tests
                 return o
@@ -1857,24 +1908,59 @@ class _Run:
                 "the meantime and the change does not fit any more:\n"
             ) + (
                 f"{problem[:4000]}\n\nThe earlier "
-                f"change, for reference (it is NOT applied here):\n{o.diff[:12000]}"
+                f"change, for reference (it is NOT applied here):\n{o.own[0][:12000]}"
             )
             a = self.attempt(task, note)
             moved = False
 
+    # -- what the generators of the project wrote ------------------------------------------
+    def look_at_generated(self, o: _Outcome, made: TaskGenerators | None) -> str:
+        """Tell what was written by hand from what was generated. Why the change is not taken:
+        a file of a generator, or its script, is not as llm-gate itself left it; ``""`` = all
+        are."""
+        o.by_hand = None
+        if self.generators is None or made is None:
+            return ""
+        o.generators = made.rows(self.wt.path)
+        self.notices += [n for n in made.notices if n not in self.notices]
+        if not o.diff.strip() or (trees := self.trees(o.diff)) is None:
+            return ""  # take() says that it does not apply
+        before, after = trees
+        root = self.wt.path
+        o.by_hand = tree_diff(root, before, self.generators.by_hand(root, before, after))
+        if not (names := made.foreign(root, after)):
+            return ""
+        return (
+            f"it changes files that only a generator of the project writes, or its script: "
+            f"{', '.join(names[:5])}"
+        )
+
+    def for_review(
+        self, diff: str, files: list[dict[str, str]]
+    ) -> tuple[str, str, list[dict[str, str]]]:
+        """The whole change for a reviewer, and what was written by hand of it: diff and files."""
+        if self.generators is None:
+            return diff, diff, files
+        root, before, after = self.wt.path, self.wt.base_tree, self.wt.tree()
+        own = tree_diff(root, before, self.generators.by_hand(root, before, after))
+        shown, _ = self.generators.shown(root, before, after)
+        return shown, *own
+
     # -- the size of a change -------------------------------------------------------------
     def stat(self, o: _Outcome) -> dict[str, int]:
-        """The files and lines of the last change; a binary file has no lines."""
+        """The files and lines of the last change, but for generated ones; a binary file has no
+        lines."""
         added = removed = 0
-        if o.diff.strip():
-            whole = o.diff.patch if isinstance(o.diff, Diff) else o.diff
+        diff, files = o.own
+        if diff.strip():
+            whole = diff.patch if isinstance(diff, Diff) else diff
             # What git cannot read here is not taken either: take() applies it the same way.
             r = run_git(self.wt.path, ["apply", "--numstat", "-"], stdin=whole.encode("utf-8"))
             for row in r.stdout.splitlines():
                 plus, minus, _ = row.split(b"\t", 2)
                 added += int(plus) if plus.isdigit() else 0
                 removed += int(minus) if minus.isdigit() else 0
-        return {"files": len(o.files), "added": added, "removed": removed}
+        return {"files": len(files), "added": added, "removed": removed}
 
     def limits(self) -> dict[str, int]:
         most = {"files": self.cfg.max_task_files, "lines": self.cfg.max_task_lines}
@@ -1993,9 +2079,9 @@ class _Run:
             return
         o.unproved = True
         # (a check of the task's own that was red does say that something was wrong)
-        only_tests = all(is_test_file(_plain(f["path"])) for f in o.files) and not o.task.check
+        only_tests = all(is_test_file(_plain(f["path"])) for f in o.own[1]) and not o.task.check
         if o.task is not self.mend and only_tests and o.proof.status in ("not_red", "no_new_tests"):
-            o.status, o.diff, o.files = "no_change", "", []
+            o.status, o.diff, o.files, o.by_hand = "no_change", "", [], None
             o.error = "nothing was reproduced: only tests were written, and they show no fault"
 
     def broken_rules(self, files: list[dict[str, str]], diff: str, task: Task) -> str:
@@ -2205,6 +2291,8 @@ class _Run:
     def step(self, o: _Outcome, tree: str) -> branches.Step:
         level = o.results[-1]["chain_end"]["level"]
         body = f"Task: {o.task.id}\nStatus: {o.status}\nLevel: {level}\nLadder: {self.trace.id}"
+        wrote = [g["id"] for g in o.generators if g["files"]]
+        body += "".join(f"\nllm-gate-generator: {gid}" for gid in wrote)
         return branches.Step(o.task.id, tree, o.task.title, body)
 
     def write_owner_branches(self, main: dict[str, Any]) -> None:
@@ -2307,9 +2395,10 @@ class _Run:
                 for o in self.outcomes
                 if o.status == "no_change" and not o.already_green  # that a command says
             ]
+            shown, by_hand, files = self.for_review(diff, files)
             if self.ccfg.review_enabled:
-                self.wanted += review_triggers(diff, files, self.ccfg, rng=self.ladder.rng)
-                self.wanted += judge_triggers(diff, files)
+                self.wanted += review_triggers(by_hand, files, self.ccfg, rng=self.ladder.rng)
+                self.wanted += judge_triggers(by_hand, files)
                 self.wanted += [
                     f"the planner calls task {t.id} high-risk"
                     for t in self.tasks
@@ -2321,13 +2410,13 @@ class _Run:
                 cut = {"kind": "supervisor", "why": "cascade.review.enabled is false"}
                 return "unreviewed", "checks pass; review wanted", "", cut
             if not self.may_ask():
-                if reason := self.local_end(diff, files):
+                if reason := self.local_end(shown, files):
                     return "unreviewed", reason, "", self.cloud_cut()
                 again = [f"an earlier review asked for: {self.objected}"]
                 continue
             if cut := self.time_cut():
                 return "unreviewed", "checks pass; review wanted, but the time is over", "", cut
-            v, is_cut = self.review(diff, files)
+            v, is_cut = self.review(shown, files)
             if v.outcome == "approve":
                 if is_cut and v.route == "api":
                     why = "the API reviewer saw only part of the change (it cannot read files)"
@@ -2680,6 +2769,7 @@ class _Run:
             "notices": self.notices,
             "trail": self.trail,
             **self.owner_part(),
+            **({"generators": self.generators.rows()} if self.generators else {}),
         }
         return LadderResult(data)
 

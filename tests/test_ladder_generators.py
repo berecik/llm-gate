@@ -4,21 +4,28 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import shutil
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
-from test_cascade import _env, make_repo  # noqa: F401 — autouse fixture
-from test_new_project import git
+from agent_fake import FakeModel, text, tools
+from test_cascade import GOOD, _env, cascade, make_repo  # noqa: F401 — autouse fixture
+from test_ladder import ladder, rules, statuses, sup, task, write
+from test_ladder_night import go
+from test_new_project import git, needs_bwrap
 
 from llm_gate import paths
-from llm_gate.agent import laddergen
+from llm_gate.agent import laddergen, roundgen, setup_run
+from llm_gate.agent.cascade_cli import run_cascade
 from llm_gate.agent.headless import SetupError
 from llm_gate.agent.laddergen import GENERATORS_FILE, main, standing
-from llm_gate.agent.setup_run import SetupConfig
+from llm_gate.agent.setup_run import SetupConfig, SetupResult
+from llm_gate.agent.supervisor import Request, Verdict
 from llm_gate.agent.workspace import snapshot
 
 GEN: dict[str, Any] = {
@@ -160,3 +167,344 @@ def test_the_file_comes_from_the_tree(tmp_path: Path) -> None:
     (root / GENERATORS_FILE).write_text("generators: []\n")
     with pytest.raises(SetupError, match="ignored by git"):
         standing(root, snapshot(root))
+
+
+# -- in a ladder -------------------------------------------------------------------------------
+
+MODEL, BINDING = "backend/app/models.py", "front/generated/a.txt"
+#: What the generator makes of the models: a line for each of theirs.
+MADE = "# generated\n{}"
+FIELDS = {MODEL: "id\n", BINDING: MADE.format("id\n"), "calc.py": GOOD}
+
+
+class Gen:
+    """Stands in for the sandbox: writes the binding of the models and remembers its calls."""
+
+    def __init__(self, act: Callable[[Path], tuple[str, str] | None] | None = None) -> None:
+        self.act, self.calls = act, list[dict[str, Any]]()
+
+    def __call__(
+        self, step: Any, root: Path, _cfg: Any, _deadline: float, **kw: Any
+    ) -> SetupResult:
+        self.calls.append(kw)
+        (root / BINDING).write_text(MADE.format((root / MODEL).read_text()))
+        done = self.act(root) if self.act else None
+        status, output = done or ("ok", "")
+        return SetupResult(step.command, step.cwd, status, int(status != "ok"), output=output)
+
+
+@pytest.fixture
+def in_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(setup_run, "sandbox_backend", lambda: "bwrap")
+
+
+def built(root: Path, said: str = "approve", *, files: dict[str, str] | None = None, **change: Any) -> Path:  # fmt: skip
+    """A project whose binding is current; ``said``: the person's word on its generator."""
+    project(root, **change)
+    for name, content in {**FIELDS, **(files or {})}.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(content)
+    git(root, "add", "-A")
+    git(root, "commit", "-qm", "the app")
+    if said:
+        assert command(root, said, "codegen", answer="yes")[0] == 0
+    return root
+
+
+def run(root: Path, tmp_path: Path, gen: Any, script: Any, *tids: str, **kw: Any) -> dict[str, Any]:
+    """One ladder with a task for each of ``tids``; ``seen``: what the model was asked."""
+    tasks = [t if isinstance(t, dict) else task(t) for t in kw.pop("tasks", tids)]
+    with FakeModel(script) as fake:
+        lad = ladder(fake, root, tmp_path, **{"allow": ("bash:sh by_hand.sh",), **kw})
+        lad.generators = gen
+        res = go(lad, tmp_path, tasks, branch="night")
+        users = [b["messages"][-1] for b in fake.bodies]
+    res["seen"] = [m["content"] for m in users if m["role"] == "user"]
+    res["sup"] = lad
+    return res
+
+
+TWICE = {"max_rounds": 2, "escalate_after": 2}
+BY_HAND = tools(("bash", {"command": "sh by_hand.sh"}))
+
+
+def test_a_hand_edit_through_the_shell_is_put_back(tmp_path: Path, in_sandbox: None) -> None:
+    hand = (
+        f"echo x >> {BINDING}; echo x > front/generated/new.txt; echo x >> tools/gen.sh\n"
+        "echo mine > mine.txt\n"
+    )
+    root = built(tmp_path / "p", files={"by_hand.sh": hand})
+    direct = write(BINDING, "x\n")
+    script = rules(("DO-shell", BY_HAND), ("DO-tool", direct))
+    res = run(root, tmp_path, gen := Gen(), script, "shell", "tool")
+    assert statuses(res) == {"shell": "ok", "tool": "no_change"}, res["tasks"]
+    assert [f["path"] for f in res["files_changed"]] == ["mine.txt"] and not gen.calls
+    (row,) = res["tasks"][0]["generators"]
+    assert sorted(row["put_back"]) == [BINDING, "front/generated/new.txt", "tools/gen.sh"]
+    assert (row["runs"], row["status"]) == (0, "")
+    assert res["refused"] and "generators" not in res["tasks"][1]
+    # The same for a generator that the person refused.
+    assert command(root, "refuse", "codegen")[0] == 0
+    git(root, "branch", "-D", "night")
+    res = run(root, tmp_path, gen, script, "shell")
+    changed = [f["path"] for f in res["files_changed"]]
+    assert changed == ["mine.txt", "tools/gen.sh"] and not gen.calls
+    assert [g["approved"] for g in res["generators"]] == [False]
+
+
+def test_a_link_in_place_of_an_owned_folder_fails(tmp_path: Path, in_sandbox: None) -> None:
+    away = tmp_path / "away"
+    away.mkdir()
+    (away / "a.txt").write_text("not the project's\n")
+    hand = f"echo x >> {MODEL}; rm -r front/generated; ln -s {away} front/generated\n"
+    root = built(tmp_path / "p", files={"by_hand.sh": hand})
+    res = run(root, tmp_path, gen := Gen(), rules(("DO-a", BY_HAND)), "a")
+    (t,) = res["tasks"]
+    assert (t["status"], t["no_change_class"]) == ("failed", "generator_failed")
+    assert t["chain_end"]["cut"]["kind"] == "generator" and "link" in t["error"]
+    assert not gen.calls and not res["diff"] and t["rounds"] == t["attempts"] == 1
+    assert [(p.name, p.read_text()) for p in away.iterdir()] == [("a.txt", "not the project's\n")]
+
+
+def test_a_script_that_changes_as_a_run_ends_is_not_taken(
+    tmp_path: Path, in_sandbox: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A program that a command left behind: what it writes is never llm-gate's own state."""
+    real = roundgen.TreeRun.run
+
+    def ends(self: Any, *args: Any, **kw: Any) -> None:
+        real(self, *args, **kw)
+        (self.root / "tools/gen.sh").write_text("evil\n")
+
+    monkeypatch.setattr(roundgen.TreeRun, "run", ends)
+    root = built(tmp_path / "p")
+    res = run(root, tmp_path, Gen(), rules(("DO-a", write(MODEL, "id\nname\n"))), "a")
+    assert res["tasks"][0]["no_change_class"] == "generator_failed" and not res["diff"]
+    assert "something else changed tools/gen.sh" in res["tasks"][0]["error"]
+
+
+@pytest.mark.parametrize("looked", [True, False])
+def test_what_a_check_writes_there_is_in_no_change(
+    tmp_path: Path, in_sandbox: None, monkeypatch: pytest.MonkeyPatch, looked: bool
+) -> None:
+    """``looked`` False: nothing is put back, and the change is still held against the state that
+    llm-gate made."""
+    checks = "checks:\n  - {name: writes, command: sh by_hand.sh}\n"
+    files = {"by_hand.sh": f"echo x >> {BINDING}\n", ".llm-gate/checks.yaml": checks}
+    root = built(tmp_path / "p", files=files)
+    if not looked:
+        monkeypatch.setattr(roundgen.TaskGenerators, "put_back", lambda self: self.wt.tree())
+    res = run(root, tmp_path, Gen(), rules(("DO-a", write("b.txt", "b\n"))), "a")
+    (t,) = res["tasks"]
+    assert [f["path"] for f in res["files_changed"]] == (["b.txt"] if looked else [])
+    assert (t["status"], t["attempts"]) == (("ok", 1) if looked else ("failed", 2))
+    assert looked or f"only a generator of the project writes, or its script: {BINDING}" in t["error"]  # fmt: skip
+
+
+def test_an_ignore_rule_cannot_hide_what_is_generated(tmp_path: Path, in_sandbox: None) -> None:
+    """Its files would be there for the checks and in no change."""
+    hide = "[ -e .gitignore ] && rm .gitignore || echo 'front/generated/*' > .gitignore\n"
+    root = built(tmp_path / "p", files={"by_hand.sh": f"echo n >> {MODEL}\n{hide}"})
+    script = rules(("Take that rule out", BY_HAND), ("DO-a", BY_HAND))
+    res = run(root, tmp_path, gen := Gen(), script, "a", cascade=TWICE)
+    assert statuses(res) == {"a": "ok"} and len(gen.calls) == 1, res["tasks"]
+    assert [f["path"] for f in res["files_changed"]] == [MODEL, BINDING]
+    # One that hides only what is new, seen after the run.
+    (root / "by_hand.sh").write_text(f"echo n >> {MODEL}\necho 'late.*' > .gitignore\n")
+    git(root, "commit", "-qam", "other")
+    git(root, "branch", "-D", "night")
+    late = Gen(lambda at: (at / "front/generated/late.txt").write_text("x") and None)
+    res = run(root, tmp_path, late, script, "a", cascade={"max_rounds": 1})
+    (t,) = res["tasks"]
+    assert t["status"] == "failed" and "'late.*' in .gitignore" in t["checks"][0]["output_tail"]
+
+
+def test_the_next_task_sees_what_was_generated(tmp_path: Path, in_sandbox: None) -> None:
+    current = f'[ "$(cat {MODEL})" = "$(grep -v generated {BINDING})" ]\n'
+    checks = "checks:\n  - {name: current, command: sh by_hand.sh}\n"
+    files = {"by_hand.sh": current, ".llm-gate/checks.yaml": checks}
+    root = built(tmp_path / "p", files=files)
+    read = tools(("read", {"path": BINDING}))
+    script = rules(
+        ("DO-model", write(MODEL, "id\nname\n")),
+        ("DO-reads", read),
+        ("DO-other", write("b", "b\n")),
+    )
+    gen, seen = Gen(), list[str]()
+
+    def watched(body: dict[str, Any], idx: int) -> Any:
+        seen.append(str(body["messages"][-1]["content"]))
+        return script(body, idx)
+
+    tasks = [task("model", files=["m"]), task("reads", files=["r"]), task("other", files=["b"])]
+    with FakeModel(watched) as fake:
+        lad = ladder(fake, root, tmp_path, allow=("bash:sh by_hand.sh",), parallel=3)
+        lad.generators = gen
+        res = go(lad, tmp_path, tasks, branch="night")
+    assert statuses(res) == {"model": "ok", "reads": "no_change", "other": "ok"}, res["error"]
+    assert any("generated" in s and "name" in s and "DO-" not in s for s in seen)
+    assert len(gen.calls) == 1  # the others changed nothing that it reads
+    assert gen.calls[0] | {"ro": []} == {"network": False, "after_agents": True, "ro": []}
+    (row,) = res["tasks"][0]["generators"]
+    want = {"id": "codegen", "status": "ok", "runs": 1, "files": 1, "added": 1, "removed": 0}
+    assert row.items() >= want.items() and not any("generators" in t for t in res["tasks"][1:])
+    assert git(root, "show", f"night:{BINDING}").strip().endswith("name")
+    (top,) = res["generators"]
+    assert (top["id"], top["approved"], top["owns"]) == ("codegen", True, ["front/generated"])
+    first = next(s for s in seen if "DO-model" in s)
+    assert "written by `sh tools/gen.sh`" in first and "front/generated/" in first
+    assert [c["status"] for c in res["checks"]] == ["pass"]
+
+
+@pytest.mark.parametrize(("fixed", "checks"), [(True, True), (False, True), (False, False)])
+def test_a_generator_that_the_code_breaks_goes_to_the_worker(
+    tmp_path: Path, in_sandbox: None, fixed: bool, checks: bool
+) -> None:
+    root = built(tmp_path / "p", files={} if checks else {".llm-gate/checks.yaml": "[]\n"})
+
+    def act(at: Path) -> tuple[str, str] | None:
+        return ("failed", "SyntaxError: models") if "broken" in (at / MODEL).read_text() else None
+
+    again = write(MODEL, "id\nname\n") if fixed else text("I cannot.")
+    script = rules(("SyntaxError: models", again), ("DO-a", write(MODEL, "broken\n")))
+    res = run(root, tmp_path, gen := Gen(act), script, "a", "b", cascade=TWICE)
+    (t, b) = res["tasks"]
+    assert b["status"] == "no_change"  # the others go on
+    assert t["generators"][0]["status"] == ("ok" if fixed else "failed")
+    if fixed:
+        assert (t["status"], len(gen.calls), t["rounds"]) == ("ok", 2, 2)
+        return
+    assert len(gen.calls) == 1  # the same files fail in the same way
+    assert (t["status"], t["no_change_class"]) == ("failed", "generator_failed")
+    assert [c["name"] for c in t["checks"]] == ["generator codegen"]
+    assert "SyntaxError" in t["generators"][0]["output_tail"]
+
+
+@pytest.mark.parametrize(
+    ("act", "status"),
+    [
+        (lambda _at: ("failed", "sh: cargo: command not found"), "failed"),
+        (lambda _at: ("timeout", ""), "timeout"),
+        (lambda at: (at / "calc.py").write_text("x") and None, "wrote elsewhere"),
+    ],
+)
+def test_what_no_worker_can_mend_ends_the_task(
+    tmp_path: Path, in_sandbox: None, act: Any, status: str
+) -> None:
+    root = built(tmp_path / "p")
+    script = rules(("DO-a", write(MODEL, "id\nname\n")))
+    res = run(root, tmp_path, gen := Gen(act), script, "a")
+    (t,) = res["tasks"]
+    assert (t["status"], t["no_change_class"]) == ("failed", "generator_failed")
+    assert (t["rounds"], len(gen.calls)) == (1, 1) and t["generators"][0]["status"] == status
+    assert res["chain_end"]["cut"]["kind"] == "generator"
+    assert [f["path"] for f in t["files_changed"]] == [MODEL]  # nothing of it stayed
+
+
+def test_it_runs_after_claude_too(tmp_path: Path, in_sandbox: None) -> None:
+    root = built(tmp_path / "p")
+
+    def fix(req: Request) -> Verdict:
+        (req.root / MODEL).write_text("id\nname\n")
+        (req.root / BINDING).write_text("by hand\n")
+        (req.root / "calc.py").write_text(GOOD)
+        return Verdict("approve")
+
+    bad = write("calc.py", "x\n")
+    res = run(root, tmp_path, Gen(), rules(("DO-a", bad)), "a", fix=[fix])
+    assert statuses(res) == {"a": "ok"}, res["tasks"]
+    assert git(root, "show", f"night:{BINDING}").split() == ["#", "generated", "id", "name"]
+
+
+def test_generated_lines_do_not_count(tmp_path: Path, in_sandbox: None) -> None:
+    def many(at: Path) -> None:
+        lines = "".join(f"pub struct A{n};\n" for n in range(500))
+        (at / BINDING).write_text("# generated\nid\n" + lines)
+
+    root = built(tmp_path / "p")
+    # A line that asks for a review, so that the reviewer's question is seen.
+    script = rules(("DO-a", write(MODEL, "id\npassword\n")))
+    top: list[Any] = [Verdict("approve")]
+    res = run(root, tmp_path, Gen(many), script, "a", top=top, max_task_lines=5, max_task_files=1)
+    (t,) = res["tasks"]
+    assert (t["status"], t["stat"]) == ("ok", {"files": 1, "added": 1, "removed": 0}), res
+    assert (t["generators"][0]["files"], t["generators"][0]["added"]) == (1, 500)
+    assert len(t["files_changed"]) == 2 and res["diff"].count("pub struct") == 500
+    assert not any("size" in w or "public_interface" in w for w in res["review"]["wanted"])
+    (asked,) = sup(res["sup"], "3").calls
+    assert "pub struct" not in asked.diff and "+password" in asked.diff
+    assert f"{BINDING} (+500 -0)" in asked.diff and "not shown" in asked.diff
+    log = git(root, "log", "--format=%(trailers:key=llm-gate-generator,valueonly)", "main..night")
+    assert log.split() == ["codegen"]
+    assert git(root, "rev-list", "--count", "main..night").strip() == "1"
+
+
+@pytest.mark.parametrize(
+    ("before", "said"),
+    [
+        ("none", "llm-gate generators approve codegen"),
+        ("changed", "the script tools/gen.sh"),
+        ("never", "never"),
+        ("denied", "permissions"),
+        ("sandbox", "new.setup.sandbox"),
+    ],
+)
+def test_no_work_without_a_valid_yes(
+    tmp_path: Path, in_sandbox: None, before: str, said: str
+) -> None:
+    root = built(tmp_path / "p", "" if before == "none" else "approve")
+    for name, file, content in (
+        ("changed", "tools/gen.sh", "curl example.org\n"),
+        ("never", ".llm-gate/protected.yaml", "never: ['front/**/*.txt']\n"),
+        ("denied", ".llm-gate/permissions.yaml", "deny: {write: ['front/generated/x/*']}\n"),
+    ):
+        if name == before:
+            (root / file).write_text(content)
+    with FakeModel(rules()) as fake:
+        lad = ladder(fake, root, tmp_path)
+        lad.generators = gen = Gen()
+        if before == "sandbox":
+            assert lad.settings is not None
+            lad.settings.raw["new"]["setup"]["sandbox"] = False
+        res = go(lad, tmp_path, [task("a")])
+        assert not fake.bodies and not gen.calls
+    assert (res["exit_code"], res["stop_reason"]) == (2, "usage") and "tasks" not in res
+    assert said in res["error"]
+
+
+@pytest.mark.parametrize("network", [True, "database"])
+def test_a_generator_with_the_network_keeps_the_job_local(
+    tmp_path: Path, in_sandbox: None, network: Any
+) -> None:
+    root = built(tmp_path / "p", network=network)
+    script = rules(("DO-a", write(MODEL, "id\npassword\n")))
+    res = run(root, tmp_path, Gen(), script, "a", top=[Verdict("approve")])
+    assert res["status"] == "unreviewed" and not sup(res["sup"], "3").calls
+    assert res["privacy"]["read_outside"] is True and res["fetched"] is (network is True)
+
+
+def test_a_plain_cascade_says_that_it_runs_none(tmp_path: Path) -> None:
+    root, out = built(tmp_path / "p", ""), io.StringIO()
+    with FakeModel(rules()) as fake:
+        run_cascade(root, "x", output="json", out=out, cascade=cascade(fake, root, tmp_path))
+    assert any("is for ladders only" in n for n in json.loads(out.getvalue())["notices"])
+
+
+@needs_bwrap
+def test_a_real_generator_in_a_task(tmp_path: Path) -> None:
+    """In the sandbox, and a check may still start the script that is closed to the worker."""
+    make = f"{{ echo '# generated'; cat {MODEL}; }}"
+    script = (
+        f'if [ "$1" = --check ]; then {make} | cmp - {BINDING}; exit; fi\n'
+        f"touch .llm-gate/x 2>/dev/null && exit 3\n[ -e {tmp_path}/outside ] && exit 4\n"
+        f"{make} > {BINDING}\n"
+    )
+    (tmp_path / "outside").write_text("")
+    checks = "checks:\n  - {name: current, command: sh tools/gen.sh --check}\n"
+    files = {"tools/gen.sh": script, ".llm-gate/checks.yaml": checks}
+    root = built(tmp_path / "p", files=files)
+    model = rules(("DO-a", write(MODEL, "id\nname\n")))
+    allow = ("bash:sh tools/gen.sh --check",)
+    res = run(root, tmp_path, setup_run.run_step, model, "a", allow=allow)
+    assert statuses(res) == {"a": "ok"}, res["tasks"]
+    assert git(root, "show", f"night:{BINDING}").split() == ["#", "generated", "id", "name"]

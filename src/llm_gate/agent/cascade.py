@@ -51,7 +51,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
@@ -119,6 +119,9 @@ from llm_gate.knowledge.secrets import is_forbidden, redact
 from llm_gate.limits import amount, count
 from llm_gate.slots import Held, SlotBusy
 
+if TYPE_CHECKING:
+    from llm_gate.agent.roundgen import TaskGenerators
+
 #: Exit codes of ``llm-gate code --cascade``.
 CASCADE_EXIT = {
     "ok": 0,
@@ -163,6 +166,7 @@ NO_CHANGE_CLASS = {
     "links_changed": "a program wrote into the project's installed packages, through a link",
     "already_green": "the task's own check passed before any work, so nothing was done",
     "too_big": "the change was over the limit of files or lines, so it was not taken",
+    "generator_failed": "a code generator of the project failed or could not run after the change",
     "out_of_steps": "the worker was cut (steps, time, context, no progress) without a change",
     "other": "something else; see the error and the trail",
 }
@@ -1043,6 +1047,9 @@ class Cascade:
     #: the results: does an existing test stand in the way? What it says ends the chain at once,
     #: before another round, level or supervisor; ``""`` = go on.
     blocked: Callable[[Worktree, str, list[CheckResult]], str] | None = None
+    #: The project's code generators, for a task of a ladder (:mod:`.roundgen`): asked after each
+    #: round, before the checks.
+    generators: TaskGenerators | None = None
     say: Callable[[str], None] | None = None  # gets each hop as one line
     #: Told the id of the run and its worktree, before any work.
     on_start: Callable[[str, Worktree], None] | None = None
@@ -1202,6 +1209,8 @@ class Cascade:
         )
         st = _State(task=task)
         st.notices += self.said
+        if (made := self.generators) is not None:
+            made.begin(wt, trace)
         deadline = time.monotonic() + cfg.max_time_s
         worker = self.worker
         if isinstance(worker, LocalWorker):
@@ -1244,7 +1253,17 @@ class Cascade:
 
         def judge_round() -> list[CheckResult]:
             """The checks after a round. A red formatter is no matter for a model, nor is a
-            copied header that says who wrote a new file."""
+            copied header that says who wrote a new file. A generator that failed stands for
+            them all: they would look at old files."""
+            if made is None:
+                return look_at_round()
+            if made.red:
+                return [made.red]
+            res = look_at_round()
+            made.put_back()  # what a check wrote there
+            return [made.red] if made.red else res
+
+        def look_at_round() -> list[CheckResult]:
             if parent is None:
                 for told in clean_new_files(root, wt.base_tree, wt.diff()[1]):
                     st.notices += [told] if told not in st.notices else []
@@ -1265,6 +1284,17 @@ class Cascade:
             if said not in st.notices:
                 st.notices.append(said)
             return checks_now() if changed else res
+
+        def generator_end(level: str) -> None:
+            """The end of the chain where no round can mend it."""
+            if made is None:
+                return
+            if made.late:
+                why = {"kind": "time", "why": f"max_time_s {cfg.max_time_s:g} reached"}
+                raise _End(level, "time limit", why)
+            if made.stopped:
+                why = {"kind": "generator", "why": " ".join(made.stopped.split())[:400]}
+                raise _End(level, "the generated files cannot be made", why)
 
         def cut_reason(why_local: str) -> dict[str, str]:
             if self.local_only:
@@ -1440,6 +1470,8 @@ class Cascade:
                     st.level_idx = later[0] if later else alive[0]
                 level, model = local_levels[st.level_idx]
                 tree = wt.tree()
+                if made is not None and made.note:
+                    st.prompt, made.note = f"{made.note}\n\n{st.prompt}", ""
                 anew = st.last_stop if st.last_stop in _START_ANEW else ""
                 try:
                     with gpu_round(self.slot, deadline):
@@ -1463,6 +1495,9 @@ class Cascade:
                     raise _End(level, "the GPU slot was not free", why) from exc
                 st.rounds += 1
                 st.add(wr)
+                if made is not None:  # what follows from its work, before anybody looks at it
+                    away = wr.unavailable or wr.gate_away or wr.stop_reason == "slot_lost"
+                    made.after_round(deadline, answered=not away)
                 # Nothing done in this round, or all of the work taken back.
                 now = wt.tree()
                 idle = wr.stop_reason == "done" and now in (tree, wt.base_tree)
@@ -1500,6 +1535,7 @@ class Cascade:
                     st.session = wr.session or st.session
                     st.trail.append(f"round {st.rounds}, level {level}: {wr.error}")
                     continue
+                generator_end(level)
                 nxt = [
                     i
                     for i, (lv, _) in enumerate(local_levels)
@@ -1526,9 +1562,11 @@ class Cascade:
                     st.session = wr.session or st.session
                     results = judge_round()
                     st.last_checks = results
+                    generator_end(level)  # a check may have done it, too
+                    judged = bool(checks or results)  # a generator can fail without any check
                     st.red = st.red or (now != wt.base_tree and not all_pass(results))
                     passed = (
-                        all_pass(results) and not undone if checks else wr.stop_reason == "done"
+                        all_pass(results) and not undone if judged else wr.stop_reason == "done"
                     )
                     untrue = ""
                     if self.contradicts and wr.final:
@@ -1567,7 +1605,7 @@ class Cascade:
                         raise _End(level, "checks pass")
                     st.fails += 1
                     failing = ", ".join(r.name for r in results if not r.ok)
-                    failing = failing or ("none" if checks else wr.stop_reason)
+                    failing = failing or ("none" if judged else wr.stop_reason)
                     st.trail.append(
                         f"round {st.rounds}, level {level} ({wr.model}): {wr.stop_reason}; "
                         f"failing: {failing}"
@@ -1579,7 +1617,7 @@ class Cascade:
                         undone_prompt(task, wr, results)
                         if undone and (stalled or all_pass(results))
                         else fix_prompt(results)
-                        if checks
+                        if judged
                         else "You did not finish the task. Continue it and finish with a summary."
                     )
                     if untrue and not st.contradicted:
@@ -1611,7 +1649,7 @@ class Cascade:
                         LOCAL_FAILED,
                         {"kind": "rounds", "why": "max_supervisor_calls reached"},
                     )
-                diff, _ = wt.diff()
+                diff = made.shown() if made is not None else wt.diff()[0]
                 v = supervise(
                     "2",
                     Request(
@@ -1629,9 +1667,13 @@ class Cascade:
                 )
                 if not v.available:
                     raise _End(level, LOCAL_FAILED, unavailable_cut(v))
+                if made is not None and cfg.level2_edit:
+                    made.after_round(deadline)
+                    generator_end("2")
                 after = judge_round() if cfg.level2_edit else results
                 st.last_checks = after
-                if v.outcome == "approve" and (all_pass(after) if checks else True):
+                generator_end("2")
+                if v.outcome == "approve" and (all_pass(after) if checks or after else True):
                     st.trail.append(f"level 2 fixed it: {v.summary[:300]}")
                     st.fixed_by_supervisor = True
                     st.undone = ""  # when nothing is changed now, that is the supervisor's word
@@ -1668,7 +1710,7 @@ class Cascade:
         moved = "" if parent else wt.moved()
         final_checks = st.last_checks or results
         error = ""
-        stopped = ("slot", "interrupted", "workspace", BASELINE_FAILED)
+        stopped = ("slot", "interrupted", "workspace", "generator", BASELINE_FAILED)
         if end.cut is not None and (st.gate_lost or end.cut["kind"] in stopped):
             ok, error = False, f"{end.reason}: {end.cut['why']}"
             if end.cut["kind"] == BASELINE_FAILED and (
@@ -1695,7 +1737,7 @@ class Cascade:
             )
         else:
             done = st.last_stop == "done" or st.word_stands
-            ok = bool(final_checks) and all_pass(final_checks) if checks else done
+            ok = bool(final_checks) and all_pass(final_checks) if checks or final_checks else done
         if end.cut is not None and end.cut["kind"] == "interrupted":
             status = "interrupted"
         elif not ok:
@@ -1722,7 +1764,7 @@ class Cascade:
             error = "; ".join(x for x in (error, why_rules) if x)
         code = CASCADE_EXIT[status]
         reason = end.reason
-        if reason == LOCAL_FAILED and not checks:  # there was nothing to make pass
+        if reason == LOCAL_FAILED and not (checks or final_checks):  # nothing to make pass
             reason = f"the worker did not finish in {st.rounds} round(s): " + RAN_OUT.get(
                 st.last_stop, f"it stopped with {st.last_stop}{st.said_by_server()}"
             )

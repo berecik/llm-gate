@@ -66,8 +66,8 @@ product: one maintainer, no stability promises yet.
 * **A ladder.** `llm-gate code --ladder -p JOB` splits work between levels of
   agents: a planner splits the job into tasks, each task runs as a cascade in
   its own worktree, and the whole change is checked, then reviewed when it is
-  risky or large. `llm-gate generators` keeps your word on the code generators that a project
-  names; the ladder does not run them yet. See [docs/LADDER.md](docs/LADDER.md).
+  risky or large. It runs the code generators that a project names, after
+  you approved them with `llm-gate generators`. See [docs/LADDER.md](docs/LADDER.md).
 * **New projects.** `llm-gate new DIR` talks with you about what you want to
   build, without templates or fixed questions, and builds it from the
   specification you confirm: checks and acceptance tests first, then the

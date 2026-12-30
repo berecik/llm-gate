@@ -1,0 +1,543 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""The generators of a project at work in a ladder (docs/LADDER.md §13).
+
+:class:`Generators` is what one run holds of ``.llm-gate/generators.yaml`` and of the person's
+words, read once before any work. :class:`TaskGenerators` belongs to one try of a task: after each
+round it takes back what anybody else wrote in an owned place, runs the generators whose inputs
+changed, and remembers the state of the owned places that llm-gate itself made. The ladder holds
+the change of the task against that state.
+"""
+
+from __future__ import annotations
+
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+from llm_gate.agent import laddergen, owned, setup_run
+from llm_gate.agent.checks import CheckResult
+from llm_gate.agent.headless import SetupError
+from llm_gate.agent.laddergen import GENERATORS_FILE, LadderGenerator
+from llm_gate.agent.permissions import Policy, path_matches
+from llm_gate.agent.settings import Settings
+from llm_gate.agent.setup_run import SetupConfig, SetupResult
+from llm_gate.agent.trace import Trace
+from llm_gate.agent.treeguard import entries, put, scan
+from llm_gate.agent.treerun import TreeError, TreeRun, diff_rows
+from llm_gate.agent.webtools import WebJob
+from llm_gate.agent.workspace import WorkspaceError, Worktree, file_at, git, tree_diff
+from llm_gate.knowledge.secrets import redact
+
+Runner = Callable[..., SetupResult]
+#: Names in a text for a model, and in a row of the result.
+_NAMES = 20
+_TAIL = 2000
+
+
+# -- one run ---------------------------------------------------------------------------------
+
+
+@dataclass
+class Generators:
+    """Those of one ladder. ``gen.approved`` of each is the person's word."""
+
+    all: list[LadderGenerator]
+    when: dict[str, str]  # id → the day of the word
+    start: str  # the tree that the words are about: its scripts are the approved ones
+    setup: SetupConfig
+    permissions: Mapping[str, Any]
+    rules: Policy
+    runner: Runner
+    web: WebJob  # what all rounds of the job share: may Claude still see it?
+
+    @classmethod
+    def load(
+        cls,
+        project: Path,
+        tree: str,
+        settings: Settings,
+        rules: Policy,
+        closed: Mapping[str, Sequence[str]],
+        runner: Runner,
+        web: WebJob,
+    ) -> Generators | None:
+        """``None`` = the project has no such file. :class:`SetupError` for one that this run
+        cannot use, or without a valid word on each entry. ``closed``: the lists of
+        ``protected.yaml`` that keep a file from a change, with their globs."""
+        cfg = SetupConfig.from_config((settings.raw.get("new") or {}).get("setup"))
+        said = laddergen.standing(project, tree, cfg)
+        if not said:
+            there = git(project, "ls-tree", "--name-only", tree, "--", GENERATORS_FILE).stdout
+            if not there.strip():
+                return None
+        wrong = _words_missing(said)
+        every = [e for e, _, _ in said]
+        if any(word != "no" for _, word, _ in said):
+            if not cfg.sandbox:
+                wrong = ["new.setup.sandbox is false, and a generator runs only in the sandbox"]
+            elif why := setup_run.sandbox_problem(cfg):
+                wrong = [f"no generator can run: {why}"]
+        wrong += _closed_anyway(project, tree, every, rules, closed)
+        if wrong:
+            raise SetupError(f"{GENERATORS_FILE}: " + "; ".join(wrong))
+        for e, word, _ in said:
+            e.gen.approved = word == "yes"
+        when = laddergen.days(project)
+        return cls(every, when, tree, cfg, settings.permissions, rules, runner, web)
+
+    @property
+    def active(self) -> list[LadderGenerator]:
+        return [e for e in self.all if e.gen.approved]
+
+    @property
+    def closed(self) -> list[str]:
+        """What nobody in a task may write: the owned places, and the scripts that run."""
+        places = [o for e in self.all for o in e.gen.everything]
+        return list(dict.fromkeys([*places, *(s for e in self.active for s in e.scripts)]))
+
+    def whose(self, name: str) -> LadderGenerator | None:
+        """The generator in whose place the file ``name`` is."""
+        return next((e for e in self.all if _in(name, e.gen.everything)), None)
+
+    def rows(self) -> list[dict[str, Any]]:
+        """For the result of the ladder."""
+        return [
+            {
+                "id": e.gen.id,
+                "command": e.gen.command,
+                "owns": e.gen.owns,
+                "owns_files": e.gen.owns_files,
+                "inputs": list(e.inputs),
+                "network": e.gen.network,
+                "approved": e.gen.approved,
+                "approved_on": self.when.get(e.gen.id, "") if e.gen.approved else "",
+            }
+            for e in self.all
+        ]
+
+    def told(self) -> str:
+        """What the worker of a task is told."""
+        out = []
+        for e in self.active:
+            g, scripts = e.gen, " and ".join(e.scripts)
+            reads = f" ({', '.join(e.inputs)})" if e.inputs else ""
+            out.append(
+                f"These files are written by `{g.command}` and by nobody else: {g.folders}. Read "
+                "them; never change, add or delete one, also not through a command: it is put "
+                f"back. Do not run that command, and do not change {scripts}. llm-gate runs it "
+                f"when your round ends and you changed what it reads{reads}, and then the checks. "
+                "Until then the generated files are the old ones, so a check that you run yourself "
+                "may fail for that. If the command fails, you get its output."
+            )
+        if self.active:
+            out.append(
+                "When the checks pass after your round, the task is over. So write now also the "
+                "code that uses what will be generated; do not wait for it."
+            )
+        out += [
+            f"These files are written by a command that does not run here: {e.gen.folders}. Read "
+            "them; never change, add or delete one, also not through a command: it is put back."
+            for e in self.all
+            if not e.gen.approved
+        ]
+        return "\n\n".join(out)
+
+    def by_hand(self, root: Path, before: str, after: str) -> str:
+        """The tree ``after`` with the owned places as they were in ``before``."""
+        rows = {n: old for n, (old, _) in diff_rows(root, before, after).items() if self.whose(n)}
+        return _with_rows(root, after, rows) if rows else after
+
+    def shown(self, root: Path, before: str, after: str) -> tuple[str, list[dict[str, str]]]:
+        """The diff for a reviewer: what was written by hand, and of the generated files their
+        names and sizes. With the files written by hand."""
+        diff, files = tree_diff(root, before, self.by_hand(root, before, after))
+        return "\n\n".join(
+            x for x in (diff.rstrip("\n"), self.listed(root, before, after)) if x
+        ), files
+
+    def listed(self, root: Path, before: str, after: str) -> str:
+        sizes = _sizes(root, before, after)
+        out = []
+        for e in self.all:
+            mine = [n for n in sizes if _in(n, e.gen.everything)]
+            names = [f"{n} (+{sizes[n][0]} -{sizes[n][1]})" for n in mine[:_NAMES]]
+            more = f" and {len(mine) - _NAMES} more" if len(mine) > _NAMES else ""
+            if mine:
+                out.append(f"- `{e.gen.command}`: {', '.join(names)}{more}")
+        if not out:
+            return ""
+        return (
+            "# Generated files, not shown\nCommands of the project wrote these after the change "
+            "above. Their content was not shown to you, only their names and numbers of lines. "
+            "Nobody may change one by hand; to change it, change what its command reads.\n"
+            + "\n".join(out)
+        )
+
+
+def _words_missing(said: Iterable[tuple[LadderGenerator, str, str]]) -> list[str]:
+    out = []
+    for e, word, what in said:
+        how = f"look at it with `llm-gate generators approve {e.gen.id}` (or refuse it)"
+        if word == "none":
+            out.append(f"the generator {e.gen.id} has no word of yours: {how}")
+        elif word == "changed":
+            out.append(f"the generator {e.gen.id} changed since your word ({what}): {how}")
+    return out
+
+
+def _closed_anyway(
+    project: Path,
+    tree: str,
+    every: Sequence[LadderGenerator],
+    rules: Policy,
+    closed: Mapping[str, Sequence[str]],
+) -> list[str]:
+    """Owned places that another rule closes to every change, so to the generator as well."""
+    lists = {f"{k} in .llm-gate/protected.yaml": v for k, v in closed.items()}
+    denied = [p for pats in rules._layers("deny", "write").values() for p in pats]
+    lists["a deny rule for write in the permissions"] = denied
+    known, out = list(entries(project, tree)), []
+    for e in every:
+        for place in e.gen.everything:
+            files = [n for n in known if owned.within(n, place)]
+            for what, globs in lists.items():
+                if hit := next((g for g in globs if _meets(g, place, files, rules.root)), ""):
+                    out.append(f"{e.gen.id}: it owns {place}, which {what} closes ({hit!r})")
+    return out
+
+
+def _meets(glob: str, place: str, files: Iterable[str], root: Path) -> bool:
+    """Does ``glob`` name something in ``place``, or begin in there?"""
+    if any(path_matches(glob, root / n, root) for n in (place, f"{place}/x", *files)):
+        return True
+    begin = re.split(r"[*?]", glob.strip().removeprefix("./"), maxsplit=1)[0].rstrip("/")
+    return bool(begin) and owned.within(begin, place)
+
+
+def _in(name: str, places: Iterable[str]) -> bool:
+    return any(owned.within(name, p) for p in places)
+
+
+def _with_rows(root: Path, tree: str, rows: Mapping[str, tuple[str, str] | None]) -> str:
+    """``tree`` with these files under (mode, object); ``None`` = without it."""
+    lines = [
+        f"{x[0]} {x[1]}\t{n}\0" if x else f"0 {'0' * 40}\t{n}\0"
+        for n, x in sorted(rows.items(), key=lambda r: r[1] is not None)  # what goes, first
+    ]
+    with tempfile.TemporaryDirectory(prefix="llm-gate-index-") as td:
+        env = {"GIT_INDEX_FILE": str(Path(td) / "index")}
+        git(root, "read-tree", tree, env=env)
+        stdin = "".join(lines).encode("utf-8", "surrogateescape")
+        git(root, "update-index", "--add", "-z", "--index-info", env=env, stdin=stdin)
+        return git(root, "write-tree", env=env).stdout.strip()
+
+
+def _sizes(root: Path, before: str, after: str) -> dict[str, tuple[int, int]]:
+    """file → lines added and removed; a binary file has none."""
+    raw = git(root, "diff", "--numstat", "-z", "--no-renames", before, after).stdout
+    out = {}
+    for row in filter(None, raw.split("\0")):
+        plus, minus, name = row.split("\t", 2)
+        out[name] = (int(plus) if plus.isdigit() else 0, int(minus) if minus.isdigit() else 0)
+    return out
+
+
+# -- one task --------------------------------------------------------------------------------
+
+
+@dataclass
+class TaskGenerators:
+    """One try of a task, in its worktree. After :meth:`after_round`: ``red`` = a generator that
+    the code broke, to stand in the place of the checks; ``stopped`` = why no more rounds can
+    help; ``late`` = its time was over."""
+
+    of: Generators
+    red: CheckResult | None = None
+    stopped: str = ""
+    late: bool = False
+    note: str = ""  # for the next round of a worker
+    notices: list[str] = field(default_factory=list)
+    base: str = ""
+    state: str = ""  # a tree whose owned places are as llm-gate left them
+    _seen: dict[str, str] = field(default_factory=dict)  # id → the tree after its last good run
+    _failed: tuple[str, str, CheckResult] | None = None  # id, tree and result of the last failure
+    _rows: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    def begin(self, wt: Worktree, trace: Trace) -> None:
+        self.wt, self.trace = wt, trace
+        self.base = self.state = wt.base_tree
+        self._seen = {e.gen.id: self.base for e in self.of.active}
+
+    @property
+    def failed(self) -> bool:
+        return bool(self.red or self.stopped)
+
+    def after_round(self, deadline: float, *, answered: bool = True) -> None:
+        """``answered``: there was a round; else only what stands in an owned place is looked at."""
+        self.note = ""
+        if self.stopped:
+            return
+        if answered:
+            self.red = None
+        now = self.put_back()
+        if self.stopped or self.red or not answered:
+            return
+        for e in self.of.active:
+            if not self._due(e, now):
+                continue
+            if self._failed and self._failed[:2] == (e.gen.id, now):
+                self.red = self._failed[2]  # the same files: it would say the same
+                return
+            if time.monotonic() >= deadline:
+                self.late = True
+                return
+            self._run(e, now, deadline)
+            if self.failed or self.late:
+                return
+            now = self.state
+
+    # -- what others wrote there
+    def put_back(self) -> str:
+        """Make the closed places what llm-gate left there, whoever changed them. The state of
+        the worktree after that."""
+        root = self.wt.path
+        if self.stopped:
+            return self.state
+        for place in self.of.closed:
+            if link := owned.link_in(root, place):
+                self._stop(
+                    f"{link} is a link now, in the place of what {self._writer(place)} writes"
+                )
+                return self.state
+        if hidden := self._hidden_by_task(self._probes()):
+            self.red = self._red_rule(*hidden)
+            return self.state
+        now = self.wt.tree()
+        wrong = self._strange(now)
+        if not wrong:
+            return now
+        try:
+            self._restore(wrong)
+            now = self.wt.tree()
+            left = self._strange(now)
+        except (OSError, WorkspaceError, subprocess.SubprocessError) as exc:
+            self._stop(f"what was changed in {', '.join([*wrong][:5])} cannot be put back: {exc}")
+            return self.state
+        if left:
+            self._stop(f"what was changed in {', '.join([*left][:5])} cannot be put back")
+            return self.state
+        for name in wrong:
+            row = self._row(self._writer_of(name))
+            row["put_back"] += [name] if name not in row["put_back"] else []
+        self._tell(
+            f"What was changed in these files was put back, because only a command of the project "
+            f"writes them, or runs them: {_some(wrong)}."
+        )
+        return now
+
+    def _strange(self, tree: str) -> dict[str, tuple[str, str] | None]:
+        """What is not as llm-gate left it in the closed places of ``tree``: name → how it was."""
+        closed = self.of.closed
+        rows = diff_rows(self.wt.path, self.state, tree)
+        return {n: old for n, (old, _) in rows.items() if _in(n, closed)}
+
+    def _restore(self, rows: Mapping[str, tuple[str, str] | None]) -> None:
+        root = self.wt.path
+        put(root, {n: x for n, x in rows.items() if x is None})
+        there = {n: x for n, x in rows.items() if x is not None}
+        for n in there:
+            while link := owned.link_in(root, n):  # below the place: nothing is written through it
+                (root / link).unlink()
+            if (root / n).is_dir():
+                shutil.rmtree(root / n)
+        put(root, there)
+
+    def _writer_of(self, name: str) -> LadderGenerator:
+        found = self.of.whose(name)
+        return found or next(e for e in self.of.active if _in(name, e.scripts))
+
+    def _writer(self, place: str) -> str:
+        return f"the generator {self._writer_of(place).gen.id}"
+
+    # -- ignore rules: what they hide is there for the checks and in no change
+    def _probes(self) -> list[str]:
+        places = [o for e in self.of.active for o in e.gen.everything]
+        folders = [f"{o}/x" for e in self.of.active for o in e.gen.owns]
+        return [*folders, *(n for n in entries(self.wt.path, self.state) if _in(n, places))]
+
+    def _hidden_by_task(self, names: Iterable[str]) -> tuple[str, str, str] | None:
+        """The first of ``names`` that git ignores by a rule that was not there before the task,
+        with the file of the rule and the rule."""
+        root = self.wt.path
+        names = [n for n in names if not owned.link_in(root, PurePosixPath(n).parent.as_posix())]
+        stdin = "".join(f"{n}\0" for n in names).encode("utf-8", "surrogateescape")
+        args = ("check-ignore", "-v", "-z", "--no-index", "--stdin")
+        cells = git(root, *args, check=False, stdin=stdin).stdout.split("\0")
+        for source, rule, name in zip(cells[::4], cells[2::4], cells[3::4], strict=False):
+            if rule.startswith("!") or PurePosixPath(source).name != ".gitignore":
+                continue
+            old = (file_at(root, self.base, source) or b"").decode("utf-8", "replace").split("\n")
+            try:
+                now = (root / source).read_text("utf-8", "replace").split("\n")
+            except OSError:
+                now = []
+            opened = [x for x in old if x.startswith("!") and x not in now]
+            if opened or rule not in (*old, *(x.rstrip() for x in old)):
+                return name, source, rule
+        return None
+
+    def _red_rule(self, name: str, source: str, rule: str) -> CheckResult:
+        e = self._writer_of(name)
+        self._row(e)["status"] = "failed"
+        text = (
+            f"The rule {rule!r} in {source} makes git ignore files that `{e.gen.command}` writes "
+            f"({name}), so they would not be in your change. Take that rule out of {source}."
+        )
+        self._row(e)["output_tail"] = text
+        return CheckResult(f"generator {e.gen.id}", e.gen.command, "fail", output=text)
+
+    # -- the run
+    def _due(self, e: LadderGenerator, now: str) -> bool:
+        """Did something change that it reads, since its last good run? What an earlier
+        generator wrote counts too."""
+        rows = diff_rows(self.wt.path, self._seen[e.gen.id], now)
+        names = [n for n in rows if not _in(n, e.gen.everything)]
+        if e.inputs:
+            root = self.wt.path
+            return any(path_matches(g, root / n, root) for n in names for g in e.inputs)
+        later = [o for x in self.of.all[self.of.all.index(e) :] for o in x.gen.everything]
+        return any(not _in(n, later) for n in names)
+
+    def _run(self, e: LadderGenerator, now: str, deadline: float) -> None:
+        g, root = e.gen, self.wt.path
+        if g.online or g.databases:
+            self.of.web.read_outside = True  # what it read may be in the files from now on
+            self.of.web.fetched = self.of.web.fetched or g.online
+        gits = Path(git(root, "rev-parse", "--absolute-git-dir").stdout.rstrip("\n"))
+        run = TreeRun(
+            root,
+            gits / "llm-gate-guard",
+            self.of.setup,
+            commit=self.of.start,
+            deadline=deadline,
+            permissions=self.of.permissions,
+            links=self.wt.linked,
+            ro=lambda: list(self.wt.targets.values()),
+            runner=self.of.runner,
+            notices=self.notices,
+        )
+        said: dict[str, Any] = {"status": "failed", "seconds": 0.0, "files": 0}
+        row, wrote = self._row(e), list[str]()
+        hidden: list[tuple[str, str, str]] = []
+
+        def keep(changed: Mapping[str, str]) -> None:
+            """The last moment at which it can all be taken back."""
+            new = [n for n in guard.changed(scan(root)) if g.owner_of(n)]
+            if found := self._hidden_by_task(new):
+                hidden.append(found)
+                raise TreeError("a rule of the task hides what it wrote")
+            wrote.extend(changed)
+
+        error = ""
+        try:
+            run.may_own(g, self.of.rules)
+            guard = run.guard_for(g)
+            row["runs"] += 1
+            run.run(g, guard, said, after_agents=True, keep=keep)
+            made = self.wt.tree()
+            rows = diff_rows(root, now, made)
+            if other := [n for n in rows if _in(n, self.of.closed) and not _in(n, g.everything)]:
+                # Not its doing: the run itself was looked at. Never taken for llm-gate's own.
+                run.fault = "around"
+                raise TreeError(f"something else changed {_some(other)} while it ran")
+            self.state = self._seen[g.id] = made
+            guard.clear()
+        except TreeError as exc:
+            error = redact(str(exc))
+            if said["status"] == "failed" and not run.fault and not hidden:
+                said["status"] = "refused"  # it did not start
+        finally:
+            row["seconds"] = round(row["seconds"] + said["seconds"], 2)
+            self.trace.hop(
+                level="0",
+                role="generate",
+                verdict=said["status"],
+                seconds=round(said["seconds"], 2),
+                detail=f"{g.id}: {error or f'{len(wrote)} files changed'}"[:400],
+            )
+        row["status"], row["output_tail"] = said["status"], error[-_TAIL:]
+        if not error:
+            if wrote:
+                self._tell(
+                    f"After your last round llm-gate ran `{g.command}`. These generated files are "
+                    f"new or others now, so read them again: {_some(wrote)}."
+                )
+            return
+        kept = (run.guard_folder / "guard.json").exists()  # not all was taken back
+        if hidden and not kept:
+            self.red = self._red_rule(*hidden[0])
+        elif run.fault == "code" and not kept:
+            text = (
+                f"{error}\nThe checks did not run, and the generated files are the old ones. Mend "
+                "what this command reads; do not write its files yourself."
+            )
+            self.red = CheckResult(
+                f"generator {g.id}", g.command, "fail", None, round(said["seconds"], 2), text
+            )
+        elif said["status"] == "timeout" and time.monotonic() >= deadline:
+            self.late = True
+            return
+        else:
+            self._stop(error)
+            return
+        self._failed = (g.id, now, self.red)
+
+    def _stop(self, why: str) -> None:
+        self.stopped = redact(why)
+
+    def _tell(self, text: str) -> None:
+        self.note = f"{self.note}\n\n{text}" if self.note else text
+
+    # -- for others
+    def shown(self) -> str:
+        """The change so far, for a supervisor."""
+        return self.of.shown(self.wt.path, self.base, self.wt.tree())[0]
+
+    def foreign(self, root: Path, after: str) -> list[str]:
+        """What a change that leads to the tree ``after`` has in a closed place and llm-gate did
+        not put there. ``root``: any worktree of the repository."""
+        if not self.state:
+            return []
+        return [n for n in diff_rows(root, self.state, after) if _in(n, self.of.closed)]
+
+    def _row(self, e: LadderGenerator) -> dict[str, Any]:
+        new = {"id": e.gen.id, "status": "", "runs": 0, "seconds": 0.0, "put_back": []}
+        return self._rows.setdefault(e.gen.id, {**new, "output_tail": ""})
+
+    def rows(self, root: Path) -> list[dict[str, Any]]:
+        """For the result of the task: the generators that ran, or whose places were put back."""
+        sizes = _sizes(root, self.base, self.state) if self._rows else {}
+        out = []
+        for e in self.of.all:
+            if (row := self._rows.get(e.gen.id)) is None:
+                continue
+            mine = [x for n, x in sizes.items() if _in(n, e.gen.everything)]
+            lines = {"added": sum(a for a, _ in mine), "removed": sum(r for _, r in mine)}
+            back = row["put_back"][:_NAMES]
+            out.append({**row, "files": len(mine), **lines, "put_back": back})
+        return out
+
+
+def _some(names: Iterable[str]) -> str:
+    names = list(names)
+    more = f" and {len(names) - _NAMES} more" if len(names) > _NAMES else ""
+    return ", ".join(names[:_NAMES]) + more
+
+
+__all__ = ["Generators", "TaskGenerators"]

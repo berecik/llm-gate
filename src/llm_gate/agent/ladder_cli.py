@@ -27,7 +27,7 @@ from llm_gate.agent.checks import ChecksError
 from llm_gate.agent.headless import RESULT_SCHEMA_VERSION, SetupError, load_settings
 from llm_gate.agent.ladder import LADDER_SCHEMA, Ladder, LadderConfig, Task, read_tasks, size_limit
 from llm_gate.agent.procgroup import signals_held
-from llm_gate.agent.setup_run import links_given
+from llm_gate.agent.setup_run import links_given, run_step
 from llm_gate.agent.webtext import printable
 from llm_gate.agent.workspace import WorkspaceError, find_root
 from llm_gate.slots import SlotBusy
@@ -115,6 +115,7 @@ def ladder_for(
         result_on_interrupt=True,
         fix_baseline=fix_baseline,
         worktree_link=links_given(find_root(cwd), link),
+        generators=run_step,
     )
 
 

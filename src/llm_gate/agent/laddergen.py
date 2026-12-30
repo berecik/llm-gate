@@ -235,14 +235,21 @@ def _gets(g: owned.TreeGenerator, cfg: SetupConfig) -> list[str]:
     return list(cfg.pass_env) if g.passed and cfg.sandbox else []
 
 
-def standing(project: Path, tree: str) -> list[tuple[LadderGenerator, str, str]]:
+def days(project: Path) -> dict[str, str]:
+    """id → the day of the last word on it."""
+    return {gid: str(row["when"]) for gid, row in _said(project).items()}
+
+
+def standing(
+    project: Path, tree: str, cfg: SetupConfig | None = None
+) -> list[tuple[LadderGenerator, str, str]]:
     """What the person said to each entry of the file in ``tree``: ``yes``, ``no``, ``none`` =
     nothing, ``changed`` = to something else, and then what is new. :class:`SetupError` when the
-    file, or an entry of it, cannot be used."""
+    file, or an entry of it, cannot be used. ``cfg``: ``new.setup`` of the run."""
     entries = load(project, tree)
     if wrong := problems(project, tree, entries):
         raise SetupError(f"{GENERATORS_FILE}: " + "; ".join(f"{i}: {why}" for i, why in wrong))
-    return _standing(project, tree, entries, _setup()) if entries else []
+    return _standing(project, tree, entries, cfg or _setup()) if entries else []
 
 
 def _standing(
@@ -431,13 +438,14 @@ def _run(
     }
     _keep(root, gid, row)
     word = "approved" if action == "approve" else "refused"
-    out.write(f"{gid}: {word}, on this machine. Ladder runs do not use generators yet.\n")
+    out.write(f"{gid}: {word}, on this machine\n")
     return 0
 
 
 __all__ = [
     "GENERATORS_FILE",
     "LadderGenerator",
+    "days",
     "digest",
     "load",
     "main",
