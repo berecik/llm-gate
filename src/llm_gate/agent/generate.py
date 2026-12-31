@@ -1602,12 +1602,13 @@ class Generator:
         limit_s: float = math.inf,
         gives_up: Callable[[str], str] | None = None,
         contradicts: Callable[[Worktree, str, list[CheckResult]], str] | None = None,
+        objects: Callable[[Worktree], str] | None = None,
         refuses: Callable[[str, list[dict[str, str]]], str] | None = None,
         again: tuple[str, str] | None = None,
     ) -> dict[str, Any]:
         """``red``: the checks fail now, and making them pass is the job. ``tasks``: the split,
         so that no planner is asked. ``limit_s``: its time. ``gives_up`` and
-        ``contradicts``: as in Cascade; ``refuses``: as in Ladder. ``again``: a change and the last
+        ``contradicts`` and ``objects``: as in Cascade; ``refuses``: as in Ladder. ``again``: a change and the last
         words about it, which stand for the first round (:class:`.Replayed`)."""
         if not discover(self.root)[0]:
             raise StageError("the project has no checks, so nothing could judge the work")
@@ -1645,6 +1646,7 @@ class Generator:
                 tidy=tidy,
                 gives_up=self.gives_up if red else gives_up,
                 contradicts=contradicts,
+                objects=objects,
                 refuses=refuses,
                 must=[] if red or tasks is not None else self.must_change(),
             )

@@ -847,6 +847,13 @@ def broken_words(red: Sequence[CheckResult]) -> str:
     )
 
 
+def objected_prompt(wrong: str) -> str:
+    return (
+        f"All checks pass, but your change is not taken as it is:\n\n{wrong}\n\nYour work is in the "
+        "files. Put only this right, and keep the rest. Finish with a short summary."
+    )
+
+
 def generated_prompt(left: str, results: list[CheckResult]) -> str:
     """For a worker that waited for generated files: they are made now."""
     out = (
@@ -1077,6 +1084,10 @@ class Cascade:
     #: the results: does an existing test stand in the way? What it says ends the chain at once,
     #: before another round, level or supervisor; ``""`` = go on.
     blocked: Callable[[Worktree, str, list[CheckResult]], str] | None = None
+    #: Asked with the worktree when all checks of a round pass: what the worker still has to put
+    #: right in its change; ``""`` = nothing. It has the change before it then, and would have to
+    #: make it again when the caller only refused it at the end. The same words are said once.
+    objects: Callable[[Worktree], str] | None = None
     #: The project's code generators, for a task of a ladder (:mod:`.roundgen`): asked after each
     #: round, before the checks.
     generators: TaskGenerators | None = None
@@ -1661,6 +1672,21 @@ class Cascade:
                             "the worker said that something is left to do with the generated "
                             f"files, and it got no more round for it: {redact(left)}"
                         )
+                    if (
+                        passed
+                        and self.objects
+                        and st.rounds < cfg.max_rounds
+                        and self.clock() - started <= cfg.max_time_s
+                        and (wrong := self.objects(wt))
+                        and wrong not in st.objected
+                    ):
+                        st.objected.add(wrong)
+                        st.trail.append(
+                            f"round {st.rounds}, level {level} ({wr.model}): the checks pass, but "
+                            f"the change is not taken so: {wrong[:300]}"
+                        )
+                        st.prompt = objected_prompt(wrong)
+                        continue
                     if passed:
                         diff, files = wt.diff()
                         if (
@@ -2124,6 +2150,7 @@ class _State:
     undone: str = ""  # the stop reason of a last worker that was cut with nothing changed
     edited: bool = False  # in some round a file was changed, also when it was changed back
     contradicted: set[str] = field(default_factory=set)  # what Cascade.contradicts said
+    objected: set[str] = field(default_factory=set)  # what Cascade.objects said
     own_red: bool = False  # after the last round a check was red that is not of another task
     red: bool = False  # the checks failed on a change of some round
     second_look: bool = False  # the next level looks, or looked (Cascade.climb_no_change)

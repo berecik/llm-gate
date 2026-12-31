@@ -135,6 +135,32 @@ def too_wide_words(found: Iterable[Wide], names_file: str = "") -> str:
     )
 
 
+_DRAWS = re.compile(r"\bcontent\s*:\s*attr\(\s*([\w-]+)")
+#: Something that a person reads or presses, with nothing in it: `<button … />`, `<b …></b>`.
+_EMPTY = re.compile(
+    r"<(button|a|label|summary|option|h[1-6]|p|li|legend)\b([^<]*?)(?:/>|>\s*</\1\s*>)"
+)
+
+
+def drawn_words(diff: str) -> str:
+    """What to say to a builder whose change has the stylesheet draw the word of an element that
+    is empty itself (`content: attr(data-name)`); ``""`` = it has none. It is a way past a test
+    that looks for the word: a person sees it, but it is no text of the page. What stands beside
+    a text (the label of a table cell on a phone) is nothing of the kind."""
+    lines = (x[1:] for x in diff.splitlines() if x[:1] == "+" and x[:3] != "+++")
+    added = "\n".join(lines)
+    for name in dict.fromkeys(_DRAWS.findall(added)):
+        for m in _EMPTY.finditer(added):
+            if re.search(rf"(?<![\w-]){re.escape(name)}\s*=", m[2]):
+                return (
+                    f"the word on a `<{m[1]}>` is drawn by the stylesheet (`content: attr({name})`) "
+                    "and the element itself is empty. So it is no text of the page: who searches "
+                    "the page, copies from it or has it translated does not get it. Put the word "
+                    "into the element as text, and take that rule out of the stylesheet"
+                )
+    return ""
+
+
 _EXPECT = re.compile(r"\bexpect\s*\(\s*$")
 #: What an assertion says behind the query when it asks only whether the element is there.
 _IS_THERE = re.compile(
@@ -168,4 +194,4 @@ def at_least_one(text: str, line: int) -> str:
     return out if out != text else ""
 
 
-__all__ = ["Wide", "at_least_one", "too_wide_words", "wide_queries"]
+__all__ = ["Wide", "at_least_one", "drawn_words", "too_wide_words", "wide_queries"]

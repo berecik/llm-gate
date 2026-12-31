@@ -62,7 +62,7 @@ from llm_gate.agent.newjudge import (
     settings_of,
     wanted_targets,
 )
-from llm_gate.agent.oldtests import unproved
+from llm_gate.agent.oldtests import lost_names, unproved
 from llm_gate.agent.settings import Settings
 from llm_gate.agent.spec import (
     Contract,
@@ -1573,6 +1573,85 @@ def test_what_is_an_edit_of_an_old_test() -> None:
     gone = unproved({"a.test.ts": old}, {}, lambda _: green, lambda _: green)
     assert "a.test.ts: it is gone" in gone
     assert "fewer assertions" in looks(changed.replace("expect(a(1))", "a(1)"), red)[0]
+
+
+def test_a_name_that_a_module_no_longer_exports() -> None:
+    """The old test is right then: its query looks for a control with the name `undefined`."""
+    test = 'import Bar, { ALL, MINE as M, type Kind } from "../Bar";\nimport { x } from "lib";\n'
+    was = "export const ALL = 1;\nexport const MINE = 'mine';\nexport type Kind = 1;\n"
+
+    def lost(now: str) -> list[tuple[str, str]]:
+        files = {"web/src/Bar.tsx": now}
+        old = {"web/src/Bar.tsx": was}
+        return lost_names(
+            "web/src/t/a.test.tsx", test, lambda n: old.get(n, ""), lambda n: files.get(n, "")
+        )
+
+    rest = was.replace("export const MINE = 'mine';", "import { MINE } from './names';")
+    assert lost(rest) == [("web/src/Bar.tsx", "MINE")]
+    assert (
+        lost(was) == lost(rest + "export { MINE };\n") == lost(rest + "export * from './n';") == []
+    )
+
+
+#: The page of f4 needs the word "late", which the test of f1 wants nowhere on the page.
+VITEST_WORD = """\
+case "$*" in *passWithNoTests*) echo "no tests"; exit 0;; esac
+rc=0; app=web/src/App.tsx; t=acceptance/web/accept_f1.ts
+case "$*" in *accept_f1.ts*)
+  if ! grep -q f1 $app; then rc=1; echo " FAIL  ../$t > f1 shows the notes"; echo "Error: not there"
+  elif grep -q '>late<' $app && ! grep -q within $t; then rc=1
+    echo " FAIL  ../$t > f1 shows the notes"; echo "Error: marked late"; fi;; esac
+case "$*" in *accept_f4.ts*) grep -q late $app || { rc=1; echo " FAIL  ../acceptance/web/accept_f4.ts > f4 picks one"; };; esac
+[ $rc = 0 ] && echo " Tests  1 passed (1)" || echo " Tests  1 failed (1)"
+exit $rc"""
+
+
+@needs_node
+@pytest.mark.parametrize("keeps", [False, True])
+def test_new_work_is_not_hidden_from_an_older_test(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, keeps: bool
+) -> None:
+    """The builder of green work hears it while it has the work before it. The test that leaves
+    no room for the word is judged before another round, and the work is not written again."""
+    monkeypatch.setitem(globals(), "VITEST", VITEST_WORD)
+    line = "if (screen.queryAllByText(/late/i).length > 0) throw new Error('marked late');"
+    old = PAGE.replace("  expect(1).toBe(2);", f"  {line}\n  expect(1).toBe(1);")
+    better = old.replace("screen.queryAll", "within(row).queryAll")
+    f4 = {"id": "f4", "text": "a filter", "acceptance": ["one can pick late"], "needs": ["f1"]}
+    f4_test, name = PAGE.replace("f1 shows the notes", "f4 picks one"), F1.replace("f1", "f4")
+    app = "export default () => <b title='f1'><button data-n='late'@</b>;\n"
+    css = "button::after { content: attr(data-n); }\n"
+    hidden = files(**{"web/src/App.tsx": app.replace("@", " />"), "web/src/a.css": css})
+    shown = files(**{"web/src/App.tsx": app.replace("@", ">late</button>"), "web/src/a.css": "\n"})
+    script = rules(
+        ("drawn by the stylesheet", shown),
+        (one(F1), files(**{F1: old})),
+        (one(name), files(**{name: f4_test.replace("feature f1", "feature f4")})),
+        *JUDGE,
+        *([] if keeps else [(NEW_PIECE, files(**{F1: better}))]),
+        (feature("f4"), hidden),
+        *BUILD,
+        DOCS,
+    )
+    cfg = NewConfig(judge_review=False, repair_tests="local", setup=sr.SetupConfig(sandbox=False))
+    said: list[str] = []
+    spec = parse_spec({**SPEC, "features": [*SPEC["features"], f4]})
+    with FakeModel(script) as fake:
+        r = built(generator(fake, tmp_path, spec, cfg=cfg, say=said.append))
+        told = [str(b["messages"][-1]["content"]) for b in fake.bodies]
+    (judge,) = [x for x in told if NEW_PIECE in x]
+    assert ">late</button>" in judge and "Error: marked late" in judge, said
+    objected = sum("your change is not taken as it is" in x for x in told)
+    root = tmp_path / "work/p"
+    if keeps:  # the level goes on from the work, and the builder may still find a way
+        assert any("those tests stay, f4 goes on" in x for x in said), said
+        assert "the piece f4 is not done" in r["error"] and (root / F1).read_text() == old
+        assert objected
+        return
+    assert r["error"] == BUILT and (root / F1).read_text() == better, r["error"]
+    assert ">late</button>" in (root / "web/src/App.tsx").read_text() and objected == 1
+    assert sum(feature("f4") in x for x in told if NEW_PIECE not in x) == 1
 
 
 def test_a_resumed_piece_keeps_the_tests_of_an_earlier_run_green(tmp_path: Path) -> None:

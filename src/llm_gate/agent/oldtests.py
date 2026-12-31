@@ -9,6 +9,7 @@ the code before that work too. That it is green after it is what the checks of t
 
 from __future__ import annotations
 
+import posixpath
 import re
 from collections.abc import Callable, Mapping
 
@@ -27,7 +28,8 @@ _IMPORT = re.compile(
 )
 ADVICE = (
     "A unit test that is there may change only when it fails because its query finds the new work "
-    "too, and then only that query, narrowed to its form or row. Put the old tests back as they "
+    "too, and then only that query, narrowed to a form, row or name that was there before your "
+    "work as well. Put the old tests back as they "
     "were, and new tests into a new file"
 )
 
@@ -104,4 +106,43 @@ def unproved(
     return f"{'; '.join(out[:5])}. {ADVICE}" if out else ""
 
 
-__all__ = ["ADVICE", "holds_tests", "touches", "unproved"]
+_FROM = re.compile(
+    r"""\bimport\s+(?:type\s+)?(?:[\w$]+\s*,\s*)?\{([^{}]*)\}\s*from\s*["'](\.[^"'\n]*)["']"""
+)
+_EXPORT = re.compile(
+    r"\bexport\s+(?:declare\s+)?(?:default\s+)?(?:async\s+|abstract\s+)?"
+    r"(?:const|let|var|function\s*\*?|class|type|interface|enum)\s+([\w$]+)"
+)
+_EXPORTS = re.compile(r"\bexport\s+(?:type\s+)?\{([^{}]*)\}")
+_ENDINGS = ("", ".ts", ".tsx", ".js", ".jsx", ".mjs", "/index.ts", "/index.tsx", "/index.js")
+
+
+def _names(listed: str, side: int) -> set[str]:
+    """`a as b, type c`: the names before the `as` (0) or behind it (-1)."""
+    rows = (re.sub(r"^\s*type\s+(?!as\b)", "", x).strip() for x in listed.split(","))
+    return {re.split(r"\s+as\s+", x)[side] for x in rows if x}
+
+
+def lost_names(
+    name: str, text: str, before: Callable[[str], str], now: Callable[[str], str]
+) -> list[tuple[str, str]]:
+    """What this JavaScript or TypeScript test takes from modules of the project that do not
+    export it any more, as (module, name). The name is ``undefined`` in the test then, with no
+    word about it: a query for `{ name: undefined }` finds every control. ``before`` and ``now``
+    give the text of a file, ``""`` = it is not there."""
+    out = []
+    for m in _FROM.finditer(text):
+        at = posixpath.normpath(posixpath.join(posixpath.dirname(name), m[2]))
+        file = next((f for e in _ENDINGS if before(f := at + e)), "")
+        old, new = (before(file), now(file)) if file else ("", "")
+        if not new or re.search(r"\bexport\s*\*", new):
+            continue
+        had, has = (
+            {*_EXPORT.findall(x), *(n for e in _EXPORTS.findall(x) for n in _names(e, -1))}
+            for x in (old, new)
+        )
+        out += [(file, n) for n in sorted((_names(m[1], 0) & had) - has)]
+    return out
+
+
+__all__ = ["ADVICE", "holds_tests", "lost_names", "touches", "unproved"]

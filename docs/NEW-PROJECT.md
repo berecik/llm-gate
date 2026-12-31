@@ -508,7 +508,7 @@ reads that from the output of a red check (Testing Library: *Found multiple elem
 
 * in the piece's own acceptance test: the try ends after that round, as after a `WRONG TEST` line, and the judge gets the test with the elements that
   the query found. When nobody may judge it (any more), the builder is told to make its own names differ;
-* in the acceptance test of another piece: the builder is told which feature it broke, and no judge is asked. With `new.repair_tests: local` llm-gate may
+* in the acceptance test of another piece: the builder is told which feature it broke. A judge is asked only once all else is green (*An older test that forbids the new work*, below). With `new.repair_tests: local` llm-gate may
   mend that test itself (*An older test that finds two*, below);
 * in a unit test that was there before the piece: the builder is told the file and the line, and that it may narrow this one query to its form or row.
 
@@ -529,10 +529,17 @@ offers Ada. The writer of a page test hears that once. When such a test is red a
 there, without a model. The changed test has to be green with the work, and red on the code before it and where nothing is built. It is a commit
 (`llm-gate-repair: chosen`), a notice and a row `corrected`, and the work is checked again as above. This is done only where the test itself says `HTMLSelectElement`.
 
-**An older test that forbids the new work.** Sometimes only tests of earlier pieces are red after the last round of a level, and none of the ways above mends them: the test wants "overdue"
-nowhere on the page, and the new feature is a filter with that name. With `new.repair_tests` on, the judge of a dispute gets these tests, their output and the work as a diff, and decides whether the
+**An older test that forbids the new work.** Sometimes only tests of earlier pieces are red, and none of the ways above mends them: the test wants "overdue"
+nowhere on the page, and the new feature is a filter with that name. When one of them stands in a file that wants a common word nowhere on the page, and the
+others find a second element where they want one, the try ends after that round: another round could only hide the new work from the test. Otherwise the judge comes after the last round of a level. With `new.repair_tests` on, the judge of a dispute gets these tests, their output and the work as a diff, and decides whether the
 work breaks the earlier feature or the test asks for more than the specification. A correction keeps to all rules for one, and must also be green with the work and on the code
-before it. Then the work is checked again. Each file has one such dispute in a run.
+before it. Then the work is checked again. When the judge keeps them, the builder goes on from its work. Each file has one such dispute in a run.
+
+**Green work that is not taken as it is.** When all checks of a round pass, llm-gate looks at the change before the level ends, and tells the builder while its work is still in the files. It looks for two things:
+
+* a change of an older unit test without the proof below. Without a correction in time the piece is not taken, and is built once more;
+* a word that only the stylesheet draws: `content: attr(data-name)` on an empty button, link, heading or the like. A person sees the word, but it is no text of the page: it cannot be searched, copied or
+  translated. This is said once; when the builder leaves it so, the work is taken and a notice names it.
 
 **Work that was thrown away** is tried first when its piece is built again: when the piece's own test (as it is, or with the select mended), `make check` and the tests of the pieces before it pass with one of the last three
 kept changes, that one goes through all checks, rules and the review, and no model writes it again. Otherwise, or when a rule refuses it, a builder goes on and is shown it.
@@ -542,8 +549,9 @@ A change by a model with `private_weights` is not used.
 
 **Unit tests of earlier pieces.** A piece may add test files, and tests to a file. It may change or delete a test that an earlier piece brought only with a proof,
 which llm-gate looks for when the piece is green: the test failed with the new work, the changed one has no fewer assertions and no way past them (as for a
-corrected acceptance test), and it is green on the code before the piece as well. Else the change is not taken, and the builder does the
-piece once more with the reason. A piece for a test that llm-gate itself wrote (*Together*, wrong requests) mends what was built wrong, and a unit test may say just that: there the
+corrected acceptance test), and it is green on the code before the piece as well. So a query is narrowed to a form, row or name that was there before. Else the change is not taken, and the builder does the
+piece once more with the reason. In JavaScript and TypeScript an old test can also fail because the piece moved a name that the test imports: it is `undefined` then, and `{ name: undefined }` fits every control. The builder is
+told the module and the name, to export it there again and to leave the test as it was. A piece for a test that llm-gate itself wrote (*Together*, wrong requests) mends what was built wrong, and a unit test may say just that: there the
 changed test may be red on the code before, all else holds, and a notice names the test. This holds for test files in Python, JavaScript, TypeScript and Go. Not looked at are helpers without a test of their own (`conftest.py`),
 and lines that are only added outside of the tests.
 

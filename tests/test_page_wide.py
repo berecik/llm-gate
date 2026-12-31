@@ -11,7 +11,7 @@ import pytest
 
 from llm_gate.agent.cascade import LocalWorker, WorkerRun
 from llm_gate.agent.judgekit import _JS_SCREEN
-from llm_gate.agent.pagewide import at_least_one, too_wide_words, wide_queries
+from llm_gate.agent.pagewide import at_least_one, drawn_words, too_wide_words, wide_queries
 from llm_gate.agent.replayed import Replayed
 from llm_gate.agent.selecttext import all_options_read, chosen_option_read
 
@@ -60,6 +60,22 @@ def test_what_the_work_of_another_feature_can_break(line: str, why: str) -> None
 
 def test_the_example_for_the_writers_keeps_the_rule() -> None:
     assert wide_queries(_JS_SCREEN) == []
+
+
+@pytest.mark.parametrize(
+    ("markup", "drawn"),
+    [
+        ("<button aria-label={name} data-name={name} onClick={() => turn(name)} />", True),
+        ('<button data-name="late"></button>', True),
+        ('<button data-name="late">late</button>', False),
+        ('<td data-name="Due">{due}</td>', False),  # a table that is a list on a phone
+        ('<button data-other="late" />', False),
+    ],
+)
+def test_a_word_that_only_the_stylesheet_draws(markup: str, drawn: bool) -> None:
+    rule = ".x::after { content: attr(data-name); }"
+    assert bool(drawn_words(f"+++ b/a.css\n+{rule}\n+++ b/a.tsx\n+  {markup}\n")) == drawn
+    assert not drawn_words(f" {rule}\n+  {markup}\n")  # it was there before
 
 
 @pytest.mark.parametrize(

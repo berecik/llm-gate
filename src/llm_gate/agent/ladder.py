@@ -870,6 +870,8 @@ class Ladder:
     gives_up: Callable[[str], str] | None = None  # as in Cascade, for every task
     #: As in Cascade, for every task; called from several threads.
     contradicts: Callable[[Worktree, str, list[CheckResult]], str] | None = None
+    #: As in Cascade, for every task; called from several threads.
+    objects: Callable[[Worktree], str] | None = None
     #: Asked about the change of a task whose checks pass, as a diff and its files: why it is
     #: not taken; ``""`` = it is. As for a protected file, the task is done once more then.
     refuses: Callable[[str, list[dict[str, str]]], str] | None = None
@@ -1780,6 +1782,7 @@ class _Run:
             tidy=self.ladder.tidy,
             gives_up=self.ladder.gives_up,
             contradicts=self.ladder.contradicts,
+            objects=self.ladder.objects,
             blocked=blocked if self.hears_claims() else None,
             generators=made,
             say=self.ladder.say,

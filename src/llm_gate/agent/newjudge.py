@@ -20,7 +20,7 @@ import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import yaml
@@ -81,7 +81,7 @@ from llm_gate.agent.judgekit import (
 )
 from llm_gate.agent.kitjudge import _ONE_TEST_S, KitJudge, TestPart, in_short
 from llm_gate.agent.ladder import Task, _plain, in_order
-from llm_gate.agent.oldtests import holds_tests, unproved
+from llm_gate.agent.oldtests import holds_tests, lost_names, unproved
 from llm_gate.agent.owned import within
 from llm_gate.agent.pagejobs import (
     TRIES,
@@ -95,7 +95,8 @@ from llm_gate.agent.pagejobs import (
 )
 from llm_gate.agent.pagenames import NAMES_FILE, part_of, read_names
 from llm_gate.agent.pageplace import kit_at, kit_fits, kit_folder
-from llm_gate.agent.pagewide import at_least_one
+from llm_gate.agent.pagewide import at_least_one, drawn_words, wide_queries
+from llm_gate.agent.proof import is_test_file
 from llm_gate.agent.selecttext import all_options_read, chosen_option_read
 from llm_gate.agent.spec import Contract, Feature, ProjectSpec, Service, decided, needs_all
 from llm_gate.agent.specwords import for_a_test, make_names
@@ -1122,7 +1123,12 @@ cannot change them.
 
     def feature_job(self, part: TestPart) -> str:
         f, s = part.feature, self.owner(part.file)
-        behind = named = ""
+        behind = named = shown = ""
+        if role_of(s) == "page":
+            shown = (
+                "- What a person reads on the page is text in its element. Hide nothing from a test: "
+                "no word that only the stylesheet draws, nothing hidden from screen readers for it.\n"
+            )
         if names := read_names(plainfile.text(self.root, f"{kit_folder(s.id)}/{NAMES_FILE}"))[0]:
             named = part_of(names, f.id)
         if named:
@@ -1150,7 +1156,7 @@ controls with similar names.
 query finds your work too, and then only narrow that query to its form or row. llm-gate runs the \
 changed test on the code before your work as well.
 - The root Makefile, the contracts and everything in acceptance/ are given: do not change them.
-{_IF_WRONG}{named}
+{shown}{_IF_WRONG}{named}
 {self.around()}
 
 {self.ways()}
@@ -1334,11 +1340,12 @@ says about them:
         wide: list[str] = []  # tests of this piece whose query found several elements just now
         broken: list[CheckResult] = []  # all that is red now, when only earlier pieces' tests are
         older = _Widened()  # what only the tests of earlier pieces need for this work
+        forbid = False  # only earlier tests are red, and they leave no room for this work
         # The work that goes through all checks once more, or for the first time in this run.
         again = self.kept_work(t, others, stage)
 
         def contradicts(wt: Worktree, final: str, results: list[CheckResult]) -> str:
-            nonlocal older
+            nonlocal older, forbid
             green = []
             ran = {r.command for r in results}
             waits = [c.command for c in others if c.command not in ran]
@@ -1351,16 +1358,19 @@ says about them:
                     green.append(f"{file}::{name}")
                 else:
                     passing.discard(key)
+            red, names = [r for r in results if not r.ok], {c.command for c in others}
+            broken[:] = red if all(r.command in names for r in red) else []
+            # First: a test that cannot be mended so is said to the worker in other words.
+            older = self.widened(t, wt, results, others)
             wide[:], told = self.too_wide(t, wt, results)
+            told = [*self.lost(wt.path, self.failing_units(red)), *told]
             if wide and not (ends and self.own_claims(t, wide)):
                 told.insert(
                     0, f"{wide[0]}. That test stays: make what you added differ from the rest"
                 )
-            red, names = [r for r in results if not r.ok], {c.command for c in others}
-            broken[:] = red if all(r.command in names for r in red) else []
-            older = self.widened(t, wt, results, others)
             if not older.texts:
                 older = self.chosen_read(t, wt.diff()[0], results)
+            forbid = not older.texts and self.no_room(broken)
             return "\n\n".join([*([told_back(wt.path, green, results)] if green else []), *told])
 
         def gives_up(final: str) -> str:
@@ -1370,12 +1380,26 @@ says about them:
                     if older.own
                     else "a query in the test of an earlier piece finds more than one element"
                 )
+            if forbid:  # another round would only hide the new work from them
+                return "tests of earlier pieces leave no room for this work"
             if not ends:
                 return ""
             if self.own_claims(t, wide):
                 return f"a query in the test of {t.id} finds more than one element"
             wrong = self.own_claims(t, wrong_tests(final)) - passing
             return f"the worker calls the test of {t.id} wrong" if wrong else ""
+
+        def objects(wt: Worktree) -> str:
+            diff, changed = wt.diff()
+            if not diff.strip():
+                return ""
+            drawn = drawn_words(diff)
+            if drawn and judge and not self.no_judge():
+                drawn += (
+                    ". A test of an earlier piece may be red then, because it wants the word once "
+                    "or nowhere on the page. Leave that so: llm-gate has the test judged"
+                )
+            return "\n\n".join(x for x in (self.old_tests_spoiled(diff, changed, t), drawn) if x)
 
         def refuses(diff: str, files: list[dict[str, str]]) -> str:
             return self.old_tests_spoiled(diff, files, t)
@@ -1387,13 +1411,14 @@ says about them:
             wide.clear()
             broken.clear()
             self.otherwise = []
-            older = _Widened()
+            older, forbid = _Widened(), False
             res = self.ladder(
                 job,
                 stage,
                 tasks=[piece],
                 gives_up=gives_up,
                 contradicts=contradicts,
+                objects=objects,
                 refuses=refuses,
                 again=again,
             )
@@ -1412,6 +1437,8 @@ says about them:
                     "the test that llm-gate wrote asks for the opposite. Look at it"
                     for x in self.clean(self.otherwise)
                 ]
+                if drawn := drawn_words(res["diff"]):
+                    self.notices.append(f"{t.id}: {drawn}. Its builder was told, and left it")
                 return res, ""
             if older.texts and (work := res["tasks"][0]["diff"]):
                 self.take_widened(t, older, stage)
@@ -1446,6 +1473,12 @@ says about them:
                 final = self.without_claims(res["tasks"][0]["final"], self.all_tests(broken))
                 again = work, final
                 levels.pop()  # no level failed
+                continue
+            if forbid and work and self.remaining() > 0:
+                # They were kept, or nobody came to a verdict. The level has rounds left.
+                self.say(f"      build: those tests stay, {t.id} goes on at level {level}")
+                again = work, res["tasks"][0]["final"]
+                levels.pop()
                 continue
             higher = "" if piece.start_level else self.level_above(level, res)
             cut = (res["chain_end"] or {}).get("cut") or {}
@@ -1575,6 +1608,9 @@ says about them:
                     "Leave it so when what you added is right: that query only asks whether it is "
                     "on the page, and llm-gate mends it as soon as all your own checks are green"
                     if mends
+                    else "Leave it so when what you added is right, and hide nothing from that test: "
+                    "llm-gate has it judged as soon as all your own checks are green"
+                    if self.forbids(plainfile.text(wt.path, file)) and self.may_settle([r])
                     else "That test is given: name what you added so that it finds one"
                 )
             else:
@@ -1631,12 +1667,40 @@ says about them:
             mends = t.id in {x.id for x in self.fixed_tests()}
             self.otherwise = []
             told = self.otherwise if mends else None
-            return unproved(before, after, partial(runs, diff), partial(runs, ""), told)
+            why = unproved(before, after, partial(runs, diff), partial(runs, ""), told)
+            return "\n".join(
+                [*(self.lost(tree.path, before) if why else ()), *([why] if why else ())]
+            )
         except (WorkspaceError, OSError, subprocess.SubprocessError) as exc:
             return f"nobody could look at the changed tests ({', '.join(before)}): {exc}"
         finally:
             for tree in trees:
                 tree.remove()
+
+    def failing_units(self, red: list[CheckResult]) -> dict[str, str]:
+        """The unit tests of the project, as they are before this work, that fail in these runs."""
+        if not red:
+            return {}
+        texts = {
+            n: plainfile.text(self.root, n)
+            for n in files_now(self.root)
+            if n.endswith(_JS_KINDS) and not n.startswith("acceptance/") and is_test_file(n)
+        }
+        found = {f for r in red for f, _ in failing_tests(r.output, texts)}
+        return {n: x for n, x in texts.items() if n in found}
+
+    def lost(self, now: Path, tests: Mapping[str, str]) -> list[str]:
+        """What to say of names that these tests take from a module, and that the work in ``now``
+        does not export there any more: no query was too wide, and nothing in the test changes."""
+        was, there = partial(plainfile.text, self.root), partial(plainfile.text, now)
+        return [
+            f"{file} does not export {name} any more, and {test} uses it: there it is undefined now, "
+            "so its query finds other things. That test is right. Export the name there again "
+            f"(`export {{ {name} }} from …` when it has moved), and leave the test as it was"
+            for test, text in tests.items()
+            if test.endswith(_JS_KINDS)
+            for file, name in lost_names(test, text, was, there)
+        ]
 
     def tried(self, checks: list[Check], work: str, files: Mapping[str, str]) -> CheckResult:
         """``checks`` on the project with the change ``work`` and these files, in a worktree of
@@ -1788,6 +1852,37 @@ says about them:
         files = self.acceptance_files()
         return {x for r in red for x in failing_tests(r.output, files)}
 
+    def may_settle(self, red: list[CheckResult]) -> bool:
+        """Can a judge still look at the tests that are red in these runs?"""
+        files = {r.command.partition(" ONLY=")[2] for r in red}
+        if self.cfg.repair_tests == "off" or self.no_judge() or files & self.clashed:
+            return False
+        # Else one of them is no model's to correct.
+        return not files - {f for f, _ in self.all_tests(red)}
+
+    def no_room(self, red: list[CheckResult]) -> bool:
+        """Do these tests of earlier pieces, all that is red, forbid what is new? One is in a file
+        that wants a common word nowhere on the page, and any other finds a second element where it
+        wants one. A worker can only hide its work from the first kind, so the judge comes before
+        another round (:meth:`settled_with`). Where only a second element is found, another name
+        may do, and the worker tries that."""
+        if not red or not self.may_settle(red):
+            return False
+        files, found = self.acceptance_files(), self.all_tests(red)
+        many = {
+            (_existing(f, [*files], ()), n)
+            for r in red
+            for c in clashes(r.output)
+            for f, n in c.tests
+        }
+        nowhere = {f for f in {f for f, _ in found} if self.forbids(files[f])}
+        return bool(nowhere) and all((f, n) in many or f in nowhere for f, n in found)
+
+    @staticmethod
+    def forbids(text: str) -> bool:
+        """Does a test in this file want a common word nowhere on the page?"""
+        return any(w.why.endswith("nowhere") for w in wide_queries(text))
+
     def settled_with(
         self, t: Task, work: str, others: list[Check], red: list[CheckResult], stage: Stage
     ) -> bool:
@@ -1796,12 +1891,10 @@ says about them:
         page). A judge holds them against it, once for each file, and hears of the work. Was one
         corrected? A correction is green with the work and on the code before it, and red where
         nothing is built."""
+        if not self.may_settle(red):
+            return False
         files = {r.command.partition(" ONLY=")[2] for r in red}
-        if self.cfg.repair_tests == "off" or self.no_judge() or files & self.clashed:
-            return False
         failing = self.all_tests(red)
-        if files - {f for f, _ in failing}:  # one of them is no model's to correct
-            return False
         said = {(PurePosixPath(f).name, n) for f, n in failing if f in files}
         self.clashed |= files
         self.red = "\n".join(r.output for r in red)
@@ -1829,7 +1922,9 @@ there; the output below is that of the project with the work. Decide for each: d
 what the earlier feature asks for? Then keep the test. Or does the test ask for more than the \
 specification, so that no page could have both features (a word or a kind of control that is \
 nowhere on the whole page, although the new feature has to show it)? Then correct the test: look \
-only in the row, form or part that it is about. The corrected test is run with the work and without \
+only in the row, form or part that it is about. Reach that from an element that the test finds already, with the \
+same query: `within((await screen.findByText("Milk")).closest("li") as HTMLElement)`; a new query of the whole page \
+is thrown away. The corrected test is run with the work and without \
 it, and has to be green both times.
 
 The work, as a diff:
