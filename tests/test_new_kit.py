@@ -35,6 +35,7 @@ from test_node_kit import package, tool
 
 from llm_gate.agent import judgekit, startcheck
 from llm_gate.agent import setup_run as sr
+from llm_gate.agent.blocked import claims_now
 from llm_gate.agent.cascade import CascadeConfig, LocalWorker
 from llm_gate.agent.checks import Check, CheckResult
 from llm_gate.agent.docsclaims import false_claims
@@ -1347,6 +1348,50 @@ def test_a_query_that_finds_too_much_ends_the_try_and_goes_to_the_judge(
         assert said in ask.split("What the builders say:")[1], ask
 
 
+NEW_PIECE = "The project is built in pieces, and the piece f4 is new"
+#: A page is there, and its test wants the chosen option of a select but reads them all.
+SELECT = PAGE.replace("  expect(1).toBe(2);", "  expect(box().textContent).toBe('');").replace(
+    'test("f1', 'function box(): HTMLSelectElement { return find("select"); }\ntest("f1'
+)
+
+
+@needs_node
+@pytest.mark.parametrize("resumed", [False, True])
+def test_a_test_that_reads_all_options_of_a_select_is_mended(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resumed: bool
+) -> None:
+    """Without a model, as soon as there is work that shows it; that of an earlier run does too,
+    and is not written again."""
+    monkeypatch.setitem(
+        globals(),
+        "VITEST",
+        VITEST.replace("if grep -q f1 web", f"if grep -q selectedOptions {F1} && grep -q f1 web"),
+    )
+    script = rules((one(F1), files(**{F1: SELECT})), *JUDGE, *BUILD, DOCS)
+
+    def run(fake: FakeModel, mode: str, **kw: Any) -> dict[str, Any]:
+        cfg = NewConfig(judge_review=False, repair_tests=mode, setup=sr.SetupConfig(sandbox=False))
+        return built(generator(fake, tmp_path, parse_spec(SPEC), cfg=cfg, **kw))
+
+    with FakeModel(script) as fake:
+        if resumed:
+            assert "the piece f1 is not done" in run(fake, "off")["error"]
+            fake.bodies.clear()
+        r = run(fake, "local", **({"approved": []} if resumed else {}))
+        first = asked(fake)
+        told = [str(b["messages"][-1]["content"]) for b in fake.bodies]
+    assert r["error"] == BUILT, r["error"]
+    assert sum(feature("f1") in x for x in first) == (not resumed) and judged(first) == 0
+    if not resumed:  # its writer was told once
+        assert sum("is the text of all options of the select" in x for x in told) == 1
+    root = tmp_path / "work/p"
+    now = SELECT.replace("box().text", "box().selectedOptions[0]?.text")
+    assert (root / F1).read_text() == now
+    assert "'f1'" in (root / "web/src/App.tsx").read_text()
+    assert any("read all options of a select" in x for x in r["notices"])
+    assert git(root, "log", "--format=%h", "--grep=^llm-gate-repair: chosen").strip()
+
+
 #: Two pages' tests: that of f1 finds its name twice when the page has `two`, which f4 brings.
 VITEST_TWO = """\
 case "$*" in *passWithNoTests*) echo "no tests"; exit 0;; esac
@@ -1362,24 +1407,28 @@ exit $rc"""
 
 
 @needs_node
-@pytest.mark.parametrize("how", ["asks", "uses", "off"])
+@pytest.mark.parametrize("how", ["asks", "uses", "judged", "off"])
 def test_an_older_test_that_finds_two_now_may_find_several(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str
 ) -> None:
-    """Only where it asks no more than that it is there; and the work is not written again."""
+    """Only where it asks no more than that it is there; and the work is not written again. A judge
+    who hears of the work decides about the rest."""
     asks = 'expect(await screen.findByText("Ada")).toBeTruthy();'
-    line = 'fireEvent.click(await screen.findByText("Ada"));' if how == "uses" else asks
+    uses = 'fireEvent.click(await screen.findByText("Ada"));'
+    line = uses if how in ("uses", "judged") else asks
     old = PAGE.replace("  expect(1).toBe(2);", f"  {line}\n  expect(1).toBe(1);").replace(
         "() =>", "async () =>"
     )
     clash = many("../acceptance/web/accept_f1.ts", "f1 shows the notes").replace(":3:31", ":4:9")
     monkeypatch.setitem(globals(), "VITEST", VITEST_TWO.replace("@CLASH@", clash))
     f4 = {"id": "f4", "text": "a picker", "acceptance": ["one can pick"], "needs": ["f1"]}
+    better = old.replace(uses, 'fireEvent.click((await screen.findAllByText("Ada"))[0]);')
     f4_test, name = PAGE.replace("f1 shows the notes", "f4 picks one"), F1.replace("f1", "f4")
     script = rules(
         (one(F1), files(**{F1: old})),
         (one(name), files(**{name: f4_test.replace("feature f1", "feature f4")})),
         *JUDGE,
+        *([(NEW_PIECE, files(**{F1: better}))] if how == "judged" else []),
         (feature("f4"), files(**{"web/src/App.tsx": "export default () => 'f1 two';\n"})),
         *BUILD,
         DOCS,
@@ -1391,7 +1440,17 @@ def test_an_older_test_that_finds_two_now_may_find_several(
     with FakeModel(script) as fake:
         r = built(generator(fake, tmp_path, spec, cfg=cfg, say=said.append))
         first = asked(fake)
+        asks_judge = [str(b["messages"][1]["content"]) for b in fake.bodies]
+    asks_judge = [x for x in dict.fromkeys(asks_judge) if NEW_PIECE in x]
     root = tmp_path / "work/p"
+    assert len(asks_judge) == (how in ("uses", "judged"))
+    if asks_judge:  # it sees the work, which is not in its files, and what is red with it
+        assert "+export default () => 'f1 two';" in asks_judge[0]
+        assert "Found multiple elements" in asks_judge[0]
+    if how == "judged":
+        assert r["error"] == BUILT and (root / F1).read_text() == better, r["error"]
+        assert sum(feature("f4") in x for x in first) == 1
+        return
     if how != "asks":
         assert "the piece f4 is not done" in r["error"], r["error"]
         assert (root / F1).read_text() == old
@@ -1475,6 +1534,21 @@ def test_an_old_unit_test_may_only_be_narrowed(tmp_path: Path, change: str, why:
         assert "the change was not taken" in told and now.read_text() == old
     else:
         assert r["error"] == BUILT and now.read_text() != old, r["error"]
+
+
+def test_a_test_that_is_not_there_does_not_fail(tmp_path: Path) -> None:
+    """Also when the output was cut, so that it might have been named there."""
+    git(tmp_path, "init", "-q")
+    (tmp_path / "acceptance/web").mkdir(parents=True)
+    (tmp_path / F1).write_text(PAGE)
+    each = "acceptance/web/accept_f2.tsx"
+    (tmp_path / each).write_text('test("a", () => {});\ntest.each([1])("f1 shows %i", () => {});\n')
+    out = "… [900 characters cut] …\n"
+    red = CheckResult("f1", f"make acceptance ONLY={F1}", "fail", output=out)
+    said = "".join(f"WRONG TEST: {F1}::{n} — why\n" for n in ("f1 shows the notes", "f1 shows two"))
+    assert [x[2] for x in claims_now(tmp_path, said, [red])] == [None, False]
+    made = f"WRONG TEST: {each}::f1 shows 1 — why"  # its name is made while it runs
+    assert claims_now(tmp_path, made, [red])[0][2] is None
 
 
 def test_what_is_an_edit_of_an_old_test() -> None:
@@ -1827,7 +1901,15 @@ def test_the_tests_of_llm_gate_are_a_task_of_their_own(tmp_path: Path, real_pyte
         "        self.answer(500 if body.startswith(b'{\"llm-gate') else 201)\n",
     )
     first = (feature("f3"), files(**{"api/api/__main__.py": falls}))
-    mend = files(**{"api/api/__main__.py": falls.replace("answer(500", "answer(422")})
+    # A unit test of f3 says just what is wrong: the piece may turn it round.
+    unit, old = (
+        "api/tests/test_code.py",
+        'def test_code():\n    text = open("api/api/__main__.py").read()\n',
+    )
+    old += '    assert "answer(500" in text\n'
+    first = (first[0], files(**{"api/api/__main__.py": falls, unit: old}))
+    mended = {"api/api/__main__.py": falls, unit: old}
+    mend = files(**{n: x.replace("answer(500", "answer(422") for n, x in mended.items()})
     script = rules(*JUDGE[2:], BUILD[1], first, BUILD[3], ("api stands wrong requests", mend), DOCS)
     file = "acceptance/api/test__kit_requests.py"
     with FakeModel(script) as fake:
@@ -1835,6 +1917,8 @@ def test_the_tests_of_llm_gate_are_a_task_of_their_own(tmp_path: Path, real_pyte
         r = g.run().data
         told = "\n".join(str(b["messages"]) for b in fake.bodies)
     assert r["error"] == "", r["error"]
+    assert "answer(422" in (g.root / unit).read_text()
+    assert [n for n in r["notices"] if f"{unit}::test_code, a unit test, says something else" in n]
     assert "See to it that this holds as well" in told and f"ONLY={file}" in told
     ids = [t["id"] for t in r["stages"][3]["tasks"]]
     assert ids == ["f2", "f3", "kit.requests.api", "project.mk"]

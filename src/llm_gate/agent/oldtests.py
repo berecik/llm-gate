@@ -62,10 +62,17 @@ def _failing(r: CheckResult, files: Mapping[str, str]) -> set[tuple[str, str]] |
     return None if r.status != "fail" or not found or _NOT_RUN.search(r.output) else found
 
 
-def unproved(before: Mapping[str, str], after: Mapping[str, str], new: Run, old: Run) -> str:
+def unproved(
+    before: Mapping[str, str],
+    after: Mapping[str, str],
+    new: Run,
+    old: Run,
+    otherwise: list[str] | None = None,
+) -> str:
     """Why a change of these files (as they were, and as they are; gone = not in ``after``) is not
     kept; ``""`` = it is. ``new`` runs the tests on the code with the piece, ``old`` on the code
-    before it."""
+    before it. ``otherwise``: the piece mends what was built wrong, so a test may say something
+    else now; those that do are put there."""
     out = [f"{n}: it is gone, with its tests" for n in before if n not in after]
     was = {n: x for n, x in before.items() if n in after and touches(n, x, after[n])}
     if was and not out:
@@ -86,9 +93,13 @@ def unproved(before: Mapping[str, str], after: Mapping[str, str], new: Run, old:
                     f"{', '.join(now)}: the changed tests cannot be run on the code before this work"
                 )
             there = {(n, t) for n, text in was.items() for t in read_tests(n, text).tests}
+            others = sorted((bad or set()) & there)
+            if otherwise is not None:
+                otherwise += [f"{n}::{t}" for n, t in others]
+                others = []
             out += [
                 f"{n}: {t} is red on the code before this work, so it was not only narrowed"
-                for n, t in sorted((bad or set()) & there)
+                for n, t in others
             ]
     return f"{'; '.join(out[:5])}. {ADVICE}" if out else ""
 

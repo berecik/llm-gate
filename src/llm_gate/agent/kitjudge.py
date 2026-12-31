@@ -52,6 +52,7 @@ from llm_gate.agent.judgekit import (
 from llm_gate.agent.judgereview import Findings, assertions, read_review, review_text
 from llm_gate.agent.pagenames import NAMES_FILE
 from llm_gate.agent.pagewide import Wide, too_wide_words, wide_queries
+from llm_gate.agent.selecttext import all_options_read
 from llm_gate.agent.spec import Feature, Service
 from llm_gate.agent.webtext import one_line
 from llm_gate.agent.workspace import Diff, git
@@ -498,7 +499,9 @@ class KitJudge(Generator):
         """Why the file of ``part`` is no good; ``""`` = it keeps the limits, runs and
         fails now. One that is a little too long (:data:`_SPARE`), and nothing else, is taken
         with a notice; not when ``strict``, for the first answer of its writer. So is one that
-        asks the whole page for what is a part's: a feature without a test is worse."""
+        asks the whole page for what is a part's, or reads all options of a select as the chosen
+        one: a feature without a test is worse."""
+        of_select = all_options_read if part.file.endswith(_JS_KINDS) else lambda _: ""
         if not plainfile.is_file(self.root, part.file):
             return f"{part.file} was not written"
         text = plainfile.text(self.root, part.file)
@@ -512,7 +515,7 @@ class KitJudge(Generator):
             ]
         if part.live and not re.search(r"(?<![a-z])live(?![a-z])", text):
             found.append("the name of its test has no `live` in it")
-        wide = self.asks_whole_page(part.file, text)
+        wide = "; ".join(filter(None, (self.asks_whole_page(part.file, text), of_select(text))))
         if wide and strict:
             found.append(wide)
         if found:

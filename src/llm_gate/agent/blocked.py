@@ -18,7 +18,13 @@ from typing import Any
 from llm_gate.agent import plainfile
 from llm_gate.agent.checks import CheckResult
 from llm_gate.agent.proof import is_test_file, no_test_ran
-from llm_gate.agent.testguard import WRONG_TEST_LINE, failing_tests, readable, wrong_test_rows
+from llm_gate.agent.testguard import (
+    WRONG_TEST_LINE,
+    failing_tests,
+    read_tests,
+    readable,
+    wrong_test_rows,
+)
 from llm_gate.agent.workspace import file_at, git
 
 #: What the worker of a task is told when existing tests are protected.
@@ -114,13 +120,33 @@ def blocked_by(
     return out
 
 
+#: `test.each(…)("adds %i")`, `` test(`shows ${name}`) ``.
+_MAKES_NAMES = re.compile(
+    r"\.(?:each|for)\b\s*[(`<]|\b(?:test|it)(?:\.\w+)*\s*\(\s*(?:`[^`]*\$\{|\w)"
+)
+
+
+def _has(text: str, file: str, test: str) -> bool:
+    """Is there such a test in the file? One that nobody can read may have it, and so may one
+    that makes names while it runs."""
+    try:
+        names = set(read_tests(file, text).tests)
+    except (ValueError, RecursionError):
+        return True
+    if not names or _MAKES_NAMES.search(text):
+        return True
+    bare = test.rpartition(" > ")[2]
+    return not names.isdisjoint((test, bare, bare.partition("[")[0].rpartition("::")[2]))
+
+
 def claims_now(
     root: Path, final: str, results: Sequence[CheckResult]
 ) -> list[tuple[str, str, bool | None]]:
     """The tests that a worker's last reply calls wrong, as it names them, and whether each fails
     now; ``None`` = the output does not tell. The red checks that name a test's file in their
     command are asked, or all of them when none does; a check of that file alone that is green
-    answers for its tests. A test that is not there does not fail."""
+    answers for its tests. A test that is not there does not fail, however little of the output
+    is left."""
     if not (rows := wrong_test_rows(final)):
         return []
     now = files_now(root)
@@ -130,7 +156,8 @@ def claims_now(
         file = _existing(said, now, ())
         own = [r for r in results if file and file in re.split(r"[\s=]+", r.command)]
         red = [r for r in own or results if not r.ok]
-        seen = [_seen(file, test, r, texts) for r in red] if file else []
+        there = file and _has(texts.get(file) or plainfile.text(root, file), file, test)
+        seen = [_seen(file, test, r, texts) for r in red] if there else []
         out.append((said, test, True if True in seen else None if None in seen else False))
     return out
 

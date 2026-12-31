@@ -728,7 +728,10 @@ def dispute_job(
     *,
     built: bool = True,
     limits: str = "",
+    clash: str = "",
 ) -> str:
+    """``clash``: what to say in place of the state of the project, when the tests fail only
+    together with a work that is not taken yet."""
     contracts = ", ".join(c.path for c in spec.contracts)
     more = f" and the contracts ({contracts})" if contracts else ""
     whole = "this new project" if place is ROOT_PLACE else "the new module"
@@ -739,7 +742,7 @@ def dispute_job(
         "who were to build them stopped, because they say that these tests are wrong:"
     )
     return f"""\
-{state}
+{clash or state}
 {chr(10).join(f"- {f}::{t}" for f, t in bad)}
 
 You are the judge, not the builder. For each of them decide from the specification{more} alone \
@@ -2285,7 +2288,9 @@ class Generator:
                 self.no_verdict |= dict.fromkeys(said, f"nobody judged that: {nobody}")
             if why:
                 names = ", ".join(f"{f}::{t}" for f, t in sorted(said)[:5])
-                note = f"a builder calls these acceptance tests wrong: {names}. Not corrected: "
+                who = "a new piece fails" if self.clash_text() else "a builder calls"
+                wrong = "" if self.clash_text() else " wrong"
+                note = f"{who} these acceptance tests{wrong}: {names}. Not corrected: "
                 self.notices.append(note + _end_of(why))
         return why
 
@@ -2357,6 +2362,7 @@ class Generator:
             self.commands_text(),
             built=built,
             limits=limits,
+            clash=self.clash_text(),
         )
 
         def rows(verdict: str, changed: Iterable[tuple[str, str]], reason: str = "") -> None:
@@ -2474,6 +2480,16 @@ class Generator:
         said = [(x, named_test(x)) for x in self.claims]
         return [x for x, (f, t) in said if (Path(f).name, t) in names] or self.claims
 
+    def clash_text(self) -> str:
+        """What the judge of a dispute hears first when the tests fail only together with a work
+        that is not taken yet; ``""`` = they fail in the project as it is."""
+        return ""
+
+    def clashes_still(self, texts: Mapping[str, str]) -> str:
+        """Why the corrected files do not settle such a clash; ``""`` = they do, or there is
+        none."""
+        return ""
+
     def dispute_closed(self, keep: Iterable[str]) -> Iterable[str]:
         """What the judge of a dispute is refused at once."""
         return keep
@@ -2545,7 +2561,8 @@ class Generator:
             if len(every) > self.cfg.repair_max_tests:
                 limit = f"new.repair_max_tests is {self.cfg.repair_max_tests}"
                 return f"it changes {len(every)} tests and helpers; {limit}", every
-            return self.proves_nothing(tree, files, new, changed, bool(shared)), every
+            why = self.proves_nothing(tree, files, new, changed, bool(shared))
+            return why or self.clashes_still({n: new[n] for n in changes}), every
         finally:
             tree.remove()
 

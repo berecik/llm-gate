@@ -50,6 +50,7 @@ from llm_gate.agent.generate import (
     _GATE_OUTPUT,
     _IF_WRONG,
     _INSTALLED,
+    _TUNED,
     _USABLE,
     PROJECT_MK,
     Place,
@@ -62,6 +63,7 @@ from llm_gate.agent.generate import (
     named_test,
     read_state,
     stage_commit,
+    state_file,
     unnamed_features,
     write_state,
 )
@@ -91,9 +93,10 @@ from llm_gate.agent.pagejobs import (
     read_rules,
     rules_job,
 )
-from llm_gate.agent.pagenames import NAMES_FILE
+from llm_gate.agent.pagenames import NAMES_FILE, part_of, read_names
 from llm_gate.agent.pageplace import kit_at, kit_fits, kit_folder
 from llm_gate.agent.pagewide import at_least_one
+from llm_gate.agent.selecttext import all_options_read, chosen_option_read
 from llm_gate.agent.spec import Contract, Feature, ProjectSpec, Service, decided, needs_all
 from llm_gate.agent.specwords import for_a_test, make_names
 from llm_gate.agent.startcheck import START_FILE, STARTS, script, start_check
@@ -120,6 +123,9 @@ _PART = "a part of the build"
 #: Queries that a worker is told of after a round; the time for all unit tests of a service.
 _TOLD = 4
 _UNIT_S = 900.0
+#: Works thrown away for a piece that are looked at again; how much of a work a judge is shown.
+_KEPT_TRIES = 3
+_WORK_CHARS = 12_000
 _REVIEWED, _NOT_WANTED, _MISSING = "done", "not wanted", "missing"
 #: A rule for the target ``{}``, for `grep -E` and for Python alike.
 _RULE = "^{}( [^=:]*)?:([^=]|$)"
@@ -308,11 +314,22 @@ class _Tries:
 
 @dataclass
 class _Widened:
-    """Tests of earlier pieces that have to find at least one element now, no longer only one."""
+    """Tests of earlier pieces that have to find at least one element now, no longer only one; or
+    the piece's own test (``own``), which has to read the chosen option of a select."""
 
     texts: dict[str, str] = field(default_factory=dict)  # file → how it has to be
     tests: list[tuple[str, str]] = field(default_factory=list)  # file, test
     rows: list[str] = field(default_factory=list)  # one line for each query
+    own: bool = False
+
+
+@dataclass
+class _Clash:
+    """The work of a piece that is good but for tests of earlier pieces, which are judged with it."""
+
+    piece: Task
+    work: str  # as a diff
+    checks: list[Check]  # those tests
 
 
 class NewGenerator(KitJudge):
@@ -328,6 +345,9 @@ class NewGenerator(KitJudge):
         self.looked_first: set[str] = set()  # the pieces whose test was judged before that
         self.committed: set[str] = set()  # the pieces that this run built
         self.not_widened: set[str] = set()  # tests of pieces for which :meth:`widened` found no way
+        self.clash: _Clash | None = None  # what the dispute that runs now is about
+        self.clashed: set[str] = set()  # files of earlier tests that had such a dispute
+        self.otherwise: list[str] = []  # unit tests that the work looked at last has turned round
         self.green: list[Check] = []  # the tests that were green when the build began
         self.goes_on = False  # the judge stage of this run ends although some tests are missing
 
@@ -1102,7 +1122,14 @@ cannot change them.
 
     def feature_job(self, part: TestPart) -> str:
         f, s = part.feature, self.owner(part.file)
-        behind = ""
+        behind = named = ""
+        if names := read_names(plainfile.text(self.root, f"{kit_folder(s.id)}/{NAMES_FILE}"))[0]:
+            named = part_of(names, f.id)
+        if named:
+            named = (
+                "\nThe names on the page were fixed before anything was built. Keep to them; where "
+                f"the test of this feature needs more or something else, the test counts:\n{named}\n"
+            )
         if role_of(s) == "page" and s.depends_on:
             behind = (
                 f"\n- In that test the service behind {s.id} is replaced. So look whether "
@@ -1123,7 +1150,7 @@ controls with similar names.
 query finds your work too, and then only narrow that query to its form or row. llm-gate runs the \
 changed test on the code before your work as well.
 - The root Makefile, the contracts and everything in acceptance/ are given: do not change them.
-{_IF_WRONG}
+{_IF_WRONG}{named}
 {self.around()}
 
 {self.ways()}
@@ -1139,6 +1166,8 @@ else: {t.title}.
 - `{self.one_test(t.file)}` must be green at the end, and `make check` must stay green. Run it first; \
 when it is green already, change nothing and say so.
 - Mend the cause where all such requests pass, not one request alone.
+- A unit test that is there may say the opposite of this. Then change in it only what this makes \
+wrong, with as many assertions as before; leave every other test as it is.
 - The root Makefile, the contracts and everything in acceptance/ are given: do not change them.
 {_IF_WRONG}
 {self.around()}
@@ -1303,8 +1332,10 @@ says about them:
 
         passing: set[tuple[str, str]] = set()  # called wrong, and green when that was last said
         wide: list[str] = []  # tests of this piece whose query found several elements just now
+        broken: list[CheckResult] = []  # all that is red now, when only earlier pieces' tests are
         older = _Widened()  # what only the tests of earlier pieces need for this work
-        again: tuple[str, str] | None = None  # the work that goes through all checks once more
+        # The work that goes through all checks once more, or for the first time in this run.
+        again = self.kept_work(t, others, stage)
 
         def contradicts(wt: Worktree, final: str, results: list[CheckResult]) -> str:
             nonlocal older
@@ -1325,12 +1356,20 @@ says about them:
                 told.insert(
                     0, f"{wide[0]}. That test stays: make what you added differ from the rest"
                 )
+            red, names = [r for r in results if not r.ok], {c.command for c in others}
+            broken[:] = red if all(r.command in names for r in red) else []
             older = self.widened(t, wt, results, others)
+            if not older.texts:
+                older = self.chosen_read(t, wt.diff()[0], results)
             return "\n\n".join([*([told_back(wt.path, green, results)] if green else []), *told])
 
         def gives_up(final: str) -> str:
             if older.texts:
-                return "a query in the test of an earlier piece finds more than one element"
+                return (
+                    f"the test of {t.id} reads all options of a select as the chosen one"
+                    if older.own
+                    else "a query in the test of an earlier piece finds more than one element"
+                )
             if not ends:
                 return ""
             if self.own_claims(t, wide):
@@ -1339,13 +1378,15 @@ says about them:
             return f"the worker calls the test of {t.id} wrong" if wrong else ""
 
         def refuses(diff: str, files: list[dict[str, str]]) -> str:
-            return self.old_tests_spoiled(diff, files)
+            return self.old_tests_spoiled(diff, files, t)
 
         self.judge_first(t, stage)
         while True:
             judge = self.cfg.repair_tests != "off" and t.id not in self.repaired
             ends = judge and not self.no_judge()
             wide.clear()
+            broken.clear()
+            self.otherwise = []
             older = _Widened()
             res = self.ladder(
                 job,
@@ -1366,6 +1407,11 @@ says about them:
             if res["status"] in (*_USABLE, "no_change"):
                 if len(levels) > 1:
                     self.say(f"      build: {t.id} is green at level {level}")
+                self.notices += [
+                    f"{x}, a unit test, says something else since {t.id}: its builder changed it, for "
+                    "the test that llm-gate wrote asks for the opposite. Look at it"
+                    for x in self.clean(self.otherwise)
+                ]
                 return res, ""
             if older.texts and (work := res["tasks"][0]["diff"]):
                 self.take_widened(t, older, stage)
@@ -1395,6 +1441,12 @@ says about them:
                     )
                     levels.pop()  # the test was red, not the level
                     continue
+            work = res["tasks"][0]["diff"] if res["tasks"] else ""
+            if broken and work and self.settled_with(t, work, others, broken, stage):
+                final = self.without_claims(res["tasks"][0]["final"], self.all_tests(broken))
+                again = work, final
+                levels.pop()  # no level failed
+                continue
             higher = "" if piece.start_level else self.level_above(level, res)
             cut = (res["chain_end"] or {}).get("cut") or {}
             if (
@@ -1539,9 +1591,11 @@ says about them:
             told[_TOLD:] = [f"The same holds for {len(told) - _TOLD} more queries"]
         return own, told
 
-    def old_tests_spoiled(self, diff: str, files: list[dict[str, str]]) -> str:
+    def old_tests_spoiled(self, diff: str, files: list[dict[str, str]], t: Task) -> str:
         """Why a piece's change of unit tests that earlier pieces brought is not kept
-        (:mod:`.oldtests`). A file that is as the setup left it is nobody's test yet."""
+        (:mod:`.oldtests`). A file that is as the setup left it is nobody's test yet. A test that
+        llm-gate wrote is there to find what was built wrong, and a unit test may say just that:
+        its piece may turn such a test round, and a notice names it."""
         judge = stage_commit(self.root, "judge", self.base)
         before = {}
         for f in files:
@@ -1574,7 +1628,10 @@ says about them:
             after = {
                 n: plainfile.text(tree.path, n) for n in before if plainfile.is_file(tree.path, n)
             }
-            return unproved(before, after, partial(runs, diff), partial(runs, ""))
+            mends = t.id in {x.id for x in self.fixed_tests()}
+            self.otherwise = []
+            told = self.otherwise if mends else None
+            return unproved(before, after, partial(runs, diff), partial(runs, ""), told)
         except (WorkspaceError, OSError, subprocess.SubprocessError) as exc:
             return f"nobody could look at the changed tests ({', '.join(before)}): {exc}"
         finally:
@@ -1657,11 +1714,148 @@ says about them:
         self.say(f"      build: {', '.join(files.values())} stays as it is: {in_short(why)}")
         return _Widened()
 
+    def chosen_read(self, t: Task, work: str, results: list[CheckResult]) -> _Widened:
+        """What to do when the test of this piece takes the text of a whole select for the chosen
+        option (:mod:`.selecttext`): no page can pass that. No model has a say here either. The
+        changed test is green with the work, and red on the code before it and where nothing is
+        built."""
+        out = _Widened(own=True)
+        by_command = {r.command: r for r in results if not r.ok}
+        for c in t.checks:
+            file, red = c.command.partition(" ONLY=")[2], by_command.get(c.command)
+            if not red or not file.endswith(_JS_KINDS) or not self.may_widen(file):
+                continue
+            was = plainfile.text(self.root, file)
+            if not (now := chosen_option_read(was)) or self.remaining() <= 0:
+                continue
+            bad = [n for f, n in failing_tests(red.output, {file: was}) if f == file]
+            try:
+                if not bad or weakened(file, was, now, bad).problems:
+                    continue
+                if not self.tried([c], work, {file: now}).ok:
+                    continue  # for another reason too, or the work is no good yet
+                found = _Widened(
+                    {file: now}, [(file, n) for n in bad], [all_options_read(was)], True
+                )
+                why = self.red_unbuilt(found)
+                if not why and self.tried([c], "", {file: now}).ok:
+                    why = "the changed test is green without this work"
+            except (WorkspaceError, OSError, ValueError, subprocess.SubprocessError) as exc:
+                why = str(exc)
+            if not why:
+                return found
+            self.not_widened.add(file)
+            self.say(f"      build: {file} stays as it is: {in_short(why)}")
+        return out
+
+    def kept_work(self, t: Task, others: list[Check], stage: Stage) -> tuple[str, str] | None:
+        """The last work that was thrown away for this piece, when its own test, the project's
+        checks and the tests of the pieces before it pass with it now: what kept it out was no
+        fault of it, and may be mended since. It goes through all checks and rules again, and no
+        model writes it a second time."""
+        name = self.kept_file(stage, t.id, {"ladder": "*"}).name
+        found = sorted(state_file(self.root).parent.glob(name), key=lambda p: p.stat().st_mtime)
+        for p in reversed(found[-_KEPT_TRIES:]):
+            if self.remaining() <= 0:
+                return None
+            head, mark, rest = p.read_text(encoding="utf-8", errors="replace").partition(
+                "diff --git "
+            )
+            if not mark or _TUNED in head:
+                continue
+            work = mark + rest
+            try:
+                ran = self.tried(t.checks, work, {})
+                mend = _Widened() if ran.ok else self.chosen_read(t, work, [ran])
+                if (
+                    not (ran.ok or mend.texts)
+                    or not self.tried([self.place.check, *others], work, {}).ok
+                ):
+                    continue
+            except (WorkspaceError, OSError, subprocess.SubprocessError):
+                continue  # the project has gone on, and it does not fit any more
+            if mend.texts:
+                self.take_widened(t, mend, stage)
+            self.say(
+                f"      build: the work of {t.id} that was thrown away before is checked again"
+            )
+            return work, ""
+        return None
+
+    # -- a test of an earlier piece that forbids the new work ----------------------------------
+    def all_tests(self, red: Iterable[CheckResult]) -> set[tuple[str, str]]:
+        """The acceptance tests that fail in these runs."""
+        files = self.acceptance_files()
+        return {x for r in red for x in failing_tests(r.output, files)}
+
+    def settled_with(
+        self, t: Task, work: str, others: list[Check], red: list[CheckResult], stage: Stage
+    ) -> bool:
+        """All that is red are tests of earlier pieces, and each was green before this work: it
+        breaks them, or they ask for more than the specification (a word that is nowhere on the
+        page). A judge holds them against it, once for each file, and hears of the work. Was one
+        corrected? A correction is green with the work and on the code before it, and red where
+        nothing is built."""
+        files = {r.command.partition(" ONLY=")[2] for r in red}
+        if self.cfg.repair_tests == "off" or self.no_judge() or files & self.clashed:
+            return False
+        failing = self.all_tests(red)
+        if files - {f for f, _ in failing}:  # one of them is no model's to correct
+            return False
+        said = {(PurePosixPath(f).name, n) for f, n in failing if f in files}
+        self.clashed |= files
+        self.red = "\n".join(r.output for r in red)
+        commands = {r.command for r in red}
+        self.clash = _Clash(t, work, [c for c in others if c.command in commands])
+        self.say(f"      build: the work of {t.id} is red only in tests of earlier pieces")
+        before = stage.status, stage.detail
+        try:
+            why = self.dispute(stage, said, built=True)
+        finally:
+            self.clash = None
+            stage.status, stage.detail = before
+        if not why:
+            self.say(f"      build: they were corrected; the work of {t.id} is checked again")
+        return not why
+
+    def clash_text(self) -> str:
+        if not (c := self.clash):
+            return ""
+        return f"""\
+The project is built in pieces, and the piece {c.piece.id} is new: {self.about_piece(c.piece.id)}
+Its work passes its own test and the project's checks, but these acceptance tests of earlier pieces \
+fail with it. They were green before. The work is NOT in the files that you see, so the tests pass \
+there; the output below is that of the project with the work. Decide for each: does the work break \
+what the earlier feature asks for? Then keep the test. Or does the test ask for more than the \
+specification, so that no page could have both features (a word or a kind of control that is \
+nowhere on the whole page, although the new feature has to show it)? Then correct the test: look \
+only in the row, form or part that it is about. The corrected test is run with the work and without \
+it, and has to be green both times.
+
+The work, as a diff:
+{redact(c.work)[:_WORK_CHARS]}
+
+The tests that fail with it:"""
+
+    def about_piece(self, pid: str) -> str:
+        f = next((f for f in self.spec.features if f.id == pid), None)
+        return self.asked_of(f) if f else "it belongs to no feature"
+
+    def clashes_still(self, texts: Mapping[str, str]) -> str:
+        if not (c := self.clash):
+            return ""
+        for work, where in ((c.work, "with the new work"), ("", "on the code before that work")):
+            ran = self.tried(c.checks, work, texts)
+            if not ran.ok:
+                return f"the corrected tests are not green {where}: {ran.output[-1000:]}"
+        return ""
+
     def red_unbuilt(self, found: _Widened) -> str:
         tree = Worktree.create(self.root, f"repair-{secrets.token_hex(6)}", self.links)
         try:
             files = self.acceptance_files()
-            return self.proves_nothing(tree, files, {**files, **found.texts}, found.tests, False)
+            new = {**files, **found.texts}
+            return self.proves_nothing(tree, files, new, found.tests, False)
         finally:
             tree.remove()
 
@@ -1671,23 +1865,31 @@ says about them:
         why = (
             f"The work of {t.id} is good, and these queries for one element find several now.\n"
             "They ask only whether it is on the page, so at least one is enough:\n\n"
-        ) + "\n".join(f"- {x}" for x in found.rows)
-        where = self.commit_repair(sorted(found.texts), "widened", redact(why))
-        reason = f"at least one element is enough since {t.id}"
+        )
+        verdict, reason = "widened", f"at least one element is enough since {t.id}"
+        said = f"{reason}, where it wanted exactly one"
+        if found.own:
+            why = f"No page could pass the test of {t.id}:\n\n"
+            verdict, reason = "corrected", "it read all options of a select as the chosen one"
+            said = f"{reason}, and reads the chosen one now"
+        why += "\n".join(f"- {x}" for x in found.rows)
+        mode = "chosen" if found.own else verdict
+        where = self.commit_repair(sorted(found.texts), mode, redact(why))
         stage.repairs += [
-            {"test": n, "file": f, "verdict": "widened", "reason": reason} for f, n in found.tests
+            {"test": n, "file": f, "verdict": verdict, "reason": reason} for f, n in found.tests
         ]
         self.notices += [
             f"the acceptance test {f}::{n} was changed by llm-gate, without a model (commit {where}): "
-            f"{reason}, where it wanted exactly one"
+            + said
             for f, n in found.tests
         ]
         gone = {_named(f"{f}::{n}") for f, n in found.tests}
         self.claims = [x for x in self.claims if _named(x) not in gone]
         self.unheard = [x for x in self.unheard if _named(x) not in gone]
+        what = f"may find several elements now, as {t.id} shows one more"
+        what = "reads the chosen option of a select now" if found.own else what
         self.say(
-            f"      build: {', '.join(found.texts)} may find several elements now, as {t.id} "
-            f"shows one more; the work of {t.id} is checked again"
+            f"      build: {', '.join(found.texts)} {what}; the work of {t.id} is checked again"
         )
 
     @staticmethod

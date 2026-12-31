@@ -524,17 +524,34 @@ The change is a commit of its own (`llm-gate-repair: widened`, with each query),
 through all checks, rules and the review once more as it is; no model writes it again. When one condition fails, the test stays and the piece goes on as before.
 The changed test asks for less: it does not see it when the name is later gone from the task and only the picker has it. With `off` and `supervised` this is not done.
 
+**A test that reads all options of a select.** `select.textContent` is the text of every option, so "Ada is not chosen any more" is never true of a select that
+offers Ada. The writer of a page test hears that once. When such a test is red after a round and `new.repair_tests` is `local`, llm-gate reads `selectedOptions[0]?.textContent`
+there, without a model. The changed test has to be green with the work, and red on the code before it and where nothing is built. It is a commit
+(`llm-gate-repair: chosen`), a notice and a row `corrected`, and the work is checked again as above. This is done only where the test itself says `HTMLSelectElement`.
+
+**An older test that forbids the new work.** Sometimes only tests of earlier pieces are red after the last round of a level, and none of the ways above mends them: the test wants "overdue"
+nowhere on the page, and the new feature is a filter with that name. With `new.repair_tests` on, the judge of a dispute gets these tests, their output and the work as a diff, and decides whether the
+work breaks the earlier feature or the test asks for more than the specification. A correction keeps to all rules for one, and must also be green with the work and on the code
+before it. Then the work is checked again. Each file has one such dispute in a run.
+
+**Work that was thrown away** is tried first when its piece is built again: when the piece's own test (as it is, or with the select mended), `make check` and the tests of the pieces before it pass with one of the last three
+kept changes, that one goes through all checks, rules and the review, and no model writes it again. Otherwise, or when a rule refuses it, a builder goes on and is shown it.
+A change by a model with `private_weights` is not used.
+
+**The names of the page** (`names.json`, §4) are in the task of each builder of a page: its regions and controls, and whether they are there when the page opens.
+
 **Unit tests of earlier pieces.** A piece may add test files, and tests to a file. It may change or delete a test that an earlier piece brought only with a proof,
 which llm-gate looks for when the piece is green: the test failed with the new work, the changed one has no fewer assertions and no way past them (as for a
 corrected acceptance test), and it is green on the code before the piece as well. Else the change is not taken, and the builder does the
-piece once more with the reason. This holds for test files in Python, JavaScript, TypeScript and Go. Not looked at are helpers without a test of their own (`conftest.py`),
+piece once more with the reason. A piece for a test that llm-gate itself wrote (*Together*, wrong requests) mends what was built wrong, and a unit test may say just that: there the
+changed test may be red on the code before, all else holds, and a notice names the test. This holds for test files in Python, JavaScript, TypeScript and Go. Not looked at are helpers without a test of their own (`conftest.py`),
 and lines that are only added outside of the tests.
 
 A test that takes the page apart or acts on a copy of it (§9) passes with no program. One from before llm-gate looked for that is held against the specification before
 its piece is built, once in a run and as `new.repair_tests` allows; with `off` a notice names it. That does not use up the one dispute of the
 piece: when the test was corrected, its builder may still call it wrong once.
 
-A `WRONG TEST` line that no judge looked at in the run is in `notices`.
+A `WRONG TEST` line that no judge looked at in the run is in `notices`. One for a test that is not in its file ends no try: the worker hears which tests do fail.
 
 **A feature without a test does not stop the others.** When a test was dropped (§9) and at least one other feature has a good one, the judge
 stage ends, and its `detail` names the feature. The build then makes all features that have a test and need none that is without. The rest waits,
@@ -1105,7 +1122,7 @@ these rules, which llm-gate checks before it runs it:
   pass. A control is followed through the variables and helpers of the file. A correction by the judge of §4 with this fault, or the one before, is thrown away;
 * in a page test no query of the whole page that another feature can break: one for exactly one element (`screen.getBy…`, `findBy…`, `queryBy…`) that looks for data of
   the test (a name that its stand-in answers), for one common word (`/add/i`), for a role without a name or for the value of a variable, and one that wants a common word nowhere
-  (`screen.queryAllByText(/overdue/i).length` is 0). The writer is told to look inside the form, row or part (`within(part).findBy…`), or to ask for at least one. That sends the
+  (`screen.queryAllByText(/overdue/i).length` is 0), or a kind of control (`document.querySelectorAll('input[type="checkbox"]')`). The writer is told to look inside the form, row or part (`within(part).findBy…`), or to ask for at least one. That sends the
   file back once. If it still has such queries then, it is taken with a notice, for a feature without a test is worse. A correction or a rewrite may not bring new ones.
 
 In TypeScript, when the module has a `tsconfig.json`, its own compiler reads the test too. A value of a wrong type sends the file back like an error

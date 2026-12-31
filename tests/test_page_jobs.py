@@ -257,6 +257,10 @@ def test_a_bad_list_and_bad_rules_go_back(tmp_path: Path, monkeypatch: pytest.Mo
     assert there <= set(judge) and {NAMES, RULES, f"{KIT}page.tsx", f"{KIT}setup.ts"} <= there
     assert "acceptance/**" in g.protected()
     assert set(g.acceptance_files()).isdisjoint(there) and F1 in g.acceptance_files()
+    # Who builds the page knows the names as well; the service behind it has none.
+    page, service = (g.feature_job(p) for p in g.all_parts())
+    assert '- region "Books" (role region, there when the page opens): you build it' in page
+    assert "The names on the page" not in service
 
 
 @needs_node

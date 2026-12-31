@@ -1692,7 +1692,8 @@ def _node(
                 "its form or row (`within(form).getBy…`), never page-wide: other features add more "
                 "controls with similar names, and show the same data again: `screen.getBy…` and "
                 "`screen.findBy…` throw when they find two. An option of a select is known by its text alone: find "
-                "the option with that text and set the select to its `value`, whatever that is."
+                "the option with that text and set the select to its `value`, whatever that is. The "
+                "`textContent` of a select is that of all its options: `selectedOptions[0]` is the chosen one."
             )
     return Kit(
         name="vitest" if vitest else "node --test",

@@ -13,6 +13,7 @@ from llm_gate.agent.cascade import LocalWorker, WorkerRun
 from llm_gate.agent.judgekit import _JS_SCREEN
 from llm_gate.agent.pagewide import at_least_one, too_wide_words, wide_queries
 from llm_gate.agent.replayed import Replayed
+from llm_gate.agent.selecttext import all_options_read, chosen_option_read
 
 HEAD = """\
 const stub = () => Response.json([{ id: 1, name: "Ada", title: "Buy bread" }]);
@@ -37,6 +38,8 @@ def page(line: str) -> str:
         ("screen.getByLabelText(/title/i);", "common word"),
         ("expect(screen.queryAllByText(/overdue/i).length).toBe(0);", "nowhere"),
         ("if (screen.queryAllByText(/late/i).length > 0) throw new Error('x');", "nowhere"),
+        ('if (document.querySelectorAll("input").length > 0) throw new Error("x");', "nowhere"),
+        ('expect(document.querySelectorAll("li").length).toBe(2);', ""),
         # What only this feature says, or what may be there several times.
         ('await screen.findByText("A title is required");', ""),
         ('screen.getByRole("heading", { name: "Open" });', ""),
@@ -52,7 +55,7 @@ def test_what_the_work_of_another_feature_can_break(line: str, why: str) -> None
     found = wide_queries(page(line))
     assert [w.line for w in found] == ([3] if why else []) and (not why or why in found[0].why)
     if found:
-        assert "line 3: `screen." in too_wide_words(found)
+        assert "line 3: `" in too_wide_words(found)
 
 
 def test_the_example_for_the_writers_keeps_the_rule() -> None:
@@ -90,6 +93,31 @@ def test_only_a_query_that_asks_whether_it_is_there_finds_several(line: str, men
     text = page(line)
     assert at_least_one(text, 3) == (text.replace(line, mended) if mended else "")
     assert at_least_one(text, 2) == ""
+
+
+@pytest.mark.parametrize(
+    ("line", "chosen"),
+    [
+        (
+            '/ada/i.test(box("a").textContent ?? "")',
+            'box("a").selectedOptions[0]?.textContent ?? "")',
+        ),
+        ("(el as HTMLSelectElement).textContent", "(el as HTMLSelectElement).selectedOptions[0]?."),
+        ("one?.textContent", "one?.selectedOptions[0]?.textContent"),
+        # What is chosen, and the text of what is no select, or may be none.
+        ("one.selectedOptions[0].textContent", ""),
+        ("Array.from(one.options).map((o) => o.textContent)", ""),
+        ("row.textContent", ""),
+        ("// one.textContent", ""),
+    ],
+)
+def test_the_text_of_a_select_is_that_of_all_its_options(line: str, chosen: str) -> None:
+    head = (
+        "function box(title: string): HTMLSelectElement { return find(title); }\n"
+        "const one = find() as HTMLSelectElement;\nconst row = find() as HTMLElement;\n"
+    )
+    assert bool(all_options_read(head + line)) == bool(chosen)
+    assert chosen in (new := chosen_option_read(head + line)) and bool(new) == bool(chosen)
 
 
 def test_a_model_that_goes_on_after_a_replay_hears_the_task(

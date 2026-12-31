@@ -22,6 +22,8 @@ from llm_gate.agent.webtext import one_line
 
 _ONE = re.compile(r"\bscreen\s*\.\s*(?P<verb>find|get|query)By(?P<what>\w+)\s*(?:<[^<>()]*>\s*)?\(")
 _ALL = re.compile(r"\bscreen\s*\.\s*queryAllBy(?P<what>\w+)\s*(?:<[^<>()]*>\s*)?\(")
+#: The same without the library; what it looks for is a selector.
+_EVERY = re.compile(r"\bdocument\s*(?:\.\s*body\s*)?\.\s*querySelectorAll\s*(?:<[^<>()]*>\s*)?\(")
 #: Behind a query for all of them: there may be none.
 _NONE = re.compile(
     r"(?:\s*\.\s*length)?\s*(?:\)\s*\.\s*(?:toBe|toEqual|toStrictEqual|toHaveLength)\s*\(\s*0\s*\)"
@@ -97,14 +99,18 @@ def _why(what: str, args: list[str], data: list[str]) -> str:
 
 def wide_queries(text: str) -> list[Wide]:
     """The queries of the whole page that the work of another feature can break: for exactly one
-    element, and for a common word that is to be nowhere."""
+    element, and for a common word or a kind of control that is to be nowhere."""
     code = _LEX.sub(_blank, text)  # as long as the text
     data, out = _data(text, code), []
-    for m in sorted([*_ONE.finditer(code), *_ALL.finditer(code)], key=lambda m: m.start()):
+    found = [m for rx in (_ONE, _ALL, _EVERY) for m in rx.finditer(code)]
+    for m in sorted(found, key=lambda m: m.start()):
         end = _end(code, m.end() - 1, len(code), "()")
         inner = code[m.end() : end - 1]
         args = [text[m.end() + at : m.end() + at + len(p)].strip() for p, at in _pieces(inner)]
-        why = _why(m["what"], [a for a in args if a], data)
+        if m.re is _EVERY:
+            why = "any that fits may be nowhere" if _NONE.match(code, end) else ""
+        else:
+            why = _why(m["what"], [a for a in args if a], data)
         if m.re is _ALL:
             nowhere = _NONE.match(code, end) and why.endswith(_COMMON.format("")[2:])
             why = f"{why}, and it may be nowhere" if nowhere else ""
