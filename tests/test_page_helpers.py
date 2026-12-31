@@ -20,6 +20,7 @@ import pytest
 from tiny_service import CONTRACT
 
 from llm_gate.agent.judgekit import kit_for
+from llm_gate.agent.kitonly import EXAMPLE
 from llm_gate.agent.pagekit import kit_files, page_kit, routes_of
 from llm_gate.agent.pagenames import read_names
 from llm_gate.agent.pageplace import kit_at, kit_fits
@@ -56,6 +57,7 @@ NAMES = {
             control("combobox", "Rack"),
             control("text", "No books yet", "later"),
             control("alert", "", "later"),
+            control("switch", "Late"),
             row=ROW,
         ),
         region(
@@ -66,12 +68,18 @@ NAMES = {
             control("combobox", "Rack"),
             control("button", "Add"),
             control("alert", "", "later"),
+            control("text", "A title is required", "later"),
         ),
         region(
             "region",
             "Racks",
             control("button", "Refresh"),
-            row={"role": "row", "collection": "/racks", "key": "name", "controls": []},
+            row={
+                "role": "row",
+                "collection": "/racks",
+                "key": "name",
+                "controls": [control("button", "{name}")],
+            },
         ),
         region("dialog", "Settings", control("password", "Code", "later"), shown="later"),
     ],
@@ -101,6 +109,7 @@ export default function App() {
   const [form, setForm] = useState({ title: "", due: "", rack: "" });
   const [message, setMessage] = useState("");
   const [times, setTimes] = useState(0);
+  const [late, setLate] = useState(false);
   const show = async () => {
     setBooks(await ask("GET", only ? `/books?rack_id=${only}` : "/books"));
     setRacks(await ask("GET", "/racks"));
@@ -136,6 +145,7 @@ export default function App() {
             {options}
           </select>
         </label>
+        <button role="switch" aria-checked={late} onClick={() => setLate(!late)}>Late</button>
         <div role="alert"></div>
         <ul>
           {books.length === 0 && <li>No books yet</li>}
@@ -169,7 +179,9 @@ export default function App() {
         <button>Refresh</button><button>Refresh</button>
         <table>
           <thead><tr><th>Name</th></tr></thead>
-          <tbody>{racks.map((r) => <tr key={r.id}><td>{r.name}</td></tr>)}</tbody>
+          <tbody>{racks.map((r) => <tr key={r.id}><td>
+            <button onClick={() => setOnly(String(r.id))}>{r.name}</button>
+          </td></tr>)}</tbody>
         </table>
       </section>
     </main>
@@ -179,7 +191,7 @@ export default function App() {
 
 GOOD = """\
 import { afterAll, expect, test } from "vitest";
-import { api, choose, control, day, eventually, fill, gone, open, press, region, reload, row, rows } from "./kit/page";
+import { api, checked, choose, chosen, control, day, eventually, fill, gone, open, press, region, reload, row, rows } from "./kit/page";
 
 const racks = () => api.seed("/racks", [{ name: "Hall" }, { name: "Attic" }]);
 const shown = (key: string) => eventually(() => row("Books", key));
@@ -231,6 +243,19 @@ test("the filter, which the page keeps in the storage", async () => {
   expect(rows("Books")).toHaveLength(1);
 });
 
+test("a control that has the name of its row, and what is chosen", async () => {
+  racks();
+  await open();
+  const attic = await eventually(() => row("Racks", "Attic"));
+  expect(rows("Racks")).toHaveLength(2);
+  expect(chosen(control("Books", "combobox", "Rack"))).toBe("All");
+  press(control(attic, "button", "{name}"));
+  await eventually(() => expect(chosen(control("Books", "combobox", "Rack"))).toBe("Attic"));
+  expect(checked(control("Books", "switch", "Late"))).toBe(false);
+  press(control("Books", "switch", "Late"));
+  expect(checked(control("Books", "switch", "Late"))).toBe(true);
+});
+
 test("a control of one row", async () => {
   racks();
   api.seed("/books", [{ title: "Atlas", rack_id: 1 }, { title: "Birds", rack_id: 2 }]);
@@ -238,8 +263,8 @@ test("a control of one row", async () => {
   await shown("Birds");
   press(control(row("Books", "Birds"), "checkbox", "Returned"));
   await eventually(() =>
-    expect((control(row("Books", "Birds"), "checkbox", "Returned") as HTMLInputElement).checked).toBe(true));
-  expect((control(row("Books", "Atlas"), "checkbox", "Returned") as HTMLInputElement).checked).toBe(false);
+    expect(checked(control(row("Books", "Birds"), "checkbox", "Returned"))).toBe(true));
+  expect(checked(control(row("Books", "Atlas"), "checkbox", "Returned"))).toBe(false);
   expect(api.sent("PATCH", "/books/2")).toEqual([{ returned: true }]);
   press(control(row("Books", "Atlas"), "button", "Delete"));
   await eventually(() => expect(rows("Books")).toHaveLength(1));
@@ -282,6 +307,11 @@ WRONG = {
                     'KitError: fill: a date field never has "1.2.2030"'),
     "no such option": ('choose(control("Books", "combobox", "Rack"), "Cellar")',
                        'the options are: "All", "Hall"'),
+    "no key": (('await reload(); await eventually(() => expect(rows("Racks")).toHaveLength(1));'
+                ' control(rows("Racks")[0]!, "button", "{name}")'),
+               'KitError: find the row with row("Racks", …): "{name}" is what it was found by'),
+    "nothing to choose": ('chosen(control("Add a book", "button", "Add"))', "KitError: chosen is for"),
+    "nothing to tick": ('checked(control("Add a book", "button", "Add"))', "KitError: checked is for"),
     "wrong path": ('await eventually(() => api.sent("POST", "/shelves"))',
                    "sent: POST /shelves is not in the contract"),
     "open twice": ("await open()", "KitError: open: the page is open already"),
@@ -289,7 +319,7 @@ WRONG = {
 }  # fmt: skip
 BAD = """\
 import { expect, test } from "vitest";
-import { api, choose, control, eventually, fill, gone, open, region, row } from "./kit/page";
+import { api, checked, choose, chosen, control, eventually, fill, gone, open, region, reload, row, rows } from "./kit/page";
 """ + "".join(
     f"""
 test("{name}", async () => {{
@@ -312,6 +342,7 @@ TS_CONFIG = {
         "strict": True, "noEmit": True, "jsx": "react-jsx", "module": "esnext",
         "moduleResolution": "bundler", "target": "es2022", "lib": ["es2023", "dom", "dom.iterable"],
         "resolveJsonModule": True, "skipLibCheck": True, "types": [],
+        "erasableSyntaxOnly": True,  # as in a new project of vite
     },
     "include": ["accept", "src"],
 }  # fmt: skip
@@ -400,28 +431,19 @@ test("the setup of the module", () => {
   expect(document.body.getAttribute("x")).toBe("changed by the module");
 });
 """
-#: What llm-gate would write for one feature: it imports the kit and nothing else of the page.
-ACCEPT = """\
-// feature b1: books
-import { expect, test } from "vitest";
-import { api, choose, control, eventually, fill, open, press, row, rows } from "./kit/page";
-
-test("b1 a new book is sent and shown", async () => {
-  api.seed("/racks", { name: "Hall" });
-  await open();
-  await eventually(() => choose(control("Add a book", "combobox", "Rack"), "Hall"));
-  fill(control("Add a book", "textbox", "Title"), "Birds");
-  press(control("Add a book", "button", "Add"));
-  expect((await eventually(() => row("Books", "Birds"))).textContent).toContain("Hall");
-  expect(api.sent("POST", "/books")).toEqual([{ title: "Birds", rack_id: 1, due_date: null }]);
-});
-
+#: The pattern that llm-gate shows to the writer of a test, for the page here, and one test more.
+OURS = {"Items": "Books", "Add an item": "Add a book", "/items": "/books", "Done": "Returned",
+        "Nothing to buy": "No books yet"}  # fmt: skip
+ACCEPT = (
+    re.sub("|".join(OURS), lambda m: OURS[m[0]], EXAMPLE)
+    + """
 test("b1 no setup of the module", async () => {
   await open();
   expect(rows("Books")).toEqual([]);
   expect(control("Add a book", "date", "Due").getAttribute("type")).toBe("date");
 });
 """
+)
 
 
 @needs_modules
@@ -459,7 +481,7 @@ def test_the_acceptance_run_of_a_page_with_a_kit(tmp_path: Path, path: str) -> N
     code, said = make("unit")
     assert code == 0 and "1 passed" in said, said  # the setup of the module does what it says
     code, said = make("acceptance")
-    assert code == 0 and re.search(r"Tests +2 passed \(2\)", said), said
+    assert code == 0 and re.search(r"Tests +3 passed \(3\)", said), said
     if kit.types and (folder / "node_modules/typescript/bin/tsc").is_file():
         ran = run(tmp_path, str(folder / "node_modules/typescript/bin/tsc"), "--noEmit",
                   "--pretty", "false", "-p", "acceptance/page/tsconfig.json")  # fmt: skip
@@ -469,7 +491,7 @@ def test_the_acceptance_run_of_a_page_with_a_kit(tmp_path: Path, path: str) -> N
     (folder / "src/App.tsx").unlink()
     code, said = make("acceptance")
     where = "src/App" if path == "." else f"{path}/src/App"
-    assert code != 0 and re.search(r"Tests +2 failed \(2\)", said), said
+    assert code != 0 and re.search(r"Tests +3 failed \(3\)", said), said
     assert f"not built yet: {where}" in said, said
 
 
@@ -509,5 +531,5 @@ def test_the_helpers_keep_to_what_is_always_there() -> None:
     exported = set(re.findall(r"^export (?:async )?(?:function|const) (\w+)", page, re.MULTILINE))
     for names in re.findall(r"^export \{(.*?)\}", page, re.MULTILINE):
         exported |= {n.strip() for n in names.split(",")}
-    helpers = "open reload region control row rows gone fill press choose eventually day api"
+    helpers = "open reload region control row rows gone fill press choose chosen checked eventually day api"
     assert exported == {*helpers.split(), "KitError", "PageError"}

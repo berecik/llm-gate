@@ -108,6 +108,12 @@ def _words_known(names: PageNames) -> Iterator[str]:
         if c.kind not in NAMELESS:
             # A sentence that the specification quotes has the length that it has.
             yield from name(p.told, c.name, 0 if c.kind == "text" else _LONGEST)
+            if "{" in c.name and not p.is_key:
+                key = f"{{{p.region.row.key}}}" if p.region.row else "{title}"
+                yield (
+                    f"{p.told}: a name in brackets is that of the key of a row, and only there: "
+                    f"{quote(key)}"
+                )
         elif c.name:
             yield f'{c.kind} in {p.region.told}: its name must be "", it is found by its role'
     for s in names.said:

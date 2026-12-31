@@ -170,7 +170,8 @@ of the form.
 2. The role of a region is one of {", ".join(REGION_ROLES)}; that of a row {" or ".join(ROW_ROLES)}. \
 A control is one of {", ".join((*BY_ROLE, *BY_LABEL, "text", *NAMELESS))}.
 3. In "said" a word is `region`, `control` (a person operates it), `text` (the page shows it) or \
-`data`. The options of a combobox or listbox, words inside quoted JSON and sample values are `data`.
+`data`. The options of a combobox or listbox, words inside quoted JSON and sample values are `data`; so is \
+what one row is called, also when a person presses it.
 4. A text that the page shows, a message or a heading, is `text`. It is also listed as a control \
 of the kind text or heading, in a region that the feature owns or uses. A region or control that is \
 said is listed there too. The spelling is the same, letter by letter.
@@ -179,11 +180,15 @@ fills it, or adds a control to it, is in its "users". A control belongs to the o
 of its region. No two features wait for each other, and each owns or uses something.
 6. Region names are unique on the page. In a region a kind and a name are there once: not twice, \
 and not both in the region and in its row. No name stands for two kinds of controls in one region.
+   Rows that stand in groups under headings of their own ("Open" and "Done"): each group is a region \
+of its own with a "row", for only so a test can tell in which group a row is.
 7. `alert` and `status` have the name "", and a region has at most one of each, its row included.
 8. "shown" is `start` for what is there when the page opens and every collection has one row, and \
 `later` for all else. Nothing is `start` in a region that is `later`.
 9. In a "row", "collection" is one of the paths above and "key" one of its fields, whose value tells \
-the rows apart. The names in it are plain ("Done", not "Done Milk").
+the rows apart. The names in it are plain ("Done", not "Done Milk"), and never a sample value ("Milk", a \
+date). A button or link that shows what its row is called: such a control has the name "{{title}}", with \
+the "key" of the row in the brackets.
 10. A name is one line, as a person reads it, with at most 80 characters (a text may be longer). \
 List what the features need and no more; where they give no name, choose a short one."""
     return FileJob(

@@ -22,14 +22,17 @@ export class KitError extends Error {
 /** The page has not what the test looks for, or has it twice. */
 export class PageError extends Error {
   override name = "PageError";
-  /** `missing`: the thing itself is not there, but the place where it was looked for is. */
-  constructor(message: string, readonly missing = false) {
+  /** The thing itself is not there, but the place where it was looked for is. */
+  readonly missing: boolean;
+  constructor(message: string, missing = false) {
     super(message);
+    this.missing = missing;
   }
 }
 
-/** The region of each element that was given to the test, and whether the element is a row. */
-const given = new WeakMap<HTMLElement, { of: Region; isRow: boolean }>();
+/** The region of each element that was given to the test, whether the element is a row, and by which
+ * value of its key it was found. */
+const given = new WeakMap<HTMLElement, { of: Region; isRow: boolean; key?: string }>();
 
 export const plain = (text: string | null) => (text ?? "").replace(/\s+/g, " ").trim();
 const told = ({ kind, name }: Named) => (name ? `${kind} "${name}"` : kind);
@@ -44,7 +47,7 @@ export function one(found: HTMLElement[], what: string, there: () => string): HT
   return first;
 }
 
-function place(where: Place): { at: HTMLElement; of: Region; isRow: boolean } {
+function place(where: Place): { at: HTMLElement; of: Region; isRow: boolean; key?: string } {
   if (typeof where !== "string") {
     const known = given.get(where);
     if (!known) throw new KitError("this is no region and no row that the kit has found");
@@ -99,7 +102,7 @@ export function rows(where: Place): HTMLElement[] {
   const { at, of, isRow } = inside(where);
   if (!of.row || isRow) throw new KitError(`"${of.name}" has no rows here in names.json`);
   const found = rowsAt(at, of);
-  for (const el of found) given.set(el, { of, isRow: true });
+  for (const el of found) given.set(el, { ...given.get(el), of, isRow: true });
   return found;
 }
 
@@ -116,7 +119,9 @@ export function row(where: Place, key: string | number): HTMLElement {
   const found = all.filter((el) => texts(el).includes(plain(String(key))));
   const name = typeof where === "string" ? where : given.get(where)?.of.name;
   const there = () => `; the rows are: ${list(all.map((el) => `"${plain(el.textContent)}"`))}`;
-  return one(found, `a row "${key}" in "${name}"`, there);
+  const it = one(found, `a row "${key}" in "${name}"`, there);
+  given.set(it, { ...given.get(it)!, key: plain(String(key)) });
+  return it;
 }
 
 function byKind(at: HTMLElement, { kind, name }: Named): HTMLElement[] {
@@ -131,9 +136,10 @@ function byKind(at: HTMLElement, { kind, name }: Named): HTMLElement[] {
     .filter((el) => el.matches(`input[type="${kind}"]`) && (kind === "file" || !isInaccessible(el)));
 }
 
-/** Finds a control of names.json: one of the region without its rows, or one of a row. */
+/** Finds a control of names.json: one of the region without its rows, or one of a row. The name
+ * "{title}" in a row stands for what the row is called, where `title` is the key of the rows. */
 export function control(where: Place, kind: string, name = ""): HTMLElement {
-  const { at, of, isRow } = inside(where);
+  const { at, of, isRow, key } = inside(where);
   const listed = isRow ? (of.row?.controls ?? []) : of.controls;
   const which = `${isRow ? "a row of " : ""}"${of.name}"`;
   const wanted = listed.find((c) => c.kind === kind && c.name === name);
@@ -141,11 +147,16 @@ export function control(where: Place, kind: string, name = ""): HTMLElement {
     const names = `the names are: ${list(listed.map(told))}`;
     throw new KitError(`no control ${told({ kind, name })} for ${which} in names.json; ${names}`);
   }
+  const called = isRow && name === `{${of.row?.key}}`;
+  if (called && key === undefined) {
+    throw new KitError(`find the row with row("${of.name}", …): "${name}" is what it was found by`);
+  }
+  const real = (c: Named) => (isRow && c.name === `{${of.row?.key}}` ? { ...c, name: key ?? "" } : c);
   const lines = isRow ? [] : rowsAt(at, of);
   const own = (c: Named) =>
-    nearest(byKind(at, c), at).filter((el) => !lines.some((line) => line.contains(el)));
+    nearest(byKind(at, real(c)), at).filter((el) => !lines.some((line) => line.contains(el)));
   const there = () => `; of its names there are: ${list(listed.filter((c) => own(c).length).map(told))}`;
-  return one(own(wanted), `${told(wanted)} in ${which}`, there);
+  return one(own(wanted), `${told(real(wanted))} in ${which}`, there);
 }
 
 /** Whether what `find` looks for is not there: `gone(() => row("Books", "Atlas"))`. The region

@@ -2547,9 +2547,8 @@ class Generator:
                 if name.endswith(_JS_KINDS):  # no program can pass it: the same fault again
                     said = page_taken(new[name]) or acts_on_copy(new[name])
                     changes[name].problems += [f"{name}, {said}"] if said else []
-                    known = {w.query for w in wide_queries(files[name])}
-                    if wide := [w for w in wide_queries(new[name]) if w.query not in known]:
-                        changes[name].problems.append(f"{name}: {too_wide_words(wide)}")
+                    if wide := self.asks_whole_page(name, new[name], files[name]):
+                        changes[name].problems.append(f"{name}: {wide}")
             changed = [(n, t) for n, c in changes.items() for t in c.tests]
             shared = [(n, "") for n, c in changes.items() if c.shared]
             every = [*changed, *shared]
@@ -2567,6 +2566,13 @@ class Generator:
             return why or self.clashes_still({n: new[n] for n in changes}), every
         finally:
             tree.remove()
+
+    def asks_whole_page(self, name: str, text: str, before: str = "") -> str:
+        """What to say of the queries in a page test that another feature can break
+        (:mod:`.pagewide`). ``before``: only of those that this text did not have."""
+        known = {w.query for w in wide_queries(before)}
+        wide = [w for w in wide_queries(text) if w.query not in known]
+        return too_wide_words(wide) if wide else ""
 
     def proves_nothing(
         self,

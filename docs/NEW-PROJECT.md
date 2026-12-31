@@ -282,14 +282,28 @@ Testing Library and a DOM, whose features are tested there and that uses exactly
   acceptance lines is. A model writes it, and llm-gate holds it against the specification and the contract. A name that differs from
   the quoted word only in capitals, blanks around it or a full stop at its end gets the spelling of the specification, and a feature
   that is missing in the `users` of a region is added, where only one answer is possible: llm-gate does both without asking again.
+  A button or link in a row that shows what the row is called has the name `{title}`, with the key of the rows in the brackets.
 * `rules.json`: only where the contract has a filter that it tells in words (`overdue=true`). A model writes which rows it keeps.
 * the rest: a stand-in for the service that is made from the contract, and helpers for tests. llm-gate writes it.
 
 What is wrong with one of the two files goes back to the model, three tries in all. Then the stage stops with the list; mend the
 file or use `--resume`, which keeps what is good. Each file counts as a part in the time of the stage. The kit is committed with
 the judge, and no builder and no correction of a test may change it. A page whose tests were there before keeps them and gets no kit.
-**For now the tests of a page are written as before**: they do not use the kit yet, except that `kit/setup.ts` runs before
-each of them, in place of the matchers of jest-dom.
+`kit/setup.ts` runs before each test, in place of the matchers of jest-dom.
+
+**A test of such a page finds things only through the kit.** Its writer is told what the helpers of `kit/page` do, gets the names of its feature and
+of those that are built before it as calls to copy (at most 7000 characters), and sees a pattern that uses nothing else. A feature that uses a region is built after the
+feature that owns it. llm-gate reads the test without a model, and sends it back once with the line and what to write instead:
+
+| In the test | What becomes of it when it is still there after that |
+|---|---|
+| another import than `./kit/page` and `vitest`; `screen`, `document`, `querySelector`, `parentElement` and the like; a stub for `fetch`, or `vi`; a `catch`; a helper of its own with the name of one of the kit; a name that is no plain text in the call | the test is taken and a notice names the lines: a feature without a test is worse |
+| `gone(…)` outside of `expect`, `toThrow`, "this text does not contain the word", an `eventually` without `await`, the text of a whole select | the same |
+| a name that is not in `names.json`, or not in that place; a name of a feature that is built later; a helper that the kit does not have or that is not imported; `toBeNull` on what the kit found | no page can pass it: the test is dropped like any other that breaks the rules, its feature waits, and `--resume` asks for it again |
+
+A correction of such a test may not bring any of these into it. The names are looked up in the text of the test: one that goes through several variables or a
+parameter is not followed. The builders are not held to the names yet: only the tests show whether the page has them. Pages without a kit, and those
+whose kit is from before this rule, are treated as described in §9.
 
 **A writer that answers nothing.** When the worker that writes or corrects the test of one feature ends with an empty reply, the same job is
 given once more; `runs` lists both. After a second empty reply that test counts as one that could not be written: a new one is dropped, so

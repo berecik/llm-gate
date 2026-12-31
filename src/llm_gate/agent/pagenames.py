@@ -92,6 +92,13 @@ class Placed:
     in_row: bool = False
 
     @property
+    def is_key(self) -> bool:
+        """Is its name what the row is called? The list has it as ``{title}``, with the key of the
+        rows in the brackets: the name itself is data."""
+        key = self.region.row.key if self.region.row else ""
+        return self.in_row and self.control.name == f"{{{key}}}"
+
+    @property
     def told(self) -> str:
         where = "a row of " if self.in_row else ""
         return f"{self.control.told} in {where}{self.region.told}"
@@ -269,7 +276,8 @@ def part_of(names: PageNames, feature: str) -> str:
         for p in r.placed():
             if p.control.owner == feature:
                 place = "in each row: " if p.in_row else ""
-                out.append(f"  - {place}{p.control.told}, {when[p.control.shown]}")
+                called = f" (its name is the {r.row.key} itself)" if r.row and p.is_key else ""
+                out.append(f"  - {place}{p.control.told}{called}, {when[p.control.shown]}")
         others = [
             f"{p.control.told}{' in each row' if p.in_row else ''} ({p.control.owner})"
             for p in r.placed()

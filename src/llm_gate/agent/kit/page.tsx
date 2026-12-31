@@ -96,6 +96,32 @@ export function choose(el: HTMLElement, option: string): void {
   else fireEvent.click(it);
 }
 
+// -- reading what is set --------------------------------------------------------------------------
+
+/** The text of the option that is chosen in a combobox or listbox; "" = none is. The text of the
+ * element itself would be that of all its options. */
+export function chosen(el: HTMLElement): string {
+  if (el instanceof HTMLSelectElement) return plain(el.selectedOptions[0]?.textContent ?? "");
+  if (!el.matches("[role=combobox], [role=listbox], input[list]")) {
+    throw new KitError("chosen is for a combobox or listbox: use checked for what is ticked");
+  }
+  if (el instanceof HTMLInputElement) return plain(el.value);
+  const option = byRole(el, "option").find((o) => o.getAttribute("aria-selected") === "true");
+  if (option) return plain(option.textContent);
+  return el.matches("[role=listbox]") ? "" : plain(el.textContent);
+}
+
+/** Whether a checkbox, radio or switch is on, in whichever way the page says it. */
+export function checked(el: HTMLElement): boolean {
+  if (el.matches("input[type=checkbox], input[type=radio]")) return (el as HTMLInputElement).checked;
+  if (!el.matches("[role=checkbox], [role=radio], [role=switch]")) {
+    throw new KitError("checked is for a checkbox, radio or switch: use chosen for a list");
+  }
+  const said = el.getAttribute("aria-checked");
+  if (said === null) throw new PageError("checked: the control does not say it: no aria-checked");
+  return said === "true";
+}
+
 // -- waiting and days -----------------------------------------------------------------------------
 
 /** Tries `look` again until it does not throw, for two seconds, and returns what it gave. */

@@ -234,6 +234,7 @@ def test_a_bad_list_and_bad_rules_go_back(tmp_path: Path, monkeypatch: pytest.Mo
         assert jobs(fake) == [CONTRACTS[:39], NAMES, NAMES, RULES, RULES, F1, F2]
         names, again = told(fake, NAMES)
         assert '- f1: "Atlas"' in names and "- /books: id (integer), title (string)" in names
+        assert 'such a control has the name "{title}"' in names and "a region of its own" in names
         assert "this is wrong" not in names and "this is wrong" in again
         assert '- "page" is "api"; it must be "web"' in again
         assert '"/books" has no field "titel"' in again
@@ -370,3 +371,108 @@ def test_a_worker_that_fails_uses_up_a_try_and_a_dispute_never_opens_the_kit(
     res = {"files_changed": [{"path": page, "change": "modified"}], "diff": ""}
     said, _ = g.repair_problem(res, g.acceptance_files(), {F1}, set())
     assert said == f"it changes files that no failing test uses: {page}"
+
+
+# -- the tests of a page with a kit ------------------------------------------------------------------
+
+#: Another feature of the page, built after f1.
+MORE: dict[str, Any] = copy.deepcopy(SPEC)
+MORE["features"].append({"id": "f3", "text": "sorts", "acceptance": ['"Sort" sorts them']})
+SORTED = copy.deepcopy(LIST)
+SORTED["regions"][0]["users"] = ["f3"]
+SORTED["regions"][0]["controls"].append(
+    {"kind": "button", "name": "Sort", "owner": "f3", "shown": "start"}
+)
+SORTED["said"].append({"feature": "f3", "word": "Sort", "as": "control"})
+F3 = "acceptance/web/accept_f3.tsx"
+KIT_TEST = """\
+// feature f1
+import { expect, test } from "vitest";
+import { control, eventually, open, press, row } from "./kit/page";
+test("f1 shows the notes", async () => {
+  await open();
+  await eventually(() => row("Books", "Atlas"));
+  LINE
+  expect(1).toBe(2);
+});
+"""
+PAST = KIT_TEST.replace("LINE", 'document.querySelector("li");')
+EARLY = KIT_TEST.replace("LINE", 'press(control("Books", "button", "Sort"));')
+CLEAN = KIT_TEST.replace("  LINE\n", "")
+
+
+@needs_node
+def test_the_writer_of_a_test_is_told_of_the_kit_alone(tmp_path: Path) -> None:
+    third = (one(F3), files(**{F3: PAGE.replace("f1", "f3")}))
+    steps = rules(contract(PLAIN), gives(NAMES, SORTED), gives(F1, EARLY, CLEAN), TESTS[1], third)
+    with FakeModel(steps) as fake:
+        g = maker(fake, tmp_path, spec=parse_spec(MORE))
+        r = g.run().data
+        assert r["error"] == "" and jobs(fake)[1:] == [NAMES, F1, F1, F2, F3], r["error"]
+        (first, again), (last,) = told(fake, F1), told(fake, F3)
+        api = told(fake, F2)[0]
+    assert '`row("Books", TITLE)`' in first and "f3 come later" in first and "Sort" not in first
+    assert 'from "./kit/page"' in first and "Only `./kit/page`, and `expect`" in first
+    for other in ("screen.", "stubGlobal", "within(", "what is installed. No test runner"):
+        assert other not in first, other
+    # A name of a later feature goes back, with its line.
+    assert 'line 7: `control("Books", "button", "Sort")`: button "Sort" is built by f3' in again
+    assert '`control("Books", "button", "Sort")`' in last  # its own test may use it
+    assert "kit/page" not in api
+    # So do the reviewer and the builders hear of it.
+    page = g.all_parts()[0]
+    assert '`row("Books", TITLE)`' in g.review_spec(page) and "./kit/page" in g.feature_job(page)
+    assert plain_text(g, F1) == CLEAN and not any("kit" in x for x in g.notices)
+
+
+def plain_text(g: NewGenerator, name: str) -> str:
+    return (g.root / name).read_text("utf-8")
+
+
+@needs_node
+def test_a_test_that_stays_past_the_kit_is_taken_and_one_that_cannot_pass_is_not(
+    tmp_path: Path,
+) -> None:
+    steps = rules(
+        contract(PLAIN), gives(NAMES, SORTED), gives(F1, PAST), TESTS[1], (one(F3), files())
+    )
+    with FakeModel(steps) as fake:
+        g = maker(fake, tmp_path / "a", spec=parse_spec(MORE))
+        g.run()
+        assert jobs(fake)[2:4] == [F1, F1]
+        assert "line 7: `document.querySelector" in told(fake, F1)[1]
+    assert plain_text(g, F1) == PAST  # the feature can still be built
+    assert any(x.startswith(f"{F1}: line 7: `document") for x in g.notices)
+
+    # A correction may not go that way either, and not use what is not there yet.
+    assert g.asks_whole_page(F1, PAST, PAST) == ""
+    for new, why in ((PAST, "line 7: `document"), (EARLY, "is built by f3")):
+        assert why in g.asks_whole_page(F1, new, CLEAN)
+
+    # A kit from before, which no test was to use alone: its tests are judged as they were.
+    kit = g.root / KIT / "page.tsx"
+    kit.write_text(kit.read_text().replace("export function chosen(", "function one("))
+    assert g.past_kit(F1, PAST) is None and g.asks_whole_page(F1, PAST) == ""
+
+    steps = rules(
+        contract(PLAIN), gives(NAMES, SORTED), gives(F1, EARLY), TESTS[1], (one(F3), files())
+    )
+    with FakeModel(steps) as fake:
+        g = maker(fake, tmp_path / "b", spec=parse_spec(MORE))
+        g.run()
+        assert jobs(fake)[2:4] == [F1, F1]
+    assert not (g.root / F1).exists() and "is built by f3" in g.dropped[F1]
+
+
+@needs_node
+def test_who_uses_a_region_is_built_after_its_owner(tmp_path: Path) -> None:
+    turned = copy.deepcopy(SORTED)
+    turned["regions"][0].update(owner="f3", users=["f1"])
+    third = (one(F3), files(**{F3: PAGE.replace("f1", "f3")}))
+    first = (one(F1), files(**{F1: EARLY}))  # f3 comes before it now
+    with FakeModel(rules(contract(PLAIN), gives(NAMES, turned), first, TESTS[1], third)) as fake:
+        g = maker(fake, tmp_path, spec=parse_spec(MORE))
+        r = g.run().data
+        assert r["error"] == "" and jobs(fake)[1:] == [NAMES, F1, F2, F3], r["error"]
+    built = [t.id for t in g.tasks_for(g.all_parts(), [], False)]
+    assert built == ["f2", "f3", "f1"]

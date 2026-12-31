@@ -79,6 +79,8 @@ class Kit:
     unit: str  # where the builders' unit tests go
     live: str = ""  # a test against a real service, see :func:`live_example`; "" = none is known
     notes: str = ""
+    #: What a test may import, in words.
+    imports: str = "Only the standard library, the test runner and what is installed."
     package: str = ""  # what a Python test imports of the module
     django: str = ""  # the folder of the manage.py that runs the tests; "" = it is no Django app
     types: str = ""  # the target that holds the tests' own types against the module's; "" = none

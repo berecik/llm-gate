@@ -25,7 +25,7 @@ from typing import Any
 
 import yaml
 
-from llm_gate.agent import plainfile
+from llm_gate.agent import kitonly, plainfile
 from llm_gate.agent.blocked import _existing, claims_now, files_at, files_now, told_back
 from llm_gate.agent.cascade import LocalWorker, apply_diff
 from llm_gate.agent.checks import (
@@ -93,7 +93,7 @@ from llm_gate.agent.pagejobs import (
     read_rules,
     rules_job,
 )
-from llm_gate.agent.pagenames import NAMES_FILE, part_of, read_names
+from llm_gate.agent.pagenames import NAMES_FILE, PageNames, after, part_of, read_names
 from llm_gate.agent.pageplace import kit_at, kit_fits, kit_folder
 from llm_gate.agent.pagewide import at_least_one, drawn_words, wide_queries
 from llm_gate.agent.proof import is_test_file
@@ -429,7 +429,8 @@ class NewGenerator(KitJudge):
         return self.service(PurePosixPath(name).parts[1])
 
     def kit_of(self, name: str) -> Kit | None:
-        return self.kits[self.owner(name).id]
+        s = self.owner(name)
+        return self.with_page_kit(s, self.kits[s.id])
 
     def place_of(self, name: str) -> Place:
         return self.place_for(self.owner(name).id)
@@ -464,7 +465,60 @@ class NewGenerator(KitJudge):
                 "- the matchers of jest-dom (toBeInTheDocument, toBeVisible, …) are not loaded: use "
                 "those of vitest alone"
             )
+        if names := self.names_of(s):
+            fid, file = part.feature.id, f"{kit_folder(s.id)}/{NAMES_FILE}"
+            rows.append(kitonly.calls_text(names, fid, self.later_than(fid, names), file))
         return rows
+
+    # -- the test kit of a page, where it has one
+    def names_of(self, s: Service) -> PageNames | None:
+        """The names on the page ``s``, when its tests are to use its test kit alone. A kit from
+        before that was so has not all the helpers, and its tests stay as they were."""
+        folder = kit_folder(s.id)
+        if "export function chosen(" not in plainfile.text(self.root, f"{folder}/page.tsx"):
+            return None
+        return read_names(plainfile.text(self.root, f"{folder}/{NAMES_FILE}"))[0]
+
+    def with_page_kit(self, s: Service, kit: Kit | None) -> Kit | None:
+        if kit is None or not self.names_of(s):
+            return kit
+        return replace(
+            kit,
+            start=kitonly.START,
+            notes=kitonly.NOTES,
+            imports=kitonly.IMPORTS,
+            example=kitonly.EXAMPLE,
+        )
+
+    def page_needs(self) -> dict[str, set[str]]:
+        """What is built before a feature: those that it needs, and those that own a part of the
+        page which it uses by the list of the names."""
+        needs = {f: set(n) for f, n in needs_all(self.spec.features).items()}
+        for s in self.spec.services:
+            if names := self.names_of(s):
+                for f, owners in after(names).items():
+                    if f in needs:
+                        needs[f] |= owners & needs.keys()
+        return needs
+
+    def later_than(self, feature: str, names: PageNames) -> set[str]:
+        """The features of this page that are built after ``feature``."""
+        ids = {f for f, s in self.shown_by.items() if s == names.page}
+        needs = self.page_needs()
+        tasks = [
+            Task(id=f.id, title="", instruction="", depends_on=sorted(needs[f.id] & ids))
+            for f in self.spec.features
+            if f.id in ids
+        ]
+        order = [t.id for t in in_order(tasks)]
+        return set(order[order.index(feature) + 1 :])
+
+    def past_kit(self, name: str, text: str) -> list[kitonly.Fault] | None:
+        part = next((p for p in self.all_parts() if p.file == name), None)
+        if part is None or not (names := self.names_of(self.owner(name))):
+            return None
+        fid = part.feature.id
+        return kitonly.kit_faults(text, names, fid, self.later_than(fid, names))
 
     def contracts_of(self, s: Service) -> list[Contract]:
         """Those that a service gives or uses."""
@@ -1007,7 +1061,7 @@ cannot change them.
         """What the builders must keep to so that the tests reach what they build."""
         rows = []
         for s in self.spec.services:
-            if not (kit := self.kits[s.id]):
+            if not (kit := self.with_page_kit(s, self.kits[s.id])):
                 continue
             rows.append(f"- {s.id}: the tests reach it so: {kit.start}.")
             if role_of(s) == "http" and not kit.django:
@@ -1073,7 +1127,7 @@ cannot change them.
                 depth[sid] = max((deep(d, (*seen, sid)) + 1 for d in below), default=0)
             return depth[sid]
 
-        ids, needs = {p.feature.id for p in red}, needs_all(self.spec.features)
+        ids, needs = {p.feature.id for p in red}, self.page_needs()
         tasks = [
             Task(
                 id=p.feature.id,

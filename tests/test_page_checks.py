@@ -163,6 +163,11 @@ DONE = 'checkbox "Done" in a row of region "Items"'
         (lambda d: form(d).update(name="Add an item "), "without blanks at its ends"),
         (lambda d: form(d).update(name="Add an\nitem"), "the name must be one line"),
         (lambda d: form(d)["controls"][0].update(name="x" * 81), "the name must be one line"),
+        (
+            lambda d: items(d)["row"]["controls"].append(control("button", "{titel}", "w1")),
+            'button "{titel}" in a row of region "Items": a name in brackets is that of the key',
+        ),
+        (lambda d: form(d)["controls"][2].update(name="{title}"), 'of a row, and only there: "{'),
         # 6
         (
             lambda d: form(d)["controls"][3].update(name="Fault"),
@@ -347,3 +352,8 @@ def test_the_features_of_another_service() -> None:
 )
 def test_the_quoted_words(line: str, words: list[str]) -> None:
     assert quoted([Feature("w1", "x", [line])]) == [("w1", w) for w in words]
+
+
+def test_a_control_with_the_name_of_its_row() -> None:
+    change = control("button", "{title}", "w1")
+    assert faults(changed(lambda d: items(d)["row"]["controls"].append(change))) == []

@@ -50,6 +50,7 @@ from llm_gate.agent.judgekit import (
     without_target,
 )
 from llm_gate.agent.judgereview import Findings, assertions, read_review, review_text
+from llm_gate.agent.kitonly import Fault, faults_text
 from llm_gate.agent.pagenames import NAMES_FILE
 from llm_gate.agent.pagewide import Wide, too_wide_words, wide_queries
 from llm_gate.agent.selecttext import all_options_read
@@ -168,6 +169,11 @@ class KitJudge(Generator):
 
     def facts_of(self, part: TestPart) -> str:
         return self.facts()
+
+    def past_kit(self, name: str, text: str) -> list[Fault] | None:
+        """What is wrong with a test of a page that is to find things only through the test kit of
+        the page (:mod:`.kitonly`); ``None`` = there is no such kit for the file ``name``."""
+        return None
 
     def seen_as(self) -> Path:
         """The project whose privacy class counts, for a worker in an empty folder."""
@@ -499,8 +505,8 @@ class KitJudge(Generator):
         """Why the file of ``part`` is no good; ``""`` = it keeps the limits, runs and
         fails now. One that is a little too long (:data:`_SPARE`), and nothing else, is taken
         with a notice; not when ``strict``, for the first answer of its writer. So is one that
-        asks the whole page for what is a part's, or reads all options of a select as the chosen
-        one: a feature without a test is worse."""
+        asks the whole page for what is a part's, reads all options of a select as the chosen
+        one, or goes past the test kit of its page: a feature without a test is worse."""
         of_select = all_options_read if part.file.endswith(_JS_KINDS) else lambda _: ""
         if not plainfile.is_file(self.root, part.file):
             return f"{part.file} was not written"
@@ -515,7 +521,9 @@ class KitJudge(Generator):
             ]
         if part.live and not re.search(r"(?<![a-z])live(?![a-z])", text):
             found.append("the name of its test has no `live` in it")
-        wide = "; ".join(filter(None, (self.asks_whole_page(part.file, text), of_select(text))))
+        wide = self.asks_whole_page(part.file, text)
+        if self.past_kit(part.file, text) is None:  # else that is said in the words of the kit
+            wide = "; ".join(filter(None, (wide, of_select(text))))
         if wide and strict:
             found.append(wide)
         if found:
@@ -544,9 +552,15 @@ class KitJudge(Generator):
 
     def asks_whole_page(self, name: str, text: str, before: str = "") -> str:
         """What to say of the queries in a page test that another feature can break
-        (:mod:`.pagewide`). ``before``: only of those that this text did not have."""
+        (:mod:`.pagewide`), or that go past the test kit of the page. ``before``: only of those
+        that this text did not have, and then also of what no page can pass, which else
+        :meth:`limits_broken` says."""
         if not name.endswith(_JS_KINDS):
             return ""
+        if (past := self.past_kit(name, text)) is not None:
+            old = {(f.code, f.why) for f in self.past_kit(name, before) or ()} if before else set()
+            new = [f for f in past if (f.code, f.why) not in old]
+            return faults_text(f for f in new if before or not f.never)
         had = {w.query for w in wide_queries(before)}
         found: list[Wide] = [w for w in wide_queries(text) if w.query not in had]
         names = f"{PurePosixPath(name).parent}/kit/{NAMES_FILE}"
@@ -580,7 +594,9 @@ class KitJudge(Generator):
                 beside = importable(self.root, self.place_of(name).tests).own
                 names = replace(names, own=names.own | beside, foreign=names.foreign - beside)
         own_path = kit is None
-        return file_problems(name, text, limits, names=names, feature=feature, own_path=own_path)
+        found = file_problems(name, text, limits, names=names, feature=feature, own_path=own_path)
+        never = [f for f in self.past_kit(name, text) or () if f.never]
+        return found + ([faults_text(never)] if never else [])
 
     def drop_test(self, name: str, problem: str) -> None:
         """Take a file of the judge out, and keep it beside the state of the run."""
@@ -602,7 +618,7 @@ class KitJudge(Generator):
         kit, f = self.kit_of(part.file), part.feature
         assert kit is not None
         rows = self.rows_of(part)
-        others = [p.file for p in self.all_parts() if p != part and self.kit_of(p.file) is kit]
+        others = [p.file for p in self.all_parts() if p != part and self.kit_of(p.file) == kit]
         there = [n for n in others if plainfile.is_file(self.root, n)]
         if there:
             rows.append(
@@ -628,7 +644,7 @@ How:
 - Assert only what is written above or in the interfaces: a text, a number or a name that you \
 make up is one that no builder can know. A result that comes later than its cause is waited for.
 - The name of every test holds `{slug(f.id)}{"_live" if part.live else ""}`, and the first line of the file is a comment with \
-`feature {f.id}`.{self.rules_text()}
+`feature {f.id}`.{self.rules_text(kit.imports)}
 
 A whole file for another feature, `hello`, as a pattern:
 ```
@@ -639,7 +655,7 @@ A whole file for another feature, `hello`, as a pattern:
 {installed([self.one_test(part.file)])}
 When the file is written and its tests fail because the feature is missing, stop."""
 
-    def rules_text(self) -> str:
+    def rules_text(self, imports: str = Kit.imports) -> str:
         """The limits that :meth:`limits_broken` looks for, in words."""
         c = self.cfg
         return f"""
@@ -649,7 +665,7 @@ Rules, which llm-gate checks:
 a docstring has at most 5 lines.
 - The tests run and FAIL now, because nothing is built. So no skip, no xfail, no todo, and no test \
 that catches an exception to go on.
-- Only the standard library, the test runner and what is installed. No test runner of your own: no \
+- {imports} No test runner of your own: no \
 main function, no exit. An acceptance test does not import the code of another service; it talks \
 to it over its interface.
 - No network but 127.0.0.1. No test waits longer than 30 seconds."""
