@@ -825,10 +825,12 @@ def first_prompt(task: str, checks: list[Check], steps: list[str]) -> str:
     return "\n\n".join(out)
 
 
-def fix_prompt(results: list[CheckResult], note: str = "") -> str:
+def fix_prompt(results: list[CheckResult], note: str = "", *, told: bool = False) -> str:
+    """``told``: the output itself says what to do, and to look for a cause would be wrong."""
     lead = note or "The project's checks fail after your change."
+    todo = "Do what is said there" if told else "Find the cause and fix it"
     return (
-        f"{lead}\n\n{failure_report(results)}\n\nFind the cause and fix it. Do not weaken, "
+        f"{lead}\n\n{failure_report(results)}\n\n{todo}. Do not weaken, "
         "skip or delete tests. Finish with a short summary of what you changed."
     )
 
@@ -1352,7 +1354,7 @@ class Cascade:
                 why = {"kind": "time", "why": f"max_time_s {cfg.max_time_s:g} reached"}
                 raise _End(level, "time limit", why)
             if made.stopped:
-                why = {"kind": "generator", "why": " ".join(made.stopped.split())[:400]}
+                why = {"kind": "generator", "why": made.said}
                 raise _End(level, "the generated files cannot be made", why)
 
         def cut_reason(why_local: str) -> dict[str, str]:
@@ -1556,7 +1558,8 @@ class Cascade:
                 st.add(wr)
                 if made is not None:  # what follows from its work, before anybody looks at it
                     away = wr.unavailable or wr.gate_away or wr.stop_reason == "slot_lost"
-                    made.after_round(deadline, answered=not away)
+                    reply = redact(without_values(wr.final, [s.token, *known_values()]))
+                    made.after_round(deadline, answered=not away, final=reply)
                 # Nothing done in this round, or all of the work taken back.
                 now = wt.tree()
                 idle = wr.stop_reason == "done" and now in (tree, wt.base_tree)
@@ -1685,6 +1688,7 @@ class Cascade:
                         st.undone, st.word_stands = "", True
                         raise _End(level, "checks pass")
                     st.fails += 1
+                    told = made is not None and made.asked
                     failing = ", ".join(r.name for r in results if not r.ok)
                     failing = failing or ("none" if judged else wr.stop_reason)
                     st.trail.append(
@@ -1697,7 +1701,7 @@ class Cascade:
                     st.prompt = (
                         undone_prompt(task, wr, own_part(results))
                         if undone and (stalled or all_pass(results))
-                        else fix_prompt(own_part(results))
+                        else fix_prompt(own_part(results), told=told)
                         if judged
                         else "You did not finish the task. Continue it and finish with a summary."
                     )
@@ -1706,6 +1710,8 @@ class Cascade:
                         st.prompt = f"{untrue}\n\n{st.prompt}"
                     if said := broke(results):
                         st.prompt = f"{said}\n\n{st.prompt}"
+                    if told:  # one round for the level that did it, and no other one
+                        continue
                     # One that only read does so again: the next level gets what it found.
                     # Where there is none, the note is worth another try here.
                     helper = may_ask() and st.supervisor_calls < cfg.max_supervisor_calls
@@ -1766,13 +1772,16 @@ class Cascade:
                         raise _End("2", "fixed by the supervisor; checks pass")
                     review_or_end("2", trig, after)
                     continue
+                told = made is not None and made.asked
                 if v.outcome == "changes":
                     st.trail.append(f"level 2 asked for: {'; '.join(v.changes)[:500]}")
                     st.prompt = changes_prompt(v.changes, "A senior engineer")
+                    if told:
+                        st.prompt = f"{fix_prompt(after, told=True)}\n\n{st.prompt}"
                 else:
                     st.trail.append("level 2's own fix did not make the checks pass")
                     st.prompt = fix_prompt(
-                        after, "A senior engineer tried a fix; the checks still fail."
+                        after, "A senior engineer tried a fix; the checks still fail.", told=told
                     )
                 st.level_idx, st.fails = changes_idx, 0
         except _End as e:
@@ -1825,7 +1834,9 @@ class Cascade:
             status = "interrupted"
         elif not ok:
             status = "failed"
-            error = error or end.reason
+            if not error:
+                broke_it = made.said if made is not None and made.red else ""
+                error = f"{end.reason}: {broke_it}" if broke_it else end.reason
         elif not diff.strip():
             status = "no_change"
             error = "the checks pass but nothing was changed"

@@ -24,7 +24,9 @@ from test_reproduce import CATCHES, OLD_TEST, PYTEST
 from llm_gate import paths
 from llm_gate.agent import laddergen, owned, roundgen, setup_run
 from llm_gate.agent.cascade_cli import run_cascade
+from llm_gate.agent.fix_cli import _not_mended
 from llm_gate.agent.headless import SetupError
+from llm_gate.agent.ladder_cli import _summary
 from llm_gate.agent.laddergen import GENERATORS_FILE, main, standing
 from llm_gate.agent.setup_run import SetupConfig, SetupResult
 from llm_gate.agent.supervisor import Request, Verdict
@@ -477,6 +479,11 @@ def test_a_generator_that_the_code_breaks_goes_to_the_worker(
     assert (t["status"], t["no_change_class"], t["rounds"]) == ("failed", "generator_failed", 2)
     assert [c["name"] for c in t["checks"]] == ["generator codegen"]
     assert "SyntaxError" in t["generators"][0]["output_tail"]
+    # The person hears of it without a look into the rows, in the text output as well.
+    _summary(res, err := io.StringIO(), "")
+    fix = _not_mended(res, t)[0]
+    for said in (t["error"], res["error"], res["final"], err.getvalue(), fix):
+        assert "the generator codegen" in said and "SyntaxError: models" in said
 
 
 @pytest.mark.parametrize(
@@ -503,6 +510,134 @@ def test_what_no_worker_can_mend_ends_the_task(
     assert res["chain_end"]["cut"]["kind"] == "generator"
     assert ("not for the change" in t["error"]) is (status == "failed")
     assert [f["path"] for f in t["files_changed"]] == [MODEL]  # nothing of it stayed
+
+
+def test_the_last_lines_of_a_long_output_are_in_the_error(tmp_path: Path, in_sandbox: None) -> None:
+    root = built(tmp_path / "p")
+    output = (
+        "noise\n" * 200 + "\x1b[31mNetwork is unreachable\x1b[0m\n\nmirror.example\x07 failed\n"
+    )
+    script = rules(("DO-a", write(MODEL, "id\nname\n")))
+    res = run(root, tmp_path, Gen(lambda _at: ("failed", output)), script, "a")
+    said = "the generator codegen, failed: Network is unreachable / mirror.example failed"
+    assert said in res["error"] and said in res["tasks"][0]["error"]
+    assert "noise" not in res["error"] and res["error"].isprintable()
+
+
+LOCKED = """\
+error: cannot update the lock file {}/front/Cargo.lock because --locked was passed to prevent this
+help: remove the --locked flag and use --offline instead.
+gen.sh: front/Cargo.lock would change, and nothing was written
+"""
+
+
+@pytest.mark.parametrize(
+    ("then", "end"),
+    [
+        (write(MODEL, "id\nname\n"), ("ok", 2)),
+        (text("Done."), ("failed", 1)),
+        (write(MODEL, "id\nserde = 2\n"), ("failed", 2)),
+        (text("NOT OPEN: front/Cargo.lock — serde, to read the file"), ("failed", 1)),
+    ],
+    ids=["taken back", "left", "again", "needed"],
+)
+def test_a_lock_file_is_not_the_workers_to_mend(
+    tmp_path: Path, in_sandbox: None, then: Any, end: tuple[str, int]
+) -> None:
+    """It gets one round to take the package back, whatever the levels, and no second one."""
+
+    def act(at: Path) -> tuple[str, str] | None:
+        return ("failed", LOCKED.format(at)) if "serde" in (at / MODEL).read_text() else None
+
+    root = built(tmp_path / "p")
+    script = rules(("Take the change of the package back", then), ("DO-a", write(MODEL, "serde\n")))
+    more = {"max_rounds": 5, "escalate_after": 1, "deep_model": "gate-code"}
+    res = run(root, tmp_path, gen := Gen(act), script, "a", cascade=more)
+    (t,) = res["tasks"]
+    assert ((t["status"], len(gen.calls)), t["rounds"], t["levels_tried"]) == (end, 2, ["1"]), t
+    assert not sup(res["sup"], "2").calls
+    asked = res["seen"][1]
+    assert (
+        "front/Cargo.lock would have to change" in asked and "NOT OPEN: front/Cargo.lock" in asked
+    )
+    assert "Mend what" not in asked and "Find the cause" not in asked
+    if end[0] == "ok":
+        return
+    assert t["no_change_class"] == "generator_failed"
+    for part in (
+        "a package was added",
+        "a person's to change",
+        "codegen: gen.sh: front/Cargo.lock",
+    ):
+        assert part in t["error"] and part in res["error"]
+    assert ("serde, to read the file" in t["error"]) is ("NOT OPEN" in str(then))
+
+
+def test_a_lock_file_that_a_task_may_change_is_an_ordinary_failure(
+    tmp_path: Path, in_sandbox: None
+) -> None:
+    files = {
+        ".llm-gate/protected.yaml": "owner_review: ['**/Cargo.lock']\n",
+        "front/Cargo.lock": "",
+    }
+    root = built(tmp_path / "p", files=files)
+    script = rules(("Find the cause", text("No.")), ("DO-a", write(MODEL, "serde\n")))
+    gen = Gen(lambda at: ("failed", LOCKED.format(at)))
+    res = run(root, tmp_path, gen, script, "a", cascade=TWICE)
+    assert "Mend what" in res["seen"][1] and "closed to you" not in res["seen"][1]
+    assert "a person's to change" not in res["error"] and "front/Cargo.lock" in res["error"]
+
+
+@pytest.mark.parametrize("word", ["approve", "changes"])
+def test_a_package_that_claude_added_goes_back_too(
+    tmp_path: Path, in_sandbox: None, word: Any
+) -> None:
+    def act(at: Path) -> tuple[str, str] | None:
+        return ("failed", LOCKED.format(at)) if "serde" in (at / MODEL).read_text() else None
+
+    def fix(req: Request) -> Verdict:
+        (req.root / MODEL).write_text("serde\n")
+        (req.root / "calc.py").write_text(GOOD)
+        return Verdict(word, changes=["rename it"])
+
+    back = write(MODEL, "id\nname\n")
+    script = rules(("Take the change of the package back", back), ("DO-a", write("calc.py", "x\n")))
+    res = run(built(tmp_path / "p"), tmp_path, Gen(act), script, "a", fix=[fix])
+    assert statuses(res) == {"a": "ok"}, res["tasks"]
+    assert ("rename it" in res["seen"][1]) is (word == "changes")
+
+
+@pytest.mark.parametrize(
+    ("then", "also", "end"),
+    [("back", "", ("ok", 2)), ("", "", ("failed", 2)), ("", "calc.py", ("failed", 1))],
+)
+def test_a_file_that_the_task_deleted_and_the_generator_made_again(
+    tmp_path: Path, in_sandbox: None, then: str, also: str, end: tuple[str, int]
+) -> None:
+    """The worker can put it back, once. ``also``: one more file, which the task did not delete."""
+    name = "front/Cargo.lock"
+
+    def act(at: Path) -> None:
+        for n in filter(None, (name, also)):
+            if not (at / n).exists() or n == also:
+                (at / n).write_text("made\n")
+
+    hand = f"echo n >> {MODEL}; rm {name}\n"
+    root = built(tmp_path / "p", files={"by_hand.sh": hand, name: "old\n"})
+    again = tools(("bash", {"command": f"git checkout HEAD -- {name}"})) if then else text("No.")
+    script = rules((f"git checkout HEAD -- {name}", again), ("DO-a", BY_HAND))
+    res = run(root, tmp_path, Gen(act), script, "a", cascade={"max_rounds": 5, "escalate_after": 1})
+    (t,) = res["tasks"]
+    assert (t["status"], t["rounds"]) == end, t
+    if also:
+        assert "the task deleted" not in t["error"] and t["no_change_class"] == "generator_failed"
+        return
+    assert "the task deleted them, and the generator made them again" in res["seen"][1]
+    assert "a package was added" not in res["seen"][1]  # that is another matter
+    if then:
+        assert [f["path"] for f in res["files_changed"]] == [MODEL, BINDING]
+    else:
+        assert f"the task deleted {name}, and the generator codegen made them again" in t["error"]
 
 
 def test_what_it_builds_in_scratch_stays_and_is_in_no_change(

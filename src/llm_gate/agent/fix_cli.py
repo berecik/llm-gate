@@ -446,6 +446,8 @@ def _not_mended(r: dict[str, Any], t: dict[str, Any]) -> list[str]:
     elif cls == "already_green":
         why = f"`{t['check']['command']}` passes already, so nothing was done: either it "
         why += "is mended, or that command does not really run here"
+    elif cls == "generator_failed":
+        why = f"{NO_CHANGE_CLASS[cls]}: {one_line(t['error'], 800)}"
     elif cls:
         why = _WHY.get(cls, NO_CHANGE_CLASS.get(cls, cls))
     elif still := [c["name"] for c in t.get("checks", []) if c["status"] != "pass"]:

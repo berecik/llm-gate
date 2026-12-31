@@ -11,6 +11,7 @@ the change of the task against that state.
 from __future__ import annotations
 
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -21,15 +22,18 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from llm_gate.agent import laddergen, owned, setup_run
+from llm_gate.agent.artifacts import MANIFESTS
 from llm_gate.agent.checks import CheckResult
 from llm_gate.agent.headless import SetupError
 from llm_gate.agent.laddergen import GENERATORS_FILE, LadderGenerator
+from llm_gate.agent.openings import not_open
 from llm_gate.agent.permissions import Policy, path_matches
 from llm_gate.agent.settings import Settings
 from llm_gate.agent.setup_run import SetupConfig, SetupResult
+from llm_gate.agent.testguard import _ANSI
 from llm_gate.agent.trace import Trace
 from llm_gate.agent.treeguard import entries, put, scan
-from llm_gate.agent.treerun import TreeError, TreeRun, diff_rows, surroundings
+from llm_gate.agent.treerun import TreeError, TreeRun, diff_rows, rewrote_locks, surroundings
 from llm_gate.agent.webtext import one_line
 from llm_gate.agent.webtools import WebJob
 from llm_gate.agent.workspace import (
@@ -51,6 +55,13 @@ _TAIL = 2000
 _ATTRIBUTES = ("text", "crlf", "eol", "ident", "filter", "working-tree-encoding", "diff")
 #: What a worker is asked to say when the rest needs the generated files; :meth:`.TaskGenerators.left` reads it.
 NEEDS_FORM = "NEEDS GENERATED: <what is left>"
+#: What came of a failure that a worker gets one round for, and no second one.
+_LOCK, _DELETED = "lock", "deleted"
+_OLD_FILES = "The checks did not run, and the generated files are the old ones."
+_NO_LOCK = (
+    "a package was added or changed, and the lock file is a person's to change, before the task"
+)
+_MADE_AGAIN = ": the task deleted them, and the generator made them again"
 _NEEDS = re.compile(r"^\W*NEEDS GENERATED\W*:\W*(\w.*)$", re.MULTILINE)
 
 
@@ -69,6 +80,7 @@ class Generators:
     rules: Policy
     runner: Runner
     web: WebJob  # what all rounds of the job share: may Claude still see it?
+    owner_review: Sequence[str] = ()  # globs: a task may change these, and it waits for the owner
     #: id → were its files current at the start, and at the end? Not there = nobody looked,
     #: ``None`` = it could not be told.
     before: dict[str, bool | None] = field(default_factory=dict)
@@ -87,6 +99,7 @@ class Generators:
         closed: Mapping[str, Sequence[str]],
         runner: Runner,
         web: WebJob,
+        owner_review: Sequence[str] = (),
     ) -> Generators | None:
         """``None`` = the project has no such file. :class:`SetupError` for one that this run
         cannot use, or without a valid word on each entry. ``closed``: the lists of
@@ -111,7 +124,7 @@ class Generators:
         for e, word, _ in said:
             e.gen.approved = word == "yes"
         when = laddergen.days(project)
-        return cls(every, when, tree, cfg, settings.permissions, rules, runner, web)
+        return cls(every, when, tree, cfg, settings.permissions, rules, runner, web, owner_review)
 
     @property
     def active(self) -> list[LadderGenerator]:
@@ -366,6 +379,13 @@ def _sizes(root: Path, before: str, after: str) -> dict[str, tuple[int, int]]:
     return out
 
 
+def _in_short(gid: str, status: str, text: str) -> str:
+    """For a person: the generator and the last lines of what it said."""
+    lines = [one_line(x, 300) for x in _ANSI.sub("", text).splitlines()]
+    last = " / ".join([x for x in lines if any(c.isalnum() for c in x)][-2:])
+    return last if f"the generator {gid}" in last else f"the generator {gid}, {status}: {last}"
+
+
 # -- one task --------------------------------------------------------------------------------
 
 
@@ -373,12 +393,15 @@ def _sizes(root: Path, before: str, after: str) -> dict[str, tuple[int, int]]:
 class TaskGenerators:
     """One try of a task, in its worktree. After :meth:`after_round`: ``red`` = a generator that
     the code broke, to stand in the place of the checks; ``stopped`` = why no more rounds can
-    help; ``late`` = its time was over."""
+    help; ``late`` = its time was over. ``said`` tells the person of either: the generator and the
+    last lines of its output. ``asked``: :attr:`red` itself says what the worker has to do, once."""
 
     of: Generators
     red: CheckResult | None = None
     stopped: str = ""
     late: bool = False
+    said: str = ""
+    asked: bool = False
     note: str = ""  # for the next round of a worker
     ran: bool = False  # one ran well after the last round
     extended: bool = False  # the worker had its one more round (:meth:`left`)
@@ -387,7 +410,9 @@ class TaskGenerators:
     base: str = ""
     state: str = ""  # a tree whose owned places are as llm-gate left them
     _seen: dict[str, str] = field(default_factory=dict)  # id → the tree after its last good run
-    _failed: tuple[str, str, CheckResult] | None = None  # id, tree and result of the last failure
+    #: Of the last failure: id, tree, result, :attr:`said`, and whether the same again is the end.
+    _failed: tuple[str, str, CheckResult, str, bool] | None = None
+    _told: dict[str, str] = field(default_factory=dict)  # what was asked once → :attr:`said` then
     _rows: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def begin(self, wt: Worktree, trace: Trace, base: str = "") -> None:
@@ -400,21 +425,29 @@ class TaskGenerators:
     def failed(self) -> bool:
         return bool(self.red or self.stopped)
 
-    def after_round(self, deadline: float, *, answered: bool = True) -> None:
-        """``answered``: there was a round; else only what stands in an owned place is looked at."""
+    def after_round(self, deadline: float, *, answered: bool = True, final: str = "") -> None:
+        """``answered``: there was a round; else only what stands in an owned place is looked at.
+        ``final``: the worker's last reply."""
         self.note = ""
         if self.stopped:
             return
         if answered:
-            self.red, self.ran = None, False
+            self.red, self.ran, self.said, self.asked = None, False, "", False
         now = self.put_back()
         if self.stopped or self.red or not answered:
+            return
+        if _LOCK in self._told and (why := self._needs_package(final)):
+            self._stop(f"{self._told[_LOCK]}; the worker says: {why}")
             return
         for e in self.of.active:
             if not self._due(e, now):
                 continue
             if self._failed and self._failed[:2] == (e.gen.id, now):
-                self.red = self._failed[2]  # the same files: it would say the same
+                _, _, red, said, end = self._failed  # the same files: it would say the same
+                if end:
+                    self._stop(said)
+                else:
+                    self.red, self.said = red, said
                 return
             if time.monotonic() >= deadline:
                 self.late = True
@@ -430,6 +463,14 @@ class TaskGenerators:
         nothing."""
         said = [x.strip() for x in _NEEDS.findall(final) if x.strip() != "what is left>"]
         return one_line("; ".join(dict.fromkeys(said)), 600)
+
+    @staticmethod
+    def _needs_package(final: str) -> str:
+        """Why the task cannot be done without a new package, when a worker says so."""
+        names = {*MANIFESTS, *MANIFESTS.values(), "go.sum", "go.mod"}
+        found = [(PurePosixPath(f).name, why) for f, why in not_open(final)]
+        rows = [why for name, why in found if name in names and why[:1] != "<"]
+        return next((why or "it needs the package" for why in rows), "")
 
     # -- what others wrote there
     def put_back(self) -> str:
@@ -566,6 +607,7 @@ class TaskGenerators:
         e = self._writer_of(name)
         self._row(e)["status"] = "failed"
         self._row(e)["output_tail"] = text
+        self.said = f"the generator {e.gen.id}: {one_line(text, 400)}"
         return CheckResult(f"generator {e.gen.id}", e.gen.command, "fail", output=text)
 
     # -- the run
@@ -589,6 +631,17 @@ class TaskGenerators:
         said: dict[str, Any] = {"status": "failed", "seconds": 0.0, "files": 0}
         row, wrote = self._row(e), list[str]()
         hidden: list[tuple[str, str]] = []
+        deleted: list[str] = []
+
+        def about(names: Sequence[str]) -> str:
+            """Were the files that it wrote elsewhere all there before the task, and gone when it
+            began?"""
+            if any(n in guard.rows for n in names) or {*names} - entries(root, self.base).keys():
+                return rewrote_locks(names)
+            deleted.extend(names)
+            return _MADE_AGAIN
+
+        run.about = about
 
         def keep(changed: Mapping[str, str]) -> None:
             """The last moment at which it can all be taken back."""
@@ -635,13 +688,20 @@ class TaskGenerators:
                 )
             return
         kept = (run.guard_folder / "guard.json").exists()  # not all was taken back
+        said_short = _in_short(g.id, said["status"], error)
+        asks = self._asks(g, run, error, deleted) if not hidden and not kept else None
         if hidden and not kept:
             self.red = self._red_rule(*hidden[0])
-        elif run.fault == "code" and not kept:
-            text = (
-                f"{error}\nThe checks did not run, and the generated files are the old ones. Mend "
-                "what this command reads; do not write its files yourself."
-            )
+        elif asks is not None and asks[0] in self._told:  # it was told, and nothing came of it
+            self._stop(error, asks[1])
+            return
+        elif asks is not None or (run.fault == "code" and not kept):
+            todo = "Mend what this command reads; do not write its files yourself."
+            self.said = said_short
+            if asks is not None:
+                kind, self.said, todo = asks
+                self.asked, self._told[kind] = True, self.said
+            text = f"{error}\n{_OLD_FILES} {todo}"
             self.red = CheckResult(
                 f"generator {g.id}", g.command, "fail", None, round(said["seconds"], 2), text
             )
@@ -650,13 +710,56 @@ class TaskGenerators:
             return
         else:
             if run.fault == "around" and said["status"] == "failed":
-                error = f"for what is around it, not for the change: {error}"
-            self._stop(error)
+                around = "for what is around it, not for the change: "
+                error, said_short = f"{around}{error}", f"{around}{said_short}"
+            self._stop(error, said_short)
             return
-        self._failed = (g.id, now, self.red)
+        self._failed = (g.id, now, self.red, self.said, self.asked)
 
-    def _stop(self, why: str) -> None:
+    def _asks(
+        self, g: owned.TreeGenerator, run: TreeRun, error: str, deleted: Sequence[str]
+    ) -> tuple[str, str, str] | None:
+        """For a failure that "mend what it reads" would send a worker the wrong way with: its kind,
+        what the person is told, and what the worker has to do. It gets one round for it, since it
+        can take back what it did; the same failure after that ends the task."""
+        again = "When the command fails in this way again, the task ends."
+        if deleted:
+            back = shlex.join(["git", "checkout", "HEAD", "--", *deleted[:_NAMES]])
+            more = f" (and {len(deleted) - _NAMES} more)" if len(deleted) > _NAMES else ""
+            todo = (
+                f"Put these files back as they were: `{back}`{more}. If the task needs them gone, "
+                f"say in your final answer that this command makes them again. {again}"
+            )
+            gone = f"{', '.join(deleted[:5])}{' and more' if len(deleted) > 5 else ''}"
+            said = f"the task deleted {gone}, and the generator {g.id} made them again"
+            return _DELETED, one_line(f"{said}: they are outside its folders", 700), todo
+        root = f"{self.wt.path}/"
+        lock = re.sub(r"^(?:\.\.?/)+", "", run.lock.removeprefix(root))
+        if not lock or self._may_change(lock):
+            return None
+        name = PurePosixPath(lock).name
+        lines = [x for x in _ANSI.sub("", error).splitlines() if name in x]
+        line = one_line((lines or [error])[-1].replace(root, ""), 300)
+        todo = (
+            f"Your change added or changed a package, so {lock} would have to change, and lock "
+            "files are closed to you: only a person changes one. Take the change of the package "
+            "back and do the task without it. If the task cannot be done without the package, do "
+            "not work around it: end your final answer with one line exactly in this form, and the "
+            "task ends and a person decides:\n"
+            f"NOT OPEN: {lock} — <the package, and why the task needs it>\n{again}"
+        )
+        return _LOCK, f"{_NO_LOCK} ({lock}). The generator {g.id}: {line}", todo
+
+    def _may_change(self, lock: str) -> bool:
+        """Do the rules of the project let a task change this lock file, for the owner to accept?"""
+        root, globs = self.wt.path, self.of.owner_review
+        every = entries(root, self.base) if globs else ()
+        names = [n for n in every if n == lock or n.endswith(f"/{lock}")] or [lock]
+        return any(path_matches(g, root / n, root) for g in globs for n in names)
+
+    def _stop(self, why: str, said: str = "") -> None:
         self.stopped = redact(why)
+        self.said = redact(said) or one_line(self.stopped, 700)
 
     def _tell(self, text: str) -> None:
         self.note = f"{self.note}\n\n{text}" if self.note else text

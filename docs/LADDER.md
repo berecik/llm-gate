@@ -415,7 +415,7 @@ when nothing was changed, its change was not proved or too big, an existing test
 | `not_reproduced` | with `reproduce` (§3): no new test failed on the code as it was, so the change was not taken; or the next try then changed nothing |
 | `blocked_by_test` | the task needs an existing test changed that the project protects (§3); `blocked_by` names it, and `diff` has what the worker did |
 | `links_changed` | files in a folder that the worktree only links to, such as `node_modules`, changed while the task ran (§3), so its change was not taken; `links_changed` names the folders, and `diff` has what the worker did |
-| `generator_failed` | a generator of the project (§13) failed after the last round or could not run; `generators` of the task says which and why, and `diff` has what the worker did |
+| `generator_failed` | a generator of the project (§13) failed after the last round or could not run; `error` of the task names it with the last lines of its output (also in the ladder's `error` and `final`), `generators` has more of it, and `diff` has what the worker did |
 | `already_green` | the task's own `check` (§8) passed before any work, so nothing was done and no model was asked. Either it is done already, or the check does not really run here: a notice has the end of its output |
 | `too_big` | the change was over a limit of size (§3), so it was not taken |
 | `out_of_steps` | the last worker was cut before it changed anything: steps, time, context, no progress, or a model server that broke off; `worker_end` says which |
@@ -779,7 +779,8 @@ that git does not ignore the folder any more, the worker is told to put that rig
 **A lock file that was rewritten.** When a task adds or changes a package, the tool that a generator calls may rewrite `Cargo.lock`,
 `package-lock.json` or another lock file. That is a write outside its places, so all that it did is thrown away and the task ends. A generator may not own a lock
 file: it decides what is installed. Let the script run the tool locked (`cargo build --locked`, for example), so that it fails at once and says
-why, and update the lock file by hand before the run. Or name the lock file under `owner_review` (§10): a task may then change it, and that change waits for you.
+why, and update the lock file by hand before the run. When the output of a locked run says that a lock file would have to change (llm-gate knows
+the words of cargo, uv, npm, pnpm and pub for it, next to the name of a lock file), no worker is sent to mend that: see 4 below. Or name the lock file under `owner_review` (§10): a task may then change it, and that change waits for you.
 
 **Without the network.** A generator with `network: false` or `database` finds only the packages that are already in the package cache of
 llm-gate (`<state>/agent/package-cache`), or installed in the project and linked (`links`, §12). cargo, npm, uv and pip are told that they are offline
@@ -852,15 +853,23 @@ A generator that you refused does not run, and its files stay as they are for th
    order of the file. What an earlier one wrote counts as changed. It runs in the sandbox, with the scripts as you approved
    them, within the time of the task. Then the checks run.
 3. When the command fails with an exit code, its output takes the place of the checks, and the worker gets it as it gets a red
-   check. Everything that the run wrote is taken back. The same goes for a rule of the
+   check. When the task ends so, `error` has the id of the generator and the last two lines of that output. Everything that the run wrote is taken back. The same goes for a rule of the
    task in `.gitignore` that would hide generated files from git, and for one in `.gitattributes` by which git would keep other bytes of them
    than were written, or show and count none (`text`, `eol`, `crlf`, `ident`, `filter`, `diff`).
-4. When no worker can mend it (it ran too long, wrote outside its places, a program or a package is missing, a place is read-only, a host cannot be
+4. Two failures come from something that the worker can only take back. It is told so, and gets one round for it at the same level. When the
+   same comes again, or nothing was changed, the task ends as in 5, without another round, level or Claude call:
+   * **A package was added, and a lock file would have to change.** The worker is to take the package back and do the task without it, or to
+     end its reply with `NOT OPEN: <lock file> — <the package, and why>`; that ends the task as well, and `error` has its words. The change is
+     yours: update the lock file, commit it and start the task again. A lock file that `owner_review` (§10) names is not closed to the task,
+     so there it is an ordinary failure (3).
+   * **The task deleted files outside the places of the generator, and the generator made them again.** The worker is to put them back. That
+     holds only when all files that were written outside are such ones.
+5. When no worker can mend it (it ran too long, wrote outside its places, a program or a package is missing, a place is read-only, a host cannot be
    reached, it asked git, the sandbox did not start), the task ends at
-   once: `failed`, `no_change_class` `generator_failed`, `chain_end.cut.kind` `generator`. The other tasks go on.
-5. When the change is taken, its owned places have to be exactly what the runs of llm-gate left there. Else it is not taken, as for a
+   once: `failed`, `no_change_class` `generator_failed`, `chain_end.cut.kind` `generator`; `error` and `cut.why` have the id and the last lines of the output. The other tasks go on.
+6. When the change is taken, its owned places have to be exactly what the runs of llm-gate left there. Else it is not taken, as for a
    protected file.
-6. When the rest of the work needs the generated files first, the worker ends its reply with `NEEDS GENERATED: <what is left>`. When a
+7. When the rest of the work needs the generated files first, the worker ends its reply with `NEEDS GENERATED: <what is left>`. When a
    generator ran after that round, it gets one more round, with the names of the generated files, whatever the checks say; that is no
    failure. Once in each try of a task. Where there is no such round and the checks pass, the task is taken and a notice says what was left.
 

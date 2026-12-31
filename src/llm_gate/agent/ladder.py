@@ -1077,6 +1077,7 @@ class _Run:
                 {"never": self.protected, "append_only": self.rules.append_only},
                 ladder.generators,
                 ladder.worker.web,
+                self.rules.owner_review,
             )
         self.review_rules = review_rules(project, wt.path, wt.base_tree)
         self.ruled = False  # a reviewer who had them answered
@@ -2775,7 +2776,11 @@ class _Run:
             "stop_reason": reason,
             "exit_code": CASCADE_EXIT[status],
             "error": error,
-            "final": "\n".join(f"[{o.task.id}] {o.task.title}: {o.status}" for o in self.outcomes),
+            "final": "\n".join(
+                f"[{o.task.id}] {o.task.title}: {o.status}"
+                + (f"; {o.error}" if o.no_generator else "")
+                for o in self.outcomes
+            ),
             "model": ", ".join(dict.fromkeys(r["model"] for r in results if r["model"])),
             "project": str(self.project),
             "worktree": {

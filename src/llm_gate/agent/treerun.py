@@ -72,6 +72,19 @@ _READ_ONLY = re.compile("read-only file system", re.IGNORECASE)
 
 #: Lock files of package managers: a tool rewrites one when it does not fit the manifest.
 _LOCKS = frozenset({*MANIFESTS, "go.sum"})
+#: The path of one in an output.
+_LOCK_PATH = re.compile(
+    rf"[^\s`'\"()<>:,;]*(?<![\w.-])(?:{'|'.join(map(re.escape, sorted(_LOCKS)))})(?![\w-]|\.\w)"
+)
+#: What cargo, uv, npm, pnpm and pub say when one would have to change and they may not do it.
+_LOCK_STAYS = re.compile(
+    r"--(?:locked|frozen)\W{1,3}(?:was|is) (?:passed|provided|specified|used|set)"
+    r"|\block ?file\b[^\n]{0,300}? needs? to be updated"
+    r"|package\.json and [^\n]{0,80}? (?:are|is) (?:not )?in sync"
+    r"|frozen-lockfile\W{1,3}because"
+    r"|unable to satisfy \W?pubspec\.yaml|without \W?--enforce-lockfile",
+    re.IGNORECASE,
+)
 #: Said of a linked folder that a command wants to write in.
 _LINKED = "is linked from the project, so a command can read it here and not write in it"
 
@@ -85,6 +98,16 @@ def surroundings(r: SetupResult) -> bool:
     if r.status != "failed" or r.exit_code == 127:
         return r.status != "ok"
     return bool(_AROUND.search(r.output) or database_problem(r.output))
+
+
+def lock_that_stays(output: str) -> str:
+    """The lock file that would have to change, as a tool that may not change it names it; ``""`` =
+    the output does not say so. Only the tools' own words count, together with such a name."""
+    if not (said := _LOCK_STAYS.search(output)):
+        return ""
+    begin = output.rfind("\n", 0, said.start()) + 1
+    found = _LOCK_PATH.search(output, begin) or _LOCK_PATH.search(output)
+    return found[0] if found else ""
 
 
 # -- what changed ----------------------------------------------------------------------------
@@ -221,7 +244,7 @@ def take_back(
     return ""
 
 
-def _locked(names: Sequence[str]) -> str:
+def rewrote_locks(names: Sequence[str]) -> str:
     """What a person can do about the lock files among ``names``; ``""`` = there is none."""
     if not (found := [n for n in names if Path(n).name in _LOCKS]):
         return ""
@@ -275,6 +298,9 @@ class TreeRun:
     refused: Callable[[SetupResult], None] = lambda _r: None  # hears of a refused command
     #: Why the last one failed: "around" = not for the code, "code" = maybe, "" = else
     fault: str = ""
+    lock: str = ""  # … and the lock file that would have to change (:func:`lock_that_stays`)
+    #: What a person hears of files that were written outside the places of a generator.
+    about: Callable[[Sequence[str]], str] = rewrote_locks
 
     def linked(self) -> list[str]:
         return [d for d in self.links if (self.root / d).is_symlink()]
@@ -369,7 +395,7 @@ class TreeRun:
     def script_line(self, g: owned.TreeGenerator, step: SetupStep) -> str:
         """How the script of ``step`` is started now. :class:`TreeError` when it is not the
         person's any more: a yes was for the code that they had."""
-        self.fault = ""
+        self.fault = self.lock = ""
         tracked = owned.Tracked(self.root, self.commit)
         places = self.places(tracked.files)
         if why := owned.agents_code(step, places) or tracked.missing(step):
@@ -476,6 +502,7 @@ class TreeRun:
         self.fault = ""
         if r.status != "ok":
             self.fault = "around" if surroundings(r) else "code"
+            self.lock = lock_that_stays(r.output) if r.status == "failed" else ""
             if r.status == "refused":
                 self.refused(r)
             wrong.append(
@@ -483,19 +510,22 @@ class TreeRun:
             )
             wrong += self._hints(r)
 
-        def bad(what: str, names: list[str]) -> None:
+        def bad(
+            what: str, names: list[str], about: Callable[[Sequence[str]], str] = rewrote_locks
+        ) -> None:
             if names:
-                self.fault = ""
+                self.fault = self.lock = ""
                 row["status"] = "wrote elsewhere"
                 wrong.append(
                     f"the generator {g.id} {what}: {', '.join(names[:5])}. All that it did was "
-                    "thrown away" + _locked(names)
+                    "thrown away" + about(names)
                 )
 
         more = f" and {self.own}/" if self.own else ""
         bad(
             f"changed files outside its folders ({g.folders}){more}",
             guard.foreign(now, [g.cwd]),
+            self.about,
         )
         if wrong:
             raise TreeError("\n".join(wrong))
@@ -547,7 +577,9 @@ __all__ = [
     "TreeRun",
     "changes",
     "diff_rows",
+    "lock_that_stays",
     "passed_in_files",
+    "rewrote_locks",
     "secrets_in",
     "surroundings",
     "take_back",

@@ -14,7 +14,7 @@ from test_new_project import git
 
 from llm_gate.agent import owned
 from llm_gate.agent.setup_run import SetupConfig, SetupResult
-from llm_gate.agent.treerun import TreeError, TreeRun
+from llm_gate.agent.treerun import TreeError, TreeRun, lock_that_stays
 
 
 def test_a_write_elsewhere_is_taken_back_without_a_module(tmp_path: Path) -> None:
@@ -74,6 +74,25 @@ def test_a_write_elsewhere_is_taken_back_without_a_module(tmp_path: Path) -> Non
     foreign.clear()
     run.run(g, run.guard_for(g), row, after_agents=True, keep=kept.append)
     assert (row["status"], row["files"], [*kept[0]]) == ("ok", 1, ["out/a.txt"])
+
+
+@pytest.mark.parametrize(
+    ("output", "lock"),
+    [
+        ("error: the lock file /w/a/Cargo.lock needs to be updated but --locked was passed", "/w/a/Cargo.lock"),
+        ("note: a/Cargo.lock\ncannot update the lock file b/Cargo.lock because --frozen was passed", "b/Cargo.lock"),
+        ("The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.", "uv.lock"),
+        ("`npm ci` can only install packages when your package.json and package-lock.json are in sync.", "package-lock.json"),
+        ("package.json and package-lock.json are not in sync", "package-lock.json"),
+        ('Cannot install with "frozen-lockfile" because pnpm-lock.yaml is not up to date', "pnpm-lock.yaml"),
+        ("Unable to satisfy `pubspec.yaml` using `pubspec.lock`.", "pubspec.lock"),
+        ("cargo build --locked\nerror[E0432]: unresolved import, see Cargo.lock", ""),
+        ("--locked was passed", ""),
+        ("the lock file my.Cargo.lock.txt needs to be updated", ""),
+    ],
+)  # fmt: skip
+def test_a_lock_file_that_would_have_to_change(output: str, lock: str) -> None:
+    assert lock_that_stays(output) == lock
 
 
 def test_scratch_is_left_alone_and_leads_nowhere(tmp_path: Path) -> None:
