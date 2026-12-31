@@ -104,7 +104,12 @@ def _fields(collection: Mapping[str, Any]) -> str:
 #: What the example is for: ``EXAMPLE_NAMES`` is right for these two features.
 EXAMPLE_FEATURES = (
     Feature("w1", "the list", ['"Milk" is shown under "Items"; without items: "Nothing to buy"']),
-    Feature("w2", "adds one", ['"Add" with an empty title says "A title is required"'], ["w1"]),
+    Feature(
+        "w2",
+        "adds one",
+        ['"Add" with an empty title says "A title is required"', "a refusal is shown"],
+        ["w1"],
+    ),
 )
 EXAMPLE_NAMES = """\
 {"version": 1, "page": "shop", "regions": [
@@ -115,6 +120,7 @@ EXAMPLE_NAMES = """\
   {"role": "form", "name": "Add an item", "owner": "w2", "users": [], "shown": "start",
    "controls": [{"kind": "textbox", "name": "Title", "owner": "w2", "shown": "start"},
                 {"kind": "button", "name": "Add", "owner": "w2", "shown": "start"},
+                {"kind": "alert", "name": "", "owner": "w2", "shown": "later"},
                 {"kind": "text", "name": "A title is required", "owner": "w2", "shown": "later"}]}],
  "said": [{"feature": "w1", "word": "Milk", "as": "data"},
           {"feature": "w1", "word": "Items", "as": "region"},
@@ -182,13 +188,15 @@ of its region. No two features wait for each other, and each owns or uses someth
 and not both in the region and in its row. No name stands for two kinds of controls in one region.
    Rows that stand in groups under headings of their own ("Open" and "Done"): each group is a region \
 of its own with a "row", for only so a test can tell in which group a row is.
-7. `alert` and `status` have the name "", and a region has at most one of each, its row included.
+7. `alert` and `status` have the name "", and a region has at most one of each, its row included. A \
+form whose entry the service can refuse has an `alert`: what the service says is no name of the page.
 8. "shown" is `start` for what is there when the page opens and every collection has one row, and \
 `later` for all else. Nothing is `start` in a region that is `later`.
 9. In a "row", "collection" is one of the paths above and "key" one of its fields, whose value tells \
 the rows apart. The names in it are plain ("Done", not "Done Milk"), and never a sample value ("Milk", a \
 date). A button or link that shows what its row is called: such a control has the name "{{title}}", with \
-the "key" of the row in the brackets.
+the "key" of the row in the brackets. A value that the row shows (its note, its date) is not listed as \
+a `text`: that is found by its words, as "Late" is.
 10. A name is one line, as a person reads it, with at most 80 characters (a text may be longer). \
 List what the features need and no more; where they give no name, choose a short one."""
     return FileJob(

@@ -14,9 +14,11 @@ from llm_gate.agent.kitonly import (
     EXAMPLE,
     HELPERS,
     NOTES,
+    Fault,
     calls_text,
     faults_text,
     kit_faults,
+    mended,
 )
 from llm_gate.agent.pagejobs import EXAMPLE_NAMES
 from llm_gate.agent.pagekit import page_kit
@@ -68,6 +70,15 @@ NAMES = listed(
         }
     )
 )  # fmt: skip
+#: The service behind it; the page calls it under ``/api``.
+ROUTES = {
+    "collections": {"/api/racks": {}, "/api/loans": {}, "/api/old/notes": {}, "/api/notes": {}},
+    "operations": [
+        {"method": "GET", "path": "/api/loans"},
+        {"method": "POST", "path": "/api/loans"},
+        {"method": "PATCH", "path": "/api/loans/{loan_id}"},
+    ],
+}
 HEAD = """\
 import { expect, test } from "vitest";
 import { api, choose, chosen, control, eventually, gone, open, press, region, row, rows } from "./kit/page";
@@ -79,7 +90,7 @@ def in_test(line: str) -> str:
 
 
 def b2(text: str) -> list[tuple[int, bool, str]]:
-    return [(f.line, f.never, f.said) for f in kit_faults(text, NAMES, "b2", ["b3"])]
+    return [(f.line, f.never, f.said) for f in kit_faults(text, NAMES, "b2", ["b3"], ROUTES)]
 
 
 ATLAS = 'row("Loans", "Atlas")'
@@ -143,6 +154,23 @@ def test_what_goes_past_the_kit_is_sent_back(line: str, said: str) -> None:
         (f"expect({ATLAS}).toBeNull();", "`row` never gives null"),
         (f"expect(gone({ATLAS})).toBe(true);", f"`gone(() => {ATLAS})`"),
         ("fill(1, 2);", "`fill` is not imported"),
+        # What the service says, and a value beside a word.
+        (
+            'api.answer("POST", "/api/loans", 409, { detail: "Lent" }); control("Loans", "text", "Lent");',
+            'Write `expect(control("Loans", "alert").textContent).toContain("Lent")`',
+        ),
+        (
+            f'expect(control({ATLAS}, "text", "Late").textContent).toBe("");',
+            'this is "Late" itself and never `""`. That it is not there: `expect(gone(',
+        ),
+        (
+            'expect(gone(() => control(row("Racks", "Hall"), "text", "Late"))).toBe(true);',
+            'a row of "Racks" never has text "Late"',
+        ),
+        # The stand-in throws there.
+        ('api.seed("/notes", []);', "the collections are: `/api/racks`, `/api/loans`"),
+        ('api.sent("PUT", "/api/loans/1");', "no `/api/loans/1` for `api.sent`; for PUT there are"),
+        ('api.sent("GET", "/api/loans");', "a GET sends nothing"),
     ],
 )
 def test_what_no_page_can_pass(line: str, said: str) -> None:
@@ -150,10 +178,51 @@ def test_what_no_page_can_pass(line: str, said: str) -> None:
     assert any(never and said in x for _, never, x in found), found
 
 
+HALL = 'const hall = await eventually(() => row("Racks", "Hall")); '
+
+
+@pytest.mark.parametrize(
+    ("line", "right"),
+    [
+        ('fill(region("Loans"), "x");', 'fill(region("Loans"), "x");'),  # its import
+        ('api.seed("/loans", []);', 'api.seed("/api/loans", []);'),
+        ('api.rows("api/loans/");', 'api.rows("/api/loans");'),
+        ("api.sent('PATCH', '/loans/{id}');", "api.sent('PATCH', \"/api/loans/{id}\");"),
+        ('api.answer("GET", "/loans?a=1", 500);', 'api.answer("GET", "/api/loans?a=1", 500);'),
+        (HALL + 'control(hall, "button", "Hall");', HALL + 'control(hall, "button", "{name}");'),
+        (
+            'for (const x of ["A"]) control(row("Racks", x), "button", x);',
+            'for (const x of ["A"]) control(row("Racks", x), "button", "{name}");',
+        ),
+        (
+            f'expect(control({ATLAS}, "text", "Late").textContent).toBe("2 days");',
+            f'expect({ATLAS}.textContent).toContain("2 days");',
+        ),
+        # Nobody knows what these mean.
+        ('api.seed("/notes", []);', ""),
+        ('api.seed("/old/loans", []);', ""),
+        (HALL + 'control(hall, "button", "Attic");', ""),
+        ('control("Loans", "text", "Hall");', ""),
+    ],
+)
+def test_what_can_only_mean_one_thing_is_mended(line: str, right: str) -> None:
+    def look(text: str) -> list[Fault]:
+        return kit_faults(text, NAMES, "b2", ["b3"], ROUTES)
+
+    text, done = mended(in_test(line), look)
+    if not right:
+        assert (text, done) == (in_test(line), []) and look(text)
+        return
+    want = in_test(right).replace("{ api", "{ fill, api" if "fill(" in line else "{ api")
+    assert text == want and len(done) == 1 and look(text) == []
+
+
 def test_what_is_right_is_left() -> None:
     good = in_test(
         f"""\
-api.seed("/loans", [{{ title: "Atlas" }}, {{ title: "it's (late" }}]);
+api.seed("/api/loans", [{{ title: "Atlas" }}, {{ title: "it's (late" }}]);
+  api.answer("PATCH", "/api/loans/7", 409, {{ detail: "Lent" }});
+  expect(api.sent("PATCH", "/api/loans/{{id}}")).toEqual([]);
   await open();
   press(control(await eventually(() => row("Racks", "Hall")), "button", "{{name}}"));
   const atlas = await eventually(() => {ATLAS}); // screen.getByText("Ada")
@@ -199,7 +268,8 @@ def test_the_example_keeps_the_rules_and_the_notes_name_every_helper() -> None:
 
 
 def test_the_names_for_the_writer_of_a_test() -> None:
-    text = calls_text(NAMES, "b2", ["b3"], "names.json")
+    text = calls_text(NAMES, "b2", ["b3"], "names.json", ["/api/racks", "/api/loans"])
+    assert "take as the path: `/api/racks`, `/api/loans`" in text
     assert '`row("Loans", TITLE)`, `rows("Loans")`: TITLE is the title of one of /loans' in text
     assert (
         '`control(row("Loans", TITLE), "text", "Late")`, comes later, built by this feature' in text

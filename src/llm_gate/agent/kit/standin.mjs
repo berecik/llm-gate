@@ -42,6 +42,7 @@ export function createStandin(routes, { now = () => new Date() } = {}) {
   const store = new Map();
   for (const path of Object.keys(collections)) store.set(path, { last: 0, rows: new Map() });
   const requests = [];
+  let waiting = 0; // requests without an answer yet
   const fixed = []; // the answers of the test, the newest first
   const guesses = new Set(); // the same guess is told once
   let isOffline = false;
@@ -212,11 +213,13 @@ export function createStandin(routes, { now = () => new Date() } = {}) {
     return asked;
   }
 
-  /** Tells the requests to a path of the contract: `/items/1`, or `/items/{id}` for all. */
+  /** Tells the requests to a path of the contract: `/items/1`, or `/items/{id}` for all, whatever
+   * the contract calls the id. */
   function requestsTo(who, method, path) {
     const real = new URL(path, BASE).pathname;
     const mine = operations.filter((o) => o.method === method);
-    const named = mine.find((o) => o.path === path);
+    const shape = (x) => x.replace(/\{[^{}/]*\}/g, "{}");
+    const named = mine.find((o) => o.path === path) ?? mine.find((o) => shape(o.path) === shape(path));
     if (!named && !mine.some((o) => o.pattern.test(real))) {
       throw new StandinError(`${who}: ${method} ${path} is not in the contract`);
     }
@@ -240,7 +243,16 @@ export function createStandin(routes, { now = () => new Date() } = {}) {
 
   /** As `fetch`. The parts are read one by one: a test runner with a DOM has an AbortSignal
    * and a FormData of its own, which the Request of Node does not take. */
-  async function fetch(input, init = {}) {
+  async function fetch(input, init) {
+    waiting += 1;
+    try {
+      return await answered(input, init);
+    } finally {
+      waiting -= 1;
+    }
+  }
+
+  async function answered(input, init = {}) {
     const whole = typeof input === "object" && "url" in input ? input : undefined; // a Request
     const url = new URL(whole ? whole.url : String(input), BASE);
     const signal = init.signal ?? whole?.signal;
@@ -309,6 +321,9 @@ export function createStandin(routes, { now = () => new Date() } = {}) {
     offline(on = true) {
       isOffline = on;
     },
+
+    /** How many requests have no answer yet. */
+    waiting: () => waiting,
 
     /** What the stand-in had to guess, one line each. */
     unsure: () => [...guesses],

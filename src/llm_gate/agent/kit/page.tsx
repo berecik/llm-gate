@@ -25,9 +25,20 @@ async function load() {
   const { App } = await import("./entry");
   render(createElement(App));
   state.isOpen = true;
+  await loaded();
 }
 
-/** Opens the page. What it asks the service for comes later: see `eventually`. */
+/** Waits until the page has shown what it asks the service for as it opens, one question after the
+ * other. Not for ever: a test may hold an answer back. */
+async function loaded() {
+  for (let quiet = 0, turns = 0; quiet < 3 && turns < 50; turns += 1) {
+    await act(() => new Promise<void>((done) => setTimeout(done, 0)));
+    quiet = service().waiting() ? 0 : quiet + 1;
+  }
+}
+
+/** Opens the page, with what it asks the service for as it opens. What comes after something that
+ * the test does comes later: see `eventually`. */
 export async function open(): Promise<void> {
   service();
   if (state.isOpen) throw new KitError("open: the page is open already; reload() opens it again");

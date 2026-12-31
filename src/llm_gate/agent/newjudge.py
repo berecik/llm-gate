@@ -467,7 +467,8 @@ class NewGenerator(KitJudge):
             )
         if names := self.names_of(s):
             fid, file = part.feature.id, f"{kit_folder(s.id)}/{NAMES_FILE}"
-            rows.append(kitonly.calls_text(names, fid, self.later_than(fid, names), file))
+            paths = list(self.routes_at(s).get("collections", ()))
+            rows.append(kitonly.calls_text(names, fid, self.later_than(fid, names), file, paths))
         return rows
 
     # -- the test kit of a page, where it has one
@@ -478,6 +479,15 @@ class NewGenerator(KitJudge):
         if "export function chosen(" not in plainfile.text(self.root, f"{folder}/page.tsx"):
             return None
         return read_names(plainfile.text(self.root, f"{folder}/{NAMES_FILE}"))[0]
+
+    def routes_at(self, s: Service) -> dict[str, Any]:
+        """What the stand-in of the page ``s`` answers; {} = that cannot be read."""
+        text = plainfile.text(self.root, f"{kit_folder(s.id)}/routes.json")
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return {}
+        return data if isinstance(data, dict) else {}
 
     def with_page_kit(self, s: Service, kit: Kit | None) -> Kit | None:
         if kit is None or not self.names_of(s):
@@ -515,10 +525,15 @@ class NewGenerator(KitJudge):
 
     def past_kit(self, name: str, text: str) -> list[kitonly.Fault] | None:
         part = next((p for p in self.all_parts() if p.file == name), None)
-        if part is None or not (names := self.names_of(self.owner(name))):
+        s = self.owner(name)
+        if part is None or not (names := self.names_of(s)):
             return None
         fid = part.feature.id
-        return kitonly.kit_faults(text, names, fid, self.later_than(fid, names))
+        later = self.later_than(fid, names)
+        return kitonly.kit_faults(text, names, fid, later, self.routes_at(s))
+
+    def better_test(self, name: str, text: str) -> tuple[str, list[str]]:
+        return kitonly.mended(text, lambda x: self.past_kit(name, x) or [])
 
     def contracts_of(self, s: Service) -> list[Contract]:
         """Those that a service gives or uses."""
@@ -613,6 +628,11 @@ class NewGenerator(KitJudge):
             raise self.not_good([*(self.parts_missing() if self.goes_on else ()), *problems])
         if gone:
             stage.detail = f"no test for {', '.join(gone)}; the other features are built first"
+            wait = f", nor {', '.join(later)} that need them" if (later := self.waiting()) else ""
+            self.say(
+                f"      judge: no test for {', '.join(gone)}: not built now{wait}; --resume asks for "
+                "the tests first"
+            )
 
     def tell_services(self) -> None:
         """Where the features are tested, when llm-gate had to choose that."""
@@ -714,9 +734,13 @@ class NewGenerator(KitJudge):
         return [p.feature.id for p in parts if not plainfile.is_file(self.root, p.file)]
 
     def waiting(self) -> list[str]:
-        """The features with a test that need one without."""
-        gone, needs = set(self.untested()), needs_all(self.spec.features)
-        return [f for f in needs if f not in gone and needs[f] & gone]
+        """The features with a test that need one without, or a part of the page that it owns."""
+        gone, needs = set(self.untested()), self.page_needs()
+        late, before = set(gone), set[str]()
+        while late != before:
+            before = set(late)
+            late |= {f for f in needs if needs[f] & late}
+        return [f for f in needs if f in late - gone]
 
     def write_late(self, stage: Stage) -> None:
         """A resumed build: first the tests that the judge stage ended without. Only what is

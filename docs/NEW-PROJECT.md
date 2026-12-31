@@ -293,13 +293,22 @@ the judge, and no builder and no correction of a test may change it. A page whos
 
 **A test of such a page finds things only through the kit.** Its writer is told what the helpers of `kit/page` do, gets the names of its feature and
 of those that are built before it as calls to copy (at most 7000 characters), and sees a pattern that uses nothing else. A feature that uses a region is built after the
-feature that owns it. llm-gate reads the test without a model, and sends it back once with the line and what to write instead:
+feature that owns it. `open()` ends when the page shows what it loads first. llm-gate reads the test without a model. What can only mean one thing it
+mends itself, says so in the output (`llm-gate mended what has one right answer: …`), and asks nobody:
+
+* a helper of the kit that is called and not imported;
+* a path for `api.seed`, `api.rows`, `api.answer` or `api.sent` without its beginning (`/items` where the contract has only `/api/items`);
+* what a row is called in place of the name in brackets: `control(row("Items", "Milk"), "button", "Milk")` becomes `"{title}"`;
+* a value that is read from a word: `expect(control(milk, "text", "Note").textContent).toBe("2 L")` can never be, for a text is found by its words.
+  It becomes `expect(milk.textContent).toContain("2 L")`, or `chosen(…)` where the row has a list of that name.
+
+The rest goes back with the line and what to write instead:
 
 | In the test | What becomes of it when it is still there after that |
 |---|---|
 | another import than `./kit/page` and `vitest`; `screen`, `document`, `querySelector`, `parentElement` and the like; a stub for `fetch`, or `vi`; a `catch`; a helper of its own with the name of one of the kit; a name that is no plain text in the call | the test is taken and a notice names the lines: a feature without a test is worse |
 | `gone(…)` outside of `expect`, `toThrow`, "this text does not contain the word", an `eventually` without `await`, the text of a whole select | the same |
-| a name that is not in `names.json`, or not in that place; a name of a feature that is built later; a helper that the kit does not have or that is not imported; `toBeNull` on what the kit found | no page can pass it: the test is dropped like any other that breaks the rules, its feature waits, and `--resume` asks for it again |
+| a name that is not in `names.json`, or not in that place; a name of a feature that is built later; a helper that the kit does not have; `toBeNull` on what the kit found; a path that is not in the contract; a word that is to be another one; a message of the service looked for as a `text` (it is read from the `alert`) | no page can pass it: it goes back once more when its faults are not the same again, three tries in all. Then the test is dropped like any other that breaks the rules, its feature waits, and `--resume` asks for it again |
 
 A correction of such a test may not bring any of these into it. The names are looked up in the text of the test: one that goes through several variables or a
 parameter is not followed. The builders are not held to the names yet: only the tests show whether the page has them. Pages without a kit, and those
@@ -576,7 +585,7 @@ piece: when the test was corrected, its builder may still call it wrong once.
 A `WRONG TEST` line that no judge looked at in the run is in `notices`. One for a test that is not in its file ends no try: the worker hears which tests do fail.
 
 **A feature without a test does not stop the others.** When a test was dropped (§9) and at least one other feature has a good one, the judge
-stage ends, and its `detail` names the feature. The build then makes all features that have a test and need none that is without. The rest waits,
+stage ends; its `detail` and the output name the feature. The build then makes all features that have a test and need none that is without, nor a region of the page that such a one owns. The rest waits,
 and so do `project.mk` and the tests that llm-gate writes, which belong to the whole project. After that the `build` stage ends `failed`, so
 the run does too: `error` names each feature without a test and why. `--resume` asks for the missing tests first, commits them and builds what is
 left. When the work on other features has made such a feature already, no new test can fail as it should: write that file yourself and commit
@@ -1159,7 +1168,7 @@ the file goes back with exactly that reason, and so it does from `setUpTestData`
 test that fails by a mistake of its own (`NameError`, an attribute that a `str` or a `CompletedProcess` does not have)
 are not taken. With vitest such a mistake is a test file that cannot be read, or a `TypeError`, `ReferenceError` or `SyntaxError` thrown by a line of the
 test file itself (`x.map is not a function` on a list of the DOM). An error that begins in the module's code is none, nor is a function
-that the module does not have yet, or an answer that is no JSON. What is wrong goes back **once** (wrong types alone: twice), with the exact reason. When it is then still too long, by a quarter
+that the module does not have yet, or an answer that is no JSON. What is wrong goes back **once** (wrong types alone, and a page test that uses its kit wrongly, §4: twice), with the exact reason. When it is then still too long, by a quarter
 of `new.judge_test_lines` at most, and all else is good, it is taken with a notice (*… has 123 lines; 120 asked*). Else the file is dropped, with a notice
 that says where a copy is. The gate (§4) decides about all of it as before, and a feature without a
 test fails it (in `new` only after the others are built, §4). There is no further round here: `--resume` keeps each file that is good and

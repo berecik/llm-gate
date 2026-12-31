@@ -34,6 +34,7 @@ export interface Standin {
   sent(method: string, path: string): any[];
   rows(path: string): Fields[];
   offline(on?: boolean): void;
+  waiting(): number;
   unsure(): string[];
 }
 

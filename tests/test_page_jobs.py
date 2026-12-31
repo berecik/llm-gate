@@ -465,6 +465,29 @@ def test_a_test_that_stays_past_the_kit_is_taken_and_one_that_cannot_pass_is_not
 
 
 @needs_node
+def test_a_page_test_is_mended_and_may_go_back_twice(tmp_path: Path) -> None:
+    """While its faults change: the same ones again end it (the test above)."""
+    unread = KIT_TEST.replace("LINE", 'press(control("Books", "button", "Nope"));')
+    # `chosen` is not imported, and the path has no /api: nobody is asked for that.
+    small = KIT_TEST.replace("LINE", "chosen(it);").replace(
+        "  await open", "  api.rows('books/');\n  await open"
+    )
+    third = (one(F3), files(**{F3: PAGE.replace("f1", "f3")}))
+    said: list[str] = []
+    steps = rules(
+        contract(PLAIN), gives(NAMES, SORTED), gives(F1, EARLY, unread, small), TESTS[1], third
+    )
+    with FakeModel(steps) as fake:
+        g = maker(fake, tmp_path, spec=parse_spec(MORE), say=said.append)
+        r = g.run().data
+        assert r["error"] == "" and jobs(fake)[1:] == [NAMES, F1, F1, F1, F2, F3], r["error"]
+    text = plain_text(g, F1)
+    assert "import { chosen, api, control," in text and 'api.rows("/books")' in text
+    (line,) = [x for x in said if "feature f1 … llm-gate mended" in x]
+    assert '`"/books"`' in line and "`chosen`" in line
+
+
+@needs_node
 def test_who_uses_a_region_is_built_after_its_owner(tmp_path: Path) -> None:
     turned = copy.deepcopy(SORTED)
     turned["regions"][0].update(owner="f3", users=["f1"])
@@ -476,3 +499,5 @@ def test_who_uses_a_region_is_built_after_its_owner(tmp_path: Path) -> None:
         assert r["error"] == "" and jobs(fake)[1:] == [NAMES, F1, F2, F3], r["error"]
     built = [t.id for t in g.tasks_for(g.all_parts(), [], False)]
     assert built == ["f2", "f3", "f1"]
+    (g.root / F3).unlink()  # without a test it is not built, nor is what stands in its region
+    assert g.untested() == ["f3"] and g.waiting() == ["f1"]

@@ -12,8 +12,9 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Collection, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from llm_gate.agent.copyacts import _pieces
 from llm_gate.agent.pagenames import NAMELESS, PageNames, Placed, Region
@@ -39,28 +40,33 @@ START = (
 )
 IMPORTS = (
     "Only `./kit/page`, and `expect` and `test` from vitest. No other package is imported, also "
-    "when it is installed."
+    "when it is installed. The import from `./kit/page` names every helper that the test calls."
 )
 NOTES = """\
 Everything on the page is found with the kit, by the names listed above and in no other way: no \
 `screen`, no `document`, no `fetch`, no `vi`, and no function of yours that searches the page. What \
 the kit has:
   - `api.seed("/items", { title: "Milk" })`, or a list of rows: what the service holds. Call it before \
-`await open()`. The fields are those of the contract, ids count from 1, and what you leave out gets a \
-default. A field like `list_name` beside `list_id` is looked up: seed that list first, and give the id.
+`await open()`. The path is the whole one, letter by letter. The fields are those of the contract, ids \
+count from 1, and what you leave out gets a default. A field like `list_name` beside `list_id` is looked up: seed that list first, and give the id.
   - The stand-in keeps to the contract by itself: it stores, filters and refuses. Only for what the \
 contract does not tell (a certain refusal, a failure): `api.answer("POST", "/items", 422, { detail: \
-"…" })`. `api.sent("POST", "/items")` is the list of the bodies that the page has sent; what it reads \
-is not counted.
+"…" })`. No list of names has what the service says; the page shows it as an `alert`: \
+`expect(control("Add an item", "alert").textContent).toContain("…")`.
+  - `api.sent("POST", "/items")` is the list of the bodies that the page has sent, `api.sent("PATCH", \
+"/items/{id}")` that for any id; what it reads is not counted.
   - `region(NAME)`, `control(WHERE, KIND, NAME)`, `row(WHERE, KEY)` and `rows(WHERE)` find things. WHERE \
 is the name of a region, or a row that `row` gave. All but `rows` throw when the thing is not there: \
 that it is found is the proof, and it is never null. Names stand in the call as plain text, letter by \
-letter. What a row shows: `row("Items", "Milk").textContent`.
+letter, `"{title}"` too with its brackets: `control(row("Items", "Milk"), "button", "{title}")`.
+  - A `text` is found by its words: `control(WHERE, "text", "Late")` is the word "Late", never a value \
+beside it. A value that a row shows: `expect(row("Items", "Milk").textContent).toContain("2 L")`.
   - `fill(ELEMENT, "text")`, `press(ELEMENT)` and `choose(ELEMENT, "text of the option")` act at once, \
 without `await`.
   - `chosen(ELEMENT)` is the text of the option that is chosen, `checked(ELEMENT)` says whether a \
 checkbox, radio or switch is on.
-  - What the page loads or changes comes later: `await eventually(() => row("Items", "Milk"))` waits \
+  - `await open()` ends when the page shows what it loads first. What it changes or loads after that \
+comes later: `await eventually(() => row("Items", "Milk"))` waits \
 for it and returns it. After a change find a thing again; do not keep the old one.
   - That something is NOT there: `expect(gone(() => row("Items", "Milk"))).toBe(true)`, inside \
 `await eventually(() => …)` when it goes away later. First wait for something that is there, else \
@@ -89,11 +95,12 @@ test("hello a new item is sent and shown, and can be ticked", async () => {
   expect(checked(control(row("Items", "Milk"), "checkbox", "Done"))).toBe(false);
 });
 
-test("hello says that the title is missing", async () => {
-  api.answer("POST", "/items", 422, { detail: "A title is required" });
+test("hello shows what the service says when it refuses", async () => {
+  api.answer("POST", "/items", 422, { detail: "The list is full" });
   await open();
   press(control("Add an item", "button", "Add"));
-  await eventually(() => control("Add an item", "text", "A title is required"));
+  const said = await eventually(() => control("Add an item", "alert"));
+  expect(said.textContent).toContain("The list is full");
   expect(rows("Items")).toHaveLength(0);
 });
 """
@@ -115,10 +122,16 @@ def _call(p: Placed) -> str:
     return f"control({where}, {_js(c.kind)}" + (f", {_js(c.name)})" if c.name else ")")
 
 
-def calls_text(names: PageNames, feature: str, later: Collection[str], file: str) -> str:
+def calls_text(
+    names: PageNames,
+    feature: str,
+    later: Collection[str],
+    file: str,
+    collections: Sequence[str] = (),
+) -> str:
     """The names for the writer of the test of ``feature``, as calls of the kit: its own, and those
     that are built before it. ``later``: the features whose names it may not use; ``file``: where
-    all names are."""
+    all names are; ``collections``: the paths that ``api.seed`` takes."""
     when = {"start": "", "later": ", comes later"}
     out = []
     for r in sorted(names.regions, key=lambda r: not r.of(feature)):
@@ -151,6 +164,9 @@ def calls_text(names: PageNames, feature: str, later: Collection[str], file: str
             f"  - {', '.join(rest)} come later and add more to the page. This test must stay green then: "
             "ask for nothing of theirs, and never that the page has nothing else"
         )
+    if collections:
+        paths = ", ".join(f"`{c}`" for c in collections)
+        out.append(f"- what `api.seed` and `api.rows` take as the path: {paths}")
     return "\n".join([f"- the names on the page ({file}), as a test finds them:", *out])
 
 
@@ -163,6 +179,8 @@ class Fault:
     code: str
     why: str  # and what to write instead
     never: bool = False  # no page can pass this test, or not before a later feature is built
+    #: Places in the text, each with what belongs there, where only one thing can be meant.
+    mend: tuple[tuple[int, int, str], ...] = ()
 
     @property
     def said(self) -> str:
@@ -218,6 +236,14 @@ _READS = re.compile(
     r"\s*(?:as\s+\w+\s*)?\)?\s*[?!]?\.\s*(textContent|innerText|value)\b(?!\s*=[^=])"
 )
 _NULL = re.compile(r"\s*\)\s*\.\s*(?:toBeNull|toBeUndefined|toBeFalsy|toBeNil)\s*\(")
+#: `expect(CALL.textContent).toBe(`, what comes after the call.
+_IS_TEXT = re.compile(
+    r"\s*!?\s*\.\s*textContent\s*\)\s*\.\s*to(?:Be|Equal|StrictEqual)\s*(?P<at>\()"
+)
+_EXPECT = re.compile(r"\bexpect\s*\(\s*$")
+_IN_GONE = re.compile(r"\bgone\s*\(\s*\(\s*\)\s*=>\s*$")
+_API = re.compile(r"(?<![\w$.])api\s*\.\s*(?P<what>seed|rows|answer|sent)\s*(?P<at>\()")
+_BEFORE_PATHS = re.compile(r"api|v\d+")
 _IDLE = re.compile(r"(?:^|[;{}]|(?<![=!<>])=)\s*$")
 _ID = re.compile(r"[A-Za-z_$][\w$]*")
 
@@ -239,17 +265,71 @@ class _Where:
     in_row: bool = False
 
 
+def _segments(path: str) -> list[str]:
+    return [x for x in path.split("?")[0].split("/") if x]
+
+
+def _fits(given: list[str], real: list[str]) -> bool:
+    """Is that the path of the contract, with any value where it has a name in brackets?"""
+    return len(given) == len(real) and all(
+        g == r or r.startswith("{") for g, r in zip(given, real, strict=True)
+    )
+
+
+def _whole(given: str, real: str) -> str:
+    """The path of the contract that is meant by one without its beginning (``/items`` for
+    ``/api/items``), or with an ``/api`` too much; "" = it is not this one."""
+    g, r = _segments(given), _segments(real)
+    n = min(len(g), len(r))
+    before, extra = r[: len(r) - n], g[: len(g) - n]
+    if (
+        not n
+        or not _fits(g[-n:], r[-n:])
+        or not set(g[-n:]) & set(r[-n:])
+        or any(x.startswith("{") for x in before)
+        or not all(_BEFORE_PATHS.fullmatch(x) for x in extra)
+    ):
+        return ""
+    _, mark, query = given.partition("?")
+    return "/" + "/".join([*before, *g[-n:]]) + mark + query
+
+
 class _Test:
-    def __init__(self, text: str, names: PageNames, feature: str, later: Collection[str]) -> None:
+    def __init__(
+        self,
+        text: str,
+        names: PageNames,
+        feature: str,
+        later: Collection[str],
+        routes: Mapping[str, Any],
+    ) -> None:
         self.text, self.code = text, _LEX.sub(_blank, text)  # both of one length
         self.names, self.feature, self.later = names, feature, later
         self.of = {r.name: r for r in names.regions}
+        self.routes = routes
         self.imported: set[str] = set()
+        self.brackets: list[int] = []  # where the names begin in each import from the kit
         self.own = {m[1] for m in _OWN.finditer(self.code)}
 
-    def fault(self, at: int, end: int, why: str, never: bool = False) -> Fault:
+    def fault(
+        self,
+        at: int,
+        end: int,
+        why: str,
+        never: bool = False,
+        mend: tuple[tuple[int, int, str], ...] = (),
+    ) -> Fault:
         line = self.code.count("\n", 0, at) + 1
-        return Fault(line, one_line(self.text[at:end].strip(), 90), why, never)
+        return Fault(line, one_line(self.text[at:end].strip(), 90), why, never, mend)
+
+    def raw(self, at: tuple[int, int]) -> str:
+        return self.text[slice(*at)].strip()
+
+    def inside(self, at: tuple[int, int]) -> tuple[int, int]:
+        """The same place without the blanks around it."""
+        a, b = at
+        piece = self.text[a:b]
+        return a + len(piece) - len(piece.lstrip()), b - len(piece) + len(piece.rstrip())
 
     def args(self, bracket: int) -> tuple[list[tuple[int, int]], int]:
         """The arguments of a call as places in the text, and where the call ends."""
@@ -313,6 +393,8 @@ class _Test:
                     m.start(), end, "import the helpers of the kit under their own names"
                 )
             return
+        if kit:
+            self.brackets.append(m.start("what") + m["what"].index("{") + 1)
         for name in filter(None, (x.strip() for x in what[1:-1].split(","))):
             if kit and name not in (*HELPERS, *_ERRORS) and not name.startswith("type "):
                 has = f"the kit has no `{name}`; it has {', '.join(HELPERS)}"
@@ -357,18 +439,22 @@ class _Test:
     ) -> Iterator[Fault]:
         kind = _plain(self.text[slice(*args[1])])
         name = _plain(self.text[slice(*args[2])]) if len(args) > 2 else ""
+        near = list(r.placed() if r else self.names.placed())
+        mend = self.called(args, [p for p in near if p.is_key and p.control.kind == kind])
         if kind is None or name is None:
-            yield self.fault(start, end, self.not_text("kind and the name of a control"))
+            why = self.not_text("kind and the name of a control")
+            yield self.fault(start, end, why, mend=mend)
             return
         if kind in _LISTS and (read := _READS.match(self.code, end)):
             yield self.fault(start, read.end(1), self.all_options(self.text[start:end]))
-        near = list(r.placed() if r else self.names.placed())
         fits = [p for p in near if (p.control.kind, p.control.name) == (kind, name)]
         placed = [p for p in fits if not (r and at) or p.in_row == at.in_row]
         if placed:
             if all(p.control.owner in self.later for p in placed):
                 p = placed[0]
                 yield self.fault(start, end, self.too_early(p.control.told, p.control.owner), True)
+            elif kind == "text" and not any(p.is_key for p in placed):
+                yield from self.value_read(start, end, args, name, r if at and at.in_row else None)
             return
         told = f"{kind} {_js(name)}" if name or kind not in NAMELESS else kind
         if fits:
@@ -379,7 +465,118 @@ class _Test:
         more = [p for p in self.names.placed() if (p.control.kind, p.control.name) == (kind, name)]
         has = self.listed(self.usable(more or here))
         lead = "It is elsewhere" if more else "What is there"
-        yield self.fault(start, end, f"{where} has no {told}. {lead}: {has}", never=True)
+        why = f"{where} has no {told}. {lead}: {has}"
+        if more and r and _IN_GONE.search(self.code[:start]):
+            why = f"{where} never has {told}: the list of the names says it already. Leave this line out"
+        elif kind == "text" and r and not (at and at.in_row) and name in self.answers():
+            alert = any(p.control.kind == "alert" and not p.in_row for p in self.open_in(r))
+            shown = f'control({_js(r.name)}, "alert")' if alert else f"region({_js(r.name)})"
+            why = (
+                "that is what the service says, and no list of names has it. Write "
+                f"`expect({shown}.textContent).toContain({_js(name)})`"
+            )
+        elif any(p.is_key and p.control.kind == kind for p in here):
+            why += ". The name in brackets is written as it stands: it is what the row is called"
+        yield self.fault(start, end, why, never=True, mend=mend)
+
+    def open_in(self, r: Region) -> list[Placed]:
+        return [p for p in r.placed() if p.control.owner not in self.later]
+
+    def answers(self) -> set[str]:
+        """The texts in what the test lets the service answer."""
+        found = [
+            self.args(m.start("at")) for m in _API.finditer(self.code) if m["what"] == "answer"
+        ]
+        texts = (_LEX.finditer(self.text, args[-1][0], end) for args, end in found if args)
+        return {said for each in texts for x in each if (said := _plain(x[0]))}
+
+    def key(self, a: int, b: int, deep: int = 0) -> str:
+        """By what the row was found that an expression stands for, as it is written there."""
+        found = [m for m in _FINDER.finditer(self.code, a, b) if m["what"] == "row"]
+        if len(found) == 1:
+            args, _ = self.args(found[0].end() - 1)
+            return self.raw(args[1]) if len(args) > 1 else ""
+        if not found and deep < 3 and _ID.fullmatch(word := self.raw((a, b)).removesuffix("!")):
+            return self.key(*at, deep + 1) if (at := self.value(word, a)) else ""
+        return ""
+
+    def called(
+        self, args: list[tuple[int, int]], keyed: list[Placed]
+    ) -> tuple[tuple[int, int, str], ...]:
+        """`control(row("Items", "Milk"), "button", "Milk")`: its name is `"{title}"`."""
+        if len(args) < 3 or len(keyed) != 1 or not (key := self.key(*args[0])):
+            return ()
+        name = self.raw(args[2])
+        same = name == key if _ID.fullmatch(name) else _plain(name) == _plain(key) is not None
+        return ((*self.inside(args[2]), _js(keyed[0].control.name)),) if same else ()
+
+    def value_read(
+        self, start: int, end: int, args: list[tuple[int, int]], name: str, r: Region | None
+    ) -> Iterator[Fault]:
+        """A text that is found by its words, and then is to be another one."""
+        head, tail = _EXPECT.search(self.code[:start]), _IS_TEXT.match(self.code, end)
+        if not head or not tail:
+            return
+        wanted, close = self.args(tail.start("at"))
+        said = self.raw(wanted[0]) if wanted else ""
+        text = _plain(said)
+        if name in text if text is not None else not re.match(r"day\s*\(", said):
+            return
+        why = f"a text is found by its words, so this is {_js(name)} itself and never `{said}`. "
+        where, better = self.raw(args[0]), ""
+        same = [
+            p.control for p in (self.open_in(r) if r else ()) if p.in_row and p.control.name == name
+        ]
+        choice = next((c.kind for c in same if c.kind in _LISTS), "")
+        if text == "":
+            why += "That it is not there: `expect(gone(() => control(…))).toBe(true)`"
+        elif choice:  # the text of the row has all its options
+            is_chosen = f"chosen(control({where}, {_js(choice)}, {_js(name)}))"
+            better = f"expect({is_chosen}).toBe({said})"
+        else:
+            better = f"expect({where}.textContent).toContain({said})"
+        why += f"What is shown there: `{better}`" if better else ""
+        simple = _ID.fullmatch(where) or re.match(r"row\s*\(", where)
+        sure = better and r and simple and len(same) == 1 + bool(choice)
+        mend = ((head.start(), close, better),) if sure else ()
+        yield self.fault(head.start(), close, why, never=True, mend=mend)
+
+    # -- the service
+    def paths(self) -> Iterator[Fault]:
+        """The paths that the stand-in does not know: it throws there, before the page counts."""
+        homes = list(self.routes.get("collections", ()))
+        for m in _API.finditer(self.code):
+            what, (args, end) = m["what"], self.args(m.start("at"))
+            place = args[0 if what in ("seed", "rows") else 1 :][:1]
+            if (
+                not self.routes
+                or not place
+                or (path := _plain(self.text[slice(*place[0])])) is None
+            ):
+                continue
+            real, told = homes, "the collections are"
+            if what in ("answer", "sent"):
+                method = _plain(self.text[slice(*args[0])])
+                if method is None:
+                    continue
+                if what == "sent" and method == "GET":
+                    why = "`api.sent` is for what the page writes, and a GET sends nothing. Leave it out"
+                    yield self.fault(m.start(), end, why, never=True)
+                    continue
+                operations = self.routes.get("operations", ())
+                real = [o["path"] for o in operations if o["method"] == method]
+                told = f"for {method} there are"
+                right = any(_fits(_segments(path), _segments(x)) for x in real) and path[:1] == "/"
+            else:
+                right = path in homes
+            if right:
+                continue
+            meant = {x for r in real if (x := _whole(path, r))}
+            has = f"{told}: {self.listed([f'`{x}`' for x in dict.fromkeys(real)])}"
+            mend = ((*self.inside(place[0]), _js(*meant)),) if len(meant) == 1 else ()
+            has = f"write `{next(iter(meant))}`" if mend else has
+            why = f"the contract has no `{path}` for `api.{what}`; {has}"
+            yield self.fault(m.start(), end, why, never=True, mend=mend)
 
     def usable(self, found: Iterable[Placed]) -> list[str]:
         return [
@@ -434,7 +631,9 @@ class _Test:
                 yield from self.gone(m)
         for name, (a, b) in missing.items():
             why = f"`{name}` is not imported: add it to the import from `./kit/page`"
-            yield self.fault(a, b, why, never=True)
+            at = self.brackets
+            mend = ((at[0], at[0], f" {name},"),) if len(at) == 1 else ()
+            yield self.fault(a, b, why, never=True, mend=mend)
         for m in _OWN.finditer(self.code):
             if m[1] in HELPERS and (m[1] in self.imported or "function" in m[0]):
                 why = f"`{m[1]}` is a helper of the kit: import it, and write no other one"
@@ -467,15 +666,22 @@ class _Test:
             yield self.fault(m.start(), end, why)
 
 
-def kit_faults(text: str, names: PageNames, feature: str, later: Collection[str]) -> list[Fault]:
+def kit_faults(
+    text: str,
+    names: PageNames,
+    feature: str,
+    later: Collection[str],
+    routes: Mapping[str, Any] | None = None,
+) -> list[Fault]:
     """What is wrong with a test that is to use the kit alone, in the order of its lines. ``later``:
-    the features that are built after ``feature``."""
-    t = _Test(text, names, feature, later)
+    the features that are built after ``feature``; ``routes``: the data of ``routes.json``."""
+    t = _Test(text, names, feature, later, routes or {})
     out = list(t.imports())
     for m in _FINDER.finditer(t.code):
         if m["what"] in t.imported or m["what"] not in t.own:
             out += t.find(m)
     out += t.calls()
+    out += t.paths()
     for rx, why in _OTHER_WAYS:
         # Once for each: the same is wrong with the others.
         if found := [m for m in rx.finditer(t.code) if not _in_import(t.code, m.start())]:
@@ -490,9 +696,27 @@ def _in_import(code: str, at: int) -> bool:
     return code[code.rfind("\n", 0, at) + 1 : at].lstrip().startswith("import ")
 
 
+def mended(text: str, look: Callable[[str], list[Fault]]) -> tuple[str, list[str]]:
+    """The test with all mended that can only mean one thing, and what was done. ``look`` tells
+    what is wrong with a text: a change is kept only when less is wrong after it."""
+    found, done = look(text), list[str]()
+    while True:
+        for f in found:
+            new = text
+            for a, b, right in sorted(f.mend, reverse=True):
+                new = new[:a] + right + new[b:]
+            if f.mend and len(left := look(new)) < len(found):
+                rights = " ".join(right.strip(" ,") for _, _, right in f.mend)
+                done.append(f"line {f.line}: `{f.code}`: `{rights}`")
+                text, found = new, left
+                break
+        else:
+            return text, done
+
+
 def faults_text(found: Iterable[Fault]) -> str:
     """The lines for the writer of the test, joined as those of a list are."""
-    rows = [f.said for f in found]
+    rows = list(dict.fromkeys(f.said for f in found))
     more = [f"… and {len(rows) - _SHOWN} more"] if len(rows) > _SHOWN else []
     return "\n- ".join([*rows[:_SHOWN], *more])
 
@@ -507,4 +731,5 @@ __all__ = [
     "calls_text",
     "faults_text",
     "kit_faults",
+    "mended",
 ]

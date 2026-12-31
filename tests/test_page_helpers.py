@@ -199,8 +199,8 @@ const shown = (key: string) => eventually(() => row("Books", key));
 test("a seeded row is there", async () => {
   racks();
   api.seed("/books", { title: "Atlas", rack_id: 1 });
-  await open();
-  expect((await shown("Atlas")).textContent).toContain("Hall");
+  await open(); // with what it loads first
+  expect(row("Books", "Atlas").textContent).toContain("Hall");
   expect(rows("Books")).toHaveLength(1);
   expect(rows("Racks").map((r) => r.textContent)).toEqual(["Hall", "Attic"]);
   expect(region("Books").contains(region("Add a book"))).toBe(true);
@@ -280,10 +280,10 @@ test("a refusal is told", async () => {
 });
 
 test("a page that still loads when its test ends does no harm", async () => {
-  api.answer("GET", "/books", 200, () => new Promise((done) => setTimeout(done, 1, [])));
+  api.answer("GET", "/books", 200, () => new Promise((done) => setTimeout(done, 300, [])));
   await open();
 });
-afterAll(() => new Promise((done) => setTimeout(done, 20)));
+afterAll(() => new Promise((done) => setTimeout(done, 400)));
 """
 
 #: Test name → what its failure says. Each one fails.

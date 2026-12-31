@@ -193,7 +193,7 @@ def test_what_was_sent_and_no_network(tmp_path: Path) -> None:
         call("offline", False),
         ask("GET", "/racks"),
         call("sent", "POST", "/racks"),
-        call("sent", "PUT", "/racks/{id}"),
+        call("sent", "PUT", "/racks/{any_name}"),
         call("sent", "PUT", "/racks/2"),
         call("sent", "GET", "/racks"),
         call("sent", "DELETE", "/racks/1"),

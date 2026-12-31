@@ -65,6 +65,8 @@ _ONE_TEST_S = 300.0
 _CONTRACT_CHARS = 20_000
 #: So much over ``judge_test_lines`` a test may be, when its writer could not shorten it.
 _SPARE = 1.25
+#: So often a page test is written in all that no page can pass, while its faults change.
+_KIT_TRIES = 3
 
 
 class NoReply(StageError):
@@ -97,6 +99,13 @@ def closed_paths(names: Iterable[str], opened: Iterable[str]) -> tuple[str, ...]
         return out
 
     return tuple(walk("", names))
+
+
+def _wrongs(problem: str) -> set[str]:
+    """What is wrong, without the lines where: those change with each try."""
+    head, _, rest = problem.partition("\n")
+    rows = [x for x in rest.split("\n") if x.startswith("- ")] if head.endswith(":") else []
+    return {re.sub(r"\bline \d+", "line", x) for x in rows or [head]}
 
 
 def in_short(problem: str) -> str:
@@ -174,6 +183,17 @@ class KitJudge(Generator):
         """What is wrong with a test of a page that is to find things only through the test kit of
         the page (:mod:`.kitonly`); ``None`` = there is no such kit for the file ``name``."""
         return None
+
+    def better_test(self, name: str, text: str) -> tuple[str, list[str]]:
+        """A new test with what llm-gate can mend itself, and what that was."""
+        return text, []
+
+    def no_page_passes(self, part: TestPart, problem: str) -> bool:
+        """Is it a test of a page with a test kit that uses the kit wrongly?"""
+        past = self.past_kit(part.file, plainfile.text(self.root, part.file))
+        return past is not None and (
+            any(f.never for f in past) or "a test fails by a mistake of its own" in problem
+        )
 
     def seen_as(self) -> Path:
         """The project whose privacy class counts, for a worker in an empty folder."""
@@ -406,9 +426,12 @@ class KitJudge(Generator):
         p.write_text(text, encoding="utf-8")
 
     def write_test(self, part: TestPart, stage: Stage, problem: str, left: str) -> None:
-        """One small task; what is wrong with its file goes back once. Then the file is
-        dropped, and the gate finds the feature without a test."""
-        for first in (True, False):
+        """One small task; what is wrong with its file goes back once, and once more to the
+        writer of a page test that no page can pass, unless it makes the same faults again. Then
+        the file is dropped, and the gate finds the feature without a test."""
+        for n in range(_KIT_TRIES):
+            if n > 1 and self.stage_deadline <= time.monotonic():
+                break
             if part.live and self.stage_deadline <= time.monotonic() < self.deadline:
                 problem = f"the time of the judge stage is used up\n{problem}".strip()
                 break
@@ -422,12 +445,15 @@ class KitJudge(Generator):
             except NoReply as exc:
                 problem = f"{exc}\n{problem}".strip()
                 break
-            problem = self.test_problem(part, strict=first)
+            before, problem = problem, self.test_problem(part, strict=not n)
             if not problem:
                 self.say(f"      judge: {part.name} … test written, {self.fails(part)}")
                 self.hold_to_spec(part, stage)
                 return
             self.say(f"      judge: {part.name} … not good yet: {in_short(problem)}")
+            repeated = _wrongs(before) <= _wrongs(problem)
+            if n and (repeated or not self.no_page_passes(part, problem)):
+                break
         self.drop_test(part.file, problem)
         if part.live:
             self.live_dropped(f"{in_short(problem)} (the feature has its own test, which counts)")
@@ -510,7 +536,13 @@ class KitJudge(Generator):
         of_select = all_options_read if part.file.endswith(_JS_KINDS) else lambda _: ""
         if not plainfile.is_file(self.root, part.file):
             return f"{part.file} was not written"
-        text = plainfile.text(self.root, part.file)
+        text, done = self.better_test(part.file, plainfile.text(self.root, part.file))
+        if done:
+            self.own_file(part.file).write_text(text, encoding="utf-8")
+            said = "; ".join(done)
+            self.say(
+                f"      judge: {part.name} … llm-gate mended what has one right answer: {said}"
+            )
         found = self.limits_broken(part.file, text, part.feature.id)
         lines, most, long = len(text.splitlines()), self.cfg.judge_test_lines, ""
         if not strict and lines <= most * _SPARE and found == [too_long(lines, most)]:
