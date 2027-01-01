@@ -17,6 +17,7 @@ import re
 import secrets
 import subprocess
 import time
+from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
@@ -83,6 +84,7 @@ from llm_gate.agent.kitjudge import _ONE_TEST_S, KitJudge, TestPart, in_short
 from llm_gate.agent.ladder import Task, _plain, in_order
 from llm_gate.agent.oldtests import holds_tests, lost_names, unproved
 from llm_gate.agent.owned import within
+from llm_gate.agent.pagechecks import for_each_row
 from llm_gate.agent.pagejobs import (
     TRIES,
     FileJob,
@@ -93,6 +95,7 @@ from llm_gate.agent.pagejobs import (
     read_rules,
     rules_job,
 )
+from llm_gate.agent.pagemend import into_rows
 from llm_gate.agent.pagenames import NAMES_FILE, PageNames, after, part_of, read_names
 from llm_gate.agent.pageplace import kit_at, kit_fits, kit_folder
 from llm_gate.agent.pagewide import at_least_one, drawn_words, wide_queries
@@ -126,6 +129,8 @@ _TOLD = 4
 _UNIT_S = 900.0
 #: Works thrown away for a piece that are looked at again; how much of a work a judge is shown.
 _KEPT_TRIES = 3
+#: So often in a run a judge is asked about the test that the builder of one piece calls wrong.
+_DISPUTES = 2
 _WORK_CHARS = 12_000
 _REVIEWED, _NOT_WANTED, _MISSING = "done", "not wanted", "missing"
 #: A rule for the target ``{}``, for `grep -E` and for Python alike.
@@ -342,7 +347,7 @@ class NewGenerator(KitJudge):
     def __post_init__(self) -> None:
         super().__post_init__()
         self.by_model: Service | None = None  # the service whose judge a model writes just now
-        self.repaired: set[str] = set()  # the pieces whose builder had its one dispute
+        self.repaired: Counter[str] = Counter()  # piece → the disputes that its builder had
         self.looked_first: set[str] = set()  # the pieces whose test was judged before that
         self.committed: set[str] = set()  # the pieces that this run built
         self.not_widened: set[str] = set()  # tests of pieces for which :meth:`widened` found no way
@@ -525,8 +530,7 @@ class NewGenerator(KitJudge):
 
     def past_kit(self, name: str, text: str) -> list[kitonly.Fault] | None:
         part = next((p for p in self.all_parts() if p.file == name), None)
-        s = self.owner(name)
-        if part is None or not (names := self.names_of(s)):
+        if part is None or not (names := self.names_of(s := self.owner(name))):
             return None
         fid = part.feature.id
         later = self.later_than(fid, names)
@@ -534,6 +538,33 @@ class NewGenerator(KitJudge):
 
     def better_test(self, name: str, text: str) -> tuple[str, list[str]]:
         return kitonly.mended(text, lambda x: self.past_kit(name, x) or [])
+
+    def better_repair(self, diff: str, files: Mapping[str, str]) -> str:
+        tree = Worktree.create(self.root, f"repair-{secrets.token_hex(6)}", self.links)
+        mended = False
+        try:
+            if apply_diff(tree.path, diff):
+                return ""  # that is told by whoever looks at it
+            for name, was in files.items():
+                now = plainfile.text(tree.path, name)
+                if now == was or not name.endswith(_JS_KINDS):
+                    continue
+                old = {(f.code, f.why) for f in self.past_kit(name, was) or ()}
+
+                def look(text: str, name: str = name, old: set[Any] = old) -> list[kitonly.Fault]:
+                    found = self.past_kit(name, text) or []
+                    return [f for f in found if (f.code, f.why) not in old]
+
+                text, done = kitonly.mended(now, look)
+                if done:
+                    mended = True
+                    (tree.path / name).write_text(text, encoding="utf-8")
+                    self.say(
+                        f"      llm-gate mended what has one right answer in {name}: {'; '.join(done)}"
+                    )
+            return tree.diff()[0] if mended else ""
+        finally:
+            tree.remove()
 
     def contracts_of(self, s: Service) -> list[Contract]:
         """Those that a service gives or uses."""
@@ -1302,6 +1333,7 @@ says about them:
         with the rest."""
         if not self.by_feature():
             return super().build_once(stage)
+        self.put_into_rows(stage)
         tasks = self.tasks_left()
         if not tasks:
             stage.detail = "every feature is built already"
@@ -1350,6 +1382,83 @@ says about them:
         if not failed:
             raise StageError(error)
         return {**failed[0][0], "error": error}
+
+    def put_into_rows(self, stage: Stage) -> None:
+        """The names of a page from before llm-gate looked for a control of each row that stands
+        beside the rows (:func:`.for_each_row`): no page can pass a test that looks for it there.
+        The list and those tests are changed together, without a model, when each test can only
+        mean one row, and nothing that uses the control is built."""
+        for s in self.spec.services:
+            names = self.names_of(s)
+            features = [f for f in self.spec.features if self.shown_by[f.id] == s.id]
+            if names is None or not (found := for_each_row(names, features)):
+                continue
+            said = [f"{p.told} is one for each row ({words})" for p, words in found]
+            try:
+                why = self.changed_names(
+                    s, features, {p.control.owner for p, _ in found}, said, stage
+                )
+            except (WorkspaceError, OSError, ValueError, subprocess.SubprocessError) as exc:
+                why = str(exc)
+            if why:
+                note = f"{kit_folder(s.id)}/{NAMES_FILE}: {'; '.join(said)}. It stays there: {why}"
+                self.notices += [note] if note not in self.notices else []
+
+    def changed_names(
+        self, s: Service, features: list[Feature], owners: set[str], said: list[str], stage: Stage
+    ) -> str:
+        """The change of :meth:`put_into_rows` for one page; why it is not made, or ``""``."""
+        parts = [p for p in self.all_parts() if plainfile.is_file(self.root, p.file)]
+        mine = [p for p in parts if p.feature.id in owners]
+        if built := [p.name for p in mine if self.checks([self.check_of(p)])[0].ok]:
+            return f"{', '.join(built)} is built with it"
+        at = f"{kit_folder(s.id)}/{NAMES_FILE}"
+        text = into_rows(plainfile.text(self.root, at), features)
+        names, _ = read_names(text)
+        if names is None or for_each_row(names, features):
+            return "the row has a control of that name already"
+        new, tests = {at: text}, list[tuple[str, str]]()
+        for p in parts:
+            if self.owner(p.file) != s:
+                continue
+            was, fid = plainfile.text(self.root, p.file), p.feature.id
+            later = self.later_than(fid, names)
+            look = partial(
+                kitonly.kit_faults, names=names, feature=fid, later=later, routes=self.routes_at(s)
+            )
+            better, _ = kitonly.mended(was, look)
+            old = {(f.code, f.why) for f in self.past_kit(p.file, was) or ()}
+            if left := [f for f in look(better) if (f.code, f.why) not in old]:
+                return f"{p.file}, {left[0].said}. Delete that test and let --resume have it written again"
+            if better != was:
+                new[p.file] = better
+                changed = set(weakened(p.file, was, better, set()).tests)
+                tests += [(p.file, n) for n in read_tests(p.file, better).tests if n in changed]
+        tree = Worktree.create(self.root, f"repair-{secrets.token_hex(6)}", self.links)
+        try:
+            files = self.acceptance_files()
+            if tests and (why := self.proves_nothing(tree, files, {**files, **new}, tests, False)):
+                return why
+        finally:
+            tree.remove()
+        for name, content in new.items():
+            self.own_file(name).write_text(content, encoding="utf-8")
+        why = "Each row has its own, so it is looked for in the row now:\n\n"
+        why += "\n".join(f"- {x}" for x in said)
+        where = self.commit_repair(sorted(new), "names", redact(why))
+        reason = "it looked beside the rows for what each row has"
+        stage.repairs += [
+            {"test": n, "file": f, "verdict": "corrected", "reason": reason} for f, n in tests
+        ]
+        what = ", ".join(sorted(new))
+        self.notices.append(
+            f"{what} changed by llm-gate, without a model (commit {where}): {'; '.join(said)}"
+        )
+        self.say(f"      build: {what}: {'; '.join(said)}; put right without a model")
+        return ""
+
+    def check_of(self, part: TestPart) -> Check:
+        return Check(part.name, self.one_test(part.file), _ONE_TEST_S)
 
     def time_said(self) -> str:
         """Where the time of this run went, when it is over."""
@@ -1400,8 +1509,9 @@ says about them:
         """The ladder of one piece, and why it is red; ``""`` = it is done. A red one is built
         again from the state before it, by the next higher level that a task can start at.
         When its builder calls its own test wrong and that may be judged, the try ends there and
-        the test is judged first, once: a corrected one gets the same try again. That counts for
-        a test that fails now; of one that passes the builder is told so, and the try goes on."""
+        the test is judged first, :data:`_DISPUTES` times at most and each test once: a corrected one
+        gets the same try again. That counts for a test that fails now; of one that passes the
+        builder is told so, and the try goes on."""
         job = (
             f"One piece of the build of the new project {self.spec.name}, and no other: "
             f"{t.title}. The other pieces are built on their own."
@@ -1484,7 +1594,7 @@ says about them:
 
         self.judge_first(t, stage)
         while True:
-            judge = self.cfg.repair_tests != "off" and t.id not in self.repaired
+            judge = self.cfg.repair_tests != "off" and self.repaired[t.id] < _DISPUTES
             ends = judge and not self.no_judge()
             wide.clear()
             broken.clear()
@@ -1539,13 +1649,19 @@ says about them:
                 self.claims += [x for x in seen if x not in self.claims]
             wrong = self.own_claims(t, lines)
             if wrong and judge:
-                self.repaired.add(t.id)
+                self.repaired[t.id] += 1
                 if self.test_corrected(t, wrong, stage):
                     self.say(
                         f"      build: the test of {t.id} was corrected, {t.id} is built again"
                     )
                     levels.pop()  # the test was red, not the level
                     continue
+            elif wrong and self.cfg.repair_tests != "off":
+                asked = (
+                    f"nobody judged that while it was built: a judge was asked {_DISPUTES} times"
+                )
+                for key in wrong:
+                    self.no_verdict.setdefault(key, f"{asked}, the most in one run")
             work = res["tasks"][0]["diff"] if res["tasks"] else ""
             if broken and work and self.settled_with(t, work, others, broken, stage):
                 final = self.without_claims(res["tasks"][0]["final"], self.all_tests(broken))

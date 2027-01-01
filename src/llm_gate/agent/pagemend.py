@@ -1,30 +1,44 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """What llm-gate mends itself in a list of the names on a page (:mod:`.pagenames`), so that no
-capital letter costs a try of its writer: the spelling of what the specification quotes, and a
-feature that is missing in the "users" of a region. The quoted word decides, also for the name of a
-region or a control: tests and builders find a thing by the name in the list, letter by letter."""
+capital letter costs a try of its writer: the spelling of what the specification quotes, a feature
+that is missing in the "users" of a region, and a control of each row that stands beside the rows.
+The quoted word decides, also for the name of a region or a control: tests and builders find a thing by the name in the list, letter by letter."""
 
 from __future__ import annotations
 
 import json
 from collections.abc import Callable, Iterator, Sequence
+from dataclasses import asdict
 from typing import Any
 
-from llm_gate.agent.pagechecks import WORDS
-from llm_gate.agent.pagenames import PageNames, Region, plain, read_names
+from llm_gate.agent.pagechecks import WORDS, for_each_row
+from llm_gate.agent.pagenames import Control, PageNames, Region, plain, read_names
+from llm_gate.agent.spec import Feature
 
 _Path = tuple[str | int, ...]
 #: Places in the data of the list, each with its new value.
 _Change = list[tuple[_Path, Any]]
 
 
-def mended(text: str, words: Sequence[tuple[str, str]], check: Callable[[str], list[str]]) -> str:
+def into_rows(text: str, features: Sequence[Feature]) -> str:
+    """The text of the list with the controls that are one for each row in the row."""
+    while (names := read_names(text)[0]) and (change := next(_rows(names, features), None)):
+        text = _with(text, change)
+    return text
+
+
+def mended(
+    text: str,
+    words: Sequence[tuple[str, str]],
+    check: Callable[[str], list[str]],
+    features: Sequence[Feature] = (),
+) -> str:
     """The text of the list with all mended that has one right answer; the same text when there
-    is no such thing. ``words``: the quoted ones, (feature, word). ``check`` tells what is wrong
-    with a text: a change is kept only when less is wrong after it."""
+    is no such thing. ``words``: the quoted ones, (feature, word), of ``features``. ``check`` tells
+    what is wrong with a text: a change is kept only when less is wrong after it."""
     wrong = check(text)
     while wrong and (names := read_names(text)[0]):
-        for change in _changes(names, words):
+        for change in (*_rows(names, features), *_changes(names, words)):
             new = _with(text, change)
             left = check(new)
             # A user more may close a circle of features that wait for each other.
@@ -45,6 +59,21 @@ def _with(text: str, change: _Change) -> str:
             at = at[step]
         at[last] = value
     return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+
+
+def _rows(names: PageNames, features: Sequence[Feature]) -> Iterator[_Change]:
+    for p, _ in for_each_row(names, features):
+        n, row = names.regions.index(p.region), p.region.row
+        assert row is not None
+        if all(c.name != p.control.name for c in row.controls):
+            yield [
+                (("regions", n, "controls"), _plain(p.region.controls, p.control)),
+                (("regions", n, "row", "controls"), [*_plain(row.controls), asdict(p.control)]),
+            ]
+
+
+def _plain(controls: Sequence[Control], but: Control | None = None) -> list[dict[str, str]]:
+    return [asdict(c) for c in controls if c != but]
 
 
 def _near(a: str, b: str) -> bool:
@@ -120,4 +149,4 @@ def _names_in(n: int, r: Region, what: str) -> Iterator[tuple[_Path, str]]:
                 yield ("regions", n, *way, i, "name"), c.name
 
 
-__all__ = ["mended"]
+__all__ = ["into_rows", "mended"]

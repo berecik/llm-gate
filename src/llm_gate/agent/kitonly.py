@@ -244,6 +244,8 @@ _EXPECT = re.compile(r"\bexpect\s*\(\s*$")
 _IN_GONE = re.compile(r"\bgone\s*\(\s*\(\s*\)\s*=>\s*$")
 _API = re.compile(r"(?<![\w$.])api\s*\.\s*(?P<what>seed|rows|answer|sent)\s*(?P<at>\()")
 _BEFORE_PATHS = re.compile(r"api|v\d+")
+#: One test, also `test.each(…)(` up to its table: that holds no call of the kit.
+_BLOCK = re.compile(r"(?<![\w$.])(?:test|it)\s*(?:\.\s*\w+\s*)?\(")
 _IDLE = re.compile(r"(?:^|[;{}]|(?<![=!<>])=)\s*$")
 _ID = re.compile(r"[A-Za-z_$][\w$]*")
 
@@ -458,7 +460,10 @@ class _Test:
             return
         told = f"{kind} {_js(name)}" if name or kind not in NAMELESS else kind
         if fits:
-            yield self.fault(start, end, f"write `{_call(fits[0])}`: that is its place", never=True)
+            why = f"write `{_call(fits[0])}`: that is its place"
+            in_a_row = r and at and not at.in_row and all(p.in_row for p in fits)
+            mend = self.the_row(start, args[0], r) if r and in_a_row else ()
+            yield self.fault(start, end, why, never=True, mend=mend)
             return
         where = f"{'a row of ' if at and at.in_row else ''}{_js(r.name)}" if r else "the page"
         here = [p for p in near if not (r and at) or p.in_row == at.in_row]
@@ -478,6 +483,48 @@ class _Test:
         elif any(p.is_key and p.control.kind == kind for p in here):
             why += ". The name in brackets is written as it stands: it is what the row is called"
         yield self.fault(start, end, why, never=True, mend=mend)
+
+    def the_row(
+        self, start: int, where: tuple[int, int], r: Region
+    ) -> tuple[tuple[int, int, str], ...]:
+        """`control("Items", "checkbox", "Done")` where each row has one: the row is meant that the
+        test looks for, when the service holds this one alone and the test adds none."""
+        found = [(m.start(), self.args(m.end() - 1)[1]) for m in _BLOCK.finditer(self.code)]
+        block = next(((a, b) for a, b in found if a < start < b), None)
+        if (
+            block is None
+            or not r.row
+            or re.search(r"(?<![\w$.])fill\s*\(", self.code[slice(*block)])
+        ):
+            return ()
+        rows: list[str | None] = []
+        for m in _API.finditer(self.code):
+            args, _ = self.args(m.start("at"))
+            if m["what"] != "seed" or any(a <= m.start() < b for a, b in found if a != block[0]):
+                continue  # of another test
+            path, home = _plain(self.raw(args[0])) if args else None, r.row.collection
+            if path is None or _whole(path, home) == home:
+                held = args[1] if len(args) > 1 else (0, 0)
+                key = re.search(rf"\b{re.escape(r.row.key)}\s*:\s*", self.code[slice(*held)])
+                said = _LEX.match(self.text, held[0] + key.end()) if key else None
+                one = self.code.count("{", *held) == 1 and "..." not in self.code[slice(*held)]
+                rows.append(
+                    _plain(said[0]) if said and one and block[0] < m.start() < block[1] else None
+                )
+        keys = set[str | None]()
+        for m in _FINDER.finditer(self.code, *block):
+            args, _ = self.args(m.end() - 1)
+            if m["what"] == "row" and args:
+                at = self.where(*args[0])
+                if at is None or at.region == r.name:
+                    keys.add(_plain(self.raw(args[1])) if at and len(args) > 1 else None)
+        if len(rows) != 1 or rows[0] is None or keys != {rows[0]}:
+            return ()
+        right = (*self.inside(where), f"row({_js(r.name)}, {_js(rows[0])})")
+        if "row" in self.imported:
+            return (right,)
+        top = self.brackets
+        return ((top[0], top[0], " row,"), right) if len(top) == 1 else ()
 
     def open_in(self, r: Region) -> list[Placed]:
         return [p for p in r.placed() if p.control.owner not in self.later]

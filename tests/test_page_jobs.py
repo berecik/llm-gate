@@ -501,3 +501,76 @@ def test_who_uses_a_region_is_built_after_its_owner(tmp_path: Path) -> None:
     assert built == ["f2", "f3", "f1"]
     (g.root / F3).unlink()  # without a test it is not built, nor is what stands in its region
     assert g.untested() == ["f3"] and g.waiting() == ["f1"]
+
+
+#: f3 gives each book a reader, and the list has the choice beside the books.
+OWNED: dict[str, Any] = copy.deepcopy(SPEC)
+OWNED["features"].append({"id": "f3", "text": "Change the reader of a book.", "acceptance": []})
+BESIDE = copy.deepcopy(LIST)
+BESIDE["regions"][0]["users"] = ["f3"]
+BESIDE["regions"][0]["controls"].append(
+    {"kind": "combobox", "name": "Reader", "owner": "f3", "shown": "start"}
+)
+READER = """\
+// feature f3
+import { expect, test } from "vitest";
+import { api, chosen, control, open, row } from "./kit/page";
+test("f3 a reader is chosen", async () => {
+  api.seed("/books", [{ title: "Atlas" }]);
+  await open();
+  row("Books", "Atlas");
+  expect(chosen(control(WHERE, "combobox", "Reader"))).toBe("Ada");
+});
+"""
+IN_ROW, OF_REGION = (READER.replace("WHERE", x) for x in ('row("Books", "Atlas")', '"Books"'))
+
+
+@needs_node
+def test_a_control_of_each_row_is_put_into_the_row_before_the_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The list and the test are from before that was looked for. No model is asked."""
+    first, third = (one(F1), files(**{F1: CLEAN})), (one(F3), files(**{F3: IN_ROW}))
+    steps = rules(contract(PLAIN), gives(NAMES, BESIDE), first, TESTS[1], third)
+    with FakeModel(steps) as fake:
+        g = maker(fake, tmp_path, spec=parse_spec(OWNED))
+        g.run()
+    monkeypatch.setattr(g, "proves_nothing", lambda *_: "")  # the stand-in for vitest knows no f3
+    listed = plain_text(g, NAMES)
+    assert json.loads(listed)["regions"][0]["row"]["controls"][0]["name"] == "Reader"
+
+    def before(test: str) -> Stage:
+        (g.root / NAMES).write_text(json.dumps(BESIDE, indent=2, ensure_ascii=False) + "\n")
+        (g.root / F3).write_text(test)
+        git(g.root, "add", "-A")
+        git(g.root, "commit", "-qm", "as it was")
+        g.notices.clear()
+        return Stage("build")
+
+    two = OF_REGION.replace('{ title: "Atlas" }', '{ title: "Atlas" }, { title: "Maps" }')
+    g.put_into_rows(stage := before(two))  # which row is meant?
+    assert plain_text(g, F3) == two and "Delete that test and let" in "".join(g.notices)
+    assert json.loads(plain_text(g, NAMES)) == BESIDE and not stage.repairs
+
+    stage = before(OF_REGION)
+    g.put_into_rows(stage)
+    g.put_into_rows(stage)
+    assert (plain_text(g, NAMES), plain_text(g, F3)) == (listed, IN_ROW)
+    assert [(x["test"], x["verdict"]) for x in stage.repairs] == [
+        ("f3 a reader is chosen", "corrected")
+    ]
+    assert git(g.root, "status", "--porcelain") == "" and len(g.notices) == 1, g.notices
+
+    # A judge's correction that asks the region is mended as a new test is.
+    (g.root / F3).write_text(IN_ROW.replace("Ada", "Bo"))
+    git(g.root, "commit", "-qam", "another test")
+    old = g.acceptance_files()
+    (g.root / F3).write_text(OF_REGION)
+    diff = git(g.root, "diff") + "\n"
+    git(g.root, "checkout", "-q", "--", F3)
+    better = g.better_repair(diff, old)
+    assert (
+        '+  expect(chosen(control(row("Books", "Atlas"), "combobox", "Reader"))).toBe("Ada");'
+        in (better)
+    )
+    assert g.better_repair(better, old) == ""

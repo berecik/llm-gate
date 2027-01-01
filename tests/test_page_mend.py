@@ -16,7 +16,7 @@ from llm_gate.agent.pagemend import mended
 def mend(data: dict[str, Any], *more: dict[str, Any], needs: tuple[str, ...] = ("w1",)) -> Any:
     spec = spec_of(*more, needs=needs)
     text = json.dumps(data)
-    out = mended(text, quoted(spec.features), lambda t: faults(json.loads(t), spec))
+    out = mended(text, quoted(spec.features), lambda t: faults(json.loads(t), spec), spec.features)
     assert (out == text) == (json.loads(out) == data)  # what is not mended is not written again
     return json.loads(out)
 
@@ -54,6 +54,42 @@ def test_what_is_mechanical_is_mended(change: Change, good: Change | None) -> No
     for d in (got, want):
         items(d)["users"].sort()
     assert got == want
+
+
+EACH = [
+    ("Assign or change the owner of an item.", True),
+    ('Choosing "Milk" in an open item\'s owner selector shows it', True),
+    ("Each item has an owner", True),
+    # In a form for a new one, and in a filter, it stands beside the rows.
+    ("The owner of a new item is chosen", False),
+    ("The owner of an item list is chosen", False),
+    ("The filter by the owner of an item keeps its items", False),
+]
+
+
+@pytest.mark.parametrize(("words", "each"), EACH)
+def test_a_control_of_each_row_goes_into_the_row(words: str, each: bool) -> None:
+    more = {"id": "w4", "text": words, "acceptance": []}
+
+    def beside(d: dict[str, Any]) -> None:
+        items(d)["users"].append("w4")
+        items(d)["controls"].append(control("combobox", "Owner", "w4"))
+
+    def in_row(d: dict[str, Any]) -> None:
+        items(d)["users"].append("w4")
+        items(d)["row"]["controls"].append(control("combobox", "Owner", "w4"))
+
+    bad = changed(beside)
+    if "Milk" in words:
+        more = {"id": "w4", "text": "x", "acceptance": [words]}
+        bad["said"].append(said("w4", "Milk", "data"))
+    found = faults(bad, spec_of(more))
+    assert [x for x in found if "there is one for each row" in x] == (found if each else [])
+    want = changed(in_row)
+    want["said"] = bad["said"]
+    assert mend(bad, more) == (want if each else bad)
+    items(bad)["controls"].append(control("button", "Add", "w4"))  # a form of its own in there
+    assert mend(bad, more) == bad
 
 
 def two_near(d: dict[str, Any]) -> None:

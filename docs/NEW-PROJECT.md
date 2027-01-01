@@ -283,6 +283,8 @@ Testing Library and a DOM, whose features are tested there and that uses exactly
   the quoted word only in capitals, blanks around it or a full stop at its end gets the spelling of the specification, and a feature
   that is missing in the `users` of a region is added, where only one answer is possible: llm-gate does both without asking again.
   A button or link in a row that shows what the row is called has the name `{title}`, with the key of the rows in the brackets.
+  What each row has for itself is listed in the row. When the words of the feature say so ("a task's member", "the member of a task",
+  "each task has a member") and the list has the control beside the rows, llm-gate moves it into the row. A form in the same region, a filter and a mere text are left.
 * `rules.json`: only where the contract has a filter that it tells in words (`overdue=true`). A model writes which rows it keeps.
 * the rest: a stand-in for the service that is made from the contract, and helpers for tests. llm-gate writes it.
 
@@ -301,6 +303,11 @@ mends itself, says so in the output (`llm-gate mended what has one right answer:
 * what a row is called in place of the name in brackets: `control(row("Items", "Milk"), "button", "Milk")` becomes `"{title}"`;
 * a value that is read from a word: `expect(control(milk, "text", "Note").textContent).toBe("2 L")` can never be, for a text is found by its words.
   It becomes `expect(milk.textContent).toContain("2 L")`, or `chosen(…)` where the row has a list of that name.
+
+* a control of each row that is asked of the region: `control("Items", "checkbox", "Done")` becomes `control(row("Items", "Milk"), …)`. Only where the
+  test seeds that one row, looks for no other one of the region and fills in no form. `control` itself never searches the rows, for there may be several.
+
+A correction of such a test during the build (§9) is mended in the same way before it is judged.
 
 The rest goes back with the line and what to write instead:
 
@@ -394,7 +401,8 @@ tests and the helpers these import, nothing else.
 A `WRONG TEST` line does not wait for that. When repairs are on, it starts the same judge at once for the
 tests it names, with the builder's reason and the test's output. When the build goes piece by piece (*The build follows
 the features*, below) and the builder of a piece says it of the piece's own test, the try ends after that round, and the
-test is judged before anything else is built, once for each piece in a run. After a correction the piece is tried again
+test is judged before anything else is built, at most twice for each piece in a run: its builder may name another test of the
+file later. When both are used up, the error says so. After a correction the piece is tried again
 at the same level. When the test is kept, the piece gets its try at the higher level, or, where there is none, the rest
 of the try that was cut short. Any other named test is judged after a build that failed (then what is left is built
 once more), and in `accept` before the next ladder. Each named test is judged once; a correction that is thrown away is no judgement (below). What came of it is in
@@ -569,6 +577,9 @@ kept changes, that one goes through all checks, rules and the review, and no mod
 A change by a model with `private_weights` is not used.
 
 **The names of the page** (`names.json`, §4) are in the task of each builder of a page: its regions and controls, and whether they are there when the page opens.
+A list from before llm-gate moved the controls of each row into the row (§4) is put right when the build begins, also with `--resume`: the list and the tests
+that ask the region for such a control change together, without a model, in a commit of their own. That is done only when no feature that builds such a control
+is green yet, each test can only mean one row, and each changed test still fails where nothing is built. Else a notice says what stands in the way.
 
 **Unit tests of earlier pieces.** A piece may add test files, and tests to a file. It may change or delete a test that an earlier piece brought only with a proof,
 which llm-gate looks for when the piece is green: the test failed with the new work, the changed one has no fewer assertions and no way past them (as for a
@@ -579,7 +590,7 @@ changed test may be red on the code before, all else holds, and a notice names t
 and lines that are only added outside of the tests.
 
 A test that takes the page apart or acts on a copy of it (§9) passes with no program. One from before llm-gate looked for that is held against the specification before
-its piece is built, once in a run and as `new.repair_tests` allows; with `off` a notice names it. That does not use up the one dispute of the
+its piece is built, once in a run and as `new.repair_tests` allows; with `off` a notice names it. That does not use up a dispute of the
 piece: when the test was corrected, its builder may still call it wrong once.
 
 A `WRONG TEST` line that no judge looked at in the run is in `notices`. One for a test that is not in its file ends no try: the worker hears which tests do fail.

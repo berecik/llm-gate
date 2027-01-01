@@ -2414,6 +2414,8 @@ class Generator:
                 lost = f"its correction was thrown away: {_end_of(refused)}" if refused else why
                 self.not_held(bad, lost)
                 return why
+            if res["diff"].strip() and (better := self.better_repair(res["diff"], files)):
+                res["diff"] = better
             problem, changed = self.repair_problem(res, files, allowed, set(bad))
             again = bool(problem) and not refused and not self.no_judge()
             if not problem and mode == "supervised" and not res["review"]["done"]:
@@ -2566,6 +2568,11 @@ class Generator:
             return why or self.clashes_still({n: new[n] for n in changes}), every
         finally:
             tree.remove()
+
+    def better_repair(self, diff: str, files: Mapping[str, str]) -> str:
+        """A correction with what llm-gate can mend in it itself; ``""`` = there is no such thing.
+        ``files``: the tests before it."""
+        return ""
 
     def asks_whole_page(self, name: str, text: str, before: str = "") -> str:
         """What to say of the queries in a page test that another feature can break

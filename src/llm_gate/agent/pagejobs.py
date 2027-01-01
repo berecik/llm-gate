@@ -193,8 +193,9 @@ form whose entry the service can refuse has an `alert`: what the service says is
 8. "shown" is `start` for what is there when the page opens and every collection has one row, and \
 `later` for all else. Nothing is `start` in a region that is `later`.
 9. In a "row", "collection" is one of the paths above and "key" one of its fields, whose value tells \
-the rows apart. The names in it are plain ("Done", not "Done Milk"), and never a sample value ("Milk", a \
-date). A button or link that shows what its row is called: such a control has the name "{{title}}", with \
+the rows apart. What each row has for itself (a task's checkbox, its member selector) is in the \
+"controls" of the row, never beside the rows. The names in it are plain ("Done", not "Done Milk"), \
+and never a sample value ("Milk", a date). A button or link that shows what its row is called: such a control has the name "{{title}}", with \
 the "key" of the row in the brackets. A value that the row shows (its note, its date) is not listed as \
 a `text`: that is found by its words, as "Late" is.
 10. A name is one line, as a person reads it, with at most 80 characters (a text may be longer). \
@@ -204,7 +205,7 @@ List what the features need and no more; where they give no name, choose a short
         f"{kit_folder(page.id)}/{NAMES_FILE}",
         body,
         wrong,
-        lambda text: mended(text, said, wrong),
+        lambda text: mended(text, said, wrong, kit.features),
     )
 
 

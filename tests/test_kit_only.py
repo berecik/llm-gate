@@ -217,6 +217,45 @@ def test_what_can_only_mean_one_thing_is_mended(line: str, right: str) -> None:
     assert text == want and len(done) == 1 and look(text) == []
 
 
+SEED = 'api.seed("/api/loans", { title: "Atlas" }); '
+OF_A_ROW = 'choose(control("Loans", "combobox", "Reader"), "Ada");'
+
+
+@pytest.mark.parametrize(
+    ("before", "sure"),
+    [
+        (f"{SEED}{ATLAS}; ", True),
+        (
+            'api.seed("/api/loans", [{ title: "Atlas" }, { title: "Birds" }]); ' + ATLAS + "; ",
+            False,
+        ),
+        (f"{SEED}{SEED}{ATLAS}; ", False),
+        (f'{SEED}{ATLAS}; row("Loans", "Birds"); ', False),
+        (f"{SEED}{ATLAS}; row('Loans', name); ", False),
+        (f'{SEED}{ATLAS}; fill(region("Loans"), "Birds"); ', False),
+        (f"{ATLAS}; ", False),
+        (
+            f"}}); {SEED}{HEAD}test('b2 marks', () => {{ {ATLAS}; ",
+            False,
+        ),  # what holds it, nobody says
+        (SEED, False),
+    ],
+)
+def test_the_one_row_is_named_where_a_control_of_each_row_is_asked_of_the_region(
+    before: str, sure: bool
+) -> None:
+    text = in_test(before + OF_A_ROW).replace("{ api", "{ fill, api")
+    other = in_test('api.seed("/api/loans", { title: "Maps" });').removeprefix(HEAD)
+
+    def look(x: str) -> list[Fault]:
+        return kit_faults(x, NAMES, "b2", ["b3"], ROUTES)
+
+    want = text.replace('control("Loans"', f"control({ATLAS}") if sure else text
+    for more in ("", other):  # what another test has is nothing to this one
+        assert mended(text + more, look)[0] == want + more
+        assert bool(look(want + more)) != sure
+
+
 def test_what_is_right_is_left() -> None:
     good = in_test(
         f"""\

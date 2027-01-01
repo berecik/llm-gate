@@ -202,13 +202,18 @@ case "$(grep 'service.ask' "$file")" in
   *'"DELETE"'*) if grep -q do_DELETE $app; then got=204; else got=501; fi;;
 esac
 [ -n "$known" ] || got="nothing: not built yet"
-want=$(sed -n 's/.*assert status == //p' "$file")
-[ "$got" = "$want" ] && { echo "1 passed in 0.01s"; exit 0; }
-name=$(sed -n 's/^def \\(test_[a-z0-9_]*\\).*/\\1/p' "$file")
-echo "E   assert $got == $want"
-echo "FAILED $file::$name - assert $got == $want"
-echo "1 failed in 0.01s"
-exit 1
+sed -n -e 's/^def \\(test_[a-z0-9_]*\\).*/\\1/p' -e 's/.*assert status == //p' "$file" | {
+  bad=0
+  while read -r name && read -r want; do
+    [ "$got" = "$want" ] && continue
+    bad=1
+    echo "E   assert $got == $want"
+    echo "FAILED $file::$name - assert $got == $want"
+  done
+  [ $bad = 0 ] && { echo "1 passed in 0.01s"; exit 0; }
+  echo "1 failed in 0.01s"
+  exit 1
+}
 """
 
 
@@ -1081,6 +1086,39 @@ def test_a_test_that_the_judge_keeps_leaves_the_piece_its_tries(tmp_path: Path, 
     assert f"f3 is not done (levels tried: {up}; again after the others: {up})" in r["error"]
     assert "the piece f4 was not started: needs f3" in r["error"]
     assert any("Not corrected: the judge keeps them all" in n for n in r["notices"])
+
+
+def test_another_claim_of_the_same_builder_is_judged_too(tmp_path: Path) -> None:
+    """It calls one test wrong, which is kept, then the next one, which is corrected. When it goes on
+    so, the error says why nobody looked at the last one."""
+    named = [f"test_f3_{x}" for x in ("answers", "b", "c")]
+    wrong = http_test("f3", "POST", 299)
+    first, *more = (wrong.replace("test_f3_answers", n) for n in named)
+    several, right = first + "".join(more), first + more[0].replace("299", "201") + more[1]
+    asks: list[str] = []
+    script = rules((one(F3), files(**{F3: several})), *JUDGE[2:], *BUILD, DOCS)
+
+    def pick(body: dict[str, Any], n: int) -> Reply:
+        job, last = str(body["messages"][1]["content"]), body["messages"][-1]
+        if "You are the judge, not the builder" in job:
+            if len(body["messages"]) == 2:
+                asks.append(job.split("What the builders say:")[1])
+                if len(asks) == 2:
+                    return files(**{F3: right})
+            return text("\n".join(f"TEST {F3}::{x} — kept — it says 299" for x in named))
+        reply: Reply = script(body, n)
+        if feature("f3") in job and last["role"] != "user":
+            return text(f"WRONG TEST: {F3}::{named[min(len(asks), 2)]} — it says 201")
+        return reply
+
+    cfg = NewConfig(judge_review=False, repair_tests="local", setup=sr.SetupConfig(sandbox=False))
+    with FakeModel(pick) as fake:
+        r = built(generator(fake, tmp_path, alone("f2", "f3"), cfg=cfg))
+    verdicts = [(x["test"], x["verdict"]) for x in r["stages"][3]["repairs"]]
+    assert verdicts[:2] == [("test_f3_answers", "kept"), ("test_f3_b", "corrected")], verdicts
+    head = r["error"].removeprefix("build: ").splitlines()[0]
+    assert "::test_f3_b" in asks[1] and "::test_f3_c" in head, r["error"]
+    assert "while it was built: a judge was asked 2 times, the most in one run" in head
 
 
 @pytest.mark.parametrize("mode", ["off", "supervised"])

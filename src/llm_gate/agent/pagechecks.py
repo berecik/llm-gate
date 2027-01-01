@@ -73,6 +73,11 @@ def problems(
         for p in names.placed()
         if p.control.shown == "start" and p.region.shown == "later"
     ]
+    out += [
+        f"{p.told}: {p.control.owner} says {quote(words)}, so there is one for each row. List it in "
+        'the "controls" of the "row"'
+        for p, words in for_each_row(names, mine)
+    ]
     out += _said(names, mine)
     out += _circles(names, ids, needs_all(spec.features))
     if collections is not None:
@@ -178,6 +183,43 @@ def _owners(names: PageNames, ids: list[str]) -> Iterator[str]:
     yield from (f"the feature {f} has no region and no control" for f in ids if f not in busy)
 
 
+def for_each_row(names: PageNames, features: Iterable[Feature]) -> list[tuple[Placed, str]]:
+    """The controls that stand beside the rows of a region, although the words of the feature that
+    builds them give one to each row ("a task's member", "the member of a task", "each task has a
+    member"), with these words. No test could find such a control: a page has one for each row, and
+    none beside them. Left out are a form in the region ("the title of a task" that is added
+    there), a filter, and what a page only says."""
+    texts = {f.id: [f.text, *f.acceptance] for f in features}
+    out = []
+    for r in names.regions:
+        beside = [c for c in r.controls if c.kind not in _NOT_OPERATED]
+        for c in beside if r.row else ():
+            pressed = {x.kind in ("button", "link") for x in beside if x.owner == c.owner}
+            if len(pressed) == 2 or not (row := r.row):
+                continue
+            rx = _of_a_row(row.collection, c.name)
+            lines = (x for x in texts.get(c.owner, ()) if not re.search("filter", x, re.IGNORECASE))
+            if found := next((m for x in lines if (m := rx.search(x))), None):
+                out.append((Placed(r, c), found[0]))
+    return out
+
+
+def _of_a_row(collection: str, name: str) -> re.Pattern[str]:
+    """What says that each of the rows has something so named: ``/api/tasks`` holds tasks."""
+    last = re.split(r"[/_-]", collection.rstrip("/"))[-1]
+    one = re.sub(r"ies$", "y", last) if last.endswith("ies") else last.removesuffix("s")
+    also = one.removesuffix("e")  # a box of boxes
+    noun = rf"(?:(?!new\b|added\b)\w+\s+)?(?:{re.escape(one)}|{re.escape(also)})"
+    word = rf"\b{re.escape(name)}\b"
+    a, each = r"\b(?:an?|each|every|one|any)\s+", r"\b(?:each|every)\s+"
+    return re.compile(
+        rf"{a}{noun}['’]s\s+(?:\w+\s+)?{word}"
+        rf"|{word}\s+(?:\w+\s+)?of\s+{a}{noun}\b(?!\s+(?:list|form)\b)"
+        rf"|{each}{noun}\s+(?:has|shows|gets|offers)\s+(?:an?\s+)?(?:\w+\s+)?[\"“]?{word}",
+        re.IGNORECASE,
+    )
+
+
 def _said(names: PageNames, features: list[Feature]) -> Iterator[str]:
     """Each quoted word is classified once, nothing else is, and what is on the page is there."""
     words = quoted(features)
@@ -267,4 +309,4 @@ def _rows(names: PageNames, collections: Mapping[str, Collection[str]]) -> Itera
             )
 
 
-__all__ = ["WORDS", "problems", "quoted"]
+__all__ = ["WORDS", "for_each_row", "problems", "quoted"]
