@@ -235,8 +235,9 @@ def test_cli_fix_mode_may_edit_and_run_only_the_checks(claude: Path, tmp_path: P
     wt = tmp_path / "wt"
     wt.mkdir()
     (wt / "calc.py").write_text(BAD)
-    req = Request("fix", "fix", wt, allow_edits=True, check_commands=["make test"])
+    req = Request("fix", "fix", wt, allow_edits=True, check_commands=["make test"], linked=True)
     v = run_cli(claude, tmp_path, "edit", req)
+    assert json.loads((tmp_path / "dump.json").read_text())["env"]["UV_NO_SYNC"] == "1"
     assert v.outcome == "approve" and v.summary == "fixed"
     assert (wt / "calc.py").read_text() == GOOD
     argv = cli_argv("claude", req, max_turns=5)

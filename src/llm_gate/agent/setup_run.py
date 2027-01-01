@@ -35,6 +35,7 @@ import yaml
 
 from llm_gate import paths
 from llm_gate.agent import plainfile, plainyaml, setup_env, setup_macos, setup_writable, shellparse
+from llm_gate.agent.childenv import NO_SYNC
 from llm_gate.agent.permissions import Policy, RuleSet
 from llm_gate.agent.procgroup import start_group, stop_group
 from llm_gate.agent.spec import SetupStep
@@ -293,7 +294,11 @@ def _cache() -> Path:
     return cache.resolve()
 
 
-def _sandbox_env(cache: Path, cfg: SetupConfig, *, network: bool = True) -> dict[str, str]:
+def _sandbox_env(
+    cache: Path, cfg: SetupConfig, *, network: bool = True, linked: bool = False
+) -> dict[str, str]:
+    """``linked``: the command is none of the setup, and finds what is installed through links
+    that it can only read."""
     env = {
         "PATH": cfg.path(),
         "CI": "1",
@@ -315,13 +320,19 @@ def _sandbox_env(cache: Path, cfg: SetupConfig, *, network: bool = True) -> dict
     }
     if rustup := next((d for d in cfg.dirs() if (d / "toolchains").is_dir()), None):
         env["RUSTUP_HOME"] = str(rustup)
-    return env if network else {**env, **_OFFLINE}
+    return {**env, **({} if network else _OFFLINE), **(NO_SYNC if linked else {})}
+
+
+def _own_caches(at: str, *, linked: bool) -> dict[str, str]:
+    """For a command that can only read the package cache: ``at`` is a folder of its own. uv does
+    not start with a cache that it cannot write, not even to install nothing."""
+    return {"XDG_CACHE_HOME": at, **({"UV_CACHE_DIR": f"{at}/uv"} if linked else {})}
 
 
 def _set_names() -> set[str]:
     """The variables that a sandbox sets itself: here, on macOS (``TMPDIR``) and by the shell
     in it."""
-    own = _sandbox_env(Path("/"), SetupConfig(), network=False)
+    own = _sandbox_env(Path("/"), SetupConfig(), network=False, linked=True)
     return {*sandbox.BASE_ENV, *own, "TMPDIR", "PWD", "OLDPWD", "SHLVL", "_"}
 
 
@@ -416,9 +427,9 @@ def sandbox_argv(
     dirs = cfg.dirs()
     ro = [p.absolute() for p in ro]
     shown = [root, *map(Path, _BWRAP_SEES), *dirs, *(d.resolve() for d in dirs)]
-    env = _sandbox_env(cache, cfg, network=network)
+    env = _sandbox_env(cache, cfg, network=network, linked=bool(ro))
     if after_agents:
-        env["XDG_CACHE_HOME"] = "/tmp/cache"
+        env |= _own_caches("/tmp/cache", linked=bool(ro))
     bind = "--ro-bind" if after_agents else "--bind"
     argv = sandbox.argv(
         root,
@@ -489,7 +500,8 @@ def run_step(
     databases: bool = False,
 ) -> SetupResult:
     """``network`` and ``ro`` (more folders it may read) are the sandbox's: without one the
-    command has all rights of the user. ``after_agents``: it may run code that agents wrote,
+    command has all rights of the user. ``ro`` are the installed packages that the project has
+    as links, so with one ``uv run`` installs nothing; a command of the setup has none. ``after_agents``: it may run code that agents wrote,
     so it only reads the package cache and ``writable_dirs``; what it left there would run in
     other projects and with the network later. The setting ``database_sockets`` does not hold for it either. ``databases``: only
     without the network; it reaches the sockets of local database servers, whatever the setting
@@ -521,10 +533,10 @@ def run_step(
         cache = _cache()
         # bubblewrap gives each command an empty /tmp and home; here it is a folder.
         with tempfile.TemporaryDirectory(dir=cache, prefix="tmp-", ignore_cleanup_errors=True) as t:
-            env = _sandbox_env(cache, cfg, network=network)
+            env = _sandbox_env(cache, cfg, network=network, linked=bool(ro))
             opened, closed = cfg.writable(), [*cfg.dirs(), *ro]
             if after_agents:
-                env["XDG_CACHE_HOME"] = str(Path(t) / "cache")
+                env |= _own_caches(str(Path(t) / "cache"), linked=bool(ro))
                 opened, closed = [], [*closed, *opened]
             argv = setup_macos.argv(
                 root.resolve(),
@@ -553,7 +565,7 @@ def run_step(
         )
         return _execute(step, cwd, argv, own, cfg, deadline, hint, cfg.passed())
     # As in the sandbox: no compiled Python beside the project's own files.
-    env = {**child_env(), "PYTHONDONTWRITEBYTECODE": "1"}
+    env = {**child_env(linked=bool(ro)), "PYTHONDONTWRITEBYTECODE": "1"}
     return _execute(step, cwd, [*_shell(), step.command], env, cfg, deadline)
 
 
@@ -565,17 +577,24 @@ def _own_env() -> dict[str, str]:
 
 
 def run_offline(
-    command: str, root: Path, cfg: SetupConfig, deadline: float, *, ro: Iterable[Path] = ()
+    command: str,
+    root: Path,
+    cfg: SetupConfig,
+    deadline: float,
+    *,
+    ro: Iterable[Path] = (),
+    linked: bool = False,
 ) -> SetupResult:
     """One command in bubblewrap **without** the network, whatever
     ``cfg.sandbox`` says. Only ``root`` is writable (not its ``.git`` and
-    ``.llm-gate``); ``ro`` are more folders it may read. ``refused`` when there
-    is no bubblewrap."""
+    ``.llm-gate``); ``ro`` are more folders it may read, and ``linked``
+    as for :func:`_sandbox_env`. ``refused`` when there is no bubblewrap."""
     step = SetupStep(command)
     if sandbox_backend() != "bwrap":
         return SetupResult(command, step.cwd, "refused", output="bubblewrap is not there")
     root, cache, cfg = root.resolve(), _cache(), replace(cfg, sandbox=True)
-    env = {**_sandbox_env(cache, cfg, network=False), "XDG_CACHE_HOME": "/tmp/cache"}
+    env = _sandbox_env(cache, cfg, network=False, linked=linked)
+    env |= _own_caches("/tmp/cache", linked=linked)
     argv = sandbox.argv(
         root, ["/bin/bash", "-c", command], ro=[*cfg.dirs(), cache, *ro], env=env, cwd=root
     )

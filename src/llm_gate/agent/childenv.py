@@ -77,9 +77,17 @@ def ignore_in(root: Path, rules: Path | None) -> None:
         _IGNORES[os.path.realpath(root)] = str(rules)
 
 
-def child_env(root: Path | None = None) -> dict[str, str]:
-    """``root``: the project or worktree in which the command starts."""
+#: Where ``.venv`` is a link to the project's own: ``uv run`` then starts with what is installed.
+#: Else it installs first what the manifest names, for every run that has the same link, or fails
+#: because it cannot write there. ``uv sync`` does not hear it.
+NO_SYNC = {"UV_NO_SYNC": "1"}
+
+
+def child_env(root: Path | None = None, *, linked: bool = False) -> dict[str, str]:
+    """``root``: the project or worktree in which the command starts. ``linked``: installed
+    packages are only links there."""
     env = {k: v for k, v in os.environ.items() if not is_secret_var(k)}
+    env.update(NO_SYNC if linked else {})
     env.pop("CDPATH", None)  # `cd x` means the folder x here, as the rules read it
     env.update({"PAGER": "cat", "GIT_PAGER": "cat", "GIT_TERMINAL_PROMPT": "0"})
     # No one can type into an editor: git takes the message it has, or says it is empty.
@@ -93,6 +101,7 @@ def child_env(root: Path | None = None) -> dict[str, str]:
 
 
 __all__ = [
+    "NO_SYNC",
     "SECRET_ENV",
     "child_env",
     "ignore_in",

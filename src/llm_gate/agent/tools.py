@@ -1137,7 +1137,7 @@ def _git_line(command: str, ctx: ToolContext) -> tuple[str, dict[str, str]]:
     ran may have left one whose configuration does, and the project's hooks are not for a
     worker."""
     policy = ctx.policy
-    env = child_env(ctx.root)
+    env = child_env(ctx.root, linked=bool(policy.links))
     if not policy.returns_diff and policy.box is None:
         return command, env
     words = policy.check_bash(command, ctx.root).commands

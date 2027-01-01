@@ -2058,7 +2058,8 @@ class Generator:
                 (tree.path / d).unlink()
                 (tree.path / d).symlink_to(real, target_is_directory=real.is_dir())
             deadline = min(self.deadline, until, time.monotonic() + _FORMAT_TIMEOUT_S)
-            res = run_offline(self.place.format, tree.path, self.cfg.setup, deadline, ro=links)
+            setup, line = self.cfg.setup, self.place.format
+            res = run_offline(line, tree.path, setup, deadline, ro=links, linked=bool(links))
             if res.status == "refused":
                 return False, [], f"skipped, it runs only in the sandbox: {res.output}"
             if res.status != "ok":

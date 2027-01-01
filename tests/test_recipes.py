@@ -95,6 +95,7 @@ def test_the_bridge_says_its_gate_and_what_is_read_only(tmp_path: Path) -> None:
     assert text == r.text(whole=True)  # a model gets all of it
     for command in (
         "makemigrations --check --dry-run",
+        ".venv/bin/python scripts/manage.py",
         "generate … --check",
         "export --output models.json --check",
         "cargo test --features seaorm",

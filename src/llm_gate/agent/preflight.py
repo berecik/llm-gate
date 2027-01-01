@@ -176,6 +176,7 @@ class _Look:
         self.policy: Policy | None = None
         self.never: tuple[str, ...] = ()
         self.append_only: tuple[str, ...] = ()
+        self.judges: list[project_checks.Check] = []  # the project's own
 
     def all(self, tasks: Path | list[Task] | None, branch: str, force: bool) -> list[Item]:
         out = [
@@ -292,6 +293,7 @@ class _Look:
             return f"{len(found)} check(s) from {source}"
 
         out = [_told("checks.yaml", look)]
+        self.judges = found
         for c in found:
             out.append(self.allowed(f"check {c.name}", c))
         return out
@@ -486,7 +488,20 @@ class _Look:
             return f"{len(found)} task(s): {', '.join(t.id for t in found)}"
 
         first = _told("tasks", look)
-        return [first, *(self.allowed(t.check.name, t.check) for t in found if t.check)]
+        return [first, *(self.own_check(t.check) for t in found if t.check)]
+
+    def own_check(self, check: project_checks.Check) -> Item:
+        said = self.allowed(check.name, check)
+        if said.status != "ok" or project_checks.the_projects(check, self.judges, self.project):
+            return said
+        if (like := project_checks.looks_like(check, self.judges)) is None:
+            return said
+        why = (
+            f"{said.detail}; it looks like the project's check {like.name}, `{like.shown}`, in other "
+            "words. A run takes them for two, so it stops when that one fails before any work: when "
+            "it is the same, write it as the project does"
+        )
+        return Item(said.item, "warn", why)
 
     def no_focus(self, name: str) -> str:
         if self.policy is None:

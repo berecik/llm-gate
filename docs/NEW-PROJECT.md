@@ -1268,6 +1268,9 @@ patch later, `--resume` says that you have to start again.
 
 **The tests** run with `manage.py test`, in the project's own settings. It needs nothing beside Django, and a
 project that has pytest-django is judged in the same way. `manage.py` is the one in the module's folder or the nearest above it.
+A project may have a launcher of the same name one folder below that, because it closes the plain one to agents. The tests then start
+with the one that a check in `.llm-gate/checks.yaml` calls (`python tools/manage.py test`), else with `scripts/manage.py` when it is there.
+Only the script is taken from that check, not its options or variables.
 A module beside the Django project, such as a program that calls its API, is no app of it and gets the template of
 its own runner.
 

@@ -408,6 +408,32 @@ def test_the_check_of_a_task_has_a_line_of_its_own(look: Look, repo: Path, tmp_p
     assert look("--tasks", file, "--allow", "bash:sh odd.sh")[1]["error"].startswith("check of c")
 
 
+@pytest.mark.parametrize(
+    ("own", "projects", "like"),
+    [
+        ({"command": "make -C api test"}, "make test", False),
+        ({"command": "make -C api test"}, "{command: make test, cwd: api}", True),
+        ({"command": "cd api && make test"}, "{command: make -k test, cwd: api}", True),
+        ({"command": "make -f Makefile test"}, "make test", False),  # the same: no warning
+        ({"command": "make lint"}, "make test", False),
+        ({"command": "pytest tests/a.py"}, ".venv/bin/python -m pytest -q", False),
+        ({"command": "pytest"}, ".venv/bin/python -m pytest -q", True),
+        ({"command": "python manage.py test"}, "CI=1 uv run scripts/manage.py test", True),
+    ],
+)
+def test_a_check_that_looks_like_one_of_the_projects(
+    look: Look, repo: Path, tmp_path: Path, own: dict[str, str], projects: str, like: bool
+) -> None:
+    write("Makefile", "test:\n")(repo)
+    write("api/Makefile", "test:\n")(repo)
+    write(".llm-gate/checks.yaml", f"checks: {{all: {projects}}}\n")(repo)
+    git(repo, "add", "-A")
+    file = write_tasks(tmp_path, task("a", check=own))
+    _, got = look("--tasks", file, "--allow", f"bash:{own['command']}")
+    assert rows(got)["check of a"] == ("warn" if like else "ok"), detail(got, "check of a")
+    assert ("the project's check all" in detail(got, "check of a")) is like
+
+
 def test_options_that_a_run_refuses(look: Look) -> None:
     code, got = look("--branch", "main", "--deadline", "25:00")
     assert code == NOT_READY

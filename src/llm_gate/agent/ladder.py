@@ -85,6 +85,7 @@ from llm_gate.agent.checks import (
     read_check,
     run_checks,
     task_baseline_cut,
+    the_projects,
 )
 from llm_gate.agent.client import ChatClient, GateAway, GateError
 from llm_gate.agent.focus import Focus, closed, read_focus, show_focus
@@ -1063,7 +1064,12 @@ class _Run:
             raise SetupError(str(exc)) from exc
         self.rules = Rules.load(project, wt.path, wt.base_tree)
         self.protected = (*ladder.protected, *self.rules.never)
+        #: The own check of a task → the project's that it is in another spelling. Said once,
+        #: before any work: it depends on the files that are there.
+        self.spelled: dict[tuple[str, str], tuple[str, str]] = {}
         for t in ladder.tasks or []:
+            if t.check and (same := the_projects(t.check, self.checks, wt.path)):
+                self.spelled[t.check.key] = same.key
             for f in t.focus:
                 if why := self.no_focus(f.file):
                     raise SetupError(f"task {t.id}: focus: {why}")
@@ -1202,10 +1208,11 @@ class _Run:
         }
 
     def own_check(self, task: Task) -> Check | None:
-        """The caller's check of a task. When the project has the very same command, that is it,
+        """The caller's check of a task. When the project has the same command, that is it,
         with its name and its time."""
         own = task.check
-        return next((c for c in self.checks if own and c.key == own.key), own)
+        key = self.spelled.get(own.key, own.key) if own else None
+        return next((c for c in self.checks if c.key == key), own)
 
     def asked(self, task: Task | None = None, *, whole: bool = False) -> list[Check]:
         """The project's checks, those of the tasks that are done, and those of ``task``.
@@ -2256,7 +2263,7 @@ class _Run:
             if self.gate_away is not None:
                 raise self.gate_away
             self.before = self.run_checks("baseline")
-            own = {t.check.key for t in self.ladder.tasks or [] if t.check}
+            own = {c.key for t in self.ladder.tasks or [] if (c := self.own_check(t))}
             rows = list(zip(self.checks, self.before, strict=True))
             self.awaited = {c.key for c, r in rows if not r.ok and c.key in own}
             self.broken = [r for c, r in rows if c.key not in self.awaited]

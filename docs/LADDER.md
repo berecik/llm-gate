@@ -208,7 +208,7 @@ When it holds, the task ends at once, without another round, level or Claude cal
 **What is installed stays as it is.** The worktree of a task has only links to `.venv`, `node_modules` and the other folders of
 `worktree.link` and `.llm-gate/links.yaml`, so at the command level `rules` a program that installs or patches something there
 changes your own packages, for every task after it. Each linked folder is looked at before and after a task. When files in it
-are new, gone or others, the change of the task is not taken: it is `failed` at once, without another try, `no_change_class` is
+are new, gone or others (plain `uv run` does not do that: [CODING-AGENT.md](CODING-AGENT.md) §7), the change of the task is not taken: it is `failed` at once, without another try, `no_change_class` is
 `links_changed`, and `links_changed` names the folders with their first changed entries (`"web/node_modules (left)"`).
 A line in `notices` says so too. Nothing is put back: install the packages again.
 This is looked at before the size of the change and its proof. A task whose own `check` (§8) passed before any work
@@ -529,7 +529,10 @@ file of several thousand lines to find it:
   `check of <id>`.
 * It runs under the rules of every check. One that they refuse or would ask about is a usage error before any
   work, which names the `--allow` it needs; so is a `cwd` that is no folder of the project at the start.
-* It may be a check of the project, to the letter and in the same folder. Then that one may fail before any work
+* It may be a check of the project: the same command in the same folder. Another spelling counts as the same only where that is sure:
+  more blanks between plain words, and `make -f Makefile x` for `make x` (no other option, and no `GNUmakefile` or `makefile` there, which make
+  would take first). Not `./x` for `x`, `make -C api x` for `make x` in `api`, or anything with quotes or variables: `--check` (§12) warns when such a
+  one looks like a check of the project. Then that one may fail before any work
   without `--fix-baseline`: `baseline` has it as failing, and until the task is done no other task is held to it. It keeps the name and the time limit that the project
   gives it. When the task ends `owner_review` (§10), it stays red in `checks`, and `branch.checks` is `fail`.
 * A worker could change a script of the project that the command runs: put it under `never` (§10).
@@ -718,7 +721,7 @@ It asks no model, runs no check, makes no worktree, takes no GPU slot and writes
 | `generator ID` | (for each entry) you approved it, on that day, or refused it; it is **not** run | `warn`: it has the network, it needs a database and no socket is here now, tracked files in its places do not look generated, a linked folder that is no `.venv` or `node_modules` and that it may want to write in, an empty package cache for a lock file of the project that it may need (offline only, §13), a script that calls git, no `check`, no `inputs`; `fail`: no word of yours or one that does not count any more, a place that it cannot own or that another rule closes, a `scratch` folder that is linked, no sandbox, a missing program |
 | `generated places` | (never; only there at the command level `contained` when the project has generators) | `warn`: the checks can only read those places, so a check that generates anew fails. Which one does is not known, since none is run |
 | `tasks` | (with `--tasks`) the file is valid, `focus` and `check` included | `fail` |
-| `check of ID` | (for a task with a `check`, §8) the rules allow this command; it is **not** run, so whether it is red now is not said | `fail`, with the `--allow` that it needs |
+| `check of ID` | (for a task with a `check`, §8) the rules allow this command; it is **not** run, so whether it is red now is not said | `warn`: it has the tool, the targets and the folder of a check of the project, in other words, so a run takes them for two and stops when that one fails before any work; `fail`, with the `--allow` that it needs |
 | `branch`, `deadline` | (when given) they can be used | `fail` |
 
 A check whose `cwd` is a folder that git ignores is a `fail` too: a run does not get that folder. An item is `skipped` when another one has to be mended first.
@@ -784,7 +787,10 @@ the words of cargo, uv, npm, pnpm and pub for it, next to the name of a lock fil
 
 **Without the network.** A generator with `network: false` or `database` finds only the packages that are already in the package cache of
 llm-gate (`<state>/agent/package-cache`), or installed in the project and linked (`links`, §12). cargo, npm, uv and pip are told that they are offline
-(`CARGO_NET_OFFLINE`, `npm_config_offline`, `UV_OFFLINE`, `PIP_NO_INDEX`), so they fail at once and do not try for minutes. (`dart pub` has no such
+(`CARGO_NET_OFFLINE`, `npm_config_offline`, `UV_OFFLINE`, `PIP_NO_INDEX`), so they fail at once and do not try for minutes. Where installed
+packages are linked, each generator also gets `UV_NO_SYNC`, with the network too: `uv run` takes the `.venv` as it is, and a package that is not in it is a
+`ModuleNotFoundError`. uv does not start with a cache that it may only read, so such a generator has an empty one of its own (`UV_CACHE_DIR`); a script
+that wants a package of llm-gate's cache has to name that folder itself. (`dart pub` has no such
 variable: use `--offline` in the script.) Your own caches in the home folder are not seen. Fill that of llm-gate yourself, with
 the network and the lock file of the project, and again when the lock file changes:
 

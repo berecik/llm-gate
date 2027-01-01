@@ -36,10 +36,13 @@ allow is *refused* (reported, not run): allow it in the permission rules
 
 from __future__ import annotations
 
+import os
+import posixpath
 import re
 import subprocess
 import time
 import tomllib
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
@@ -310,6 +313,110 @@ def discover(root: Path, folder: str = "") -> tuple[list[Check], str]:
     return [], "none"
 
 
+# -- one command in two spellings ------------------------------------------------------------
+
+#: A line of nothing but words: no quotes, no variables, and one command.
+_WORDS = re.compile(r"[\w./:=,@%+ \t-]+")
+_CD = re.compile(r"cd[ \t]+([\w./-]+)[ \t]*&&[ \t]*(.+)")
+_ASSIGNS = re.compile(r"[A-Za-z_]\w*=")
+_MAKEFILE = re.compile(r"(?:-f|--file=|--makefile=)(.+)")
+#: What starts another program, whose name is then the next word that is no option.
+_STARTERS = re.compile(r"env|npx|sh|bash|python[\d.]*")
+_RUNNERS = frozenset({"uv", "poetry", "pdm", "hatch", "pipenv"})
+
+
+def plain_words(check: Check) -> tuple[str, list[str]] | None:
+    """The folder a check works in (``cd x &&`` counts) and its words; ``None`` = it is more
+    than one plain command."""
+    folder, line = check.cwd, check.command
+    if m := _CD.fullmatch(line):
+        folder, line = f"{folder or '.'}/{m[1]}", m[2]
+    if not _WORDS.fullmatch(line) or not (words := line.split()):
+        return None
+    return posixpath.normpath(folder or "."), words
+
+
+def _makefiles(words: list[str]) -> tuple[list[str], list[str]]:
+    """The makefiles that a line of ``make`` names, and the line without them."""
+    names, rest, left = list[str](), list[str](), iter(words)
+    for w in left:
+        if w in ("-f", "--file", "--makefile"):
+            names.append(next(left, ""))
+        elif m := _MAKEFILE.fullmatch(w):
+            names.append(m[1])
+        else:
+            rest.append(w)
+    return names, rest
+
+
+def _spelled(check: Check, root: Path) -> list[str] | None:
+    """The words that say what ``check`` does, whatever its spelling: only what is surely the
+    same. Blanks between plain words do not count, nor does ``-f Makefile`` where make takes that
+    file anyway. ``./x`` is not ``x``, which is looked for in ``PATH``."""
+    if not _WORDS.fullmatch(check.command):
+        return None
+    words = check.command.split()
+    if words[:1] != ["make"]:
+        return words
+    names, rest = _makefiles(words)
+    # An option could have the next word as its value, and `-C` leads to another folder.
+    if names != ["Makefile"] or any(w.startswith("-") for w in rest):
+        return words
+    try:
+        there = {*os.listdir(root / check.cwd)}
+    except OSError:
+        return words
+    # These two come first when make looks for itself.
+    return rest if "Makefile" in there and not there & {"GNUmakefile", "makefile"} else words
+
+
+def the_projects(own: Check, checks: Iterable[Check], root: Path) -> Check | None:
+    """Which of the project's ``checks`` is the command ``own`` of a task (:func:`_spelled`)."""
+    checks = list(checks)
+    if same := next((c for c in checks if c.key == own.key), None):
+        return same
+    if not (words := _spelled(own, root)):
+        return None
+    return next((c for c in checks if c.cwd == own.cwd and _spelled(c, root) == words), None)
+
+
+def _gist(check: Check) -> tuple[str, str, list[str]] | None:
+    """Folder, tool and targets, without the options: what a person would call the same."""
+    if (read := plain_words(check)) is None:
+        return None
+    folder, words = read
+    while words:
+        first = PurePosixPath(words[0]).name
+        if _ASSIGNS.match(words[0]) or _STARTERS.fullmatch(first):
+            words = words[1:]
+        elif first in _RUNNERS and words[1:2] == ["run"]:
+            words = words[2:]
+        else:
+            break
+        while words and words[0].startswith("-"):
+            words = words[1:]
+    if not words:
+        return None
+    tool, rest = PurePosixPath(words[0]).name, words[1:]
+    if tool == "make":
+        names, rest = _makefiles(rest)
+        tool = " ".join([tool, *(n for n in names if posixpath.normpath(n) != "Makefile")])
+        if "-C" in rest[:-1]:
+            at = rest.index("-C")
+            folder = posixpath.normpath(f"{folder}/{rest[at + 1]}")
+            rest = rest[:at] + rest[at + 2 :]
+    elif tool in ("npm", "pnpm", "yarn") and rest[:1] == ["run"]:
+        rest = rest[1:]
+    return folder, tool, [posixpath.normpath(w) for w in rest if w[0] != "-" and "=" not in w]
+
+
+def looks_like(own: Check, checks: Iterable[Check]) -> Check | None:
+    """The first of ``checks`` with the same tool and targets in the same folder."""
+    if (gist := _gist(own)) is None:
+        return None
+    return next((c for c in checks if _gist(c) == gist), None)
+
+
 def _decide(check: Check, at: Path, policy: Policy) -> Decision:
     """What the rules say about ``check``, run in ``at``. At the root they know a program of
     ``.venv/bin/`` by its bare name. So they do here for a check with a folder of its own, for
@@ -363,7 +470,7 @@ def run_check(
     if deadline is not None:
         timeout = max(1.0, min(timeout, deadline - time.monotonic()))
     started = time.monotonic()
-    argv, env = [*_shell(), check.command], child_env(root)
+    argv, env = [*_shell(), check.command], child_env(root, linked=bool(policy.links))
     box = policy.box
     try:
         # A check runs what a worker wrote, and packages that nobody approved.
@@ -517,9 +624,12 @@ __all__ = [
     "baseline_report",
     "discover",
     "failure_report",
+    "looks_like",
     "not_run",
+    "plain_words",
     "read_check",
     "run_check",
     "run_checks",
     "task_baseline_cut",
+    "the_projects",
 ]

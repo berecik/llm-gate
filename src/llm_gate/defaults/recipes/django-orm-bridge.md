@@ -28,7 +28,8 @@ write its files by hand. This holds against other recipes (no `npm create vite`,
 endpoint per model). Layout: `backend/`, `models_rs/`, `api/`, `front/provider/`, `front/web/`, `front/mobile/`.
 
 In settings: "django_orm_bridge" and the app in INSTALLED_APPS, PostgreSQL in DATABASES (startproject
-leaves SQLite), `ORM_BRIDGE = {"INCLUDE": ["APP"], "FRONT": {"APP.MODEL": {}}}`. After models and `migrate`, in `backend/`, with `B` for `.venv/bin/python manage.py orm_bridge`:
+leaves SQLite), `ORM_BRIDGE = {"INCLUDE": ["APP"], "FRONT": {"APP.MODEL": {}}}`. After models and `migrate`, in `backend/`, with `M` for `.venv/bin/python manage.py` and `B` for `M orm_bridge`
+(where the project has `scripts/manage.py`, `M` is `.venv/bin/python scripts/manage.py`, for the tests too: such a project may refuse the plain form):
 
 - `B generate --target rust --out ../models_rs --crate-name app_models`
 - once each: `B new-layer rust-api --out ../api`, `B new-layer react --out ../front/web`,

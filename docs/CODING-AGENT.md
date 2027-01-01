@@ -1074,6 +1074,13 @@ that is not there are usage errors (exit code 2). When the checks of a cascade o
 before any work and the list of `worktree.link` leaves out what `auto` would link, `error` and
 `notices` name those folders.
 
+**uv installs nothing through a link.** Plain `uv run X` first installs what `pyproject.toml` names, and with a linked `.venv`
+that would be your own. So where a folder is linked, the commands of a worker, a fix by Claude (level 2), the checks, the
+formatter and the generators get `UV_NO_SYNC=1`, at each command level: `uv run` starts with what is installed. When a package is
+really missing, the worker sees what Python says (`ModuleNotFoundError: No module named 'x'`), or `Failed to spawn: x` for a program.
+Then install it in the project yourself (`uv sync`) and start again. `uv add` still writes the manifest and the lock file, where it can
+find the package. `uv sync` does not heed the variable. The setup commands of `new`, and the step that renews a `uv.lock`, do not get it.
+
 The agent can read them and run what is in them, not write there (§3). A program can: a
 test runner that keeps a cache in `node_modules` keeps it in yours. A ladder does not take the change of
 a task during which anything else in them changed ([LADDER.md](LADDER.md) §3). At the levels

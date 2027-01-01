@@ -5,6 +5,8 @@ through one is not taken, and the person hears which folder it was."""
 from __future__ import annotations
 
 import os
+import shutil
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -15,8 +17,14 @@ from test_cascade import GOOD, _env, make_repo  # noqa: F401 — autouse fixture
 from test_ladder import ladder, rules, split, statuses, task, write
 
 from llm_gate.agent import ladder as ladder_module
+from llm_gate.agent import setup_run as sr
 from llm_gate.agent.cascade import NO_CHANGE_CLASS
+from llm_gate.agent.checks import Check, run_check
 from llm_gate.agent.linkmarks import changed, marks
+from llm_gate.agent.permissions import Policy, RuleSet
+from llm_gate.agent.settings import Settings, agent_config
+from llm_gate.agent.spec import SetupStep
+from llm_gate.agent.tools import ToolContext, all_tools
 from llm_gate.eval import sandbox
 
 
@@ -160,3 +168,60 @@ def test_the_class_has_words_and_stands_in_the_docs() -> None:
     assert "links_changed" in NO_CHANGE_CLASS
     doc = (Path(__file__).parents[1] / "docs" / "LADDER.md").read_text(encoding="utf-8")
     assert "| `links_changed` |" in doc
+
+
+# -- uv may not install what is missing, behind the back of the worker ----------------------------
+
+SAYS = "echo sync=${UV_NO_SYNC:-may}"
+
+
+@pytest.mark.parametrize("links", [{}, {".venv": Path("/opt/venv")}], ids=["own", "linked"])
+def test_uv_installs_nothing_through_a_link(
+    tmp_path: Path, links: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """At the command level `rules`: a worker's line and a check."""
+    monkeypatch.delenv("UV_NO_SYNC", raising=False)
+    s = Settings.from_config(agent_config())
+    policy = Policy(tmp_path, base=RuleSet.of(s.permissions), links=links)
+    want = "sync=1" if links else "sync=may"
+    ctx = ToolContext(tmp_path, policy, s)
+    assert want in all_tools()["bash"].run({"command": SAYS}, ctx).text
+    assert run_check(Check("x", SAYS), tmp_path, policy).output == want
+
+
+@pytest.mark.parametrize("network", [True, False])
+def test_a_generator_syncs_nothing_and_the_setup_does(tmp_path: Path, network: bool) -> None:
+    def told(**kw: Any) -> bool:
+        argv = sr.sandbox_argv(tmp_path, tmp_path, "x", sr.SetupConfig(), network=network, **kw)
+        return "UV_NO_SYNC" in argv
+
+    assert told(ro=[tmp_path / "venv"]) and not told()
+
+
+@pytest.mark.skipif(not (sandbox.available() and shutil.which("uv")), reason="needs bwrap and uv")
+def test_uv_run_starts_in_the_sandbox_of_a_generator(tmp_path: Path) -> None:
+    """With a cache that it may only read, and a package in the manifest that is nowhere."""
+    root, venv = tmp_path / "p", tmp_path / "main" / ".venv"
+    root.mkdir()
+    (venv / "bin").mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    (venv / "bin/python").symlink_to("/usr/bin/python3")
+    (root / ".venv").symlink_to(venv)
+    head = '[project]\nname = "p"\nversion = "0"\ndependencies = ["gone"]\n'
+    (root / "pyproject.toml").write_text(f'{head}[tool.uv.sources]\ngone = {{path = "../gone"}}\n')
+    for line, said in (("print(6 * 7)", "42"), ("import gone", "No module named 'gone'")):
+        step, until = SetupStep(f'uv run python -c "{line}"'), time.monotonic() + 60
+        cfg = sr.SetupConfig()
+        r = sr.run_step(step, root, cfg, until, network=False, ro=[venv], after_agents=True)
+        assert said in r.output, r.output
+
+
+def test_a_formatter_syncs_nothing_and_the_lock_step_may(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sr, "sandbox_backend", lambda: "bwrap")
+    seen: list[Any] = []
+    monkeypatch.setattr(sr, "_execute", lambda _step, _cwd, argv, *_a: seen.append(argv))
+    for kw in ({}, {"linked": True}):
+        sr.run_offline("x", tmp_path, sr.SetupConfig(), 0, ro=[tmp_path], **kw)
+    assert ["UV_NO_SYNC" in argv for argv in seen] == [False, True]

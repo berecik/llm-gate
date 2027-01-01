@@ -44,6 +44,7 @@ from typing import Any, Protocol
 
 from llm_gate.agent.allowance import RunSpend
 from llm_gate.agent.checks import CheckResult
+from llm_gate.agent.childenv import NO_SYNC
 from llm_gate.agent.procgroup import run_group
 from llm_gate.agent.tools import SECRET_ENV, _cap
 from llm_gate.knowledge.secrets import redact
@@ -134,6 +135,7 @@ class Request:
     max_tasks: int = 0  # split mode: the most tasks to return
     undone: bool = False  # fix mode: the checks pass, but nobody did the task
     rules: str = ""  # review mode: the project's own (:mod:`.reviewrules`)
+    linked: bool = False  # fix mode: installed packages are only links in ``root``
 
 
 @dataclass
@@ -535,6 +537,7 @@ class ClaudeCli:
     def ask(self, req: Request) -> Verdict:
         argv = cli_argv(self.command, req, max_turns=self.max_turns, extra=self.extra_args)
         env = cli_env(os.environ if self.environ is None else self.environ)
+        env |= NO_SYNC if req.linked else {}
         started = time.monotonic()
         try:
             code, out, err = self.runner(argv, build_prompt(req), req.root, env, self.timeout_s)

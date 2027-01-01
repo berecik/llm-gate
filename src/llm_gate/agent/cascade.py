@@ -1778,6 +1778,7 @@ class Cascade:
                         check_commands=[c.shown for c in checks],
                         model=cfg.level2_model,
                         undone=bool(st.undone) and all_pass(results),
+                        linked=bool(wt.linked),
                     ),
                 )
                 if not v.available:

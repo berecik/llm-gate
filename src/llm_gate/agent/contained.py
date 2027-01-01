@@ -62,6 +62,7 @@ from llm_gate.agent import (
     setup_writable,
     workgit,
 )
+from llm_gate.agent.childenv import NO_SYNC
 from llm_gate.agent.permissions import (
     BY_PROC,
     MATERIAL_RULES,
@@ -941,8 +942,9 @@ class Box:
         if plan.network:
             # Of the packages of other projects it sees nothing: it could send them.
             env["GOPROXY"] = "https://proxy.golang.org,direct"
-            return env, []
-        env |= {"UV_OFFLINE": "1", "UV_NO_SYNC": "1", "npm_config_offline": "true"}
+            # At `open` this is every line, not only one that installs.
+            return env | (NO_SYNC if self.level == "open" and self.policy.links else {}), []
+        env |= {"UV_OFFLINE": "1", "npm_config_offline": "true", **NO_SYNC}
         pubs = [own / "pub", setup_cache / "pub", Path.home() / ".pub-cache"]
         if (pub := _pub_cache(self.root, pubs)) is not None:
             env["PUB_CACHE"] = str(pub)

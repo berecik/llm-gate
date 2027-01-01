@@ -302,6 +302,45 @@ def test_the_targets_for_django_run(tmp_path: Path) -> None:
     assert make(root, "unit")[0] != 0
 
 
+LAUNCHER = """\
+import pathlib
+import runpy
+import sys
+
+top = pathlib.Path(__file__).resolve().parent.parent
+sys.path[:] = [p for p in sys.path if pathlib.Path(p).resolve() != top / "scripts"] + [str(top)]
+runpy.run_path(str(top / "manage.py"), run_name="__main__")
+"""
+
+
+@pytest.mark.parametrize(
+    ("check", "there", "script"),
+    [
+        ("", "", "manage.py"),
+        ("", "scripts", "scripts/manage.py"),
+        ("python tools/manage.py test", "tools", "tools/manage.py"),
+        ("python manage.py test", "scripts", "manage.py"),  # the project's word counts more
+        ("python gone/manage.py test", "scripts", "scripts/manage.py"),
+        ("python shop/manage.py test", "shop", "manage.py"),  # … of another project
+    ],
+)
+def test_the_tests_start_as_the_project_starts_them(
+    tmp_path: Path, check: str, there: str, script: str
+) -> None:
+    more = {f"backend/{there}/manage.py": LAUNCHER} if there else {}
+    root = project(tmp_path / "p", **more, **{"backend/shop/a/__init__.py": ""})
+    if check:
+        row = {"name": "t", "command": check, "cwd": "backend"}
+        (root / ".llm-gate").mkdir(exist_ok=True)
+        (root / ".llm-gate/checks.yaml").write_text(yaml.safe_dump({"checks": [row]}))
+    kit = kit_of(root)
+    assert f"$(PY) backend/{script} test " in kit.makefile and f"`{script} test`" in kit.name
+    if there == "scripts":
+        write(root, kit)
+        code, out = make(root, "check")
+        assert code == 0 and count_tests(out) == (3, 0), out
+
+
 def test_what_a_django_test_may_import(tmp_path: Path) -> None:
     root = project(tmp_path / "p")
     write(root, kit_of(root))

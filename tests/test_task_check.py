@@ -17,6 +17,7 @@ from test_ladder_night import git, go, protect
 from test_reproduce import BLIND, NEW, OLD_TEST, RIGHT
 
 from llm_gate.agent.cascade import NO_CHANGE_CLASS
+from llm_gate.agent.checks import Check, the_projects
 
 PROBE = "sh probe.sh"
 ALLOW = (f"bash:{PROBE}", "bash:test")
@@ -106,6 +107,44 @@ def test_a_bad_check_is_a_usage_error_before_any_work(tmp_path: Path, check: Any
         res = go(lad, tmp_path, [task("a", check=check)])
     assert res["exit_code"] == 2 and why in res["error"] and "check" in res["error"], res["error"]
     assert not fake.bodies
+
+
+@pytest.mark.parametrize(
+    ("own", "projects", "more", "same"),
+    [
+        ("make test", "make -f Makefile test", "", True),
+        ("make  --file=Makefile test X=1", "make test X=1", "", True),
+        ("sh  a.sh -q", "sh a.sh -q", "", True),
+        ("make test", "make -f Makefile test", "GNUmakefile", False),  # make takes that one
+        ("make test", "make -f Other test", "", False),
+        ("make -C sub -f Makefile test", "make -C sub test", "", False),
+        ("make test", "make test lint", "", False),
+        ("./x", "x", "", False),
+        ("sh 'a  b'", "sh 'a b'", "", False),
+    ],
+)
+def test_two_spellings_of_one_command(
+    tmp_path: Path, own: str, projects: str, more: str, same: bool
+) -> None:
+    for name in filter(None, ("Makefile", more)):
+        (tmp_path / name).touch()
+    check = Check("tests", projects)
+    assert the_projects(Check("own", own), [check], tmp_path) == (check if same else None)
+
+
+def test_the_projects_check_in_another_spelling_may_be_red_too(tmp_path: Path) -> None:
+    repo = project(tmp_path, BAD)
+    (repo / "Makefile").write_text(f"adds:\n\t{CHECK}\n")
+    (repo / ".llm-gate/checks.yaml").write_text("checks: {adds: make -f Makefile adds}\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "make")
+    allow = ("bash:make adds", "bash:make -f Makefile adds")
+    with FakeModel(rules(("DO-a", tools(FIX)))) as fake:
+        lad = ladder(fake, repo, tmp_path, fix_baseline=False, allow=allow)
+        res = go(lad, tmp_path, [task("a", check={"command": "make adds"})])
+    assert (res["status"], statuses(res)) == ("ok", {"a": "ok"}), res["error"]
+    assert [(c["name"], c["status"]) for c in res["checks"]] == [("adds", "pass")]
+    assert res["tasks"][0]["check"] == {"command": "make adds", "before": "red", "after": "green"}
 
 
 @pytest.mark.parametrize("mended", [True, False])

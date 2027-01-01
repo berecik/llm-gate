@@ -764,7 +764,8 @@ def test_a_linked_folder_of_a_project_behind_a_link(make: Make, tmp_path: Path, 
     (tmp_path / "work").symlink_to(project.parent)
     (ctx.root / "node_modules").symlink_to(tmp_path / "work" / project.name / "node_modules")
     ctx.policy.links = {"node_modules": Path(os.path.realpath(project / "node_modules"))}
-    assert "a package" in boxed(ctx, "cat node_modules/pkg/index.js", network=level == "open")
+    line = "cat node_modules/pkg/index.js; echo sync=$UV_NO_SYNC"
+    assert boxed(ctx, line, network=level == "open") == "a package\nsync=1\n"
 
 
 @needs_bwrap

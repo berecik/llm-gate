@@ -23,11 +23,12 @@ import tomllib
 import warnings
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
+from itertools import pairwise
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from llm_gate.agent import plainfile
-from llm_gate.agent.checks import _MAKE_TARGET
+from llm_gate.agent.checks import _MAKE_TARGET, ChecksError, discover, plain_words
 from llm_gate.agent.copyacts import acts_on_copy
 from llm_gate.agent.fetchstub import fetch_problem
 from llm_gate.agent.stubs import new_stub
@@ -961,6 +962,35 @@ def django_home(root: Path, path: str, stack: str, *, inside: bool = False) -> s
     return next((f for f in map(str, PurePosixPath(path).parents) if there(f)), "")
 
 
+def django_script(root: Path, home: str) -> str:
+    """The script that runs the tests of the Django project in ``home``, from ``root``. A project
+    may close its plain ``manage.py`` to agents and have a launcher of that name in another
+    folder: the one that a check of the project calls with ``test``, else ``scripts/manage.py``
+    when it is there, else ``manage.py``."""
+    own = posixpath.normpath(f"{home}/manage.py")
+    try:
+        checks, _ = discover(root)
+    except ChecksError:
+        checks = []
+    named = []
+    for folder, words in filter(None, map(plain_words, checks)):
+        for word, after in pairwise(words):
+            if after == "test" and PurePosixPath(word).name == "manage.py":
+                named.append(posixpath.normpath(f"{folder}/{word}"))
+
+    def fits(script: str) -> bool:
+        if not _PLAIN.fullmatch(script) or not plainfile.is_file(root, script):
+            return False
+        # One beside packages is the manage.py of another project.
+        at = PurePosixPath(script).parent
+        return script == own or (
+            str(at.parent) == home and not any((root / at).glob("*/__init__.py"))
+        )
+
+    launcher = posixpath.normpath(f"{home}/scripts/manage.py")
+    return next((s for s in [*named, launcher] if fits(s)), own)
+
+
 def django_package(path: str, home: str) -> str:
     """The name by which the project in ``home`` imports the app in ``path``; ``""`` when that
     folder is the project itself. ``ValueError`` when it cannot have one."""
@@ -977,7 +1007,7 @@ def django_package(path: str, home: str) -> str:
 
 
 def _django(root: Path, path: str, module: str, home: str) -> Kit | None:
-    """Django's own test runner, through the project's ``manage.py``: it needs nothing beside
+    """Django's own test runner, through :func:`django_script`: it needs nothing beside
     Django, and it makes the test database from the project's settings."""
     venv = venv_with(venvs(root, home), "django")
     if venv is None or (home != "." and not _PLAIN.fullmatch(home)):
@@ -992,6 +1022,7 @@ def _django(root: Path, path: str, module: str, home: str) -> Kit | None:
             f"{path}/migrations/__init__.py": "",
         }
     manage = "manage.py" if home == "." else f"{home}/manage.py"
+    script = django_script(root, home)
     loads = _DJ_LOADS.replace("@PACKAGE@", package) if package else ""
     model = _DJ_MODEL.replace("@PACKAGE@", package) if package else ""
     how = f"import it inside the test (`from {package}.models import …`), or " if package else ""
@@ -1004,7 +1035,7 @@ def _django(root: Path, path: str, module: str, home: str) -> Kit | None:
                 f'PY := "$(CURDIR)/{venv.relative_to(root).as_posix()}/bin/python"\n'
                 "export PYTHONDONTWRITEBYTECODE := 1\n"
                 "# --noinput: a test database that a stopped run left is made anew, unasked.\n"
-                f"DJANGO := $(PY) {manage} test --noinput\n"
+                f"DJANGO := $(PY) {script} test --noinput\n"
                 "# The test database may be none of the project's own: see the file named here.\n"
                 f'NAMES := PYTHONPATH="$(CURDIR)/{tests}$${{PYTHONPATH:+:$$PYTHONPATH}}" '
                 "$(DJANGO) --testrunner llm_gate_databases.Look\n"
@@ -1021,7 +1052,7 @@ def _django(root: Path, path: str, module: str, home: str) -> Kit | None:
         + "\n.PHONY: databases\nsmoke unit acceptance: databases\ndatabases:\n\t@$(NAMES)\n"
     )
     return Kit(
-        name="Django's own (`manage.py test`)",
+        name=f"Django's own (`{posixpath.relpath(script, home)} test`)",
         makefile=makefile,
         files={
             f"{tests}/llm_gate_databases.py": _DJ_NAMES,
