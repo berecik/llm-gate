@@ -13,7 +13,8 @@ docs/LADDER.md.
 * **Integrate.** The full checks run on the integration worktree, then level 3
   reviews the whole change when a review trigger fires. What it asks for
   becomes one more task, at most ``ladder.max_replans`` times. Where Claude may not be asked,
-  a local model reviews (:mod:`.localreview`), and the result stays ``unreviewed``.
+  a local model reviews (:mod:`.localreview`), at most ``ladder.max_local_review_rounds`` tasks
+  come of it, and the result stays ``unreviewed``.
 
 A caller may bring its own tasks (:func:`read_tasks`; then nobody splits), ask
 for the result as a branch (:func:`check_branch`) and set a deadline. A project
@@ -177,6 +178,10 @@ _UNPROVED = {
     "the fault. Write a test that itself fails before your change and passes after it",
 }
 _OR_NOTHING = "; or, if you are sure that nothing is wrong, change nothing and say so."
+#: Why a change is not taken that does not keep ``append_only``.
+_ONLY_ADD = "it deletes files, or removes or alters lines, where it may only add"
+#: The ``no_change_class`` of a task made of a review's objections that was refused only for that.
+_OLD_LINES = "old_lines_kept"
 #: Files that decide what the checks check.
 _JUDGE = re.compile(
     r"(^|/)(Makefile|pyproject\.toml|package\.json|Cargo\.toml|go\.mod|setup\.cfg|tox\.ini|"
@@ -190,6 +195,7 @@ class LadderConfig:
     max_tasks: int = 8
     parallel: int = 1
     max_replans: int = 1
+    max_local_review_rounds: int = 2
     max_repairs: int = 1
     max_supervisor_calls: int = 8
     max_time_s: float = 14400.0
@@ -210,6 +216,10 @@ class LadderConfig:
             max_tasks=max(1, count(c.get("max_tasks", d.max_tasks), "ladder.max_tasks")),
             parallel=max(1, count(c.get("parallel", d.parallel), "ladder.parallel")),
             max_replans=count(c.get("max_replans", d.max_replans), "ladder.max_replans"),
+            max_local_review_rounds=count(
+                c.get("max_local_review_rounds", d.max_local_review_rounds),
+                "ladder.max_local_review_rounds",
+            ),
             max_repairs=count(c.get("max_repairs", d.max_repairs), "ladder.max_repairs"),
             max_supervisor_calls=count(
                 c.get("max_supervisor_calls", d.max_supervisor_calls), "ladder.max_supervisor_calls"
@@ -263,6 +273,9 @@ class Task:
     #: Only by the caller's word: a command that is red before the task and green after it, or
     #: there is nothing to do. Like ``checks`` it holds from then on.
     check: Check | None = None
+    #: Only for tasks that the ladder makes of a review's objections: whose they are, ``cloud`` or
+    #: ``local``. Where ``append_only`` holds, such a task may alter what this ladder added.
+    from_review: str = ""
 
 
 def _texts(v: Any) -> list[str]:
@@ -576,6 +589,11 @@ def _only_adds(old: bytes, new: bytes) -> bool:
         return old == new
     lines = iter(new.removesuffix(b"\n").split(b"\n"))
     return not old or all(line in lines for line in old.removesuffix(b"\n").split(b"\n"))
+
+
+def _said(objections: Iterable[str]) -> set[str]:
+    """The objections of one review, to tell them from those of another: their words alone."""
+    return {" ".join(re.findall(r"\w+", x.casefold())) for x in objections}
 
 
 # -- shared bounds ---------------------------------------------------------------------------
@@ -912,7 +930,10 @@ class Ladder:
 
 
 #: Of a task, not shown in the result.
-_OWN_FIELDS = ("start_level", "checks", "reproduce", "may_change_tests", "focus", "check")
+_OWN_FIELDS = (
+    *("start_level", "checks", "reproduce", "may_change_tests", "focus", "check"),
+    "from_review",
+)
 
 
 @dataclass
@@ -936,6 +957,10 @@ class _Outcome:
     focus: list[dict[str, str]] = field(default_factory=list)  # what the worker was given
     already_green: bool = False  # its own check passed before any work
     too_big: bool = False  # it ended for the size of its change
+    old_lines: bool = False  # made of a review's objections, it ended for altering older lines
+    #: Made of a review's objections: the `append_only` files where its last change takes away or
+    #: alters lines, all of them added by this ladder.
+    own_lines: list[str] = field(default_factory=list)
     stat: dict[str, int] = field(default_factory=dict)  # of the last change
     check: dict[str, str] = field(default_factory=dict)  # what its own check said
     links: list[str] = field(default_factory=list)  # it ended for writing into these
@@ -985,6 +1010,8 @@ class _Outcome:
             **({"links_changed": self.links} if self.links else {}),
             **({"generators": self.generators} if self.generators else {}),
             **({"tests_changed": self.tests_changed()} if self.task.may_change_tests else {}),
+            **({"from_review": self.task.from_review} if self.task.from_review else {}),
+            **({"own_lines_changed": self.own_lines} if self.own_lines else {}),
             **({"owner_review": self.owner_files} if self.owner_files else {}),
             **({"owner_branch": self.owner_branch} if self.owner_branch else {}),
             **({"focus": self.focus} if self.focus else {}),
@@ -1010,6 +1037,8 @@ class _Outcome:
             return "already_green"
         if self.too_big:
             return "too_big"
+        if self.old_lines:
+            return _OLD_LINES
         said = str(last.get("no_change_class", ""))
         return self.refused if self.refused and said and said != "out_of_steps" else said
 
@@ -1142,7 +1171,8 @@ class _Run:
         self.wanted: list[str] = []
         self.reviewed = False
         self.local: dict[str, Any] = {}  # what a local review adds to the result's `review`
-        self.mend: Task | None = None  # the task for what a local reviewer objected to
+        self.said: set[str] = set()  # what local reviewers objected to so far (:func:`_said`)
+        self.old_files = blocking.files_at(wt.path, wt.base_tree)
         self.replans = 0
         self.not_started: list[str] = []  # tasks the time limit kept from starting
         self.dropped: list[str] = []  # tasks it stopped
@@ -1740,8 +1770,12 @@ class _Run:
                 f"{these} you may only add: new files and new lines. Do not delete one, and "
                 f"do not remove or alter a line that is there: {', '.join(grow)}."
             )
-            if task is self.mend:
-                keep += " What the change under review added itself you may alter and delete."
+            if task.from_review and (own := self.grown()):
+                keep += (
+                    " But what this run itself added to them you may alter and delete where the "
+                    f"reviewer asks for it, and only that: {', '.join(own)}. The lines that were "
+                    "there before the run stay. The whole change is reviewed again."
+                )
             note = f"{keep}\n\n{note}" if note else keep
         if globs := self.rules.owner_review:
             keep = (
@@ -1762,6 +1796,11 @@ class _Run:
             found[:] = blocking.blocked_by(
                 wt.path, wt.base_tree, final, results, lambda n: self.closed_test(n, task)
             )
+            if task.from_review:  # a test that this run added is open to it
+                base = self.wt.base_tree
+                found[:] = [
+                    c for c in found if blocking.had(self.wt.path, base, c["file"], c["test"])
+                ]
             return blocking.in_words(found) if found else ""
 
         cascade = Cascade(
@@ -1830,7 +1869,8 @@ class _Run:
         """Do the project's rules keep ``task`` from changing this test file?"""
         root = self.wt.path
         globs = self.rules.never
-        if not task.may_change_tests:
+        own = bool(task.from_review) and name not in self.old_files
+        if not task.may_change_tests and not own:
             globs = (*globs, *self.rules.append_only)
         return is_test_file(name) and any(path_matches(g, root / name, root) for g in globs)
 
@@ -1889,6 +1929,7 @@ class _Run:
                 if n not in self.notices:
                     self.notices.append(n)
             o.diff, o.files = res["diff"], res["files_changed"]
+            o.own_lines = []
             foreign = self.look_at_generated(o, a.made)
             if a.late:
                 o.status, o.error = "dropped", f"stopped: {self.meter.reason}"
@@ -1920,6 +1961,7 @@ class _Run:
             if touched and (tests := self.refused_for_tests(o)):
                 o.status, o.error, o.blocked_by = "failed", blocking.in_words(tests), tests
                 return o
+            o.own_lines = [] if touched else self.own_taken(o)
             big = "" if touched else self.over_size(o)
             unproved = "" if touched or big else self.unproved(o)
             mine = [] if touched or big or unproved else self.for_owner(o.files)
@@ -1939,10 +1981,12 @@ class _Run:
                 return o
             over = self.meter.remaining() <= 0
             twice = bool(big) and o.refused == "too_big"
+            old_lines = bool(task.from_review) and touched.startswith(_ONLY_ADD)
             if repairs >= self.cfg.max_repairs or over or twice:
                 could = (repairs < self.cfg.max_repairs and not twice) or self.meter.left() <= 0
                 o.status = "dropped" if over and could and not touched else "failed"
                 o.too_big = bool(big) and o.status == "failed"
+                o.old_lines = old_lines
                 lead = "" if touched or big else "the change does not fit the other tasks': "
                 o.error = f"{lead}{problem}"[:600]
                 if unproved:
@@ -1950,6 +1994,8 @@ class _Run:
                 return o
             repairs += 1
             o.refused = "tests_red" if problem.startswith(_RED_TOGETHER) else "other"
+            if old_lines:
+                o.refused = _OLD_LINES
             if unproved:
                 o.refused = "not_reproduced"
             if big:
@@ -2066,16 +2112,16 @@ class _Run:
         return self.cfg.reproduce and not task.checks
 
     def still_to_prove(self, task: Task) -> bool:
-        """Must the whole change, with what ``task`` made of it for a local reviewer, still show
+        """Must the whole change, with what ``task`` made of it for a reviewer, still show
         the fault? Only when it is the work of one proved task: on the code before all of them
         the new tests of several may not even start."""
-        made = [o for o in self.outcomes if o.status == "ok"]
+        made = [o for o in self.outcomes if o.status == "ok" and not o.task.from_review]
         proof = made[0].proof if len(made) == 1 else None
-        return task is self.mend and proof is not None and proof.status == "proved"
+        return bool(task.from_review) and proof is not None and proof.status == "proved"
 
     def emptied(self, o: _Outcome) -> str:
         """A local reviewer may be wrong: its objections do not undo all of the work."""
-        if o.task is not self.mend or not o.diff.strip():
+        if o.task.from_review != "local" or not o.diff.strip():
             return ""
         trees = self.trees(o.diff)
         return "it takes the whole change back" if trees and trees[1] == self.wt.base_tree else ""
@@ -2143,7 +2189,7 @@ class _Run:
         o.unproved = True
         # (a check of the task's own that was red does say that something was wrong)
         only_tests = all(is_test_file(_plain(f["path"])) for f in o.own[1]) and not o.task.check
-        if o.task is not self.mend and only_tests and o.proof.status in ("not_red", "no_new_tests"):
+        if not o.task.from_review and only_tests and o.proof.status in ("not_red", "no_new_tests"):
             o.status, o.diff, o.files, o.by_hand = "no_change", "", [], None
             o.error = "nothing was reproduced: only tests were written, and they show no fault"
 
@@ -2165,18 +2211,43 @@ class _Run:
         grown = matching(self.rules.append_only)
         if task.may_change_tests:
             grown = [n for n in grown if not is_test_file(n)]
-        since = self.wt.base_tree if task is self.mend else ""  # what the ladder added may go
-        if bad := self.not_only_added(set(grown), diff, since) if grown else []:
+        if bad := self.taken(grown, diff, task):
             quoted = "".join(
                 f'; {PROTECTED_FILE} says append_only: "{g}"'
                 for g in self.rules.append_only
                 if not set(matching([g])).isdisjoint(bad)
             )
-            out.append(
-                "it deletes files, or removes or alters lines, where it may only add: "
-                f"{', '.join(bad)}{quoted}"
-            )
+            out.append(f"{_ONLY_ADD}: {', '.join(bad)}{quoted}")
         return "; ".join(out)
+
+    def taken(self, names: Collection[str], diff: str, task: Task) -> list[str]:
+        """Which of these ``append_only`` files lose something through ``diff`` that ``task`` may
+        not take. What a task of this ladder added is open to one that a review asked for; each
+        line of the state that the ladder began with is not."""
+        lost = self.not_only_added(set(names), diff) if names else []
+        if lost and task.from_review:
+            # (both: an earlier task with `may_change_tests` may have altered old lines)
+            lost = self.not_only_added(set(lost), diff, self.wt.base_tree)
+        return lost
+
+    def own_taken(self, o: _Outcome) -> list[str]:
+        """Where a change that a review asked for, and that keeps the rules, alters or deletes
+        what this ladder added to ``append_only`` files."""
+        if not o.task.from_review or not o.diff.strip():
+            return []
+        names = self.matching(self.rules.append_only, [_plain(f["path"]) for f in o.files])
+        return self.not_only_added(set(names), o.diff) if names else []
+
+    def grown(self) -> list[str]:
+        """The ``append_only`` files that the ladder has added, or added lines to, in words."""
+        root = self.wt.path
+        now = snapshot(root, exclude=self.wt.linked)
+        args = ("diff-tree", "-r", "-z", "--no-renames", "--name-only", "--diff-filter=AM")
+        names = git(root, *args, self.wt.base_tree, now).stdout.split("\0")
+        return [
+            f"{n} ({'only the lines that it added' if n in self.old_files else 'the whole file'})"
+            for n in self.matching(self.rules.append_only, [n for n in names if n])
+        ]
 
     def trees(self, diff: str) -> tuple[str, str] | None:
         """The integration state without and with ``diff``; ``None`` = it does not apply."""
@@ -2402,10 +2473,13 @@ class _Run:
             if out["error"]:
                 self.notices.append(f"the branch {out['name']!r} was not written: {out['error']}")
 
-    def replan(self, title: str, instruction: str, *, mend: bool = False) -> bool:
-        """One more task from the integration state, when the bounds allow it. ``mend``: it is
-        for the objections of a local reviewer."""
-        if self.replans >= self.cfg.max_replans or self.meter.remaining() <= 0:
+    def replan(
+        self, title: str, instruction: str, *, review: str = "", further: bool = False
+    ) -> bool:
+        """One more task from the integration state, when the bounds allow it. ``review``: it is
+        for the objections of a reviewer, ``cloud`` or ``local``. ``further``: the caller has
+        looked at a bound of its own, so ``max_replans`` does not count."""
+        if (self.replans >= self.cfg.max_replans and not further) or self.meter.remaining() <= 0:
             return False
         self.replans += 1
         t = Task(
@@ -2414,11 +2488,16 @@ class _Run:
             instruction,
             start_level="1b" if self.ccfg.changes_to == "deep" else "1",
             reproduce=False,  # it mends the change, no fault of the project
+            from_review=review,
         )
-        if mend:
-            self.mend = t
         self.tasks = [*self.tasks, t]
         self.run_tasks([t])
+        o = self.outcomes[-1]
+        if o.status == "ok" and o.own_lines:  # the next reviewer and the reader have to know
+            said = f"{t.id}, which a review asked for, altered or deleted lines that this run "
+            said += f"itself had added to append_only files: {', '.join(o.own_lines)}"
+            self.trail.append(said)
+            self.notices.append(said)
         return True
 
     def conclude(self) -> tuple[str, str, str, dict[str, Any] | None]:
@@ -2445,11 +2524,14 @@ class _Run:
                 if self.not_started or self.dropped:
                     cut = self.time_cut()
                 names = ", ".join(o.task.id for o in bad)
+                reason = f"not every task was done: {names}"
+                if all(o.old_lines for o in bad):  # the others' work is good as it is
+                    reason = f"the review's changes would alter older lines: {names}"
                 if self.meter.remaining() > 0 and (old := self.stale(end=True)):
                     self.notices.append(f"with the tasks that were done, {_not_current(old)}")
                 return (
                     "failed",
-                    f"not every task was done: {names}",
+                    reason,
                     f"task {first.task.id} {first.status}: {first.error}",
                     cut,
                 )
@@ -2515,7 +2597,8 @@ class _Run:
             asked = "; ".join(v.changes)[:500]
             self.trail.append(f"level 3 review asked for: {asked}")
             again = [f"an earlier review asked for: {asked}"]
-            if not self.replan("The reviewer's changes", changes_prompt(v.changes, "The reviewer")):
+            asks = changes_prompt(v.changes, "The reviewer")
+            if not self.replan("The reviewer's changes", asks, review="cloud"):
                 reason = "the reviewer asked for changes"
                 cut = self.time_cut() or {
                     "kind": "rounds",
@@ -2578,13 +2661,17 @@ class _Run:
         if self.local["verdict"] == "accept":
             return "checks pass; reviewed by a local model"
         self.trail.append(f"the local review asked for: {self.objected}")
-        if self.mend is None:
+        rounds = sum(t.from_review == "local" for t in self.tasks)
+        now = _said(self.local["objections"])
+        new, self.said = not now <= self.said, self.said | now
+        if new and rounds < self.cfg.max_local_review_rounds:
             who = "A reviewer, who saw only the task and the change,"
             asked = changes_prompt(self.local["objections"], who)
             asked += " Where the reviewer is wrong, change nothing and say why."
             if self.ladder.tasks is not None:  # else the job is in the prompt anyhow
                 asked += f"\n\nWhat the change is for:\n{self.review_job()}"
-            if self.replan("The local reviewer's objections", asked, mend=True):
+            title = "The local reviewer's objections"
+            if self.replan(title, asked, review="local", further=rounds > 0):
                 o = self.outcomes[-1]
                 if o.status in DONE:
                     return ""
@@ -2598,20 +2685,26 @@ class _Run:
     def local_question(self, diff: str, files: list[dict[str, str]]) -> str:
         names = [(_plain(f["path"]), f["change"]) for f in files]
         proofs = [o for o in self.outcomes if o.proof and o.status == "ok"]
-        proofs = [o for o in proofs if o.task is self.mend] or proofs  # that is of it all
+        mended = [o for o in self.outcomes if o.task.from_review and o.status == "ok"][-1:]
+        whole = [o for o in proofs if o.task.from_review][-1:]  # that is of it all
+        proofs = whole or proofs
         proof = [
             f"{o.task.title}: {o.proof.status}"
             + (f", these fail there: {', '.join(o.proof.tests)}" if o.proof.tests else "")
             for o in proofs
             if o.proof
         ]
-        mended = any(o.task is self.mend and o.status == "ok" for o in self.outcomes)
-        if proof and mended and proofs[-1].task is not self.mend:
+        if proof and mended and proofs[-1] is not mended[0]:
             proof.append("this was looked at before the last correction of the change")
+        again = {n for o in self.outcomes if o.status == "ok" for n in o.own_lines}
         prompt = review_text(
             self.review_job(),
             diff,
-            tests=[f"{n} ({change})" for n, change in names if is_test_file(n)],
+            tests=[
+                f"{n} ({change}{'; altered after an earlier review' if n in again else ''})"
+                for n, change in names
+                if is_test_file(n)
+            ],
             proof=proof,
             said=[
                 f"[{o.task.title}]\n{o.results[-1]['final']}"

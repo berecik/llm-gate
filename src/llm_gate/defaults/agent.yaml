@@ -445,6 +445,8 @@ ladder:
   max_tasks: 8                # the most tasks a planner may return
   parallel: 1                 # independent tasks at once (1 = one GPU)
   max_replans: 1              # more tasks after a failed final check or a review
+  max_local_review_rounds: 2  # of these, the most for what a local reviewer objects to. The first needs a
+                              # free max_replans; a further one only an objection that was not made before
   max_repairs: 1              # per task: done again when it does not fit the others
   max_supervisor_calls: 8     # Claude calls of the whole ladder; one is kept for the review
   max_time_s: 14400           # of the whole ladder; then no new task starts (also --deadline)

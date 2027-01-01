@@ -168,6 +168,8 @@ NO_CHANGE_CLASS = {
     "already_green": "the task's own check passed before any work, so nothing was done: either it is "
     "done already, or the check does not really run here",
     "too_big": "the change was over the limit of files or lines, so it was not taken",
+    "old_lines_kept": "what the review asked for was done by altering lines that were there before "
+    "this run, which the project keeps (append_only), so that was not taken",
     "generator_failed": "a code generator of the project failed or could not run after the change",
     "out_of_steps": "the worker was cut (steps, time, context, no progress) without a change",
     "other": "something else; see the error and the trail",

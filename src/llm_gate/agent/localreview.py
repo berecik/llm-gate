@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """The review of a ladder's change by a local model, where Claude may not be asked
 (docs/LADDER.md §3): the one question, and what counts as an answer to it. A local model's yes
-is weak, so nothing here makes a change ``ok``; its no goes back to the worker once."""
+is weak, so nothing here makes a change ``ok``; its no goes back to a worker, within
+``ladder.max_local_review_rounds``."""
 
 from __future__ import annotations
 

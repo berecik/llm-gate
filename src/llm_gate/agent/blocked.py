@@ -139,6 +139,12 @@ def _has(text: str, file: str, test: str) -> bool:
     return not names.isdisjoint((test, bare, bare.partition("[")[0].rpartition("::")[2]))
 
 
+def had(root: Path, tree: str, file: str, test: str) -> bool:
+    """Was there such a test in this state of the project, as far as can be told?"""
+    old = file_at(root, tree, file)
+    return old is not None and _has(old.decode("utf-8", "replace"), file, test)
+
+
 def claims_now(
     root: Path, final: str, results: Sequence[CheckResult]
 ) -> list[tuple[str, str, bool | None]]:
@@ -188,6 +194,7 @@ __all__ = [
     "claims_now",
     "files_at",
     "files_now",
+    "had",
     "in_words",
     "told_back",
 ]

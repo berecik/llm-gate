@@ -68,6 +68,7 @@ def run(
     served: list[str] | None = None,
     protected: str = "",
     fields: dict[str, Any] | None = None,
+    limits: dict[str, int] | None = None,
     **cascade: Any,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[str], FakeModel]:
     """One task that the planner calls high-risk, so that a review is wanted. The result, the
@@ -100,6 +101,7 @@ def run(
             cascade=cascade,
             local_only=why == "local_only",
             allow=("bash:*",),
+            **(limits or {}),
         )
         res = go(lad, tmp_path, [task("a", **given)], branch="night")
     assert worktrees(repo) == 1 and not left
@@ -185,12 +187,34 @@ def test_objections_go_back_to_the_worker_and_the_mended_change_is_taken(tmp_pat
     assert res["branch"]["tasks"] == ["a", "replan-1"]
 
 
-def test_a_second_objection_is_for_the_reader(tmp_path: Path) -> None:
-    res, reviews, works, _ = run(tmp_path, [OBJECT, answer("object", "still wrong")])
-    assert end(res) == ("unreviewed", 3, OBJECTED) and res["error"] == ""
-    assert (res["review"]["verdict"], res["review"]["objections"]) == ("object", ["still wrong"])
-    assert "the local reviewer objects: still wrong" in res["notices"]
-    assert (len(reviews), len(works)) == (2, 2) and "+second" in res["diff"]
+@pytest.mark.parametrize(
+    ("later", "rounds"),
+    [
+        pytest.param([answer("object", OBJECTION.upper() + ".")], 1, id="the same again"),
+        pytest.param(
+            [answer("object", "b"), answer("object", "c")], 2, id="new ones, to the bound"
+        ),
+        pytest.param([answer("object", "b", OBJECTION), ACCEPT], 2, id="one new, then accepted"),
+    ],
+)
+def test_only_new_objections_go_back_again_and_not_for_ever(
+    tmp_path: Path, later: list[str | Reply], rounds: int
+) -> None:
+    res, reviews, works, _ = run(tmp_path, [OBJECT, *later])
+    last = json.loads(str(later[-1]))
+    want = ACCEPTED if last["verdict"] == "accept" else OBJECTED
+    assert end(res) == ("unreviewed", 3, want) and res["error"] == ""
+    assert res["review"]["objections"] == last["objections"]
+    assert [n for n in res["notices"] if "the local reviewer objects" in n] == [
+        f"the local reviewer objects: {x}" for x in last["objections"]
+    ]
+    assert (res["replans"], len(works), len(reviews)) == (rounds, rounds + 1, len(later) + 1)
+
+
+@pytest.mark.parametrize("off", ["max_replans", "max_local_review_rounds"])
+def test_without_a_round_left_the_objections_are_only_reported(tmp_path: Path, off: str) -> None:
+    res, _, works, _ = run(tmp_path, [OBJECT], limits={off: 0})
+    assert end(res) == ("unreviewed", 3, OBJECTED) and len(works) == 1 and res["replans"] == 0
 
 
 @pytest.mark.parametrize(

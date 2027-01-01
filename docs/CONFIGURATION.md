@@ -313,7 +313,7 @@ launcher, `llm-gate code --claude` ([CLAUDE-CODE.md](CLAUDE-CODE.md)).
   tools (empty = not offered). Every key and default:
   [CASCADE.md](CASCADE.md) §5.
 * **The ladder** (`ladder:`): `max_tasks` (8), `parallel` (1), `max_replans`
-  (1), `max_repairs` (1), `max_supervisor_calls` (8) and `max_time_s` (14400)
+  (1), `max_local_review_rounds` (2: tasks made of a local reviewer's objections), `max_repairs` (1), `max_supervisor_calls` (8) and `max_time_s` (14400)
   for the whole ladder, `deadline_grace_s` (120: how long a running task may go
   on after the time limit), `outline_files` (300), `focus_chars` (12000: the code that the
   `focus` of a task puts into the worker's first message), `large_starts_deep` (true),

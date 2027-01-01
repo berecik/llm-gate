@@ -132,8 +132,11 @@ current state that collects the finished tasks.
    checks a task added. If they fail, that becomes one more task.
 7. The whole change is reviewed at level 3 when a trigger fires. The changes
    the reviewer asks for become **one** more task, and the result is checked
-   and reviewed again. Steps 6 and 7 share the bound `ladder.max_replans`.
+   and reviewed again, as the whole change against the state before the ladder. Steps 6 and 7 share the bound `ladder.max_replans`.
    Where Claude may not be asked, a local model reviews (*The local review*, below).
+   A task that comes of a review (`from_review` in its result) may alter what this ladder itself added to `append_only` files
+   (§10); one that comes of red checks (step 6) may not. When one task made the change and was proved (`reproduce`, below), the
+   change has to be proved with the correction too, on the code as it was before the ladder.
 
 **Repairs: reproduce first.** Green checks do not say that a change mended the fault: its new
 test may pass with the fault too. With `reproduce: true` in a task (§8), or for all tasks with
@@ -245,17 +248,19 @@ says, and whether the workers' last words are true.
 
 * It **accepts**: the result stays `unreviewed` (exit code 3), for a local model's yes is weak.
   `stop_reason` is `checks pass; reviewed by a local model`.
-* It **objects**: the objections become one more task, once in a ladder and within
-  `ladder.max_replans`. Then the checks run, and a new conversation reviews the change once more. When one task
-  made the change and was proved (`reproduce`), the corrected change has to be proved too, on the code
-  as it was before the ladder. What the change added itself may go again, also in files that are
-  `append_only` (§10).
-* It **still objects**, or the correction was not taken (red checks, no proof, all of the work taken back,
-  no `max_replans` left): the change is **not** `failed`, because the reviewer can be wrong. It is `unreviewed` with
+* It **objects**: the objections become one more task. Then the checks run, and a new conversation reviews
+  the change once more. What the change added itself may go again, also in files that are `append_only` (§10).
+* It **objects to something else** after that: one more such task, and one more review, as long as time is left. A ladder makes at most
+  `ladder.max_local_review_rounds` tasks of a local reviewer's objections (2; 0 = they are only reported). The first also needs a
+  free `ladder.max_replans`; a further one does not, and is made only when at least one objection was not made in an
+  earlier round. Only the words are compared, so the same objection in other words counts as new: the bound ends it. All of this is local
+  work. The corrections that Claude asks for have the bound `ladder.max_replans` alone.
+* It **still objects** and no round is left or nothing in it is new, or the correction was not taken (red checks, no proof, all of
+  the work taken back): the change is **not** `failed`, because the reviewer can be wrong. It is `unreviewed` with
   `stop_reason` `checks pass; a local model objects to the change`, and the objections are in
   `review` and in `notices`. **You decide**: `--apply` and `--branch` take such a change as any
   other `unreviewed` one. A correction that was not taken leaves the change as it was before; its task
-  `replan-1` is then `failed` in `tasks`, and the ladder is not.
+  (`replan-1`, or `replan-2`) is then `failed` in `tasks`, and the ladder is not.
 * **No answer**: none that can be read after two tries, no local model, no time left, or a
   change too long for one question. The result is `checks pass; review wanted but not allowed`, and
   `review.why` says what was missing.
@@ -332,6 +337,7 @@ sent whole: that reviewer cannot open files, so the result is `unreviewed`.
 | `max_tasks` | 8 | the most tasks a planner may return |
 | `parallel` | 1 | independent tasks at once; 1 suits one GPU |
 | `max_replans` | 1 | extra tasks after a failed final check or a review |
+| `max_local_review_rounds` | 2 | the most tasks made of a local reviewer's objections (§3); after the first, only for an objection that is new, and then beyond `max_replans` |
 | `max_repairs` | 1 | per task: done again when its change does not fit |
 | `max_supervisor_calls` | 8 | Claude calls of the whole ladder |
 | `max_time_s` | 14400 | wall time of the whole ladder (§9); `--max-time` sets it for one run |
@@ -376,7 +382,9 @@ shows the ladder, then its cascades (`--json`: the ladder's records only).
   `links_changed` (§3; only there when the task ended for writing into linked folders),
   `generators` (§13; only there when one ran or something in its places was put back: `[{id, status, runs, seconds, files, added,
   removed, put_back, output_tail}]` of the last try, where `status` is `ok`, `failed`, `timeout`, `refused`, `wrote elsewhere`, or `""` when none ran; the looks of §13 at the start and at the end are not in it),
-  `tests_changed` (§3; only there with `may_change_tests`), `owner_review` (§10: the files that only the owner may accept) and `owner_branch`
+  `tests_changed` (§3; only there with `may_change_tests`), `from_review` (`cloud` or `local`; only there for a task made of a review's
+  objections), `own_lines_changed` (§10; only there for such a task: the `append_only` files where its last change altered or deleted lines, all of
+  them added by this ladder; whether it was taken says `status`), `owner_review` (§10: the files that only the owner may accept) and `owner_branch`
   (§10, in the shape of `branch`; both only there for such a task), `focus` (§8; only there when the task has one: each entry with
   `given_lines`, the lines that the worker was given, such as `"120-150"` or `""`, and a `notice` when that is not all that was asked for),
   `stat` (always there: `{files, added, removed}`, the files and lines of its last change, taken or not) and `check` (§8; only there when the
@@ -417,6 +425,7 @@ when nothing was changed, its change was not proved or too big, an existing test
 | `links_changed` | files in a folder that the worktree only links to, such as `node_modules`, changed while the task ran (§3), so its change was not taken; `links_changed` names the folders, and `diff` has what the worker did |
 | `generator_failed` | a generator of the project (§13) failed after the last round or could not run; `error` of the task names it with the last lines of its output (also in the ladder's `error` and `final`), `generators` has more of it, and `diff` has what the worker did |
 | `already_green` | the task's own `check` (§8) passed before any work, so nothing was done and no model was asked. Either it is done already, or the check does not really run here: a notice has the end of its output |
+| `old_lines_kept` | a task made of a review's objections altered lines that were there before the ladder, in `append_only` files (§10), so its change was not taken, or the next try then changed nothing. When only such tasks failed, `stop_reason` of the ladder is `the review's changes would alter older lines: <ids>` |
 | `too_big` | the change was over a limit of size (§3), so it was not taken |
 | `out_of_steps` | the last worker was cut before it changed anything: steps, time, context, no progress, or a model server that broke off; `worker_end` says which |
 | `other` | none of these: Claude approved without an edit, or a change was not taken for another reason (a protected file, a conflict) and the next try changed nothing |
@@ -614,8 +623,20 @@ does not, a name without a wildcard also covers what is in that folder, and
 other characters mean themselves (`*.lock` is the top folder only, `**/*.lock`
 is every folder). `append_only` means that every line that was there when the
 task began is still there, unchanged and in order; new lines may stand between
-them. A later task may not alter what an earlier one of the same ladder added.
-Changing a binary file counts as altering it.
+them. A later task may not alter what an earlier one of the same ladder added: it could weaken the tests
+of that one to make its own work pass. Changing a binary file counts as altering it.
+
+**What a review asks for** is the one exception. A reviewer may object to a test that the ladder has just added, so a task that
+the ladder makes of a review's objections (§3, `from_review`) may alter and delete what this ladder added. Every line that was
+there when the *ladder* began still has to be there, unchanged and in order, also in a file that got new lines since. `never` and `owner_review` hold as ever.
+
+* This is for all files that the ladder added or changed: an objection is a sentence, with no field for a file, so llm-gate does not tell
+  which files it means. The worker gets their names, and is told to touch only what the reviewer asks for.
+* The whole change is reviewed again, against the state before the ladder. The reviewer is told which of these files were altered, a notice
+  says it too, and `own_lines_changed` of the task has them. When that review cannot be had, the ladder is `unreviewed`.
+* When it alters an older line, it is refused like any task, with the `no_change_class` `old_lines_kept`. After Claude's review the
+  ladder is then `failed`, for what the reviewer asked for was not made; the tasks before it are done, and `--branch` has them. After a local review it is `unreviewed`.
+* When a task with `may_change_tests` altered older lines of such a file before, a correction may only add to that file or bring the older lines back.
 
 Every task's change is compared as trees, so a change through a command is found
 too. A task that breaks a rule is done again with the rule quoted
